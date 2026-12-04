@@ -1,11 +1,17 @@
-# Shared dependency during local development
+# OpenClient dependency during local development
 
-The three working copies are currently siblings beneath
-`sandcat-workstation/`. Margarita's manifests point to `../openclient` so the
-full local test suite can be exercised before OpenClient has a published,
-reviewed revision. This is a development-only relationship, not a standalone
-dependency pin.
+The current extraction checkouts use the sibling `../openclient` repository
+through Cargo path dependencies. This allows local integration tests before
+OpenClient has a reviewed and published revision. It does **not** make a
+Margarita-only checkout independently buildable.
 
-Before publishing Margarita, replace every OpenClient path dependency with the
-same immutable Git revision, verify a clean clone without adjacent workspaces,
-and regenerate and test `Cargo.lock`. Do not use a floating branch.
+Before publishing or using a clean clone, replace all OpenClient normal and
+development dependencies with Git dependencies to one reviewed immutable
+OpenClient commit, then regenerate and commit `Cargo.lock`. In particular,
+`fake-opencode` and the adapter/protocol dev-dependencies must resolve from that
+same OpenClient revision. Do not leave one of these dependencies on a path or a
+different Git revision.
+
+Then run the required format, Clippy, locked test, and metadata checks from the
+Margarita repository root and verify a clean clone with no adjacent OpenClient
+checkout or Cargo path override.

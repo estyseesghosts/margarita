@@ -13,6 +13,10 @@ cargo run --locked -- --server https://opencode.example.test --cwd /server/workt
 cargo run --locked -- --resume <session-id>
 ```
 
+The extracted working copy temporarily resolves OpenClient through the sibling
+checkout. See [dependency-development.md](docs/dependency-development.md);
+this path-based setup is not a standalone release configuration.
+
 The installed command is `marg`. `margarita` remains available for existing
 launchers. A single quoted positional prompt opens the interactive client.
 
