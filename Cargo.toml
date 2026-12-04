@@ -23,22 +23,22 @@ resolver = "2"
 [dependencies]
 anyhow = "1"
 arboard = { version = "3", default-features = false }
-client-core = { path = "../openclient/crates/client-core" }
+client-core = { git = "https://github.com/estyseesghosts/openclient", rev = "b91dade34fa73c393a3fb71cbf916371df780493" }
 crossterm = { version = "0.29", features = ["event-stream"] }
 fastrand = "2"
 futures-util = "0.3"
-harness-api = { path = "../openclient/crates/harness-api" }
-identity = { path = "../openclient/crates/identity" }
-interactions = { path = "../openclient/crates/interactions" }
-platform-api = { path = "../openclient/crates/platform-api" }
-presentation = { path = "../openclient/crates/presentation" }
-projection = { path = "../openclient/crates/projection" }
-profiles = { path = "../openclient/crates/profiles" }
+harness-api = { git = "https://github.com/estyseesghosts/openclient", rev = "b91dade34fa73c393a3fb71cbf916371df780493" }
+identity = { git = "https://github.com/estyseesghosts/openclient", rev = "b91dade34fa73c393a3fb71cbf916371df780493" }
+interactions = { git = "https://github.com/estyseesghosts/openclient", rev = "b91dade34fa73c393a3fb71cbf916371df780493" }
+platform-api = { git = "https://github.com/estyseesghosts/openclient", rev = "b91dade34fa73c393a3fb71cbf916371df780493" }
+presentation = { git = "https://github.com/estyseesghosts/openclient", rev = "b91dade34fa73c393a3fb71cbf916371df780493" }
+projection = { git = "https://github.com/estyseesghosts/openclient", rev = "b91dade34fa73c393a3fb71cbf916371df780493" }
+profiles = { git = "https://github.com/estyseesghosts/openclient", rev = "b91dade34fa73c393a3fb71cbf916371df780493" }
 pulldown-cmark = { version = "0.13", default-features = false }
 ratatui = { version = "0.30.2", default-features = false, features = ["crossterm", "crossterm_0_29", "layout-cache", "std", "underline-color"] }
-runtime = { path = "../openclient/crates/runtime" }
+runtime = { git = "https://github.com/estyseesghosts/openclient", rev = "b91dade34fa73c393a3fb71cbf916371df780493" }
 serde_json = "1"
-storage-redb = { path = "../openclient/crates/storage-redb" }
+storage-redb = { git = "https://github.com/estyseesghosts/openclient", rev = "b91dade34fa73c393a3fb71cbf916371df780493" }
 tempfile = "3"
 time = { version = "0.3", features = ["local-offset"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
@@ -47,10 +47,10 @@ unicode-width = "0.2"
 uuid = { version = "1", features = ["v5"] }
 
 [dev-dependencies]
-backend-codex = { path = "../openclient/crates/backend-codex" }
-protocol-v2 = { path = "../openclient/crates/protocol-v2" }
-backend-opencode = { path = "../openclient/crates/backend-opencode" }
-fake-opencode = { path = "../openclient/tools/fake-server" }
+backend-codex = { git = "https://github.com/estyseesghosts/openclient", rev = "b91dade34fa73c393a3fb71cbf916371df780493" }
+protocol-v2 = { git = "https://github.com/estyseesghosts/openclient", rev = "b91dade34fa73c393a3fb71cbf916371df780493" }
+backend-opencode = { git = "https://github.com/estyseesghosts/openclient", rev = "b91dade34fa73c393a3fb71cbf916371df780493" }
+fake-opencode = { git = "https://github.com/estyseesghosts/openclient", rev = "b91dade34fa73c393a3fb71cbf916371df780493" }
 
 [lints.rust]
 unsafe_code = "forbid"
