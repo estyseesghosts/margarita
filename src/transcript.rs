@@ -1,0 +1,2337 @@
+//! Terminal rendering for Sandcat's semantic transcript rows.
+
+mod blocks;
+mod markdown;
+
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::collections::BTreeSet;
+use std::collections::HashMap;
+use std::collections::VecDeque;
+use std::sync::Arc;
+use std::time::Duration;
+use std::time::Instant;
+
+use identity::SessionKey;
+use presentation::ListPlan;
+use presentation::PresentationId;
+use presentation::PresentationKind;
+use presentation::PresentationRow;
+use presentation::TranscriptState;
+use projection::ItemKind;
+use projection::ItemStatus;
+use projection::ToolCategory;
+use projection::TranscriptItem;
+use projection::TranscriptItemId;
+use projection::TranscriptRows;
+use ratatui::layout::Rect;
+use ratatui::style::Color;
+use ratatui::style::Modifier;
+use ratatui::style::Style;
+use ratatui::text::Line;
+use ratatui::text::Span;
+use ratatui::widgets::Block;
+use ratatui::widgets::Borders;
+use ratatui::widgets::Paragraph;
+use ratatui::Frame;
+use runtime::ActiveConversation;
+use runtime::ShellOutputView;
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthChar;
+use unicode_width::UnicodeWidthStr;
+
+#[derive(Clone, Debug, PartialEq)]
+struct Anchor {
+    id: PresentationId,
+    source: Option<TranscriptItemId>,
+    byte_offset: usize,
+}
+
+#[derive(Clone, Debug)]
+struct LayoutLine {
+    spans: Vec<Span<'static>>,
+    start: usize,
+    /// What a click on this painted line discloses, if anything.
+    hit: Option<Hit>,
+}
+
+/// Direction of a Ctrl+Up/Down selection move.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FocusStep {
+    /// Toward older items.
+    Previous,
+    /// Toward newer items.
+    Next,
+}
+
+/// One keyboard-reachable disclosure target and where it is laid out.
+#[derive(Clone, Debug)]
+struct FocusTarget {
+    hit: Hit,
+    row: usize,
+    start: usize,
+}
+
+/// A clickable disclosure target recorded per painted line.
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum Hit {
+    /// A folded group, keyed by its first call.
+    Group(TranscriptItemId),
+    /// One call inside a group or a standalone tool block.
+    Tool(TranscriptItemId),
+    /// A whole presentation row whose expansion core owns (shells).
+    Row(PresentationId),
+}
+
+// Keep idle and animation redraws from wrapping the same visible rows again.
+const LAYOUT_CACHE_ROWS: usize = 128;
+const MAX_CACHED_ROW_BYTES: usize = 16_384;
+/// A hint about a long-running shell is meaningless before it has had time to
+/// run. This mirrors the reference client's ten-second threshold.
+const BACKGROUND_HINT_AFTER: Duration = Duration::from_secs(10);
+/// Reference compact budget caps a nested-child page at ten calls.
+const CHILD_PAGE_SIZE: usize = 10;
+/// Reference accent pair used by the throbber's per-grapheme shimmer.
+const ACCENT: Color = crate::theme::ACCENT;
+/// `accentLight` in the reference theme: the shine's peak.
+const ACCENT_LIGHT: Color = Color::Rgb(0xff, 0xd3, 0xa8);
+
+fn blend_accent(weight: u64) -> Color {
+    fn channel(from: u8, to: u8, weight: u64) -> u8 {
+        let bounded = weight.min(1000) as i32;
+        let value = (i32::from(from) * 1000 + (i32::from(to) - i32::from(from)) * bounded) / 1000;
+        value.clamp(0, 255) as u8
+    }
+    match (ACCENT, ACCENT_LIGHT) {
+        (Color::Rgb(from_r, from_g, from_b), Color::Rgb(to_r, to_g, to_b)) => Color::Rgb(
+            channel(from_r, to_r, weight),
+            channel(from_g, to_g, weight),
+            channel(from_b, to_b, weight),
+        ),
+        _ => ACCENT,
+    }
+}
+
+#[derive(Debug)]
+struct CachedLayout {
+    id: PresentationId,
+    revision: u64,
+    width: u16,
+    detailed: bool,
+    child_page: usize,
+    lines: Arc<[LayoutLine]>,
+}
+
+/// Semantic transcript state plus a terminal-local reading position.
+#[derive(Debug)]
+pub struct TranscriptView {
+    state: TranscriptState,
+    items: TranscriptRows,
+    /// Canonical items keyed by stable identity, rebuilt with each snapshot so
+    /// hit testing and styling are bounded lookups, not a reverse scan of all
+    /// loaded history for every visible row on every frame.
+    source_index: HashMap<TranscriptItemId, Arc<TranscriptItem>>,
+    session: Option<SessionKey>,
+    anchor: Option<Anchor>,
+    follow_tail: bool,
+    /// The session header painted above the first row (`WelcomePanel`).
+    header: Vec<Line<'static>>,
+    /// How many header lines are scrolled into view above row 0.
+    header_shown: usize,
+    /// Row count when the reader left the live tail; rows past it are new.
+    rows_when_left: Option<usize>,
+    /// Where the `↓ N new` pill was painted, for clicks.
+    pill: Option<Rect>,
+    detailed: bool,
+    older_available: bool,
+    /// Screen row to presentation row, recorded during the last paint so a
+    /// click can disclose exactly the group the user sees.
+    line_hits: Vec<(u16, Hit)>,
+    /// The keyboard-selected disclosure target (`focusedGroup`).
+    focused: Option<Hit>,
+    /// Groups opened by the user, keyed by their first call (`group:<id>`).
+    expanded_groups: BTreeSet<TranscriptItemId>,
+    /// Calls opened by the user (`tool:<id>`).
+    expanded_tools: BTreeSet<TranscriptItemId>,
+    /// Start of the current live shell call. Marginalia about backgrounding is
+    /// meaningless before the call has had time to run (TS uses ten seconds).
+    running_since: Option<(PresentationId, Instant)>,
+    /// Selected nested-child page per activity box, keyed by presentation
+    /// identity so a stale selection cannot follow a group into another row.
+    child_pages: BTreeMap<PresentationId, usize>,
+    /// Running-turn label owned by the live turn and painted as a transcript
+    /// row. It is never a notice and never reserves composer space.
+    activity: Option<crate::throbber::Facts>,
+    layout_cache: RefCell<VecDeque<CachedLayout>>,
+}
+
+impl Default for TranscriptView {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TranscriptView {
+    /// Creates an empty transcript view that initially follows the tail.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            state: TranscriptState::new(),
+            items: TranscriptRows::new(),
+            source_index: HashMap::new(),
+            session: None,
+            anchor: None,
+            follow_tail: true,
+            header: Vec::new(),
+            header_shown: 0,
+            rows_when_left: None,
+            pill: None,
+            detailed: false,
+            older_available: false,
+            line_hits: Vec::new(),
+            focused: None,
+            expanded_groups: BTreeSet::new(),
+            expanded_tools: BTreeSet::new(),
+            running_since: None,
+            child_pages: BTreeMap::new(),
+            activity: None,
+            layout_cache: RefCell::new(VecDeque::new()),
+        }
+    }
+
+    /// Applies a canonical conversation snapshot and returns its row update plan.
+    pub fn apply(
+        &mut self,
+        active: Option<&ActiveConversation>,
+        detailed: bool,
+        shell_outputs: &[ShellOutputView],
+    ) -> ListPlan {
+        // A transient snapshot without the selected conversation must not
+        // discard the reader's position. Navigation resets explicitly.
+        if let Some(current) = &self.session {
+            if active.is_none_or(|conversation| &conversation.key != current) {
+                return ListPlan::None;
+            }
+        }
+        let old_session = self.session.clone();
+        let old_anchor = self.anchor.clone();
+        let old_items = self.items.clone();
+        if self.detailed != detailed {
+            self.layout_cache.get_mut().clear();
+        }
+        self.detailed = detailed;
+        self.older_available = active.is_some_and(|conversation| conversation.older_available);
+        let plan = self.state.apply(active, detailed, shell_outputs);
+        self.items = active.map_or_else(TranscriptRows::new, |conversation| {
+            conversation.items.clone()
+        });
+        self.reindex();
+        self.session = active.map(|conversation| conversation.key.clone());
+
+        if old_session != self.session {
+            self.child_pages.clear();
+            self.layout_cache.get_mut().clear();
+            self.anchor = None;
+            self.follow_tail = true;
+        } else if let Some(anchor) = old_anchor {
+            self.restore_anchor(anchor, &old_items);
+        }
+
+        plan
+    }
+
+    /// Sets the session header for the current width. It only appears once
+    /// the oldest history is loaded, scrolling away with the conversation.
+    pub fn set_header(&mut self, header: Vec<Line<'static>>) {
+        self.header_shown = self.header_shown.min(header.len());
+        self.header = header;
+    }
+
+    fn header_available(&self) -> bool {
+        !self.older_available && !self.header.is_empty()
+    }
+
+    /// Clears reading state when the application navigates to another session.
+    pub fn reset(&mut self) {
+        let detailed = self.detailed;
+        let _ = self.state.apply(None, detailed, &[]);
+        self.items = TranscriptRows::new();
+        self.source_index.clear();
+        self.session = None;
+        self.anchor = None;
+        self.follow_tail = true;
+        self.older_available = false;
+        self.line_hits.clear();
+        self.child_pages.clear();
+        self.layout_cache.get_mut().clear();
+    }
+
+    /// Whether the reader is at the oldest loaded row with more server history.
+    #[must_use]
+    pub fn at_oldest(&self) -> bool {
+        !self.follow_tail
+            && self.older_available
+            && self
+                .anchor
+                .as_ref()
+                .and_then(|anchor| self.row_index(&anchor.id))
+                == Some(0)
+    }
+
+    /// Scrolls by visual rows. Positive values move toward older content.
+    pub fn scroll(&mut self, rows: i64, width: u16, height: u16) {
+        if rows == 0 || self.state.ids().is_empty() {
+            return;
+        }
+
+        let Some(anchor) = self.current_anchor(width, height) else {
+            return;
+        };
+        if self.follow_tail && rows < 0 {
+            return;
+        }
+        self.follow_tail = false;
+
+        let Some(mut row_index) = self.row_index(&anchor.id) else {
+            return;
+        };
+        let mut lines = self.row_lines(row_index, width);
+        let mut line_index = line_index_at(&lines, anchor.byte_offset);
+        let direction = rows.signum();
+        for _ in 0..rows.unsigned_abs() {
+            if direction > 0 {
+                if line_index > 0 {
+                    line_index -= 1;
+                } else if row_index > 0 {
+                    row_index -= 1;
+                    lines = self.row_lines(row_index, width);
+                    line_index = lines.len().saturating_sub(1);
+                } else if self.header_available() && self.header_shown < self.header.len() {
+                    self.header_shown += 1;
+                }
+            } else if self.header_shown > 0 {
+                self.header_shown -= 1;
+            } else if line_index + 1 < lines.len() {
+                line_index += 1;
+            } else if row_index + 1 < self.state.ids().len() {
+                row_index += 1;
+                lines = self.row_lines(row_index, width);
+                line_index = 0;
+            } else {
+                self.follow_tail = true;
+                self.anchor = None;
+                return;
+            }
+        }
+        if self.header_shown > 0 {
+            row_index = 0;
+            line_index = 0;
+            lines = self.row_lines(0, width);
+        }
+
+        // Once the rest of the transcript fits below the anchor, the reader
+        // has reached the end: follow the live tail instead of leaving the
+        // bottom of the viewport empty.
+        if direction < 0
+            && self.header_shown == 0
+            && self.fits_below(row_index, line_index, width, height)
+        {
+            self.follow_tail = true;
+            self.anchor = None;
+            return;
+        }
+        let Some(id) = self.state.ids().get(row_index).cloned() else {
+            return;
+        };
+        self.anchor = Some(Anchor {
+            id,
+            source: self.state.canonical_for_row(row_index),
+            byte_offset: lines.get(line_index).map_or(0, |line| line.start),
+        });
+    }
+
+    /// Whether every line from this position to the end fits in `height`.
+    /// The count stops at `height`, so it never lays out more than a screen.
+    fn fits_below(&self, row_index: usize, line_index: usize, width: u16, height: u16) -> bool {
+        let budget = usize::from(height);
+        let mut count = 0usize;
+        for index in row_index..self.state.ids().len() {
+            let lines = self.row_lines(index, width).len();
+            count += if index == row_index {
+                lines.saturating_sub(line_index)
+            } else {
+                lines
+            };
+            if count > budget {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Positions the viewport at the next matching semantic row, wrapping once.
+    pub fn find_next(&mut self, query: &str, reverse: bool) -> bool {
+        // `search_transcript` takes a flat slice. Search runs when the query
+        // changes, not per frame, so this explicit pointer copy is the
+        // documented escape hatch rather than a render-path allocation.
+        let mut matches = projection::search_transcript(&self.items.to_vec(), query)
+            .into_iter()
+            .filter_map(|hit| self.state.row_index_for(&hit.item))
+            .collect::<Vec<_>>();
+        matches.sort_unstable();
+        matches.dedup();
+        if reverse {
+            matches.reverse();
+        }
+        let current = self
+            .anchor
+            .as_ref()
+            .and_then(|anchor| self.row_index(&anchor.id));
+        let target = matches
+            .iter()
+            .copied()
+            .find(|index| match current {
+                Some(current) if reverse => *index < current,
+                Some(current) => *index > current,
+                None => true,
+            })
+            .or_else(|| matches.first().copied());
+        let Some(index) = target else { return false };
+        let Some(id) = self.state.ids().get(index).cloned() else {
+            return false;
+        };
+        self.anchor = Some(Anchor {
+            id,
+            source: self.state.canonical_for_row(index),
+            byte_offset: 0,
+        });
+        self.follow_tail = false;
+        true
+    }
+
+    /// Returns to following the newest visible transcript content.
+    pub fn jump_to_tail(&mut self) {
+        self.follow_tail = true;
+        self.anchor = None;
+    }
+
+    /// Toggles the row at the current semantic anchor.
+    pub fn toggle_top(&mut self) {
+        let Some(anchor) = self.current_anchor(80, 1) else {
+            return;
+        };
+        let Some(index) = self.row_index(&anchor.id) else {
+            return;
+        };
+        let Some(source) = self.state.canonical_for_row(index) else {
+            return;
+        };
+        self.state.toggle_expanded(&source);
+        let items = self.items.clone();
+        self.restore_anchor(anchor, &items);
+    }
+
+    /// Discloses the group the user clicked, using the last painted layout.
+    pub fn toggle_at(&mut self, screen_row: u16) -> bool {
+        let hit = self
+            .line_hits
+            .iter()
+            .rev()
+            .find(|(y, _)| *y == screen_row)
+            .map(|(_, hit)| hit.clone());
+        let Some(hit) = hit else {
+            return false;
+        };
+        // `clickToolGroup` / `clickToolRow`: select and disclose only this target.
+        self.focused = Some(hit.clone());
+        self.toggle_hit(hit)
+    }
+
+    /// Ctrl+Up/Down: moves the selection between collapsible items in
+    /// transcript order and reveals the selected one (`moveGroupFocus`).
+    pub fn move_focus(&mut self, step: FocusStep, width: u16, height: u16) {
+        let targets = self.collapsible(width);
+        if targets.is_empty() {
+            return;
+        }
+        let current = self
+            .focused
+            .as_ref()
+            .and_then(|focused| targets.iter().position(|target| &target.hit == focused));
+        let next = match (current, step) {
+            (None, FocusStep::Previous) => targets.len() - 1,
+            (None, FocusStep::Next) => 0,
+            (Some(index), FocusStep::Previous) => index.saturating_sub(1),
+            (Some(index), FocusStep::Next) => (index + 1).min(targets.len() - 1),
+        };
+        let target = targets[next].clone();
+        self.focused = Some(target.hit.clone());
+        if self
+            .line_hits
+            .iter()
+            .any(|(_, painted)| *painted == target.hit)
+        {
+            return;
+        }
+        let Some(id) = self.state.ids().get(target.row).cloned() else {
+            return;
+        };
+        self.follow_tail = false;
+        self.anchor = Some(Anchor {
+            id,
+            source: self.state.canonical_for_row(target.row),
+            byte_offset: target.start,
+        });
+        let lines = self.row_lines(target.row, width);
+        let line_index = line_index_at(&lines, target.start);
+        if self.fits_below(target.row, line_index, width, height) {
+            self.follow_tail = true;
+            self.anchor = None;
+        }
+    }
+
+    /// Enter or Space on an empty prompt: discloses the selected item.
+    pub fn toggle_focused(&mut self) -> bool {
+        match self.focused.clone() {
+            Some(hit) => self.toggle_hit(hit),
+            None => false,
+        }
+    }
+
+    /// Typing returns the keyboard to the composer (`clearGroupFocus`).
+    pub fn clear_focus(&mut self) {
+        self.focused = None;
+    }
+
+    /// Every disclosure target with its row and first line, in order. Prose
+    /// rows carry none, so only activity rows are laid out.
+    fn collapsible(&self, width: u16) -> Vec<FocusTarget> {
+        let mut targets: Vec<FocusTarget> = Vec::new();
+        for row in 0..self.state.ids().len() {
+            if self
+                .state
+                .row(row)
+                .is_none_or(|presentation| presentation.kind == PresentationKind::Content)
+            {
+                continue;
+            }
+            for line in self.row_lines(row, width).iter() {
+                let Some(hit) = &line.hit else {
+                    continue;
+                };
+                if !targets.iter().any(|target| &target.hit == hit) {
+                    targets.push(FocusTarget {
+                        hit: hit.clone(),
+                        row,
+                        start: line.start,
+                    });
+                }
+            }
+        }
+        targets
+    }
+
+    fn toggle_hit(&mut self, hit: Hit) -> bool {
+        let index = match hit {
+            Hit::Group(id) => {
+                toggle(&mut self.expanded_groups, id);
+                return true;
+            }
+            Hit::Tool(id) => {
+                toggle(&mut self.expanded_tools, id);
+                return true;
+            }
+            Hit::Row(id) => match self.row_index(&id) {
+                Some(index) => index,
+                None => return false,
+            },
+        };
+        let Some(source) = self.state.canonical_for_row(index) else {
+            return false;
+        };
+        self.state.toggle_expanded(&source);
+        let items = self.items.clone();
+        let Some(anchor) = self.anchor_at(index) else {
+            return true;
+        };
+        self.restore_anchor(anchor, &items);
+        true
+    }
+
+    /// Pages the nested calls of the row at the reading anchor. Only a group
+    /// with more than one page reacts; otherwise the key remains plain text.
+    pub fn page_children(&mut self, delta: isize) -> bool {
+        let page_size = CHILD_PAGE_SIZE;
+        let Some(index) = self.focused_index() else {
+            return false;
+        };
+        let Some(row) = self.state.row(index) else {
+            return false;
+        };
+        let pages = child_pages(row, page_size);
+        if pages <= 1 {
+            return false;
+        }
+        let current = self.child_pages.get(&row.id).copied().unwrap_or(0);
+        let current = isize::try_from(current.min(pages - 1)).unwrap_or(isize::MAX);
+        let length = isize::try_from(pages).unwrap_or(isize::MAX);
+        let next = usize::try_from((current + delta).rem_euclid(length)).unwrap_or(0);
+        self.child_pages.insert(row.id.clone(), next);
+        true
+    }
+
+    fn focused_index(&self) -> Option<usize> {
+        self.anchor
+            .as_ref()
+            .and_then(|anchor| self.row_index(&anchor.id))
+            .or_else(|| self.state.ids().len().checked_sub(1))
+    }
+
+    /// Whether a live shell has run long enough to earn a background hint.
+    #[must_use]
+    pub fn background_hint(&self) -> bool {
+        self.running_since
+            .as_ref()
+            .is_some_and(|(_, started)| started.elapsed() >= BACKGROUND_HINT_AFTER)
+    }
+
+    /// Tracks the currently live shell by presentation identity so the hint
+    /// follows that exact call rather than whichever row looks tool-shaped.
+    fn track_live_shell(&mut self) {
+        let live = (0..self.state.ids().len()).find_map(|index| {
+            let row = self.state.row(index)?;
+            let shell = row.kind == PresentationKind::Shell
+                || row.burst.as_ref().is_some_and(|burst| {
+                    burst
+                        .running
+                        .iter()
+                        .any(|run| run.category == ToolCategory::Shell)
+                });
+            (shell && row.status == ItemStatus::Running).then(|| (row.id.clone(), index))
+        });
+        match live {
+            Some((id, _))
+                if self
+                    .running_since
+                    .as_ref()
+                    .is_none_or(|(old, _)| old != &id) =>
+            {
+                self.running_since = Some((id, Instant::now()));
+            }
+            Some(_) => {}
+            None => self.running_since = None,
+        }
+    }
+
+    /// Whether the viewport currently follows the transcript tail.
+    #[cfg(test)]
+    #[must_use]
+    pub const fn follows_tail(&self) -> bool {
+        self.follow_tail
+    }
+
+    /// Sets the running-turn marker painted after the live tail. Passing
+    /// `None` removes it without touching the canonical transcript or anchor.
+    pub fn set_activity(&mut self, facts: Option<crate::throbber::Facts>) {
+        self.activity = facts;
+    }
+
+    /// Draws only rows needed for the current viewport.
+    pub fn render(&mut self, frame: &mut Frame<'_>, area: Rect) {
+        if area.width == 0 || area.height == 0 {
+            return;
+        }
+
+        let inner = Block::default().borders(Borders::NONE).inner(area);
+        if inner.width == 0 || inner.height == 0 {
+            return;
+        }
+        self.line_hits.clear();
+        self.track_live_shell();
+
+        if self.follow_tail {
+            self.render_tail(frame, inner);
+        } else {
+            self.render_anchor(frame, inner);
+        }
+        self.paint_new_pill(frame, inner);
+    }
+
+    /// While reading history, rows that arrived since leaving the tail are
+    /// counted in a small pill centered on the bottom row. Clicking it (or
+    /// Ctrl+End) returns to the tail.
+    fn paint_new_pill(&mut self, frame: &mut Frame<'_>, area: Rect) {
+        self.pill = None;
+        let rows = self.state.ids().len();
+        if self.follow_tail {
+            self.rows_when_left = None;
+            return;
+        }
+        let baseline = *self.rows_when_left.get_or_insert(rows);
+        let new = rows.saturating_sub(baseline);
+        if new == 0 {
+            return;
+        }
+        let text = format!("╶ ↓ {new} new ╴");
+        let width = u16::try_from(text.width())
+            .unwrap_or(u16::MAX)
+            .min(area.width);
+        let pill = Rect::new(
+            area.x + (area.width - width) / 2,
+            area.y + area.height.saturating_sub(1),
+            width,
+            1,
+        );
+        frame.render_widget(ratatui::widgets::Clear, pill);
+        frame.render_widget(
+            Line::from(text).style(Style::default().fg(crate::theme::ACCENT)),
+            pill,
+        );
+        self.pill = Some(pill);
+    }
+
+    /// Whether a click at this cell hit the `↓ N new` pill.
+    #[must_use]
+    pub fn pill_at(&self, column: u16, row: u16) -> bool {
+        self.pill.is_some_and(|pill| {
+            row == pill.y && column >= pill.x && column < pill.x.saturating_add(pill.width)
+        })
+    }
+
+    fn render_tail(&mut self, frame: &mut Frame<'_>, area: Rect) {
+        let mut visible = Vec::new();
+        // The reference view adds one row of space above the indicator. Reserve
+        // both rows before selecting visible rows so the live turn cannot push
+        // its own latest output off the viewport.
+        let mut remaining =
+            usize::from(area.height).saturating_sub(2 * usize::from(self.activity.is_some()));
+        for row_index in (0..self.state.ids().len()).rev() {
+            let lines = self.row_lines(row_index, area.width);
+            let take = lines.len().min(remaining);
+            if take > 0 {
+                visible.push((row_index, lines, take));
+                remaining -= take;
+            }
+            if remaining == 0 {
+                break;
+            }
+        }
+
+        let mut y = area.y;
+        self.header_shown = 0;
+        let reached_top = visible
+            .last()
+            .is_none_or(|(index, lines, take)| *index == 0 && *take == lines.len());
+        if reached_top && self.header_available() && remaining > 0 {
+            let shown = self.header.len().min(remaining);
+            for line in self.header[self.header.len() - shown..].iter().cloned() {
+                frame.render_widget(line, Rect::new(area.x, y, area.width, 1));
+                y = y.saturating_add(1);
+            }
+        }
+        self.anchor = visible.last().and_then(|(index, lines, take)| {
+            let id = self.state.ids().get(*index)?.clone();
+            let line = lines.get(lines.len().saturating_sub(*take))?;
+            Some(Anchor {
+                id,
+                source: self.state.canonical_for_row(*index),
+                byte_offset: line.start,
+            })
+        });
+        for (row_index, lines, take) in visible.into_iter().rev() {
+            let start = lines.len().saturating_sub(take);
+            for line in lines.iter().skip(start) {
+                if y >= area.y.saturating_add(area.height) {
+                    break;
+                }
+                self.paint_line(frame, area, y, row_index, line);
+                y = y.saturating_add(1);
+            }
+        }
+        if let Some(facts) = &self.activity {
+            let bottom = area.y.saturating_add(area.height);
+            // marginTop={1} in throbber-view.tsx: one blank row separates the
+            // indicator from the turn's last output.
+            y = y.saturating_add(1);
+            if y < bottom {
+                let now_ms = crate::throbber::now_ms();
+                let resolved = crate::throbber::describe(facts, now_ms, usize::from(area.width));
+                let mut spans = Vec::new();
+                // The reference paints a static row dim and an animated row
+                // with the accent shimmer. Both keep the same glyph and text.
+                let glyph_color = if resolved.animated {
+                    blend_accent(resolved.shimmer.first().copied().unwrap_or(0))
+                } else {
+                    Color::DarkGray
+                };
+                spans.push(Span::styled(
+                    resolved.glyph.to_owned(),
+                    Style::default().fg(glyph_color),
+                ));
+                if !resolved.label.is_empty() {
+                    spans.push(Span::raw(" "));
+                    for (index, grapheme) in resolved.label.graphemes(true).enumerate() {
+                        let color = if resolved.animated {
+                            blend_accent(resolved.shimmer.get(index).copied().unwrap_or(0))
+                        } else {
+                            Color::DarkGray
+                        };
+                        spans.push(Span::styled(
+                            grapheme.to_owned(),
+                            Style::default().fg(color),
+                        ));
+                    }
+                }
+                if !resolved.meta.is_empty() {
+                    if !resolved.label.is_empty() {
+                        spans.push(Span::raw(" "));
+                    }
+                    spans.push(Span::styled(
+                        resolved.meta,
+                        Style::default().fg(Color::DarkGray),
+                    ));
+                }
+                frame.render_widget(Line::from(spans), Rect::new(area.x, y, area.width, 1));
+            }
+        }
+    }
+
+    fn render_anchor(&mut self, frame: &mut Frame<'_>, area: Rect) {
+        let Some(anchor) = self.current_anchor(area.width, area.height) else {
+            self.follow_tail = true;
+            self.render_tail(frame, area);
+            return;
+        };
+        let mut anchor = anchor;
+        let mut row_index = self.row_index(&anchor.id).unwrap_or_else(|| {
+            anchor
+                .source
+                .as_ref()
+                .and_then(|source| self.state.row_index_for(source))
+                .or_else(|| {
+                    anchor
+                        .source
+                        .as_ref()
+                        .and_then(|source| self.nearest_row(source, &self.items))
+                })
+                .unwrap_or(0)
+        });
+        if self.row_index(&anchor.id).is_none() {
+            if let Some(replacement) = self.anchor_at(row_index) {
+                anchor = replacement;
+            }
+        }
+        let mut lines = self.row_lines(row_index, area.width);
+        let mut line_index = line_index_at(&lines, anchor.byte_offset);
+        let sticky = if self.header_shown > 0 {
+            None
+        } else {
+            self.sticky_prompt(row_index, line_index)
+        };
+        let mut y = area.y;
+        if self.header_shown > 0 {
+            let header = self.header[self.header.len() - self.header_shown..].to_vec();
+            for line in header {
+                if y >= area.y.saturating_add(area.height) {
+                    break;
+                }
+                frame.render_widget(line, Rect::new(area.x, y, area.width, 1));
+                y = y.saturating_add(1);
+            }
+        }
+
+        while y < area.y.saturating_add(area.height) {
+            if let Some(line) = lines.get(line_index) {
+                self.paint_line(frame, area, y, row_index, line);
+                y = y.saturating_add(1);
+                line_index += 1;
+            } else if row_index + 1 < self.state.ids().len() {
+                row_index += 1;
+                lines = self.row_lines(row_index, area.width);
+                line_index = 0;
+            } else {
+                break;
+            }
+        }
+        if let Some(prompt) = sticky {
+            self.paint_sticky_prompt(frame, area, prompt);
+        }
+    }
+
+    /// The newest user prompt the reader has scrolled past, if any. Only the
+    /// reading position pins it: a followed tail lets the prompt scroll away.
+    fn sticky_prompt(&self, top_row: usize, top_line: usize) -> Option<usize> {
+        // Line 0 is the block's blank row and line 1 its `❯` line; once that
+        // line is above the viewport the prompt itself has been passed.
+        let first = if top_line > 1 {
+            top_row
+        } else {
+            top_row.checked_sub(1)?
+        };
+        (0..=first).rev().find(|&index| {
+            self.state
+                .row(index)
+                .filter(|row| row.kind == PresentationKind::Content)
+                .and_then(|row| self.source_item(row))
+                .is_some_and(|item| item.kind == ItemKind::UserText)
+        })
+    }
+
+    /// Paints the prompt's first line over the top row, clipped to one row.
+    /// The covered transcript line stays reachable by scrolling one row.
+    fn paint_sticky_prompt(&mut self, frame: &mut Frame<'_>, area: Rect, row_index: usize) {
+        if area.height < 2 {
+            return;
+        }
+        let lines = self.row_lines(row_index, area.width);
+        let Some(line) = lines.get(1).cloned() else {
+            return;
+        };
+        // A click on the pinned row must not open whatever it covers.
+        self.line_hits.retain(|(y, _)| *y != area.y);
+        frame.render_widget(
+            ratatui::widgets::Clear,
+            Rect::new(area.x, area.y, area.width, 1),
+        );
+        self.paint_line(frame, area, area.y, row_index, &line);
+    }
+
+    fn paint_line(
+        &mut self,
+        frame: &mut Frame<'_>,
+        area: Rect,
+        y: u16,
+        row_index: usize,
+        line: &LayoutLine,
+    ) {
+        let Some(row) = self.state.row(row_index) else {
+            return;
+        };
+        // The selected item's first painted line takes the reference focus
+        // treatment: accent text, `▸` in the focus slot and an `(Enter)` hint.
+        let focused = line.hit.is_some()
+            && line.hit == self.focused
+            && !self
+                .line_hits
+                .iter()
+                .any(|(_, hit)| Some(hit) == line.hit.as_ref());
+        if let Some(hit) = &line.hit {
+            self.line_hits.push((y, hit.clone()));
+        }
+        if focused {
+            let accent = Style::default().fg(crate::theme::ACCENT);
+            let mut spans: Vec<Span<'_>> = line
+                .spans
+                .iter()
+                .map(|span| Span::styled(span.content.as_ref(), span.style.patch(accent)))
+                .collect();
+            if let Some(first) = spans.first_mut() {
+                if let Some(rest) = first.content.strip_prefix("   ") {
+                    first.content = format!("▸  {rest}").into();
+                }
+            }
+            spans.push(Span::styled("  (Enter)", accent));
+            frame.render_widget(Line::from(spans), Rect::new(area.x, y, area.width, 1));
+            return;
+        }
+        // Block separators stay unstyled so a user prompt's background never
+        // bleeds into the blank row above it.
+        let blank = line.spans.iter().all(|span| span.content.trim().is_empty());
+        let style = if blank {
+            Style::default()
+        } else {
+            self.row_style(row)
+        };
+        let text = Line::from(
+            line.spans
+                .iter()
+                .map(|span| Span::styled(span.content.as_ref(), span.style))
+                .collect::<Vec<_>>(),
+        );
+        frame.render_widget(
+            Paragraph::new(text).style(style),
+            Rect::new(area.x, y, area.width, 1),
+        );
+    }
+
+    fn row_lines(&self, row_index: usize, width: u16) -> Arc<[LayoutLine]> {
+        let Some(row) = self.state.row(row_index) else {
+            return Arc::from([]);
+        };
+        let item = (row.kind == PresentationKind::Content)
+            .then(|| self.source_item(row))
+            .flatten();
+        if self.detailed && item.is_some_and(|item| is_noisy_detailed_row(item.kind)) {
+            return Arc::from([]);
+        }
+        let context = blocks::Context {
+            width: usize::from(width.max(1)),
+            mode: if self.detailed {
+                blocks::Mode::Detailed
+            } else {
+                blocks::Mode::Compact
+            },
+            groups: &self.expanded_groups,
+            tools: &self.expanded_tools,
+            background_hint: self.background_hint(),
+        };
+        // Local disclosures and live hints change the layout without changing
+        // the row's content revision, so those layouts are never cached.
+        let cacheable = !row
+            .first_source()
+            .is_some_and(|source| self.state.is_expanded(source))
+            && !blocks::locally_expanded(row, &context)
+            && row.status != ItemStatus::Running;
+        let child_page = self.child_pages.get(&row.id).copied().unwrap_or(0);
+        let mut cache = self.layout_cache.borrow_mut();
+        if cacheable {
+            if let Some(index) = cache.iter().position(|entry| {
+                entry.id == row.id
+                    && entry.revision == row.content_rev
+                    && entry.width == width
+                    && entry.detailed == self.detailed
+                    && entry.child_page == child_page
+            }) {
+                if let Some(entry) = cache.remove(index) {
+                    let lines = Arc::clone(&entry.lines);
+                    cache.push_front(entry);
+                    return lines;
+                }
+            }
+        }
+        let (lines, length) = match row.kind {
+            PresentationKind::Shell => {
+                let source = self.source_item(row);
+                let expanded = row
+                    .first_source()
+                    .is_some_and(|source| self.state.is_expanded(source));
+                let lines = blocks::shell(
+                    row,
+                    source.and_then(|item| item.exit_code),
+                    source.map(|item| item.body.as_str()),
+                    &context,
+                    Hit::Row(row.id.clone()),
+                    expanded,
+                );
+                (lines, 0)
+            }
+            PresentationKind::Routine | PresentationKind::Change | PresentationKind::Activity
+                if !row.children.is_empty() =>
+            {
+                (blocks::routine(row, &context), 0)
+            }
+            _ => self.content_lines(row, item, context.width),
+        };
+        let lines = Arc::from(lines);
+        if cacheable && length <= MAX_CACHED_ROW_BYTES {
+            if cache.len() == LAYOUT_CACHE_ROWS {
+                cache.pop_back();
+            }
+            cache.push_front(CachedLayout {
+                id: row.id.clone(),
+                revision: row.content_rev,
+                width,
+                detailed: self.detailed,
+                child_page,
+                lines: Arc::clone(&lines),
+            });
+        }
+        lines
+    }
+
+    /// Prose and notices: one blank row, then the reference marker gutter
+    /// (`❯ ` for the user, `● ` for the assistant).
+    fn content_lines(
+        &self,
+        row: &PresentationRow,
+        item: Option<&TranscriptItem>,
+        width_cells: usize,
+    ) -> (Vec<LayoutLine>, usize) {
+        let mut lines = vec![LayoutLine {
+            spans: vec![Span::raw(String::new())],
+            start: 0,
+            hit: None,
+        }];
+        let length = match item {
+            Some(item) if matches!(item.kind, ItemKind::AssistantText | ItemKind::UserText) => {
+                let source = sanitize(if item.body.is_empty() {
+                    &item.heading
+                } else {
+                    &item.body
+                });
+                let prose = if item.kind == ItemKind::AssistantText {
+                    markdown::render(&source, width_cells)
+                } else {
+                    markdown::Markdown {
+                        text: source,
+                        styles: Vec::new(),
+                    }
+                };
+                let marker = if item.kind == ItemKind::AssistantText {
+                    "● "
+                } else {
+                    "❯ "
+                };
+                lines.extend(wrap_text(
+                    &prose.text,
+                    &prose.styles,
+                    width_cells,
+                    Some(marker),
+                ));
+                prose.text.len()
+            }
+            Some(item) if item.kind == ItemKind::Reasoning => {
+                // `strings.transcript.reasoning`: the heading, then the
+                // supplied text within the mode's reasoning budget.
+                let style = Style::default()
+                    .fg(crate::theme::DIM)
+                    .add_modifier(Modifier::ITALIC);
+                let heading = "∴ Reasoning (model-provided)";
+                lines.extend(wrap_text(
+                    heading,
+                    &[(0..heading.len(), style)],
+                    width_cells,
+                    None,
+                ));
+                let budget = if self.detailed { 80 } else { 12 };
+                let body = sanitize(&item.body);
+                let rows: Vec<&str> = body.trim_end().lines().collect();
+                for row in rows.iter().take(budget) {
+                    let text = format!("  {row}");
+                    lines.extend(wrap_text(
+                        &text,
+                        &[(0..text.len(), style)],
+                        width_cells,
+                        None,
+                    ));
+                }
+                if rows.len() > budget {
+                    let text = format!(
+                        "  … {} more rows · inspect to read the rest",
+                        rows.len() - budget
+                    );
+                    lines.extend(wrap_text(
+                        &text,
+                        &[(0..text.len(), style)],
+                        width_cells,
+                        None,
+                    ));
+                }
+                heading.len() + body.len()
+            }
+            // The reference notice node: two-space indent, toned by status.
+            _ => {
+                let source = item.map_or(row.heading.as_str(), |item| {
+                    if item.body.is_empty() {
+                        item.heading.as_str()
+                    } else {
+                        item.body.as_str()
+                    }
+                });
+                let tone = if row.status == ItemStatus::Failed {
+                    crate::theme::ERROR
+                } else {
+                    crate::theme::DIM
+                };
+                let text = format!("  {}", sanitize(source));
+                lines.extend(wrap_text(
+                    &text,
+                    &[(0..text.len(), Style::default().fg(tone))],
+                    width_cells,
+                    None,
+                ));
+                text.len()
+            }
+        };
+        // The blank separator owns offset 0, so every prose line is shifted
+        // by one: two lines sharing an offset would trap the reading anchor.
+        for line in lines.iter_mut().skip(1) {
+            line.start += 1;
+        }
+        (lines, length + 1)
+    }
+
+    /// Rebuilds the identity index from the new canonical snapshot. This is
+    /// the only full pass over history; per-row work afterwards is a lookup.
+    fn reindex(&mut self) {
+        self.source_index.clear();
+        for item in self.items.iter() {
+            self.source_index.insert(item.id.clone(), Arc::clone(item));
+        }
+    }
+
+    fn source_item(&self, row: &PresentationRow) -> Option<&TranscriptItem> {
+        self.source_index.get(row.item.as_ref()?).map(Arc::as_ref)
+    }
+
+    fn row_style(&self, row: &PresentationRow) -> Style {
+        if row.kind == PresentationKind::Content {
+            if let Some(item) = row
+                .item
+                .as_ref()
+                .and_then(|id| self.items.iter().rev().find(|item| &item.id == id))
+            {
+                if item.kind == ItemKind::UserText {
+                    return Style::default()
+                        .fg(crate::theme::USER)
+                        .bg(crate::theme::USER_BG);
+                }
+            }
+            return Style::default().fg(crate::theme::TEXT);
+        }
+
+        match row.kind {
+            PresentationKind::Content => Style::default().fg(crate::theme::TEXT),
+            PresentationKind::Routine => Style::default().fg(Color::DarkGray),
+            PresentationKind::Change => Style::default().fg(Color::Green),
+            PresentationKind::Activity => match row.status {
+                projection::ItemStatus::Failed => Style::default().fg(Color::Red),
+                projection::ItemStatus::Running => Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+                _ => Style::default().fg(Color::Yellow),
+            },
+            PresentationKind::Shell => match row.status {
+                ItemStatus::Running => Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+                ItemStatus::Failed => Style::default().fg(Color::Red),
+                _ => Style::default().fg(Color::Blue),
+            },
+        }
+    }
+
+    fn anchor_at(&self, index: usize) -> Option<Anchor> {
+        let id = self.state.ids().get(index)?.clone();
+        Some(Anchor {
+            id,
+            source: self.state.canonical_for_row(index),
+            byte_offset: 0,
+        })
+    }
+
+    /// Nearest surviving row in canonical order, preferring older content.
+    fn nearest_row(&self, source: &TranscriptItemId, items: &TranscriptRows) -> Option<usize> {
+        let position = items.iter().position(|item| &item.id == source)?;
+        for candidate in items
+            .iter()
+            .take(position)
+            .rev()
+            .chain(items.iter().skip(position + 1))
+        {
+            if let Some(index) = self.state.row_index_for(&candidate.id) {
+                return Some(index);
+            }
+        }
+        None
+    }
+
+    fn restore_anchor(&mut self, mut anchor: Anchor, old_items: &TranscriptRows) {
+        if self.row_index(&anchor.id).is_none() {
+            let index = anchor
+                .source
+                .as_ref()
+                .and_then(|source| self.state.row_index_for(source))
+                .or_else(|| {
+                    anchor
+                        .source
+                        .as_ref()
+                        .and_then(|source| self.nearest_row(source, old_items))
+                });
+            if let Some(index) = index {
+                if let Some(replacement) = self.anchor_at(index) {
+                    anchor = replacement;
+                }
+            } else if self.state.ids().is_empty() {
+                self.follow_tail = true;
+                self.anchor = None;
+                return;
+            } else if let Some(replacement) = self.anchor_at(0) {
+                anchor = replacement;
+            }
+        }
+        self.anchor = Some(anchor);
+    }
+
+    /// The viewport's top line. While following the tail there is no stored
+    /// anchor, so it is the line `height - 1` lines above the last one: the
+    /// top of what the tail view shows. Scrolling starts from there, so a
+    /// small wheel step moves the view by that step and no more.
+    fn current_anchor(&self, width: u16, height: u16) -> Option<Anchor> {
+        if let Some(anchor) = &self.anchor {
+            return Some(anchor.clone());
+        }
+        let mut index = self.state.ids().len().checked_sub(1)?;
+        let mut lines = self.row_lines(index, width);
+        let mut line = lines.len().saturating_sub(1);
+        for _ in 1..usize::from(height.max(1)) {
+            if line > 0 {
+                line -= 1;
+            } else if index > 0 {
+                index -= 1;
+                lines = self.row_lines(index, width);
+                line = lines.len().saturating_sub(1);
+            } else {
+                break;
+            }
+        }
+        let id = self.state.ids().get(index)?.clone();
+        Some(Anchor {
+            id,
+            source: self.state.canonical_for_row(index),
+            byte_offset: lines.get(line).map_or(0, |line| line.start),
+        })
+    }
+
+    fn row_index(&self, id: &PresentationId) -> Option<usize> {
+        self.state
+            .ids()
+            .iter()
+            .position(|candidate| candidate == id)
+    }
+}
+
+/// Opens a closed disclosure or closes an open one.
+fn toggle(set: &mut BTreeSet<TranscriptItemId>, id: TranscriptItemId) {
+    if !set.remove(&id) {
+        set.insert(id);
+    }
+}
+
+/// Protocol scaffolding that the detailed view would otherwise dump verbatim.
+/// Failures, prose, tools, shells and timeline markers are never filtered: an
+/// interruption or compaction notice is part of the conversation's evidence.
+fn is_noisy_detailed_row(kind: ItemKind) -> bool {
+    matches!(kind, ItemKind::System | ItemKind::Skill)
+}
+
+/// Number of child pages. Core keeps every routine child on the row, so this
+/// is the true total rather than a client-side sample.
+fn child_pages(row: &PresentationRow, page_size: usize) -> usize {
+    row.children.len().div_ceil(page_size.max(1)).max(1)
+}
+
+fn clip(text: &str, cells: usize) -> String {
+    let mut clipped = String::new();
+    let mut width = 0;
+    // Reserve one cell for the ellipsis so a clipped row never paints past
+    // its allocated rectangle.
+    let limit = cells.saturating_sub(1);
+    let mut omitted = false;
+    for character in text.chars() {
+        let cells_used = character.width().unwrap_or(0);
+        if width + cells_used > limit {
+            omitted = true;
+            break;
+        }
+        clipped.push(character);
+        width += cells_used;
+    }
+    if omitted {
+        clipped.push('…');
+    }
+    clipped
+}
+
+fn sanitize(text: &str) -> String {
+    let mut safe = String::with_capacity(text.len());
+    for character in text.chars() {
+        match character {
+            '\n' | '\t' => safe.push(character),
+            '\u{1b}' => safe.push('␛'),
+            '\u{7f}' => safe.push('␡'),
+            character if character.is_control() => {
+                let visible = char::from_u32(0x2400 + u32::from(character)).unwrap_or('�');
+                safe.push(visible);
+            }
+            character if is_bidi_control(character) => {
+                safe.push_str(&format!("[U+{:04X}]", u32::from(character)));
+            }
+            character => safe.push(character),
+        }
+    }
+    safe
+}
+
+fn is_bidi_control(character: char) -> bool {
+    matches!(
+        character,
+        '\u{061C}'
+            | '\u{200E}'
+            | '\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2066}'..='\u{2069}'
+    )
+}
+
+fn wrap_text(
+    text: &str,
+    styles: &[(std::ops::Range<usize>, Style)],
+    width: usize,
+    marker: Option<&str>,
+) -> Vec<LayoutLine> {
+    let marker = marker.filter(|_| width > 2);
+    let gutter = if marker.is_some() { 2 } else { 0 };
+    let continuation = " ".repeat(gutter);
+    let mut lines = Vec::new();
+    let mut spans = marker.map_or_else(Vec::new, |marker| vec![Span::raw(marker.to_owned())]);
+    let mut run = String::new();
+    let mut active_style = Style::default();
+    let mut styles = styles.iter().peekable();
+    let mut column = gutter;
+    let mut line_start = 0;
+    let mut words = text.split_word_bound_indices().peekable();
+    for (offset, grapheme) in text.grapheme_indices(true) {
+        while words
+            .peek()
+            .is_some_and(|(start, word)| *start + word.len() <= offset)
+        {
+            words.next();
+        }
+        let wraps_word = marker == Some("● ")
+            && words.peek().is_some_and(|(start, word)| {
+                *start == offset && !word.starts_with(char::is_whitespace) && {
+                    let cells = word.width();
+                    cells <= width.saturating_sub(gutter) && column + cells > width
+                }
+            });
+        if grapheme == "\n" || column > gutter && (wraps_word || column + grapheme.width() > width)
+        {
+            push_run(&mut spans, &mut run, active_style);
+            lines.push(LayoutLine {
+                spans: std::mem::take(&mut spans),
+                start: line_start,
+                hit: None,
+            });
+            line_start = offset + usize::from(grapheme == "\n");
+            if gutter != 0 {
+                spans.push(Span::raw(continuation.clone()));
+            }
+            column = gutter;
+            if grapheme == "\n" {
+                continue;
+            }
+        }
+        while styles.peek().is_some_and(|(range, _)| range.end <= offset) {
+            styles.next();
+        }
+        let style = styles
+            .peek()
+            .filter(|(range, _)| range.contains(&offset))
+            .map_or(Style::default(), |(_, style)| *style);
+        if style != active_style {
+            push_run(&mut spans, &mut run, active_style);
+            active_style = style;
+        }
+        if grapheme == "\t" {
+            let padding = (4 - column % 4).min(width.saturating_sub(column));
+            run.push_str(&" ".repeat(padding));
+            column += padding;
+        } else {
+            run.push_str(grapheme);
+            column += grapheme.width();
+        }
+    }
+    push_run(&mut spans, &mut run, active_style);
+    lines.push(LayoutLine {
+        spans,
+        start: line_start,
+        hit: None,
+    });
+    lines
+}
+
+fn push_run(spans: &mut Vec<Span<'static>>, run: &mut String, style: Style) {
+    if !run.is_empty() {
+        spans.push(Span::styled(std::mem::take(run), style));
+    }
+}
+
+fn line_index_at(lines: &[LayoutLine], byte_offset: usize) -> usize {
+    lines
+        .partition_point(|line| line.start <= byte_offset)
+        .saturating_sub(1)
+}
+
+#[cfg(test)]
+mod tests {
+    use identity::BindingRevision;
+    use identity::ConnectionEpoch;
+    use identity::OperationTarget;
+    use identity::ServerId;
+    use identity::SessionId;
+    use identity::SessionKey;
+    use std::sync::Arc;
+    use std::time::Duration;
+    use std::time::Instant;
+
+    use projection::DiffLine;
+    use projection::DiffLineKind;
+    use projection::DiffPreview;
+    use projection::ItemKind;
+    use projection::ItemStatus;
+    use projection::ToolChild;
+    use projection::TranscriptItem;
+    use projection::TranscriptItemId;
+    use ratatui::backend::TestBackend;
+    use ratatui::style::Color;
+    use ratatui::Terminal;
+    use runtime::ActiveConversation;
+
+    use super::is_noisy_detailed_row;
+    use super::LayoutLine;
+    use super::TranscriptView;
+
+    fn session(name: &str) -> SessionKey {
+        SessionKey::new(
+            ServerId::new(),
+            SessionId::try_new(name).expect("session id"),
+        )
+    }
+
+    fn item(id: &str, body: &str) -> std::sync::Arc<TranscriptItem> {
+        std::sync::Arc::new(TranscriptItem {
+            id: TranscriptItemId::from_encoded(id),
+            item: harness_api::ItemId::try_new(session("ses_a"), None, "row").expect("item"),
+            session: session("ses_a"),
+            message: None,
+            kind: ItemKind::AssistantText,
+            heading: String::new(),
+            body: body.to_owned(),
+            status: ItemStatus::None,
+            content_rev: 1,
+            truncated: false,
+            has_full_content: false,
+            shell_id: None,
+            model: None,
+            children: Vec::new(),
+            diff: None,
+            created_ms: None,
+            duration_ms: None,
+            exit_code: None,
+            shell_end: None,
+        })
+    }
+
+    fn conversation(key: SessionKey, rows: &[(&str, &str)]) -> ActiveConversation {
+        ActiveConversation {
+            target: OperationTarget::new(
+                key.clone(),
+                BindingRevision::INITIAL,
+                ConnectionEpoch::INITIAL,
+            ),
+            key,
+            items: rows
+                .iter()
+                .map(|(id, body)| item(id, body))
+                .collect::<Vec<_>>()
+                .into(),
+            older_available: false,
+            usage: Default::default(),
+            responses: std::sync::Arc::default(),
+            requires_reconciliation: false,
+        }
+    }
+
+    fn conversation_items(
+        key: SessionKey,
+        items: Vec<std::sync::Arc<TranscriptItem>>,
+    ) -> ActiveConversation {
+        ActiveConversation {
+            target: OperationTarget::new(
+                key.clone(),
+                BindingRevision::INITIAL,
+                ConnectionEpoch::INITIAL,
+            ),
+            key,
+            items: items.into(),
+            older_available: false,
+            usage: Default::default(),
+            responses: std::sync::Arc::default(),
+            requires_reconciliation: false,
+        }
+    }
+
+    #[test]
+    fn applying_a_snapshot_keeps_the_published_chunked_revision() {
+        let key = session("ses_rows");
+        let active = conversation_items(key, vec![item("a", "alpha"), item("b", "bravo")]);
+        let published = active.items.clone();
+        let mut view = TranscriptView::new();
+        view.apply(Some(&active), false, &[]);
+        assert!(
+            view.items.same(&published),
+            "a snapshot must be cloned as one row revision, not flattened and rebuilt"
+        );
+    }
+
+    fn child(id: &str, label: &str, status: ItemStatus) -> ToolChild {
+        ToolChild {
+            id: TranscriptItemId::from_encoded(id),
+            name: label.split_whitespace().next().unwrap_or("tool").to_owned(),
+            label: label.to_owned(),
+            status,
+            body: String::new(),
+            diff: None,
+            has_full_content: true,
+            truncated: false,
+        }
+    }
+
+    fn group_item(id: &str, children: Vec<ToolChild>) -> std::sync::Arc<TranscriptItem> {
+        let mut value = Arc::try_unwrap(item(id, "")).expect("single owner");
+        value.kind = ItemKind::ToolGroup;
+        value.heading = "Work".to_owned();
+        value.status = ItemStatus::Completed;
+        value.children = children;
+        Arc::new(value)
+    }
+
+    fn shell_item(
+        id: &str,
+        heading: &str,
+        body: &str,
+        status: ItemStatus,
+    ) -> std::sync::Arc<TranscriptItem> {
+        let mut value = Arc::try_unwrap(item(id, body)).expect("single owner");
+        value.kind = ItemKind::Shell;
+        value.heading = heading.to_owned();
+        value.status = status;
+        value.truncated = true;
+        Arc::new(value)
+    }
+
+    fn line_text(line: &LayoutLine) -> String {
+        line.spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect()
+    }
+
+    fn rendered(lines: &[LayoutLine]) -> String {
+        lines.iter().map(line_text).collect::<Vec<_>>().join("\n")
+    }
+
+    #[test]
+    fn compact_folds_runs_like_the_reference_and_names_the_live_call() {
+        let key = session("ses_a");
+        let mut view = TranscriptView::new();
+        let mut edit = child("edit-a", "Edit a.rs", ItemStatus::Completed);
+        edit.name = "edit".to_owned();
+        edit.diff = Some(DiffPreview {
+            path: Some("a.rs".to_owned()),
+            lines: (0..20)
+                .map(|index| DiffLine {
+                    kind: DiffLineKind::Add,
+                    text: format!("+line {index}"),
+                })
+                .collect(),
+            additions: 20,
+            deletions: 0,
+            hidden: 0,
+        });
+        let mut failed = child("make", "Shell make", ItemStatus::Failed);
+        failed.name = "bash".to_owned();
+        failed.body = "error: no target".to_owned();
+        let mut live = child("test", "Shell cargo test", ItemStatus::Running);
+        live.name = "bash".to_owned();
+        let group = group_item(
+            "group",
+            vec![
+                child("read-a", "Read a.rs", ItemStatus::Completed),
+                child("read-b", "Read b.rs", ItemStatus::Completed),
+                edit,
+                failed,
+                live,
+            ],
+        );
+        let full = conversation_items(key, vec![group]);
+        view.apply(Some(&full), false, &[]);
+        let text = rendered(&view.row_lines(0, 80));
+        let expected = [
+            "",
+            "   Read 2 files",
+            "",
+            "● Update(a.rs)",
+            "  └ Added 20 lines, removed 0 lines",
+        ];
+        for (line, want) in text.lines().zip(expected) {
+            assert_eq!(line.trim_end(), want, "{text}");
+        }
+        assert!(text.contains("  +line 15"), "{text}");
+        assert!(!text.contains("+line 16"), "compact diff budget is 16 rows");
+        assert!(
+            text.contains("    … 4 more lines · Enter to expand"),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "● Shell make
+  └ error: no target"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "   Ran 1 shell command…
+    └ $ cargo test"
+            ),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn detailed_lists_every_call_with_its_result() {
+        let key = session("ses_a");
+        let mut view = TranscriptView::new();
+        let mut read = child("read-a", "Read a.rs", ItemStatus::Completed);
+        read.body = "line one
+line two"
+            .to_owned();
+        let full = conversation_items(key, vec![group_item("group", vec![read])]);
+        view.apply(Some(&full), true, &[]);
+        let text = rendered(&view.row_lines(0, 80));
+        assert!(
+            text.contains(
+                "● Read a.rs
+  └ line one
+    line two"
+            ),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn shells_follow_the_reference_layout() {
+        let key = session("ses_a");
+        let mut view = TranscriptView::new();
+        let body = (1..=30)
+            .map(|index| format!("line {index:02}"))
+            .collect::<Vec<_>>()
+            .join(
+                "
+",
+            );
+        let shell = shell_item("shell", "cargo test", &body, ItemStatus::Completed);
+        let full = conversation_items(key, vec![shell]);
+        view.apply(Some(&full), false, &[]);
+        let text = rendered(&view.row_lines(0, 80));
+        assert!(
+            text.contains(
+                "! cargo test
+  └ done
+    line 01"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "    line 20
+    … 10 more rows · Ctrl+O to read the rest"
+            ),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn click_toggles_the_group_under_the_pointer() {
+        let key = session("ses_a");
+        let mut view = TranscriptView::new();
+        let group = group_item(
+            "group",
+            vec![child("read-a", "Read a.rs", ItemStatus::Completed)],
+        );
+        let full = conversation_items(key, vec![group]);
+        view.apply(Some(&full), false, &[]);
+        let mut terminal = Terminal::new(TestBackend::new(40, 6)).expect("terminal");
+        terminal
+            .draw(|frame| view.render(frame, ratatui::layout::Rect::new(0, 0, 40, 6)))
+            .expect("draw");
+        // Row 0 is the block's leading blank row; row 1 is the summary.
+        assert!(!view.toggle_at(0));
+        assert!(view.toggle_at(1));
+        assert!(rendered(&view.row_lines(0, 40)).contains("▸ Read a.rs · done"));
+    }
+
+    #[test]
+    fn source_index_tracks_the_canonical_snapshot_without_stale_items() {
+        let key = session("ses_a");
+        let mut view = TranscriptView::new();
+        let full = conversation_items(key.clone(), vec![item("a1", "one"), item("a2", "two")]);
+        view.apply(Some(&full), false, &[]);
+        assert_eq!(
+            view.source_index.len(),
+            2,
+            "both canonical items are indexed"
+        );
+        assert!(view
+            .source_index
+            .contains_key(&TranscriptItemId::from_encoded("a1")));
+
+        let shorter = conversation_items(key, vec![item("a1", "one")]);
+        view.apply(Some(&shorter), false, &[]);
+        assert_eq!(
+            view.source_index.len(),
+            1,
+            "a replaced snapshot drops stale items"
+        );
+        assert!(!view
+            .source_index
+            .contains_key(&TranscriptItemId::from_encoded("a2")));
+
+        view.reset();
+        assert!(view.source_index.is_empty(), "navigation clears the index");
+    }
+
+    #[test]
+    fn running_turn_marker_is_painted_inside_the_transcript_viewport() {
+        let key = session("ses_a");
+        let mut view = TranscriptView::new();
+        let full = conversation_items(key, vec![item("a1", "latest output")]);
+        view.apply(Some(&full), false, &[]);
+        let start = crate::throbber::now_ms().saturating_sub(3_000);
+        view.set_activity(Some(crate::throbber::Facts {
+            phase: crate::throbber::Phase::Running,
+            started_at_ms: start,
+            completed_label: None,
+            output_tokens: None,
+            activity: Some(crate::throbber::Activity::Shell),
+            seed: 1,
+            reduced_motion: true,
+            ascii: false,
+        }));
+        let mut terminal = Terminal::new(TestBackend::new(80, 6)).expect("test backend");
+        terminal
+            .draw(|frame| view.render(frame, frame.area()))
+            .expect("draw transcript");
+        let buffer = terminal.backend().buffer();
+        let mut rows = Vec::new();
+        for row in 0..buffer.area.height {
+            let text: String = (0..buffer.area.width)
+                .filter_map(|column| buffer.cell((column, row)))
+                .map(|cell| cell.symbol().to_owned())
+                .collect();
+            rows.push(text.trim_end().to_owned());
+        }
+        assert!(
+            rows.iter()
+                .any(|row| row.contains("3s") && row.starts_with('◜')),
+            "the running turn must be a transcript row with a glyph, verb and age: {rows:?}"
+        );
+    }
+
+    #[test]
+    fn running_marker_has_a_state_verb_and_scrolls_away_with_history() {
+        let key = session("ses_a");
+        let mut view = TranscriptView::new();
+        let rows = vec![
+            item("a1", "first answer"),
+            item("a2", "second answer"),
+            item("a3", "latest answer"),
+        ];
+        let full = conversation_items(key, rows);
+        view.apply(Some(&full), false, &[]);
+        let start = crate::throbber::now_ms().saturating_sub(13 * 60_000 + 3_000);
+        view.set_activity(Some(crate::throbber::Facts {
+            phase: crate::throbber::Phase::Running,
+            started_at_ms: start,
+            completed_label: None,
+            output_tokens: None,
+            activity: Some(crate::throbber::Activity::Shell),
+            seed: 3,
+            reduced_motion: true,
+            ascii: false,
+        }));
+        let mut terminal = Terminal::new(TestBackend::new(80, 8)).expect("test backend");
+        terminal
+            .draw(|frame| view.render(frame, frame.area()))
+            .expect("draw tail");
+        let buffer = terminal.backend().buffer();
+        let painted = |row: u16| -> String {
+            (0..80)
+                .filter_map(|column| buffer.cell((column, row)))
+                .map(|cell| cell.symbol().to_owned())
+                .collect::<String>()
+                .trim_end()
+                .to_owned()
+        };
+        let marker = (0..8)
+            .map(painted)
+            .find(|line| line.starts_with('◜'))
+            .expect("an orbit glyph is painted in the transcript");
+        assert!(marker.contains('…'), "a verb follows the glyph: {marker:?}");
+        assert!(
+            marker.contains("13m 3s"),
+            "dim age follows the verb: {marker:?}"
+        );
+        let index = (0..8)
+            .map(painted)
+            .position(|line| line.starts_with('◜'))
+            .expect("marker");
+        assert!(index > 0, "there is a blank row above the marker");
+        assert!(
+            painted((index - 1) as u16).is_empty(),
+            "the reference leaves one row of space above the indicator"
+        );
+
+        view.scroll(2, 80, 8);
+        assert!(!view.follow_tail, "scrolling up leaves the live tail");
+        terminal
+            .draw(|frame| view.render(frame, frame.area()))
+            .expect("draw history");
+        let history = terminal.backend().buffer();
+        let any_marker = (0..8).any(|row| {
+            (0..80)
+                .filter_map(|column| history.cell((column, row)))
+                .any(|cell| cell.symbol() == "◜")
+        });
+        assert!(
+            !any_marker,
+            "the live marker must scroll away with the turn it monitors"
+        );
+    }
+
+    #[test]
+    fn the_passed_prompt_sticks_to_the_top_only_while_reading_history() {
+        let key = session("ses_a");
+        let mut items = vec![item("a0", "earlier answer")];
+        let mut prompt = (*item("prompt", "what changed?")).clone();
+        prompt.kind = ItemKind::UserText;
+        items.push(Arc::new(prompt));
+        for index in 0..30 {
+            items.push(item(&format!("r{index}"), &format!("reply {index}")));
+        }
+        let full = conversation_items(key, items);
+        let mut view = TranscriptView::new();
+        view.apply(Some(&full), false, &[]);
+        let mut terminal = Terminal::new(TestBackend::new(40, 8)).expect("terminal");
+        let top = |terminal: &Terminal<TestBackend>| -> String {
+            let buffer = terminal.backend().buffer();
+            (0..40)
+                .filter_map(|column| buffer.cell((column, 0)))
+                .map(|cell| cell.symbol().to_owned())
+                .collect::<String>()
+                .trim_end()
+                .to_owned()
+        };
+        terminal
+            .draw(|frame| view.render(frame, frame.area()))
+            .expect("draw tail");
+        assert!(
+            !top(&terminal).contains("what changed?"),
+            "the tail lets it go"
+        );
+
+        view.scroll(10, 40, 8);
+        terminal
+            .draw(|frame| view.render(frame, frame.area()))
+            .expect("draw history");
+        assert_eq!(top(&terminal), "❯ what changed?", "pinned once passed");
+
+        view.scroll(1000, 40, 8);
+        terminal
+            .draw(|frame| view.render(frame, frame.area()))
+            .expect("draw top");
+        assert!(
+            !top(&terminal).contains("what changed?"),
+            "nothing is pinned before the prompt is reached"
+        );
+    }
+
+    #[test]
+    fn scrolling_one_line_at_a_time_reaches_the_top_and_back_to_the_tail() {
+        let key = session("ses_a");
+        let rows: Vec<(String, String)> = (0..12)
+            .map(|index| (format!("r{index}"), format!("reply {index}")))
+            .collect();
+        let borrowed: Vec<(&str, &str)> = rows
+            .iter()
+            .map(|(id, body)| (id.as_str(), body.as_str()))
+            .collect();
+        let full = conversation(key, &borrowed);
+        let mut view = TranscriptView::new();
+        view.apply(Some(&full), false, &[]);
+        let mut terminal = Terminal::new(TestBackend::new(40, 6)).expect("terminal");
+        terminal
+            .draw(|frame| view.render(frame, frame.area()))
+            .expect("draw");
+        // 12 blocks of two lines: 24 lines, six visible.
+        for _ in 0..30 {
+            view.scroll(1, 40, 6);
+        }
+        let anchor = view.anchor.clone().expect("reading");
+        assert_eq!(view.row_index(&anchor.id), Some(0), "the top is reachable");
+        for _ in 0..30 {
+            view.scroll(-1, 40, 6);
+        }
+        assert!(
+            view.follow_tail,
+            "scrolling down to the end follows the tail"
+        );
+    }
+
+    #[test]
+    fn a_wheel_step_from_the_tail_moves_the_view_by_that_step() {
+        let key = session("ses_w");
+        let rows: Vec<(String, String)> = (0..20)
+            .map(|index| (format!("r{index}"), format!("reply {index}")))
+            .collect();
+        let borrowed: Vec<(&str, &str)> = rows
+            .iter()
+            .map(|(id, body)| (id.as_str(), body.as_str()))
+            .collect();
+        let mut view = TranscriptView::new();
+        view.apply(Some(&conversation(key, &borrowed)), true, &[]);
+        let mut terminal = Terminal::new(TestBackend::new(40, 6)).expect("terminal");
+        let mut screen = |view: &mut TranscriptView| {
+            terminal
+                .draw(|frame| view.render(frame, frame.area()))
+                .expect("draw");
+            let buffer = terminal.backend().buffer();
+            (0..6)
+                .map(|row| {
+                    (0..40)
+                        .filter_map(|column| buffer.cell((column, row)))
+                        .map(|cell| cell.symbol().to_owned())
+                        .collect::<String>()
+                        .trim()
+                        .to_owned()
+                })
+                .filter(|line| !line.is_empty())
+                .count()
+        };
+        let full = screen(&mut view);
+        view.scroll(3, 40, 6);
+        // Still a full screen, three lines further up, not a near-empty one.
+        assert_eq!(screen(&mut view), full);
+        view.scroll(-3, 40, 6);
+        assert!(view.follows_tail());
+    }
+
+    #[test]
+    fn the_header_sits_above_the_first_row_and_new_rows_show_a_pill() {
+        let key = session("ses_a");
+        let rows: Vec<(String, String)> = (0..12)
+            .map(|index| (format!("r{index}"), format!("reply {index}")))
+            .collect();
+        let borrowed: Vec<(&str, &str)> = rows
+            .iter()
+            .map(|(id, body)| (id.as_str(), body.as_str()))
+            .collect();
+        let full = conversation(key.clone(), &borrowed);
+        let mut view = TranscriptView::new();
+        view.apply(Some(&full), false, &[]);
+        view.set_header(vec![
+            ratatui::text::Line::from("HEADER A"),
+            ratatui::text::Line::from("HEADER B"),
+        ]);
+        let mut terminal = Terminal::new(TestBackend::new(40, 6)).expect("terminal");
+        let screen = |terminal: &mut Terminal<TestBackend>, view: &mut TranscriptView| {
+            terminal
+                .draw(|frame| view.render(frame, frame.area()))
+                .expect("draw");
+            let buffer = terminal.backend().buffer();
+            (0..6)
+                .map(|row| {
+                    (0..40)
+                        .filter_map(|column| buffer.cell((column, row)))
+                        .map(|cell| cell.symbol().to_owned())
+                        .collect::<String>()
+                        .trim()
+                        .to_owned()
+                })
+                .collect::<Vec<_>>()
+        };
+        assert!(!screen(&mut terminal, &mut view).contains(&"HEADER A".to_owned()));
+        for _ in 0..40 {
+            view.scroll(1, 40, 6);
+        }
+        let top = screen(&mut terminal, &mut view);
+        assert_eq!(top[0], "HEADER A", "{top:?}");
+        assert_eq!(top[1], "HEADER B", "{top:?}");
+        // Two new rows arrive while reading.
+        let mut more = borrowed.clone();
+        more.push(("r12", "reply 12"));
+        more.push(("r13", "reply 13"));
+        view.apply(Some(&conversation(key, &more)), false, &[]);
+        let reading = screen(&mut terminal, &mut view);
+        // The pill overlays only the middle of the row, not the whole row.
+        assert_eq!(reading[5], "● reply 1     ╶ ↓ 2 new ╴", "{reading:?}");
+        assert!(view.pill_at(20, 5));
+        view.jump_to_tail();
+        let tail = screen(&mut terminal, &mut view);
+        assert!(!tail[5].contains("new"), "{tail:?}");
+        for _ in 0..40 {
+            view.scroll(-1, 40, 6);
+        }
+        assert!(
+            view.follow_tail,
+            "scrolling back down through the header returns"
+        );
+    }
+
+    #[test]
+    fn keyboard_focus_selects_and_discloses_groups() {
+        let key = session("ses_a");
+        let group = group_item(
+            "group",
+            vec![
+                child("read-a", "Read a.rs", ItemStatus::Completed),
+                child("read-b", "Read b.rs", ItemStatus::Completed),
+            ],
+        );
+        let full = conversation_items(key, vec![group]);
+        let mut view = TranscriptView::new();
+        view.apply(Some(&full), false, &[]);
+        let mut terminal = Terminal::new(TestBackend::new(40, 6)).expect("terminal");
+        let draw = |terminal: &mut Terminal<TestBackend>, view: &mut TranscriptView| {
+            terminal
+                .draw(|frame| view.render(frame, frame.area()))
+                .expect("draw");
+            let buffer = terminal.backend().buffer();
+            (0..6)
+                .map(|row| {
+                    (0..40)
+                        .filter_map(|column| buffer.cell((column, row)))
+                        .map(|cell| cell.symbol().to_owned())
+                        .collect::<String>()
+                        .trim_end()
+                        .to_owned()
+                })
+                .collect::<Vec<_>>()
+        };
+        assert!(!view.toggle_focused(), "nothing is selected yet");
+        view.move_focus(super::FocusStep::Previous, 40, 6);
+        let screen = draw(&mut terminal, &mut view);
+        assert_eq!(screen[1], "▸  Read 2 files  (Enter)", "{screen:?}");
+        assert!(view.toggle_focused());
+        let screen = draw(&mut terminal, &mut view);
+        assert!(
+            screen
+                .iter()
+                .any(|line| line.contains("▸ Read a.rs · done")),
+            "{screen:?}"
+        );
+        view.clear_focus();
+        let screen = draw(&mut terminal, &mut view);
+        assert_eq!(screen[1], "   Read 2 files", "typing returns focus");
+    }
+
+    #[test]
+    fn background_hint_waits_for_a_long_running_shell() {
+        let key = session("ses_a");
+        let mut view = TranscriptView::new();
+        let shell = shell_item("shell", "cargo test", "first", ItemStatus::Running);
+        let full = conversation_items(key, vec![shell]);
+        view.apply(Some(&full), false, &[]);
+        let id = view.state.ids()[0].clone();
+        view.running_since = Some((id, Instant::now()));
+        assert!(!view.background_hint());
+        view.running_since = Some((
+            view.state.ids()[0].clone(),
+            Instant::now()
+                .checked_sub(Duration::from_secs(11))
+                .expect("earlier"),
+        ));
+        assert!(view.background_hint());
+    }
+
+    #[test]
+    fn transient_snapshot_keeps_the_reading_position() {
+        let key = session("ses_a");
+        let mut view = TranscriptView::new();
+        let full = conversation(
+            key.clone(),
+            &[("a", "alpha"), ("b", "bravo"), ("c", "charlie")],
+        );
+        view.apply(Some(&full), false, &[]);
+        view.scroll(1, 80, 8);
+        assert!(!view.follows_tail());
+        let anchor = view.anchor.clone();
+
+        assert_eq!(view.apply(None, false, &[]), presentation::ListPlan::None);
+        assert_eq!(view.anchor, anchor);
+        assert!(!view.follows_tail());
+
+        let other = conversation(session("ses_b"), &[("x", "xray")]);
+        view.apply(Some(&other), false, &[]);
+        assert_eq!(view.anchor, anchor);
+        assert!(!view.follows_tail());
+    }
+
+    #[test]
+    fn prepending_older_history_keeps_the_anchored_row() {
+        let key = session("ses_a");
+        let mut view = TranscriptView::new();
+        let tail = conversation(
+            key.clone(),
+            &[
+                ("c", "charlie"),
+                ("d", "delta"),
+                ("e", "echo"),
+                ("f", "foxtrot"),
+            ],
+        );
+        view.apply(Some(&tail), false, &[]);
+        view.scroll(2, 40, 4);
+        assert!(!view.follows_tail());
+        let anchored = view
+            .anchor
+            .as_ref()
+            .and_then(|anchor| anchor.source.clone())
+            .expect("a scrolled view has a source anchor");
+        let full = conversation(
+            key,
+            &[
+                ("a", "alpha"),
+                ("b", "bravo"),
+                ("c", "charlie"),
+                ("d", "delta"),
+                ("e", "echo"),
+                ("f", "foxtrot"),
+            ],
+        );
+        view.apply(Some(&full), false, &[]);
+        assert!(
+            !view.follows_tail(),
+            "older history must not jump the reader to the tail"
+        );
+        assert_eq!(
+            view.anchor
+                .as_ref()
+                .and_then(|anchor| anchor.source.clone()),
+            Some(anchored),
+            "the same row stays anchored after a prepend"
+        );
+    }
+
+    #[test]
+    fn removing_the_anchored_item_keeps_the_reader_in_history() {
+        let key = session("ses_a");
+        let mut view = TranscriptView::new();
+        let full = conversation(
+            key.clone(),
+            &[("a", "alpha"), ("b", "bravo"), ("c", "charlie")],
+        );
+        view.apply(Some(&full), false, &[]);
+        view.scroll(1, 80, 8);
+        assert!(!view.follows_tail());
+
+        let trimmed = conversation(key, &[("a", "alpha"), ("c", "charlie")]);
+        view.apply(Some(&trimmed), false, &[]);
+        assert!(
+            !view.follows_tail(),
+            "losing a row must never jump the reader to the tail"
+        );
+        assert!(view.anchor.is_some());
+    }
+
+    #[test]
+    fn switching_detail_rebuilds_wrapped_layout() {
+        let key = session("ses_a");
+        let mut view = TranscriptView::new();
+        let full = conversation(key, &[("a", "alpha"), ("b", "bravo")]);
+        view.apply(Some(&full), false, &[]);
+        let compact = view.row_lines(0, 80);
+        assert_eq!(compact.len(), 2, "one blank row precedes every block");
+        assert!(view.row_lines(0, 3).len() > 2, "a narrow width rewraps");
+
+        view.apply(Some(&full), true, &[]);
+        let detailed = view.row_lines(0, 80);
+        assert_eq!(detailed.len(), 2, "Detailed keeps the same block spacing");
+    }
+
+    #[test]
+    fn a_long_transcript_keeps_a_bounded_cache_and_its_anchor_across_resize() {
+        let key = session("ses_long");
+        let items: Vec<std::sync::Arc<TranscriptItem>> = (0..10_000)
+            .map(|index| item(&format!("row{index:05}"), "short message"))
+            .collect();
+        let conversation = conversation_items(key, items);
+        let mut view = TranscriptView::new();
+        view.apply(Some(&conversation), false, &[]);
+        assert_eq!(view.state.ids().len(), 10_000);
+
+        // Measuring a long window fills the cache only up to its bound.
+        for index in 0..1_000 {
+            assert!(!view.row_lines(index, 80).is_empty());
+        }
+        assert!(view.layout_cache.borrow().len() <= super::LAYOUT_CACHE_ROWS);
+        assert!(!view.layout_cache.borrow().is_empty());
+        let cached = view.layout_cache.borrow().len();
+        for index in 0..1_000 {
+            let _ = view.row_lines(index, 80);
+        }
+        assert_eq!(
+            view.layout_cache.borrow().len(),
+            cached,
+            "re-measuring the same rows cannot grow the cache"
+        );
+
+        // A reading position keeps its row identity and byte offset at a new
+        // width; the layout is re-measured, the semantic row is not reselected.
+        view.anchor = view.anchor_at(5_000);
+        view.follow_tail = false;
+        let before = view.anchor.clone().expect("anchor");
+        for width in [40, 80, 120, 40] {
+            let current = view
+                .current_anchor(width, 24)
+                .expect("anchor survives resize");
+            assert_eq!(current.id, before.id, "width {width}");
+            assert_eq!(current.byte_offset, before.byte_offset, "width {width}");
+        }
+    }
+
+    #[test]
+    fn detailed_view_filters_protocol_scaffolding_only() {
+        assert!(is_noisy_detailed_row(ItemKind::System));
+        assert!(is_noisy_detailed_row(ItemKind::Skill));
+        assert!(
+            !is_noisy_detailed_row(ItemKind::Marker),
+            "interruption and compaction markers must survive Detailed"
+        );
+        assert!(!is_noisy_detailed_row(ItemKind::AssistantText));
+        assert!(!is_noisy_detailed_row(ItemKind::Tool));
+    }
+
+    #[test]
+    fn a_short_final_assistant_reply_is_painted_without_a_large_delta() {
+        let key = session("ses_a");
+        let mut view = TranscriptView::new();
+        let empty = conversation(key.clone(), &[("q", ""), ("a", "")]);
+        view.apply(Some(&empty), false, &[]);
+        let brief = conversation(key, &[("q", ""), ("a", "ok")]);
+        view.apply(Some(&brief), false, &[]);
+        let mut terminal = Terminal::new(TestBackend::new(40, 8)).expect("short final backend");
+        terminal
+            .draw(|frame| view.render(frame, frame.area()))
+            .expect("draw short final reply");
+        let buffer = terminal.backend().buffer();
+        let painted: String = (0..8)
+            .map(|row| {
+                (0..40)
+                    .filter_map(|column| buffer.cell((column, row)))
+                    .map(ratatui::buffer::Cell::symbol)
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            painted.contains("ok"),
+            "a short final assistant reply must be visible: {painted}"
+        );
+    }
+
+    #[test]
+    fn inline_diff_uses_full_width_add_remove_backgrounds() {
+        assert_eq!(
+            crate::diff_view::style(DiffLineKind::Add).bg,
+            Some(Color::Rgb(0, 84, 0))
+        );
+        assert_eq!(
+            crate::diff_view::style(DiffLineKind::Remove).bg,
+            Some(Color::Rgb(92, 20, 20))
+        );
+        assert_eq!(crate::diff_view::style(DiffLineKind::Context).bg, None);
+    }
+}

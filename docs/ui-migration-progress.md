@@ -1,0 +1,321 @@
+# marg-rs UI migration — working progress record
+
+This file is the running task-completion record for
+`docs/marg-rs-ui-migration-plan.md`. It records only work that is in a commit
+and whose verification output was actually observed. Anything still open is
+listed in the gap ledger at the end; nothing there is claimed as done.
+
+## Baseline and boundaries
+
+- Plan baseline: `1d3d186` (`margarita/`, `core/`), TS reference `fe21213`.
+- Commits on top of the plan baseline, oldest first: `dc24e0f`, `a3ffa8d`,
+  `7363c24`, `03a7c5a`, `479cdad`, `0b3c2f5`, `1556230`, `8353039`, `6103dbf`,
+  `bb33a32`, `a3be559`, `e7216fd`, `9885633`, `bd709a7`, `cc6e294`, `7ad01a6`.
+  Earlier prep work already in the baseline lineage includes `88c6304`
+  (stoppable child jobs), `452e6d1` (scroll/anchor and agent/effort cycles),
+  and `1d3d186` (reference-style groups and shell rows).
+- Only the `margarita/` workspace was modified by the work recorded here.
+  Concurrent, unrelated changes in `core/`, `sandcat/`, and untracked session
+  notes were deliberately not staged or committed.
+- Dependency boundary unchanged: no new framework; `unicode-width` was already
+  a direct dependency and is used only for terminal-cell measurement.
+
+## Verification actually run
+
+Run from `margarita/` because the user's running client locks the default
+debug/release executables. The `x86_64-pc-windows-gnu` target-qualified paths
+link a separate binary and never stop or replace the user's process.
+
+```text
+cargo fmt --all -- --check                                      clean
+cargo clippy --workspace --all-targets --locked \
+  --target x86_64-pc-windows-gnu -- -D warnings                 clean
+cargo test --workspace --locked \
+  --target x86_64-pc-windows-gnu
+  unit:        66 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
+  integration:  2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
+```
+
+Earlier milestones used the same commands with fewer tests (47, 48, 55, 56,
+57, 58, 59, 60, 62, 63, 64, 66 unit tests). Normal-target `cargo test` failed only with
+`failed to remove file ... target\debug\margarita.exe ... Access is denied`,
+caused by the user's live client; it is not a source failure.
+
+Real Windows-terminal screenshots are intentionally not claimed: the terminal
+is owned by the user and must not be disrupted. `TestBackend` buffer assertions
+are supplied for each layout change instead.
+
+---
+
+## TASK 04/06 — Detailed activity exposes child evidence
+
+- **Base → new SHA:** `dc24e0f` → `03a7c5a`
+- **Files:** `margarita/src/transcript.rs`
+- **Contract:** Ctrl+O must show actual tool results, not only group labels and
+  statuses; failures stay visible and previews are bounded.
+- **Implemented:** `group_lines()` takes the display mode. An expanded group in
+  Detailed paints up to three physical rows from each child's retained result
+  under a hanging gutter, clips each row to the allocated cells, reports omitted
+  result lines, and keeps server truncation distinct from frontend clipping.
+  Failure continuations keep their first actionable line ahead of the result.
+- **Not implemented:** a full Inspector route for arbitrary retained payloads.
+- **Positive test:** `detailed_expanded_group_shows_bounded_child_results_not_only_labels`.
+- **Negative tests:** `nested_children_page_failures_first_and_report_true_totals`,
+  `detailed_view_filters_protocol_scaffolding_only`.
+- **Compact/Detailed:** compact is unchanged; Detailed gains result evidence.
+- **Commit:** `03a7c5a`
+
+## TASK 07 — Nested Code Mode children paged in bounded rows
+
+- **Base → new SHA:** `1d3d186` → `dc24e0f`
+- **Files:** `margarita/src/transcript.rs`, `margarita/src/app.rs`,
+  `margarita/src/app/draw.rs`
+- **Contract:** one aggregate physical-row budget; failures prioritized; true
+  totals; `[`/`]` only while the composer is empty.
+- **Implemented:** failure-first page ordering, source order restored per page,
+  `showing N of M nested calls · failed/running/completed` summary, 1-based
+  `page P of Q · [/] page`, wrap in both directions, per-presentation-row page
+  state cleared on session change.
+- **Positive/negative test:** `nested_children_page_failures_first_and_report_true_totals`
+  (also covers the single-page no-op).
+- **Commit:** `dc24e0f`
+
+## TASK 09 — Bounded, clip-only inline diff painter
+
+- **Base → new SHA:** `0b3c2f5` → `1556230`
+- **Files:** `margarita/src/transcript.rs`
+- **Contract:** diff lines occupy one physical row, are clipped at the code
+  column, and add/remove backgrounds reach exactly the allocated right edge.
+- **Implemented:** `diff_row_line()` builds `LayoutLine`s directly instead of
+  routing patch text through the prose wrapper; padding carries the same row
+  style; `clip()` reserves the ellipsis cell so a clipped row never overflows.
+  No line numbers are invented because `DiffLine` carries none.
+- **Positive/negative tests:** `diff_rows_clip_to_one_physical_row_and_fill_their_background`
+  (10,000-character line and a short line), `inline_diff_uses_full_width_add_remove_backgrounds`.
+- **Commit:** `1556230`
+
+## TASK 11 — Shell live/final lifecycle
+
+- **Base → new SHA:** `03a7c5a` → `479cdad`
+- **Files:** `margarita/src/transcript.rs`
+- **Contract:** finished shells must be inspectable beyond three lines; live
+  shells show the newest output; server truncation is explicit.
+- **Implemented:** compact running shells show five newest lines, compact
+  finished shells three; Detailed reads a capped prefix of the canonical item
+  body (20 rows, 48 expanded) and reports the exact number of omitted lines.
+  Server truncation remains a separate notice. The line scan is capped so
+  preview cost does not grow with payload size.
+- **Positive/negative tests:** `detailed_shell_reads_canonical_body_and_reports_omitted_lines`,
+  `running_shells_show_status_gutter_and_truncation`,
+  `background_hint_waits_for_a_long_running_shell`.
+- **Commit:** `479cdad`
+
+## TASK 13 — Running turn marker in the transcript
+
+- **Base → new SHA:** `479cdad` → `0b3c2f5`
+- **Files:** `margarita/src/transcript.rs`, `margarita/src/app/draw.rs`
+- **Contract:** the orbital marker belongs to the live turn, not the notice
+  strip, and never moves the composer.
+- **Implemented:** `TranscriptView::set_activity()` owns a typed label and
+  `render_tail()` paints it as the last transcript row while following the
+  tail, reserving one viewport row so it cannot hide the newest output. The
+  four Margarita orbit frames and reduced-motion static dot are unchanged.
+- **Positive tests:** `running_turn_marker_is_painted_inside_the_transcript_viewport`,
+  `activity_spinner_uses_margarita_orbit_frames`.
+- **Commit:** `0b3c2f5`
+
+## TASK 14 — One width-aware footer from server facts
+
+- **Base → new SHA:** `a3ffa8d` → `7363c24`
+- **Files:** new `margarita/src/footer.rs`, `app.rs`, `app/draw.rs`,
+  `app/operations.rs`, `main.rs`
+- **Contract:** one stable row; verified tokens/cost/state; no invented
+  percentage; absent data is explicit; only visible actions are clickable.
+- **Implemented:** pure `FooterFacts → FooterSegment` projection with a fixed
+  width-priority table. Ordinary widths show agent, model/provider/variant,
+  state, lifetime `in/out`, and server spend; absent spend reads `cost —` and
+  reported zero reads `$0.00`. Narrow widths drop detail in priority order while
+  state and an actionable queue survive. Hit rectangles are rebuilt after
+  degradation, and a click binds only to a painted segment.
+- **Positive tests:** `ordinary_width_shows_every_verified_figure`,
+  `mid_width_keeps_agent_and_money_but_shortens_the_model`,
+  `server_reported_zero_is_exact`, `stale_state_is_marked_without_pretending_to_be_fresh`.
+- **Negative tests:** `absent_usage_never_becomes_zero_or_a_fresh_looking_percentage`,
+  `narrow_widths_keep_state_and_queue_but_drop_detail`,
+  `only_visible_segments_carry_click_actions`,
+  `footer_stays_one_row_and_degrades_without_overflow` (120 and 40 columns).
+- **Commit:** `7363c24`
+
+## TASK 17 (partial) — Overview composer destination
+
+- **Base → new SHA:** `8353039` → `6103dbf`
+- **Files:** `margarita/src/app/draw.rs`
+- **Implemented:** empty overview composer now reads `New session in <folder>`
+  from the same selected project target that creates the session.
+- **Test:** `overview_has_tabs_and_uses_the_same_bottom_composer`.
+- **Commit:** `6103dbf`
+
+## TASK 19 — Markdown tables in display cells
+
+- **Base → new SHA:** `1556230` → `8353039`
+- **Files:** `margarita/src/transcript.rs`, `margarita/src/transcript/markdown.rs`
+- **Contract:** no `' │ '` stream scrambled by the word wrapper; measure cell
+  display widths; degrade by clipping when narrow.
+- **Implemented:** table events are buffered and laid out once with measured,
+  proportionally shrunk column widths; each emitted row fits one physical line
+  with aligned borders and a clipped-cell ellipsis.
+- **Positive tests:** `tables_stay_aligned_and_within_the_available_width`,
+  `narrow_tables_clip_cells_without_overflowing`.
+- **Negative tests:** `loose_lists_keep_their_markers`,
+  `formats_late_markup_and_keeps_code_literal`.
+- **Commit:** `8353039`
+
+## Cross-cutting — portable reader drafts
+
+- **Base → new SHA:** `dc24e0f` → `a3ffa8d`
+- **Files:** `draft_store.rs`, `service.rs`, `main.rs`, `app.rs`,
+  `app/operations.rs`, `app/draw.rs`
+- **Contract:** the server owns admitted prompts; each reader owns unsent text
+  in a portable, revisioned scope; recovery never resends.
+- **Implemented:** reader scope `ses_x@margarita`, worker-issued revisions,
+  `decide_recovery` on open, operation-keyed submission records, settle on
+  acceptance, recover on rejection/unknown, and changed-composer protection.
+- **Positive tests:** `reader_scope_is_qualified_and_distinct_from_desktop`,
+  `records_keep_revision_identity_without_storing_attachment_bytes`,
+  `recovery_restores_unsent_text_but_never_resends_an_unconfirmed_prompt`.
+- **Negative tests:** `recovery_leaves_composer_untouched_when_it_changed_during_the_read`
+  and the awaiting/confirmed branches of the recovery test.
+- **Commit:** `a3ffa8d`
+
+## TASK 18 (partial) — Input precedence
+
+- **Base → new SHA:** `bb33a32` → `a3be559`
+- **Files:** `margarita/src/app.rs`
+- **Implemented:** the queue overlay now owns its keys before global shortcuts,
+  so F1 Help can no longer replace an open queue. Full modal-geometry and
+  precedence-matrix tests remain open.
+- **Commit:** `a3be559`
+
+## TASK 21 (partial) — Bounded source lookup
+
+- **Base → new SHA:** `a3be559` → `e7216fd`
+- **Files:** `margarita/src/transcript.rs`
+- **Contract:** remove the reverse scan of all loaded items per visible row per
+  frame; keep lookups valid across snapshot replacement.
+- **Implemented:** one identity-index rebuild per canonical snapshot, cleared
+  on navigation; `source_item()` and `content_text()` are hash lookups.
+- **Test:** `source_index_tracks_the_canonical_snapshot_without_stale_items`.
+- **Commit:** `e7216fd`
+
+## TASK 16 (partial) — Honest queue affordances
+
+- **Base → new SHA:** `e7216fd` → `bd709a7`
+- **Files:** `margarita/src/app/draw.rs`
+- **Implemented:** the queued strip now names `/queue inspect`, `s send now`
+  (the queue route sets the selected item's delivery to `steer`), and `x cancel`,
+  instead of claiming F6 flushes the queue when it only steers composer text.
+- **Test:** `queued_hint_names_only_bindings_that_act_on_the_inbox`.
+- **Commit:** `bd709a7`
+
+## TASK 00 (partial) — Baseline size matrix
+
+- **Base → new SHA:** `bd709a7` → `cc6e294`
+- **Files:** `margarita/src/app/draw.rs`
+- **Implemented:** `TestBackend` capture at 40x12, 60x18, 80x24, 100x30,
+  120x35 and 160x48 with exact geometry and single-footer-row assertions.
+- **Test:** `baseline_captures_cover_the_target_size_matrix`.
+- **Commit:** `cc6e294`
+
+## TASK 10 (partial) — One diff renderer for Changes
+
+- **Base → new SHA:** `cc6e294` → `7ad01a6`
+- **Files:** new `margarita/src/diff_view.rs`, `main.rs`, `transcript.rs`,
+  `changes.rs`
+- **Contract:** one shared diff-cell engine for inline previews and the full
+  Changes reviewer; no second bright-color parser; no unbounded lines.
+- **Implemented:** shared palette, patch-line classification, display-cell clip
+  and full-row padding. The Changes panel's separate `patch_line()` parser is
+  gone; both surfaces now paint bounded, fully covered rows.
+- **Tests:** `patch_lines_classify_by_their_diff_role`,
+  `a_long_line_fills_exactly_its_allocation_on_one_row`, plus the existing
+  inline-diff geometry tests.
+- **Commit:** `7ad01a6`
+
+---
+
+## Rewrite cleanup after the plan tasks
+
+Work from `02a60a5` to `121e212`, outside the numbered task format. The commit
+messages hold the detail.
+
+- Transcript: reference-style tool folding, diffs, shells and notices; keyboard
+  selection and disclosure; click to expand; pinned prompt while reading
+  history; new-rows pill; session header (`7a6c99b`, `e952750`, `54a9611`,
+  `6d77a9e`, `142e351`, `25be572`).
+- Stability: synchronized frames, scroll fixes, painted prompt cursor, steady
+  throbber wording, wheel scrolling (`6de5361`, `ae62187`, `b1a4695`,
+  `a5954fa`, `af15a21`).
+- Input: double Ctrl+C to exit, slash and `@` completion, mouse selection and
+  clipboard (`c672572`, `6b68f58`, `0345189`, `998f7d2`).
+- Sessions and models: blank new session at launch, deferred model changes,
+  agent and model choice before a session exists, folded variants (`bc55563`,
+  `9097293`, `980302f`, `121e212`).
+- Jobs and goals: running shells and subagents panel, shell kill, goal badge
+  (`a3af421`, `5e331fa`).
+- Core changes: `shell.remove` transport and the `RemoveShell` runtime command
+  (`0c43c19`, `c851eb6`).
+
+Verified on 2026-11-29 at `121e212` with the `x86_64-pc-windows-gnu` target:
+format and Clippy clean; 91 unit, 4 corpus and 2 print tests passed. These
+changes have had little testing against a live service.
+
+Awaiting the user's confirmation of the UI: variant rows and their picker hint,
+`@` list rows, the new-session agent and model in the overview footer, the
+running shells and subagents panel, and the subagent "esc return" line.
+
+## Shared-core repair pass (2026-12-04)
+
+The `repair/shared-core` lane links this workspace to `../core` and adds Codex
+beside OpenCode. It is recorded separately from the earlier UI milestones.
+
+| Task | Status | Evidence and remaining work |
+|---|---|---|
+| T1 startup, CLI, sessions | Done | Saved profiles (`--profile`, `--harness`, `--pair`, `--unpair`), exact cwd/model/effort and one initial prompt; mixed-harness reconnect test. Live OpenCode pairing and a live Codex profile connection were verified. The Linux startup receipt is waived (no Linux host); remaining Codex setup edges are listed in the verification notes. |
+| T2 request inbox | Done | `requests.rs` owns presentation only; F4 lists dismissed, child and location requests; exact tickets; dismissal distinct from cancel. |
+| T3 admission and queue | Done | One projection for the server inbox and Codex local queue, authority-scoped identities, atomic recall, pause/unknown labels. |
+| T4 goals, controls | Done as fake-verified | Native `/goal` actions, read-only `/status` policy, pending next-turn model, unsupported picker refusals, native review picker. Live Codex goal/review rows are blocked by the disposable `%TEMP%` helper-binary restriction; live goal/review transitions remain unverified. The manual small-screen pass is waived in favor of the small-terminal render tests. |
+| T5 transcript, children, jobs | Done | Bounded row cache with a long-transcript resize test, child progress in `/status`, job controls, corpus replay. The physical-terminal check is waived; authorized ConPTY runs exercised the transcript at 30x100. |
+| T6 changes, usage, context | Partial, live rewinds passed | Staged OpenCode rewind, history-only turn removal warning, usage windows with unknown fields named, MCP inventory and failure text, export/copy parity. Live receipts: an OpenCode staged rewind restored the exact tracked blob, and a Codex history rollback removed the selected turn while the earlier transcript remained and the tree stayed clean. Usage windows, context and MCP inventory remain fake-verified. |
+| T7 controller decomposition | Done | `app/input.rs` is the router; `app.rs` the shell; `app/operations.rs` effect mapping; the map is in [controller-responsibilities.md](controller-responsibilities.md). |
+| T8 acceptance | Partial — live blockers found | Format, Clippy, 193 unit + 4 corpus + 3 print tests (debug and release), release build, benchmark and binary receipt pass. Live OpenCode 2.4.3 pairing/print/staged rewind and live Codex `gpt-6-luna` prompts/history rollback are recorded. Live M4 attempts also exposed an OpenCode streaming decode rejection and a Codex `%TEMP%` helper-binary block; queue/steer, goals and review are not live passes. Linux, physical Windows and the rest of M4 are recorded waivers or blockers. |
+
+The full evidence, revisions, binary hash and unverified list are in
+[opencode-verification.md](opencode-verification.md). The shared-core gaps that
+were not filled locally (side-question spelling, configured-skill inventory,
+goal refresh revision) are named in [opencode-parity.md](opencode-parity.md).
+
+## Remaining-gap ledger (not complete)
+
+| Task | Status | Concrete next action |
+|---|---|---|
+| 00 | Partial | Size-matrix captures exist; versioned fixture corpus, defect ledger and stored golden buffers under `margarita/tests/` remain. |
+| 01 | Not started | Graph assertions and crosswalk; do not touch concurrent `core/` work. |
+| 02 | Not started | Typed renderer-neutral presentation contract in shared `core` (needs both consumers). |
+| 03 | Partial | Group rendering is reference-style, but the boundary table is not expressed as shared deterministic tests. |
+| 05 | Partial | Scroll state/anchor/older-page load exist; sticky prompt is in; cross-mode anchor remains. |
+| 06 | Partial | Category-specific formatters and copy actions remain; no Inspector route. |
+| 08 | Not started | Shared diff model/hunk provenance changes in `core`. |
+| 10 | Partial | One shared diff-cell engine now serves inline and Changes; width breakpoints, resize/hunk offsets and mouse navigation remain to verify. |
+| 12 | Partial | Subagent stop exists; delegation presenter and child-tree rendering remain. |
+| 15 | Partial | Composer geometry/editor are tested; `@` completion and the painted caret are in; other attachment kinds remain. |
+| 16 | Partial | Queue preview, real `s`/`x` actions and honest hint are wired; typed notices and admission transitions remain. |
+| 18 | Partial | Queue overlay precedence fixed; a full tested input-precedence matrix and reusable dialog geometry remain. |
+| 20 | Not started | Central terminal theme tokens and notice priority. |
+| 21 | Partial | Indexed source-item lookup is in; instrumentation, layout cache bounds and trace/benchmark harness remain. |
+| 22 | Partial | Key map is implemented but not audited/documented as one matrix; capability probing remains. |
+| 23 | Not started | Final adversarial review, dependency proof, benchmark report and user sign-off. |
+
+The user's rule that agents never invent or ship UI without confirmation is
+still in force. The changes above only implement behavior already specified in
+the plan and keep the existing ASCII cat header and one-transcript /
+one-composer / one-footer layout contract.

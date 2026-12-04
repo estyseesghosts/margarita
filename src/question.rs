@@ -1,0 +1,860 @@
+//! Typed presentation state for one captured server form.
+
+use std::collections::BTreeMap;
+use std::error::Error;
+use std::fmt;
+
+use crossterm::event::KeyCode;
+
+use crossterm::event::KeyEvent;
+
+use crossterm::event::KeyModifiers;
+use harness_api::AnswerValue;
+use harness_api::FormAnswer;
+use harness_api::FormField;
+use harness_api::FormInfo;
+use identity::SessionKey;
+use interactions::FormEditorState;
+use interactions::FormKey;
+use interactions::FormValue;
+use interactions::InteractionError;
+use ratatui::layout::Constraint;
+use ratatui::layout::Direction;
+use ratatui::layout::Layout;
+use ratatui::layout::Rect;
+use ratatui::style::Color;
+use ratatui::style::Modifier;
+use ratatui::style::Style;
+use ratatui::text::Line;
+use ratatui::text::Span;
+use ratatui::text::Text;
+use ratatui::widgets::Block;
+use ratatui::widgets::Borders;
+use ratatui::widgets::Paragraph;
+use ratatui::widgets::Wrap;
+use ratatui::Frame;
+use runtime::FormView;
+use runtime::LocationFormView;
+
+use crate::editor::Editor;
+
+/// Result of handling one key in the focused question view.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum QuestionAction {
+    /// The key did not apply in the current field or focus context.
+    Ignored,
+    /// Local answer or focus state changed and the view should redraw.
+    Changed,
+    /// The user explicitly requested submission. The caller must validate and dispatch.
+    SubmitRequested,
+    /// The user asked the server to cancel this request.
+    CancelRequested,
+    /// The user requested to dismiss this view without answering the form.
+    DismissRequested,
+}
+
+/// Error while converting the current form input into a validated answer.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum QuestionError {
+    /// The shared form schema validator rejected the answer.
+    Interaction(InteractionError),
+    /// A numeric field contains text that cannot be parsed as a finite number.
+    InvalidNumber { key: String, value: String },
+    /// An integer field contains text that cannot be parsed as an integer.
+    InvalidInteger { key: String, value: String },
+}
+
+impl fmt::Display for QuestionError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Interaction(error) => fmt::Display::fmt(error, formatter),
+            Self::InvalidNumber { key, value } => {
+                write!(
+                    formatter,
+                    "field {key} needs a finite number, got {value:?}"
+                )
+            }
+            Self::InvalidInteger { key, value } => {
+                write!(formatter, "field {key} needs an integer, got {value:?}")
+            }
+        }
+    }
+}
+
+impl Error for QuestionError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Interaction(error) => Some(error),
+            Self::InvalidNumber { .. } | Self::InvalidInteger { .. } => None,
+        }
+    }
+}
+
+impl From<InteractionError> for QuestionError {
+    fn from(error: InteractionError) -> Self {
+        Self::Interaction(error)
+    }
+}
+
+/// Which captured request this editor answers.
+#[derive(Debug)]
+enum Captured {
+    Session(FormView),
+    Location(LocationFormView),
+}
+
+/// Editable state for one server form and its original captured target.
+#[derive(Debug)]
+pub struct QuestionView {
+    captured: Captured,
+    editor: FormEditorState,
+    visible_fields: Vec<usize>,
+    text_inputs: BTreeMap<String, Editor>,
+    selected_field: Option<usize>,
+    selected_options: BTreeMap<String, usize>,
+}
+
+impl QuestionView {
+    /// Captures the exact form and target published by the runtime.
+    #[must_use]
+    pub fn new(captured: FormView) -> Self {
+        Self::from_captured(Captured::Session(captured))
+    }
+
+    /// Captures a form owned by a location rather than a session.
+    #[must_use]
+    pub fn for_location(captured: LocationFormView) -> Self {
+        Self::from_captured(Captured::Location(captured))
+    }
+
+    fn from_captured(captured: Captured) -> Self {
+        let form = match &captured {
+            Captured::Session(view) => &view.form,
+            Captured::Location(view) => &view.form,
+        };
+        let server = match &captured {
+            Captured::Session(view) => view.target.session().server(),
+            Captured::Location(view) => view.target.server(),
+        };
+        let session = SessionKey::new(server, form.session_id.clone());
+        let key = FormKey::new(session, form.id.clone());
+        let editor = FormEditorState::new(key, form);
+        let visible_fields: Vec<usize> = form
+            .fields
+            .iter()
+            .enumerate()
+            .filter_map(|(index, field)| (!field.hidden).then_some(index))
+            .collect();
+        let text_inputs = visible_fields
+            .iter()
+            .filter_map(|&index| {
+                let field = &form.fields[index];
+                (field.kind == "number"
+                    || field.kind == "integer"
+                    || (field.kind == "string" && field.options.is_empty()))
+                .then(|| (field.key.clone(), Editor::new()))
+            })
+            .collect();
+        let selected_field = visible_fields.first().copied();
+
+        Self {
+            captured,
+            editor,
+            visible_fields,
+            text_inputs,
+            selected_field,
+            selected_options: BTreeMap::new(),
+        }
+    }
+
+    /// The form being answered.
+    #[must_use]
+    pub fn form(&self) -> &FormInfo {
+        match &self.captured {
+            Captured::Session(view) => &view.form,
+            Captured::Location(view) => &view.form,
+        }
+    }
+
+    /// The current text in one free-form field, for tests that prove a
+    /// dismissed request keeps its edits.
+    #[cfg(test)]
+    pub(crate) fn text_input(&self, key: &str) -> &str {
+        self.text_inputs.get(key).map_or("", Editor::text)
+    }
+
+    /// Whether the publishing connection has been replaced.
+    #[must_use]
+    pub fn stale(&self) -> bool {
+        match &self.captured {
+            Captured::Session(view) => view.stale,
+            Captured::Location(view) => view.stale,
+        }
+    }
+
+    /// The session-scoped capture, when this form is session-owned.
+    #[must_use]
+    pub fn session_view(&self) -> Option<&FormView> {
+        match &self.captured {
+            Captured::Session(view) => Some(view),
+            Captured::Location(_) => None,
+        }
+    }
+
+    /// The location-scoped capture, when this form is location-owned.
+    #[must_use]
+    pub fn location_view(&self) -> Option<&LocationFormView> {
+        match &self.captured {
+            Captured::Session(_) => None,
+            Captured::Location(view) => Some(view),
+        }
+    }
+
+    /// The selected visible field, if the form contains any visible fields.
+    fn selected_field(&self) -> Option<&FormField> {
+        let index = self.selected_field?;
+        self.form().fields.get(index)
+    }
+
+    /// Moves focus to the next visible field, if one exists.
+    fn next_field(&mut self) -> bool {
+        let Some(current) = self.selected_field else {
+            return false;
+        };
+        let Some(position) = self
+            .visible_fields
+            .iter()
+            .position(|&index| index == current)
+        else {
+            return false;
+        };
+        let Some(&next) = self.visible_fields.get(position + 1) else {
+            return false;
+        };
+        self.selected_field = Some(next);
+        true
+    }
+
+    /// Moves focus to the previous visible field, if one exists.
+    fn previous_field(&mut self) -> bool {
+        let Some(current) = self.selected_field else {
+            return false;
+        };
+        let Some(position) = self
+            .visible_fields
+            .iter()
+            .position(|&index| index == current)
+        else {
+            return false;
+        };
+        let Some(previous_position) = position.checked_sub(1) else {
+            return false;
+        };
+        self.selected_field = self.visible_fields.get(previous_position).copied();
+        self.selected_field.is_some()
+    }
+
+    /// Inserts pasted or typed text into the focused free-form field.
+    pub fn insert_text(&mut self, text: &str) -> QuestionAction {
+        let Some((key, kind, has_options)) = self.selected_field().map(|field| {
+            (
+                field.key.clone(),
+                field.kind.clone(),
+                !field.options.is_empty(),
+            )
+        }) else {
+            return QuestionAction::Ignored;
+        };
+        if !matches!(kind.as_str(), "string" | "number" | "integer")
+            || (kind == "string" && has_options)
+        {
+            return QuestionAction::Ignored;
+        }
+
+        let Some(input) = self.text_inputs.get_mut(&key) else {
+            return QuestionAction::Ignored;
+        };
+        if !input.insert(text) {
+            return QuestionAction::Ignored;
+        }
+        QuestionAction::Changed
+    }
+
+    /// Returns the validated answer without marking it submitted or dispatching it.
+    pub fn validated_answer(&self) -> Result<FormAnswer, QuestionError> {
+        if self.stale() {
+            return Err(InteractionError::Stale.into());
+        }
+        let mut answer = self.editor.answer();
+        for (key, input) in &self.text_inputs {
+            let Some(field) = self.form().fields.iter().find(|field| &field.key == key) else {
+                continue;
+            };
+            let value = input.text();
+            match field.kind.as_str() {
+                "string" => {
+                    answer.insert(key.clone(), AnswerValue::Text(value.to_owned()));
+                }
+                "number" if !value.is_empty() => {
+                    let number = value
+                        .parse::<f64>()
+                        .ok()
+                        .filter(|number| number.is_finite());
+                    let Some(number) = number else {
+                        return Err(QuestionError::InvalidNumber {
+                            key: key.clone(),
+                            value: value.to_owned(),
+                        });
+                    };
+                    answer.insert(key.clone(), AnswerValue::Number(number));
+                }
+                "integer" if !value.is_empty() => {
+                    let integer =
+                        value
+                            .parse::<i64>()
+                            .map_err(|_| QuestionError::InvalidInteger {
+                                key: key.clone(),
+                                value: value.to_owned(),
+                            })?;
+                    answer.insert(key.clone(), AnswerValue::Integer(integer));
+                }
+                _ => {}
+            }
+        }
+        interactions::validate_form_answer(&self.form().fields, &answer)?;
+        Ok(answer)
+    }
+
+    /// Routes one key to the focused field. Submission requires Ctrl+Enter or F6.
+    pub fn handle_key(&mut self, event: KeyEvent) -> QuestionAction {
+        if event.code == KeyCode::Char('x') && event.modifiers.contains(KeyModifiers::CONTROL) {
+            return QuestionAction::CancelRequested;
+        }
+        if event.code == KeyCode::F(6)
+            || (event.code == KeyCode::Enter && event.modifiers.contains(KeyModifiers::CONTROL))
+        {
+            return QuestionAction::SubmitRequested;
+        }
+        if event.code == KeyCode::Esc {
+            return QuestionAction::DismissRequested;
+        }
+        if event.code == KeyCode::Tab {
+            return if self.next_field() {
+                QuestionAction::Changed
+            } else {
+                QuestionAction::Ignored
+            };
+        }
+        if event.code == KeyCode::BackTab {
+            return if self.previous_field() {
+                QuestionAction::Changed
+            } else {
+                QuestionAction::Ignored
+            };
+        }
+        if event.code == KeyCode::Up {
+            return if self.previous_field() {
+                QuestionAction::Changed
+            } else {
+                QuestionAction::Ignored
+            };
+        }
+        if event.code == KeyCode::Down {
+            return if self.next_field() {
+                QuestionAction::Changed
+            } else {
+                QuestionAction::Ignored
+            };
+        }
+
+        let Some(field) = self.selected_field() else {
+            return QuestionAction::Ignored;
+        };
+        let key = field.key.clone();
+        let kind = field.kind.clone();
+        let has_options = !field.options.is_empty();
+        let kind = kind.as_str();
+
+        match event.code {
+            KeyCode::Left if kind == "string" && has_options => self.move_option(&key, false),
+            KeyCode::Right if kind == "string" && has_options => self.move_option(&key, true),
+            KeyCode::Left if kind == "multiselect" => self.move_option(&key, false),
+            KeyCode::Right if kind == "multiselect" => self.move_option(&key, true),
+            KeyCode::Char(' ') if kind == "boolean" => self.toggle_boolean(&key),
+            KeyCode::Char(' ') if kind == "multiselect" => self.toggle_focused_option(&key),
+            KeyCode::Char(character)
+                if !event.modifiers.contains(KeyModifiers::CONTROL)
+                    && matches!(kind, "string" | "number" | "integer")
+                    && !(kind == "string" && has_options) =>
+            {
+                let text = character.to_string();
+                self.insert_text(&text)
+            }
+            KeyCode::Enter
+                if event.modifiers.is_empty()
+                    && matches!(kind, "string" | "number" | "integer")
+                    && !(kind == "string" && has_options) =>
+            {
+                self.insert_text("\n")
+            }
+            KeyCode::Backspace if self.text_inputs.contains_key(&key) => {
+                self.edit_text_input(&key, TextEdit::Backspace)
+            }
+            KeyCode::Delete if self.text_inputs.contains_key(&key) => {
+                self.edit_text_input(&key, TextEdit::Delete)
+            }
+            KeyCode::Left if self.text_inputs.contains_key(&key) => {
+                self.edit_text_input(&key, TextEdit::Left)
+            }
+            KeyCode::Right if self.text_inputs.contains_key(&key) => {
+                self.edit_text_input(&key, TextEdit::Right)
+            }
+            KeyCode::Home if self.text_inputs.contains_key(&key) => {
+                self.edit_text_input(&key, TextEdit::Home)
+            }
+            KeyCode::End if self.text_inputs.contains_key(&key) => {
+                self.edit_text_input(&key, TextEdit::End)
+            }
+            _ => QuestionAction::Ignored,
+        }
+    }
+
+    /// Renders this question form into `area`.
+    pub fn render(&self, frame: &mut Frame<'_>, area: Rect) {
+        let title = if self.stale() {
+            format!("{} · stale request", self.form().title)
+        } else {
+            self.form().title.clone()
+        };
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .title(title)
+            .border_style(Style::default().fg(Color::Cyan));
+        let inner = block.inner(area);
+        frame.render_widget(block, area);
+        if inner.width == 0 || inner.height == 0 {
+            return;
+        }
+
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Min(1), Constraint::Length(1)])
+            .split(inner);
+        let mut lines = Vec::new();
+        for &index in &self.visible_fields {
+            let field = &self.form().fields[index];
+            let selected = self.selected_field == Some(index);
+            let heading_style = if selected {
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(Color::Cyan)
+            };
+            let marker = if selected { "> " } else { "  " };
+            let label = field.title.as_deref().unwrap_or(&field.key);
+            let required = if field.required { " *" } else { "" };
+            lines.push(Line::from(vec![
+                Span::styled(marker, heading_style),
+                Span::styled(format!("{label}{required}"), heading_style),
+            ]));
+
+            if let Some(description) = field.description.as_deref() {
+                lines.push(Line::from(Span::styled(
+                    format!("    {description}"),
+                    Style::default().fg(Color::DarkGray),
+                )));
+            }
+            self.render_field_value(field, selected, &mut lines);
+            lines.push(Line::from(""));
+        }
+
+        frame.render_widget(
+            Paragraph::new(Text::from(lines)).wrap(Wrap { trim: false }),
+            chunks[0],
+        );
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                "Tab/↑↓ field · ←→ option · Space toggle · Ctrl+Enter/F6 answer · Ctrl+X cancel · Esc back",
+                Style::default().fg(Color::DarkGray),
+            ))),
+            chunks[1],
+        );
+    }
+
+    fn move_option(&mut self, key: &str, forward: bool) -> QuestionAction {
+        let Some(field) = self.form().fields.iter().find(|field| field.key == key) else {
+            return QuestionAction::Ignored;
+        };
+        if field.options.is_empty() {
+            return QuestionAction::Ignored;
+        }
+        let option_count = field.options.len();
+        let current =
+            self.selected_options
+                .get(key)
+                .copied()
+                .or_else(|| match self.editor.value(key) {
+                    Some(FormValue::Selection(value)) => field
+                        .options
+                        .iter()
+                        .position(|option| &option.value == value),
+                    _ => None,
+                });
+        let next = match current {
+            Some(current) if forward => (current + 1) % option_count,
+            Some(0) => option_count - 1,
+            Some(current) => current - 1,
+            None if forward => 0,
+            None => option_count - 1,
+        };
+        if field.kind == "string" {
+            let value = field.options[next].value.clone();
+            if self.editor.set_selection(key, value).is_err() {
+                return QuestionAction::Ignored;
+            }
+        }
+        self.selected_options.insert(key.to_owned(), next);
+        QuestionAction::Changed
+    }
+
+    fn toggle_boolean(&mut self, key: &str) -> QuestionAction {
+        let value = !matches!(self.editor.value(key), Some(FormValue::Boolean(true)));
+        match self.editor.set_boolean(key, value) {
+            Ok(()) => QuestionAction::Changed,
+            Err(_) => QuestionAction::Ignored,
+        }
+    }
+
+    fn toggle_focused_option(&mut self, key: &str) -> QuestionAction {
+        let Some(field) = self.form().fields.iter().find(|field| field.key == key) else {
+            return QuestionAction::Ignored;
+        };
+        let Some(index) = self
+            .selected_options
+            .get(key)
+            .copied()
+            .or_else(|| (!field.options.is_empty()).then_some(0))
+        else {
+            return QuestionAction::Ignored;
+        };
+        let Some(option) = field.options.get(index) else {
+            return QuestionAction::Ignored;
+        };
+        let value = option.value.clone();
+        match self.editor.toggle_multiselect(key, value) {
+            Ok(()) => QuestionAction::Changed,
+            Err(_) => QuestionAction::Ignored,
+        }
+    }
+
+    fn edit_text_input(&mut self, key: &str, edit: TextEdit) -> QuestionAction {
+        let Some(input) = self.text_inputs.get_mut(key) else {
+            return QuestionAction::Ignored;
+        };
+        let changed = match edit {
+            TextEdit::Backspace => input.backspace(),
+            TextEdit::Delete => input.delete(),
+            TextEdit::Left => input.move_left(),
+            TextEdit::Right => input.move_right(),
+            TextEdit::Home => input.home(),
+            TextEdit::End => input.end(),
+        };
+        if changed {
+            QuestionAction::Changed
+        } else {
+            QuestionAction::Ignored
+        }
+    }
+
+    fn render_field_value(
+        &self,
+        field: &FormField,
+        selected: bool,
+        lines: &mut Vec<Line<'static>>,
+    ) {
+        let value_style = if selected {
+            Style::default().fg(Color::White)
+        } else {
+            Style::default().fg(Color::Gray)
+        };
+        match field.kind.as_str() {
+            "string" if field.options.is_empty() => {
+                if let Some(input) = self.text_inputs.get(&field.key) {
+                    let mut spans = vec![Span::raw("    ")];
+                    if selected {
+                        let cursor = input.cursor();
+                        spans.push(Span::styled(input.text()[..cursor].to_owned(), value_style));
+                        spans.push(Span::styled("|", Style::default().fg(Color::Yellow)));
+                        spans.push(Span::styled(input.text()[cursor..].to_owned(), value_style));
+                    } else {
+                        spans.push(Span::styled(input.text().to_owned(), value_style));
+                    }
+                    lines.push(Line::from(spans));
+                }
+            }
+            "number" | "integer" => {
+                if let Some(input) = self.text_inputs.get(&field.key) {
+                    let mut spans = vec![Span::raw("    ")];
+                    if selected {
+                        let cursor = input.cursor();
+                        spans.push(Span::styled(input.text()[..cursor].to_owned(), value_style));
+                        spans.push(Span::styled("|", Style::default().fg(Color::Yellow)));
+                        spans.push(Span::styled(input.text()[cursor..].to_owned(), value_style));
+                    } else {
+                        spans.push(Span::styled(input.text().to_owned(), value_style));
+                    }
+                    lines.push(Line::from(spans));
+                }
+            }
+            "boolean" => {
+                let choices = match self.editor.value(&field.key) {
+                    Some(FormValue::Boolean(true)) => "    [x] true   [ ] false",
+                    Some(FormValue::Boolean(false)) => "    [ ] true   [x] false",
+                    _ => "    [ ] true   [ ] false",
+                };
+                lines.push(Line::from(Span::styled(choices, value_style)));
+            }
+            "string" | "multiselect" => {
+                let selected_index = self.selected_options.get(&field.key).copied();
+                if field.options.is_empty() {
+                    lines.push(Line::from(Span::styled(
+                        "    No options were supplied",
+                        Style::default().fg(Color::DarkGray),
+                    )));
+                }
+                for (index, option) in field.options.iter().enumerate() {
+                    let chosen = match self.editor.value(&field.key) {
+                        Some(FormValue::Selection(value)) => value == &option.value,
+                        Some(FormValue::MultiSelect(values)) => values.contains(&option.value),
+                        _ => false,
+                    };
+                    let marker = if field.kind == "multiselect" {
+                        if chosen {
+                            "[x]"
+                        } else {
+                            "[ ]"
+                        }
+                    } else if chosen {
+                        "(x)"
+                    } else {
+                        "( )"
+                    };
+                    let focus_marker = if selected && selected_index == Some(index) {
+                        ">"
+                    } else {
+                        " "
+                    };
+                    lines.push(Line::from(Span::styled(
+                        format!("    {focus_marker} {marker} {}", option.label),
+                        value_style,
+                    )));
+                    if let Some(description) = option.description.as_deref() {
+                        lines.push(Line::from(Span::styled(
+                            format!("        {description}"),
+                            Style::default().fg(Color::DarkGray),
+                        )));
+                    }
+                }
+            }
+            _ => lines.push(Line::from(Span::styled(
+                format!("    Unsupported field type: {}", field.kind),
+                Style::default().fg(Color::Red),
+            ))),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum TextEdit {
+    Backspace,
+    Delete,
+    Left,
+    Right,
+    Home,
+    End,
+}
+
+#[cfg(test)]
+mod tests {
+    use harness_api::FormField;
+    use harness_api::FormInfo;
+    use identity::BindingRevision;
+    use identity::ConnectionEpoch;
+    use identity::FormId;
+    use identity::ServerId;
+    use identity::SessionId;
+    use identity::SessionKey;
+    use runtime::FormView;
+
+    use super::QuestionAction;
+
+    use super::QuestionView;
+    use identity::OperationTarget;
+
+    fn form() -> FormInfo {
+        FormInfo {
+            id: FormId::try_new("form_1").expect("form id"),
+            session_id: SessionId::try_new("session_1").expect("session id"),
+            title: "Choose a plan".to_owned(),
+            fields: vec![
+                FormField {
+                    key: "name".to_owned(),
+                    kind: "string".to_owned(),
+                    title: Some("Name".to_owned()),
+                    description: None,
+                    required: true,
+                    hidden: false,
+                    options: Vec::new(),
+                    multiline: false,
+                    when: Vec::new(),
+                    default: None,
+                    custom: false,
+                },
+                FormField {
+                    key: "count".to_owned(),
+                    kind: "integer".to_owned(),
+                    title: Some("Count".to_owned()),
+                    description: None,
+                    required: true,
+                    hidden: false,
+                    options: Vec::new(),
+                    multiline: false,
+                    when: Vec::new(),
+                    default: None,
+                    custom: false,
+                },
+                FormField {
+                    key: "hidden".to_owned(),
+                    kind: "string".to_owned(),
+                    title: Some("Hidden".to_owned()),
+                    description: None,
+                    required: true,
+                    hidden: true,
+                    options: Vec::new(),
+                    multiline: false,
+                    when: Vec::new(),
+                    default: None,
+                    custom: false,
+                },
+            ],
+        }
+    }
+
+    fn question() -> QuestionView {
+        let session = SessionKey::new(
+            ServerId::new(),
+            SessionId::try_new("session_1").expect("session id"),
+        );
+        let target =
+            OperationTarget::new(session, BindingRevision::new(2), ConnectionEpoch::new(3));
+        QuestionView::new(FormView {
+            form: form(),
+            target,
+            stale: false,
+        })
+    }
+
+    #[test]
+    fn captures_form_and_target_without_answering() {
+        let question = question();
+
+        assert_eq!(question.form().title, "Choose a plan");
+        assert!(!question.stale());
+        assert_eq!(question.form().fields.len(), 3);
+    }
+
+    #[test]
+    fn only_explicit_submission_keys_request_submission() {
+        let mut question = question();
+
+        assert_eq!(
+            question.handle_key(crossterm::event::KeyEvent::new(
+                crossterm::event::KeyCode::Enter,
+                crossterm::event::KeyModifiers::NONE,
+            )),
+            QuestionAction::Changed
+        );
+        assert_eq!(
+            question.handle_key(crossterm::event::KeyEvent::new(
+                crossterm::event::KeyCode::F(6),
+                crossterm::event::KeyModifiers::NONE,
+            )),
+            QuestionAction::SubmitRequested
+        );
+        assert_eq!(
+            question.handle_key(crossterm::event::KeyEvent::new(
+                crossterm::event::KeyCode::Enter,
+                crossterm::event::KeyModifiers::CONTROL,
+            )),
+            QuestionAction::SubmitRequested
+        );
+        assert_eq!(
+            question.handle_key(crossterm::event::KeyEvent::new(
+                crossterm::event::KeyCode::Esc,
+                crossterm::event::KeyModifiers::NONE,
+            )),
+            QuestionAction::DismissRequested
+        );
+        assert_eq!(
+            question.handle_key(crossterm::event::KeyEvent::new(
+                crossterm::event::KeyCode::Char('x'),
+                crossterm::event::KeyModifiers::CONTROL,
+            )),
+            QuestionAction::CancelRequested
+        );
+    }
+
+    #[test]
+    fn validates_required_and_typed_input_before_exposing_answer() {
+        let mut question = question();
+        assert!(question.validated_answer().is_err());
+        question.insert_text("Margarita");
+        question.handle_key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Tab,
+            crossterm::event::KeyModifiers::NONE,
+        ));
+        question.insert_text("3");
+
+        let answer = question.validated_answer().expect("validated answer");
+        assert_eq!(
+            answer.get("name"),
+            Some(&harness_api::AnswerValue::Text("Margarita".into()))
+        );
+        assert_eq!(
+            answer.get("count"),
+            Some(&harness_api::AnswerValue::Integer(3))
+        );
+        assert!(!answer.contains_key("hidden"));
+    }
+
+    #[test]
+    fn invalid_numeric_text_cannot_reuse_a_previous_value() {
+        let mut question = question();
+        question.insert_text("Margarita");
+        question.handle_key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Tab,
+            crossterm::event::KeyModifiers::NONE,
+        ));
+        question.insert_text("3");
+        question.insert_text("x");
+
+        assert!(question.validated_answer().is_err());
+    }
+
+    #[test]
+    fn field_navigation_skips_hidden_fields() {
+        let mut question = question();
+
+        assert_eq!(
+            question.selected_field().map(|field| field.key.as_str()),
+            Some("name")
+        );
+        assert!(question.next_field());
+        assert_eq!(
+            question.selected_field().map(|field| field.key.as_str()),
+            Some("count")
+        );
+        assert!(!question.next_field());
+    }
+}

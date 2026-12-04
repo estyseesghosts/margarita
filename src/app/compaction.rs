@@ -1,0 +1,116 @@
+//! Compaction admission and notices for the qualified conversation.
+
+use anyhow::{ensure, Result};
+use client_core::OperationOutcome;
+use identity::SessionKey;
+use runtime::{CommandOutcome, CompactionPhase, ConnectionStatus, ServerSnapshot};
+use tokio::task::JoinSet;
+
+use super::{App, Completion, Route};
+use crate::service::ClientService;
+
+impl App {
+    pub(super) fn request_compaction(
+        &mut self,
+        service: &mut ClientService,
+        effects: &mut JoinSet<Completion>,
+        session: &SessionKey,
+        revision: u64,
+    ) -> Result<()> {
+        let snapshot = service.snapshot(session.server());
+        ensure!(
+            !self.compaction_requests.contains(session)
+                && !matches!(
+                    phase(snapshot.as_deref(), session),
+                    Some(CompactionPhase::Requested | CompactionPhase::Running)
+                ),
+            "A compaction is already pending or running."
+        );
+        let prepared = service.coordinator_mut().prepare_compaction(session)?;
+        self.compaction_requests.insert(session.clone());
+        self.mark_pending(session);
+        self.notice = "Requesting compaction…".to_owned();
+        effects.spawn(async move {
+            Completion::Compaction {
+                result: prepared.dispatch().await,
+                revision,
+            }
+        });
+        Ok(())
+    }
+
+    pub(super) async fn finish_compaction(
+        &mut self,
+        service: &mut ClientService,
+        outcome: OperationOutcome<CommandOutcome>,
+        revision: u64,
+    ) {
+        let Some(session) = outcome.session else {
+            return;
+        };
+        self.compaction_requests.remove(&session);
+        let accepted = matches!(outcome.result, Ok(CommandOutcome::Succeeded));
+        let clear = self.drafts.get_mut(&session).is_some_and(|draft| {
+            draft.pending = false;
+            accepted && draft.revision == revision
+        });
+        if self.session.as_ref() == Some(&session) && matches!(self.route, Route::Conversation) {
+            self.notice = match outcome.result {
+                Ok(CommandOutcome::Succeeded) => {
+                    let snapshot = service.snapshot(session.server());
+                    phase(snapshot.as_deref(), &session)
+                        .and_then(notice)
+                        .unwrap_or_else(|| "Compaction request accepted · pending".to_owned())
+                }
+                Ok(CommandOutcome::Unknown { reason }) => {
+                    format!("Compaction result unknown · {reason}")
+                }
+                Ok(
+                    CommandOutcome::Rejected { reason }
+                    | CommandOutcome::NotAdmitted { reason }
+                    | CommandOutcome::LocalOverload { reason }
+                    | CommandOutcome::Stale { reason },
+                ) => format!("Compaction not accepted · {reason}"),
+                Ok(_) => "Compaction result unknown".to_owned(),
+                Err(error) => format!("Compaction request could not settle · {error}"),
+            };
+        }
+        if clear {
+            if let Err(error) = self
+                .edit_session(service, &session, |editor| {
+                    editor.set_text(String::new());
+                    true
+                })
+                .await
+            {
+                self.notice = format!("Compaction · could not reconcile saved draft · {error}");
+            }
+        }
+    }
+}
+
+pub(super) fn phase<'a>(
+    snapshot: Option<&'a ServerSnapshot>,
+    session: &SessionKey,
+) -> Option<&'a CompactionPhase> {
+    let snapshot = snapshot?;
+    let active = snapshot.active.as_ref()?;
+    if &active.key == session && snapshot.status == ConnectionStatus::Ready {
+        snapshot.compaction.as_ref()
+    } else {
+        None
+    }
+}
+
+pub(super) fn notice(phase: &CompactionPhase) -> Option<String> {
+    Some(match phase {
+        CompactionPhase::Requested => "Compaction pending".to_owned(),
+        CompactionPhase::Running => "Compacting the context…".to_owned(),
+        CompactionPhase::Completed => "Context compacted".to_owned(),
+        CompactionPhase::Failed { reason } => format!("Compaction failed · {reason}"),
+        CompactionPhase::Unknown => {
+            "Compaction result unknown · check the conversation before requesting again".to_owned()
+        }
+        _ => return None,
+    })
+}

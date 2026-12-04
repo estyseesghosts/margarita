@@ -1,0 +1,403 @@
+//! Terminal input routing: one key reaches the route that owns it.
+//!
+//! The router translates a key or mouse event into exactly one route
+//! handler. It owns no presentation state and never looks up a completion's
+//! target from the current route.
+
+use anyhow::Result;
+use crossterm::event::KeyCode;
+use crossterm::event::KeyEvent;
+use crossterm::event::KeyEventKind;
+use crossterm::event::KeyModifiers;
+use identity::LocationKey;
+use identity::ServerId;
+use runtime::SessionActivity;
+use tokio::task::JoinSet;
+
+use crate::catalog::CatalogKind;
+use crate::editor::Editor;
+use crate::service::ClientService;
+use crate::transcript::FocusStep;
+
+use super::App;
+use super::Completion;
+use super::Route;
+
+impl App {
+    pub(super) async fn key(
+        &mut self,
+        service: &mut ClientService,
+        effects: &mut JoinSet<Completion>,
+        server: ServerId,
+        location: &LocationKey,
+        key: KeyEvent,
+    ) -> Result<()> {
+        let exporting = matches!(self.route, Route::Export(_));
+        if let Route::Search(editor) | Route::Export(editor) = &mut self.route {
+            return match key.code {
+                KeyCode::Esc => {
+                    self.route = Route::Conversation;
+                    Ok(())
+                }
+                KeyCode::Enter if exporting => {
+                    let destination = editor.text().to_owned();
+                    self.export_to(service, effects, &destination)
+                }
+                KeyCode::Enter => {
+                    self.search = editor.text().to_owned();
+                    self.route = Route::Conversation;
+                    self.find(false);
+                    Ok(())
+                }
+                KeyCode::Backspace => {
+                    editor.backspace();
+                    Ok(())
+                }
+                KeyCode::Delete => {
+                    editor.delete();
+                    Ok(())
+                }
+                KeyCode::Left => {
+                    editor.move_left();
+                    Ok(())
+                }
+                KeyCode::Right => {
+                    editor.move_right();
+                    Ok(())
+                }
+                KeyCode::Home => {
+                    editor.home();
+                    Ok(())
+                }
+                KeyCode::End => {
+                    editor.end();
+                    Ok(())
+                }
+                KeyCode::Char(ch)
+                    if !ch.is_control()
+                        && !key
+                            .modifiers
+                            .intersects(KeyModifiers::ALT | KeyModifiers::CONTROL) =>
+                {
+                    editor.insert(ch.encode_utf8(&mut [0; 4]));
+                    Ok(())
+                }
+                _ => Ok(()),
+            };
+        }
+        if matches!(self.route, Route::Question(_)) {
+            return self.question_key(service, effects, key);
+        }
+        if matches!(self.route, Route::Catalog(_)) {
+            return self.catalog_key(service, effects, key);
+        }
+        if matches!(self.route, Route::Permission(_)) {
+            return self.permission_key(service, effects, key);
+        }
+        if matches!(self.route, Route::Requests) {
+            return self.requests_key(key);
+        }
+        if matches!(self.route, Route::Queue) {
+            return self.queue_key(service, effects, key);
+        }
+        if matches!(self.route, Route::Review(_)) {
+            return self.review_key(service, effects, key);
+        }
+        if matches!(self.route, Route::Usage) {
+            if key.code == KeyCode::Esc {
+                self.close_overlay();
+            }
+            return Ok(());
+        }
+        if matches!(self.route, Route::History(_)) {
+            return self.history_key(service, key).await;
+        }
+        if matches!(self.route, Route::Plan(_)) {
+            if key.code == KeyCode::Esc {
+                self.close_overlay();
+            }
+            return Ok(());
+        }
+        if matches!(self.route, Route::Rewind(_)) {
+            return self.rewind_key(service, effects, key).await;
+        }
+        if key.code == KeyCode::F(1) {
+            self.route = Route::Help;
+            return Ok(());
+        }
+        if matches!(self.route, Route::Help | Route::Status) {
+            if key.code == KeyCode::Esc {
+                self.route = if self.session.is_some() {
+                    Route::Conversation
+                } else {
+                    Route::Overview
+                };
+            }
+            return Ok(());
+        }
+        if key.code == KeyCode::F(2) {
+            self.initial = None;
+            self.fresh = false;
+            let _ = service.coordinator_mut().invalidate_navigation();
+            self.route = if matches!(self.route, Route::Overview) && self.session.is_some() {
+                Route::Conversation
+            } else {
+                if let Some(session) = &self.session {
+                    self.overview.select_session(session);
+                }
+                Route::Overview
+            };
+            return Ok(());
+        }
+        if matches!(self.route, Route::Overview) {
+            return self
+                .overview_key(service, effects, server, location, key)
+                .await;
+        }
+        if matches!(self.route, Route::Jobs) {
+            match key.code {
+                KeyCode::Esc | KeyCode::F(12) => self.route = Route::Conversation,
+                KeyCode::Enter => self.open_child(service).await?,
+                KeyCode::Char('x' | 'X') => {
+                    let job = self.jobs.selected_job().cloned();
+                    let result = match &job {
+                        Some(job) if crate::jobs::can_kill_shell(job) => {
+                            self.kill_shell(service, effects, job)
+                        }
+                        _ => self.stop_selected_child(service, effects),
+                    };
+                    if let Err(error) = result {
+                        self.notice = error.to_string();
+                    }
+                }
+                KeyCode::Up => self.jobs.move_selection(-1),
+                KeyCode::Down => self.jobs.move_selection(1),
+                KeyCode::PageUp => self.jobs.scroll_output(-10),
+                KeyCode::PageDown => self.jobs.scroll_output(10),
+                _ => {}
+            }
+            return Ok(());
+        }
+        if self.jobs_panel.is_some()
+            && matches!(self.route, Route::Conversation)
+            && self.panel_key(service, effects, key).await?
+        {
+            return Ok(());
+        }
+        if key.code == KeyCode::F(9) {
+            if self.changes_open {
+                self.close_changes();
+            } else {
+                self.request_changes(service, effects, None)?;
+            }
+            return Ok(());
+        }
+        if matches!(self.route, Route::Conversation)
+            && (key.code == KeyCode::BackTab
+                || (key.code == KeyCode::Tab && key.modifiers.contains(KeyModifiers::SHIFT)))
+        {
+            let backwards = key.modifiers.contains(KeyModifiers::ALT);
+            self.cycle_agent(service, effects, if backwards { -1 } else { 1 })?;
+            return Ok(());
+        }
+        if self.changes_open && key.code == KeyCode::Tab && self.transcript_area.width > 0 {
+            self.changes_focused = !self.changes_focused;
+            return Ok(());
+        }
+        if self.changes_open && self.changes_focused {
+            match key.code {
+                KeyCode::Esc => self.close_changes(),
+                KeyCode::Up => self.changes.move_file(-1),
+                KeyCode::Down => self.changes.move_file(1),
+                KeyCode::PageUp => self.changes.scroll_hunks(-10),
+                KeyCode::PageDown => self.changes.scroll_hunks(10),
+                _ => {}
+            }
+            return Ok(());
+        }
+        let modifiers = key.modifiers;
+        if self.completion_key(service, key).await {
+            return Ok(());
+        }
+        match key.code {
+            KeyCode::Enter if modifiers.contains(KeyModifiers::SHIFT) => {
+                self.edit(service, |editor| editor.insert("\n")).await;
+            }
+            // An empty prompt gives Enter and Space to the selected item.
+            KeyCode::Enter | KeyCode::Char(' ')
+                if modifiers.is_empty()
+                    && self.draft_is_empty()
+                    && self.transcript.toggle_focused() => {}
+            // Reference keymap `composer.steer`: F6, Ctrl+Enter and Alt+Enter.
+            // An empty composer steers the next queued prompt instead.
+            KeyCode::Enter if modifiers.intersects(KeyModifiers::ALT | KeyModifiers::CONTROL) => {
+                self.steer(service, effects).await?;
+            }
+            KeyCode::F(6) => self.steer(service, effects).await?,
+            KeyCode::Enter => self.submit(service, effects, false).await?,
+            KeyCode::Char('f') if modifiers.contains(KeyModifiers::CONTROL) => {
+                self.route = Route::Search(Editor::with_text(self.search.clone()));
+            }
+            KeyCode::Char('g' | 'G') if modifiers.contains(KeyModifiers::CONTROL) => {
+                self.find(modifiers.contains(KeyModifiers::SHIFT));
+            }
+            KeyCode::Esc if key.kind == KeyEventKind::Press && modifiers.is_empty() => {
+                if self
+                    .session_activity()
+                    .is_some_and(SessionActivity::is_working)
+                {
+                    if let Some(session) = self.session.clone() {
+                        Self::interrupt(service, effects, session)?;
+                    }
+                } else if self.parent.is_some() {
+                    self.return_to_parent(service).await?;
+                }
+            }
+            KeyCode::Left
+                if modifiers.is_empty()
+                    && self
+                        .session
+                        .as_ref()
+                        .and_then(|session| self.drafts.get(session))
+                        .is_none_or(|draft| draft.editor.text().is_empty()) =>
+            {
+                if let Some(session) = &self.session {
+                    self.overview.select_session(session);
+                }
+                self.route = Route::Overview;
+            }
+            KeyCode::F(3) => {
+                self.detailed = !self.detailed;
+                self.project();
+            }
+            KeyCode::Char('o') if modifiers.contains(KeyModifiers::CONTROL) => {
+                self.detailed = !self.detailed;
+                self.project();
+            }
+            KeyCode::Char('p') if modifiers.contains(KeyModifiers::ALT) => {
+                self.open_catalog(CatalogKind::Model)?;
+            }
+            KeyCode::Char('e') if modifiers.contains(KeyModifiers::ALT) => {
+                let backwards = modifiers.contains(KeyModifiers::SHIFT);
+                self.cycle_effort(service, if backwards { -1 } else { 1 })?;
+            }
+            // Reference keymap: Ctrl+Up/Down select transcript items; plain
+            // Up/Down and Ctrl+P/N walk prompt history.
+            KeyCode::Up | KeyCode::Down if modifiers.contains(KeyModifiers::CONTROL) => {
+                let area = self.transcript_area;
+                let step = if key.code == KeyCode::Up {
+                    FocusStep::Previous
+                } else {
+                    FocusStep::Next
+                };
+                self.transcript.move_focus(step, area.width, area.height);
+            }
+            // ↓ past the newest history entry (or on an empty prompt) opens
+            // the running shells and subagents; ↑ still recalls history.
+            KeyCode::Down if modifiers.is_empty() && !self.browsing_history() => {
+                self.refresh_jobs();
+                if !self.jobs.running().is_empty() {
+                    self.jobs_panel = Some(0);
+                }
+            }
+            // Reference `recallQueuedUp`: Up on an empty composer edits the
+            // newest queued prompt, and walks history when nothing is queued.
+            KeyCode::Up
+                if modifiers.is_empty()
+                    && self.draft_is_empty()
+                    && self.recall_newest_queued(service, effects)? => {}
+            KeyCode::Up | KeyCode::Down if modifiers.is_empty() => {
+                self.history(key.code == KeyCode::Up).await?;
+            }
+            KeyCode::Char('p' | 'n') if modifiers == KeyModifiers::CONTROL => {
+                self.history(key.code == KeyCode::Char('p')).await?;
+            }
+            KeyCode::F(8) => self.transcript.toggle_top(),
+            KeyCode::F(10) => self.open_catalog(CatalogKind::Model)?,
+            KeyCode::F(11) => self.open_catalog(CatalogKind::Agent)?,
+            KeyCode::F(12) if modifiers.contains(KeyModifiers::SHIFT) => {
+                self.background_tools(service, effects)?;
+            }
+            KeyCode::F(12) => {
+                self.refresh_jobs();
+                self.route = Route::Jobs;
+            }
+            KeyCode::F(4)
+                if self
+                    .session
+                    .as_ref()
+                    .is_none_or(|session| !self.interaction_pending.contains(session)) =>
+            {
+                if self.requests.pending().is_empty() {
+                    self.notice = "No request is waiting for input.".to_owned();
+                } else {
+                    // The picker lists every actionable request, including a
+                    // dismissed one, a child's and one owned by another
+                    // directory.
+                    self.route = Route::Requests;
+                }
+            }
+            KeyCode::PageUp if modifiers.contains(KeyModifiers::CONTROL) => {
+                if let Some(session) = self.session.clone() {
+                    let access = service.coordinator().session_access(&session)?;
+                    effects.spawn(async move {
+                        let text = match access.load_older().await {
+                            // The transcript itself shows what was loaded.
+                            Ok(_) => String::new(),
+                            Err(error) => error.to_string(),
+                        };
+                        Completion::Notice {
+                            session: Some(session),
+                            text,
+                        }
+                    });
+                }
+            }
+            KeyCode::PageUp | KeyCode::PageDown => {
+                let area = self.transcript_area;
+                let page = i64::from(area.height.saturating_sub(1).max(1));
+                let rows = if key.code == KeyCode::PageUp {
+                    page
+                } else {
+                    -page
+                };
+                self.transcript.scroll(rows, area.width, area.height);
+                self.maybe_load_older(service, effects)?;
+            }
+            KeyCode::End if modifiers.contains(KeyModifiers::CONTROL) => {
+                self.transcript.jump_to_tail()
+            }
+            KeyCode::Left => self.move_cursor(Editor::move_left),
+            KeyCode::Right => self.move_cursor(Editor::move_right),
+            KeyCode::Home => self.move_cursor(Editor::home),
+            KeyCode::End => self.move_cursor(Editor::end),
+            KeyCode::Backspace => self.edit(service, Editor::backspace).await,
+            KeyCode::Delete => self.edit(service, Editor::delete).await,
+            KeyCode::Char('[' | ']')
+                if modifiers.is_empty()
+                    && self
+                        .session
+                        .as_ref()
+                        .and_then(|session| self.drafts.get(session))
+                        .is_none_or(|draft| draft.editor.text().is_empty()) =>
+            {
+                self.transcript
+                    .page_children(if key.code == KeyCode::Char('[') {
+                        -1
+                    } else {
+                        1
+                    });
+            }
+            KeyCode::Char(ch)
+                if !ch.is_control()
+                    && !modifiers.intersects(KeyModifiers::ALT | KeyModifiers::CONTROL) =>
+            {
+                self.transcript.clear_focus();
+                self.edit(service, |editor| editor.insert(ch.encode_utf8(&mut [0; 4])))
+                    .await;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}

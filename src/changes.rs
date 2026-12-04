@@ -1,0 +1,382 @@
+//! Responsive rendering and local review state for server-reported changes.
+
+use client_core::DiffRange;
+use client_core::DiffReview;
+use client_core::DiffTicket;
+use harness_api::FileDiff;
+use harness_api::FileStatus;
+use identity::MessageId;
+use identity::SessionKey;
+use ratatui::layout::Constraint;
+use ratatui::layout::Direction;
+use ratatui::layout::Layout;
+use ratatui::layout::Rect;
+use ratatui::style::Color;
+use ratatui::style::Modifier;
+use ratatui::style::Style;
+use ratatui::text::Line;
+use ratatui::text::Span;
+use ratatui::widgets::Block;
+use ratatui::widgets::Borders;
+use ratatui::widgets::List;
+use ratatui::widgets::ListItem;
+use ratatui::widgets::ListState;
+use ratatui::widgets::Paragraph;
+use ratatui::Frame;
+use runtime::DiffOutcome;
+
+/// Latest-turn diff data and terminal-local file and hunk selection.
+#[derive(Debug, Default)]
+pub struct ChangesPanel {
+    review: DiffReview,
+    scope: Option<DiffRange>,
+    files: Vec<FileDiff>,
+    unavailable: Option<String>,
+    loading: bool,
+    body_height: usize,
+    hunk_offset: usize,
+    patch_file_index: Option<usize>,
+    patch_line_count: usize,
+}
+
+impl ChangesPanel {
+    /// Creates a closed panel with no selected scope.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Starts a fresh request for `session`, either from `from` to the latest
+    /// state or over the whole session when `from` is `None`.
+    pub fn begin_turn(&mut self, session: SessionKey, from: Option<MessageId>) -> DiffTicket {
+        self.review.reset();
+        let ticket = self.review.begin(session, from, None);
+        self.scope = Some(ticket.range().clone());
+        self.files.clear();
+        self.unavailable = None;
+        self.loading = true;
+        self.body_height = 0;
+        self.hunk_offset = 0;
+        self.patch_file_index = None;
+        self.patch_line_count = 0;
+        ticket
+    }
+
+    /// The files in the current request's result. Test-only evidence.
+    #[cfg(test)]
+    pub fn files(&self) -> &[FileDiff] {
+        &self.files
+    }
+
+    /// Applies a diff response only while its request ticket remains current.
+    ///
+    /// Returns `false` for a late response from a closed or superseded scope.
+    pub fn apply_result(&mut self, ticket: DiffTicket, outcome: DiffOutcome) -> bool {
+        if !self.review.is_current(&ticket) || !self.review.finish(&ticket) {
+            return false;
+        }
+
+        self.loading = false;
+        match outcome {
+            DiffOutcome::Loaded { files } => {
+                self.files = files;
+                self.unavailable = None;
+            }
+            DiffOutcome::Unavailable { reason } => {
+                self.files.clear();
+                self.unavailable = Some(reason);
+            }
+        }
+        self.review.clamp_selection(self.files.len());
+        self.refresh_patch_line_count();
+        self.clamp_hunk_offset();
+        true
+    }
+
+    /// Moves the selected file by a relative number of rows.
+    pub fn move_file(&mut self, delta: i32) {
+        if self.files.is_empty() {
+            return;
+        }
+
+        let selected = self.review.selected();
+        let destination = if delta < 0 {
+            selected.saturating_sub(usize::try_from(delta.unsigned_abs()).unwrap_or(usize::MAX))
+        } else {
+            selected
+                .saturating_add(usize::try_from(delta).unwrap_or(usize::MAX))
+                .min(self.files.len().saturating_sub(1))
+        };
+        self.review.select_file(destination, self.files.len());
+        self.hunk_offset = 0;
+        self.refresh_patch_line_count();
+    }
+
+    /// Scrolls the selected patch by logical diff lines.
+    pub fn scroll_hunks(&mut self, delta: i32) {
+        if delta < 0 {
+            self.hunk_offset = self
+                .hunk_offset
+                .saturating_sub(usize::try_from(delta.unsigned_abs()).unwrap_or(usize::MAX));
+        } else {
+            self.hunk_offset = self
+                .hunk_offset
+                .saturating_add(usize::try_from(delta).unwrap_or(usize::MAX));
+        }
+        self.clamp_hunk_offset();
+    }
+
+    /// Closes the panel and invalidates any pending result ticket.
+    pub fn close(&mut self) {
+        self.review.reset();
+        self.scope = None;
+        self.files.clear();
+        self.unavailable = None;
+        self.loading = false;
+        self.body_height = 0;
+        self.hunk_offset = 0;
+        self.patch_file_index = None;
+        self.patch_line_count = 0;
+    }
+
+    /// Renders a split file list and patch body, stacking them at narrow widths.
+    pub fn render(&mut self, frame: &mut Frame<'_>, area: Rect) {
+        if area.width == 0 || area.height == 0 {
+            return;
+        }
+
+        let title = match self.scope.as_ref().and_then(|scope| scope.from.as_ref()) {
+            Some(_) => "Changes · selected range",
+            None if self.scope.is_some() => "Changes · latest turn",
+            None => "Changes",
+        };
+        let outer = Block::default().title(title).borders(Borders::ALL);
+        let inner = outer.inner(area);
+        frame.render_widget(outer, area);
+        if inner.width == 0 || inner.height == 0 {
+            return;
+        }
+
+        if let Some(message) = self.status_text() {
+            frame.render_widget(
+                Paragraph::new(message).style(Style::default().fg(Color::DarkGray)),
+                inner,
+            );
+            return;
+        }
+
+        let (files_area, patch_area) = if inner.width < 72 {
+            let list_height = inner.height.clamp(1, 6);
+            let regions = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([Constraint::Length(list_height), Constraint::Min(0)])
+                .split(inner);
+            (regions[0], regions[1])
+        } else {
+            let list_width = (inner.width / 3).clamp(20, 36);
+            let regions = Layout::default()
+                .direction(Direction::Horizontal)
+                .constraints([Constraint::Length(list_width), Constraint::Min(1)])
+                .split(inner);
+            (regions[0], regions[1])
+        };
+
+        self.render_file_list(frame, files_area);
+        self.render_patch(frame, patch_area);
+    }
+
+    fn status_text(&self) -> Option<String> {
+        if self.loading {
+            return Some("Loading server diff…".to_owned());
+        }
+        if let Some(reason) = &self.unavailable {
+            return Some(format!("Diff unavailable · {}", sanitize(reason)));
+        }
+        if self.scope.is_none() {
+            return Some("Choose a session to review its changes.".to_owned());
+        }
+        if self.files.is_empty() {
+            return Some("No changes reported for this scope.".to_owned());
+        }
+        None
+    }
+
+    fn render_file_list(&self, frame: &mut Frame<'_>, area: Rect) {
+        if area.width == 0 || area.height == 0 {
+            return;
+        }
+        let items = self.files.iter().map(file_list_item).collect::<Vec<_>>();
+        let mut state = ListState::default();
+        state.select(Some(self.review.selected()));
+        let list = List::new(items)
+            .highlight_style(Style::default().add_modifier(Modifier::REVERSED))
+            .highlight_symbol("› ");
+        frame.render_stateful_widget(list, area, &mut state);
+    }
+
+    fn render_patch(&mut self, frame: &mut Frame<'_>, area: Rect) {
+        let has_omission_notice = self
+            .files
+            .get(self.review.selected())
+            .is_some_and(|file| file.more);
+        let notice_height = if has_omission_notice { 1 } else { 0 };
+        self.body_height = usize::from(area.height).saturating_sub(notice_height);
+        self.refresh_patch_line_count();
+        self.clamp_hunk_offset();
+        let Some(file) = self.files.get(self.review.selected()) else {
+            frame.render_widget(
+                Paragraph::new("Select a changed file.")
+                    .style(Style::default().fg(Color::DarkGray)),
+                area,
+            );
+            return;
+        };
+
+        let mut visible = Vec::new();
+        if file.more && area.height > 0 {
+            visible.push(Line::from(Span::styled(
+                "Additional patch content omitted by server",
+                Style::default().fg(Color::Yellow),
+            )));
+        }
+        if file.patch.is_empty() {
+            visible.push(Line::from(Span::styled(
+                "No patch text reported.",
+                Style::default().fg(Color::DarkGray),
+            )));
+        }
+        visible.extend(
+            file.patch
+                .lines()
+                .skip(self.hunk_offset)
+                .take(self.body_height)
+                .map(|line| patch_line(line, usize::from(area.width))),
+        );
+        frame.render_widget(Paragraph::new(visible), area);
+    }
+
+    fn refresh_patch_line_count(&mut self) {
+        let selected = self.review.selected();
+        if self.patch_file_index == Some(selected) {
+            return;
+        }
+        self.patch_file_index = Some(selected);
+        self.patch_line_count = self
+            .files
+            .get(selected)
+            .map_or(0, |file| file.patch.lines().count());
+    }
+
+    fn clamp_hunk_offset(&mut self) {
+        if self.files.get(self.review.selected()).is_none() {
+            self.hunk_offset = 0;
+            return;
+        }
+        self.refresh_patch_line_count();
+        let max_offset = self.patch_line_count.saturating_sub(self.body_height);
+        self.hunk_offset = self.hunk_offset.min(max_offset);
+    }
+}
+
+fn file_list_item(file: &FileDiff) -> ListItem<'static> {
+    let status = match file.status {
+        FileStatus::Added => ("+", Color::Green),
+        FileStatus::Deleted => ("−", Color::Red),
+        FileStatus::Modified => ("~", Color::Yellow),
+        FileStatus::Unknown => ("?", Color::DarkGray),
+    };
+    let path = sanitize(&file.file);
+    let counts = format!("+{} −{}", file.additions, file.deletions);
+    ListItem::new(Line::from(vec![
+        Span::styled(status.0, Style::default().fg(status.1)),
+        Span::raw(" "),
+        Span::raw(path),
+        Span::styled(format!("  {counts}"), Style::default().fg(Color::DarkGray)),
+    ]))
+}
+
+fn patch_line(line: &str, width: usize) -> Line<'static> {
+    let safe = sanitize(line);
+    let kind = crate::diff_view::kind_for_patch_line(&safe);
+    Line::from(crate::diff_view::padded_spans(
+        &safe,
+        crate::diff_view::style(kind),
+        width,
+    ))
+}
+
+fn sanitize(text: &str) -> String {
+    let mut safe = String::with_capacity(text.len());
+    for character in text.chars() {
+        match character {
+            '\u{1b}' => safe.push('␛'),
+            '\u{7f}' => safe.push('␡'),
+            character if character.is_control() => {
+                safe.push(char::from_u32(0x2400 + u32::from(character)).unwrap_or('�'));
+            }
+            character if is_bidi_control(character) => {
+                safe.push_str(&format!("[U+{:04X}]", u32::from(character)));
+            }
+            character => safe.push(character),
+        }
+    }
+    safe
+}
+
+fn is_bidi_control(character: char) -> bool {
+    matches!(
+        character,
+        '\u{061C}'
+            | '\u{200E}'
+            | '\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2066}'..='\u{2069}'
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use identity::ServerId;
+    use identity::SessionId;
+    use identity::SessionKey;
+    use runtime::DiffOutcome;
+
+    use super::ChangesPanel;
+
+    #[test]
+    fn an_unavailable_reason_is_shown_and_a_superseded_reply_is_ignored() {
+        let session = SessionKey::new(
+            ServerId::new(),
+            SessionId::try_new("ses_changes").expect("session"),
+        );
+        let mut panel = ChangesPanel::new();
+        let first = panel.begin_turn(session.clone(), None);
+        let second = panel.begin_turn(session, None);
+        assert!(
+            !panel.apply_result(
+                first,
+                DiffOutcome::Unavailable {
+                    reason: "the server reconnected".to_owned()
+                }
+            ),
+            "a reply from the superseded request changes nothing"
+        );
+        assert!(
+            panel
+                .status_text()
+                .is_some_and(|text| text.contains("Loading")),
+            "the replacement request stays pending"
+        );
+        assert!(panel.apply_result(
+            second,
+            DiffOutcome::Unavailable {
+                reason: "the server reconnected".to_owned()
+            }
+        ));
+        let status = panel.status_text().expect("unavailable status");
+        assert!(
+            status.contains("the server reconnected"),
+            "the harness's own reason is shown: {status}"
+        );
+    }
+}

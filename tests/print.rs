@@ -1,0 +1,167 @@
+use std::collections::HashMap;
+use std::process::Command;
+use std::process::Stdio;
+use std::time::Duration;
+
+use fake_opencode::server::FakeConfig;
+
+use fake_opencode::FakeServer;
+use serde_json::json;
+
+#[test]
+fn help_and_version_do_not_open_state_or_require_a_terminal() {
+    let root = tempfile::tempdir().expect("isolated startup state");
+    let state = root.path().join("margarita");
+    for (flag, expected) in [("--help", "Usage: marg"), ("--version", "marg 0.")] {
+        let output = Command::new(env!("CARGO_BIN_EXE_marg"))
+            .arg(flag)
+            .env("XDG_STATE_HOME", root.path())
+            .env("MARGARITA_STATE_DIR", &state)
+            .output()
+            .expect("run CLI without a terminal");
+        assert!(
+            output.status.success(),
+            "{flag} failed: {:?}",
+            output.stderr
+        );
+        assert!(String::from_utf8_lossy(&output.stdout).starts_with(expected));
+        assert!(!state.exists(), "{flag} created application state");
+    }
+}
+
+#[tokio::test]
+async fn print_writes_only_the_admitted_turn_to_stdout() {
+    verify_print(false).await;
+}
+
+#[tokio::test]
+async fn print_discovers_the_registered_local_service_and_uses_its_password() {
+    verify_print(true).await;
+}
+
+async fn verify_print(discover: bool) {
+    let session = "ses_print";
+    const PASSWORD: &str = "local-fixture-password";
+    let directory = tempfile::tempdir().expect("temporary state");
+    let message = |id, text| {
+        json!({
+            "id": id, "type": "assistant", "time": {"created": 2.0},
+            "agent": "build", "model": {"id": "model", "providerID": "provider"},
+            "content": [{"type": "text", "text": text}]
+        })
+    };
+    let fake = FakeServer::start(FakeConfig {
+        sessions: vec![json!({
+            "id": session, "projectID": "prj_print", "agent": "build",
+            "model": {"id": "model", "providerID": "provider"},
+            "cost": 0, "tokens": {"input": 0, "output": 0, "reasoning": 0, "cache": {"read": 0, "write": 0}},
+            "time": {"created": 1.0, "updated": 3.0, "idle": 3.0},
+            "title": "Print test", "location": {"directory": "/srv/print"}, "outcome": "succeeded"
+        })],
+        messages: HashMap::from([(session.to_owned(), vec![
+            json!({"id": "msg_inbox_1", "type": "user", "time": {"created": 1.0}, "text": "test prompt"}),
+            message("msg_first", "first"),
+            message("msg_second", "second"),
+            json!({"id": "msg_idle", "type": "idle", "time": {"created": 3.0}, "outcome": "succeeded"}),
+        ])]),
+        models: vec![json!({
+            "providerID": "anthropic", "modelID": "claude-sonnet", "name": "Claude Sonnet",
+            "enabled": true, "limit": {"context": 200000}, "variants": [{"id": "high"}]
+        })],
+        password: discover.then(|| PASSWORD.to_owned()),
+        ..FakeConfig::default()
+    }).await.expect("fake service");
+
+    let executable = if discover {
+        env!("CARGO_BIN_EXE_margarita")
+    } else {
+        env!("CARGO_BIN_EXE_marg")
+    };
+    let mut command = Command::new(executable);
+    command.args(["--print", "test prompt", "--json"]);
+    if discover {
+        let config = directory.path().join("opencode");
+        std::fs::create_dir(&config).expect("fixture OpenCode state directory");
+        let record = config.join("service-local.json");
+        let registration = json!({
+            "id": "svc_print",
+            "url": fake.base_url(),
+            "pid": std::process::id(),
+            "password": PASSWORD
+        });
+        std::fs::write(&record, registration.to_string()).expect("write fake registration");
+        make_private(&config, &record);
+        command.args(["--cwd", "/srv/print", "--resume", session]);
+    } else {
+        command.args(["-m", "anthropic/claude-sonnet#high"]);
+        command.args(["--allow-plaintext", &fake.base_url(), "/srv/print", session]);
+    }
+    let mut child = command
+        .env("XDG_STATE_HOME", directory.path())
+        .env("MARGARITA_STATE_DIR", directory.path())
+        .env_remove("MARGARITA_PASSWORD")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("start Margarita without a terminal");
+    let exited = tokio::time::timeout(Duration::from_secs(15), async {
+        while child.try_wait().expect("poll Margarita").is_none() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    if exited.is_err() {
+        let _ = child.kill();
+    }
+    let output = child.wait_with_output().expect("collect output");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let json: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("only response JSON");
+    assert_eq!(
+        json,
+        json!({"sessionID": session, "text": "first\n\nsecond"})
+    );
+    let state = fake.state();
+    let state = state.lock().await;
+    assert_eq!(state.admitted_prompts.len(), 1);
+    assert_eq!(state.admitted_prompts[0]["payload"]["text"], "test prompt");
+    if !discover {
+        assert_eq!(
+            state.config.sessions[0]["model"],
+            json!({"providerID": "anthropic", "id": "claude-sonnet", "variant": "high"})
+        );
+    }
+}
+
+#[cfg(windows)]
+fn make_private(directory: &std::path::Path, record: &std::path::Path) {
+    let user = std::env::var("USERNAME").expect("Windows user");
+    for path in [directory, record] {
+        let output = Command::new("icacls")
+            .arg(path)
+            .args(["/inheritance:r", "/grant:r"])
+            .arg(format!("{user}:F"))
+            .output()
+            .expect("set private ACL on the fake registration");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+#[cfg(unix)]
+fn make_private(_: &std::path::Path, record: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(record, std::fs::Permissions::from_mode(0o600))
+        .expect("set private permissions on the fake registration");
+}
+
+#[cfg(not(any(windows, unix)))]
+fn make_private(_: &std::path::Path, _: &std::path::Path) {}

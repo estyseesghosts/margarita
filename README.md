@@ -1,0 +1,61 @@
+# Margarita
+
+Margarita is a terminal client written in Rust with Ratatui. It is similar in
+form to Claude Code and consumes the OpenCode and Codex clients from the
+[shared core](../core/README.md). It is its own Cargo workspace and never
+depends on `sandcat`.
+
+From your working directory, attach to the registered local OpenCode service
+and start an interactive conversation with a specific model and variant.
+
+```sh
+marg -m opencode/deepseek-4.1#high "my prompt here"
+marg --harness codex
+marg --profile Work --cwd C:\src\project
+```
+
+## Status
+
+In development. The conversation view, tool and diff rendering, session overview,
+searchable model and agent pickers, usage and status popups, request inbox,
+both queue authorities, native goals and review, prompt history, staged
+rewind/revert, local criteria and plan, completion, background jobs and
+clipboard support work and are covered by tests that use a fake server and
+in-memory terminal buffers. Saved profiles select an OpenCode or Codex service
+before the terminal opens.
+
+Known gaps:
+
+- Live disposable OpenCode 2.4.3 and Codex receipts were recorded for pairing,
+  prompts, an OpenCode staged rewind and a Codex history rollback. Linux builds
+  and physical-terminal checks are explicitly waived in
+  [Verification](docs/opencode-verification.md); the live runs used authorized
+  scripted ConPTY input. Live performance is measured in
+  [opencode-performance.md](docs/opencode-performance.md).
+- A Codex history rollback removes turns only; it never reverts files. The
+  picker says so before confirmation.
+- `/plan propose` sends an ordinary visible prompt; it never starts work by
+  itself.
+- The [progress record](docs/ui-migration-progress.md) lists open migration
+  tasks, and the [regression ledger](tests/fixtures/defects.md) lists open
+  defects.
+
+## Documents
+
+| Document | Contents |
+| --- | --- |
+| [BUILD.md](BUILD.md) | Build, run, keys and commands |
+| [Verification](docs/opencode-verification.md) | Commands, evidence and unverified host limits |
+| [Performance](docs/opencode-performance.md) | Measured draw and input latency |
+| [Parity matrix](docs/opencode-parity.md) | Feature-by-feature OpenCode coverage |
+| [Controller map](docs/controller-responsibilities.md) | State ownership, captured targets and dependency boundary |
+| [Migration plan](docs/marg-rs-ui-migration-plan.md) | Task plan for the UI rewrite |
+| [Progress record](docs/ui-migration-progress.md) | Work done against the plan |
+| [Interface reference](docs/claudecode.md) | Terminal interface behaviour |
+| [Core and utility reference](docs/coreutil.md) | Core and utility notes |
+| [Ratatui reference](docs/ratatui.md) | Ratatui notes |
+| [Test fixtures](tests/fixtures/README.md) | Transcript corpus format |
+
+The original TypeScript Margarita is a separate repository and remains the
+behavioural reference. The [reuse notes](../core/docs/margarita.md) describe what
+carries over from it.

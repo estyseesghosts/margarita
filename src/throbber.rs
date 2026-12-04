@@ -1,0 +1,444 @@
+//! Pure throbber model ported from the reference client.
+//!
+//! `src/domain/throbber.ts`, `src/i18n/en_us/throbber.ts`,
+//! `src/domain/variations.ts` and `docs/21-throbber.md` define one inline
+//! indicator per live turn: a four-frame orbit, a slowly rotating verb, dim
+//! metadata and a shimmer across the verb's graphemes. Everything here is
+//! derived from `(facts, now, width)`; nothing paints, allocates a timer, or
+//! guesses a figure the server did not report.
+
+use std::time::SystemTime;
+
+use std::time::UNIX_EPOCH;
+
+use unicode_segmentation::UnicodeSegmentation;
+
+/// Current wall clock in epoch milliseconds, used only to derive frames from
+/// facts; no timer or mutable clock state lives in this module.
+#[must_use]
+pub fn now_ms() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_millis())
+}
+
+/// `orbitFrames` in `src/domain/throbber.ts`.
+const ORBIT_FRAMES: [&str; 4] = ["◜", "◝", "◞", "◟"];
+/// `asciiFrames` in the same file.
+const ASCII_FRAMES: [&str; 4] = ["-", "\\", "|", "/"];
+const FRAME_INTERVAL_MS: u128 = 150;
+const SHIMMER_PERIOD_MS: u128 = 1800;
+/// `variationPeriodMs` in `src/domain/variations.ts`.
+const VERB_PERIOD_MS: u128 = 180_000;
+const FALLBACK_VERB: &str = "thinking";
+
+/// Lifecycle of the one indicator attached to a turn. The terminal mounts the
+/// indicator only while the server reports work; frozen phases are part of the
+/// resolved reference model and are exercised by pure tests.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Phase {
+    Running,
+    Completed,
+    Interrupted,
+    Failed,
+}
+
+/// Real activity state, never inferred from the wording of an error or output.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Activity {
+    Read,
+    Search,
+    Edit,
+    Shell,
+    Code,
+    Web,
+    Delegate,
+    Other,
+}
+
+impl Activity {
+    /// Equivalent wordings for one state only, from `throbberEnUs.activity`.
+    /// The first wording is the canonical, most literal description.
+    #[must_use]
+    pub fn verbs(self) -> &'static [&'static str] {
+        match self {
+            Self::Read => &[
+                "reading",
+                "parsing",
+                "absorbing",
+                "perusing",
+                "scanning",
+                "looking through",
+            ],
+            Self::Search => &[
+                "searching",
+                "hunting",
+                "digging",
+                "rummaging",
+                "looking for",
+            ],
+            Self::Edit => &[
+                "vim-ing",
+                "editing",
+                "patching",
+                "tweaking",
+                "zedding",
+                "emacs-ing",
+                "nanoing",
+            ],
+            Self::Shell => &["running", "executing", "shelling", "crunching"],
+            Self::Code => &["scripting", "computing", "evaluating"],
+            Self::Web => &["internetting", "fetching", "browsing"],
+            Self::Delegate => &["delegating", "dispatching", "handing off"],
+            Self::Other => &["producing", "working", "figuring"],
+        }
+    }
+}
+
+/// `throbberEnUs.decorativeVerbs`, kept verbatim so a turn with no reported
+/// tool category still has the original personality.
+const DECORATIVE_VERBS: [&str; 19] = [
+    "thinking",
+    "combobulating",
+    "composing",
+    "ideating",
+    "dashing",
+    "snooping",
+    "tinkering",
+    "wondering",
+    "sketching",
+    "shivering",
+    "crawling",
+    "jorkin' it",
+    "pawing",
+    "meowing",
+    "purring",
+    "loafing",
+    "rolling",
+    "smoking",
+    "chasing",
+];
+
+/// What the indicator needs; every figure is supplied by the caller.
+#[derive(Clone, Debug)]
+pub struct Facts {
+    pub phase: Phase,
+    /// Start of the observed turn, in epoch milliseconds; also the verb seed.
+    pub started_at_ms: u128,
+    /// Formatted completion time, only when the source supplied one.
+    pub completed_label: Option<String>,
+    /// Reported output tokens only. `None` when the server has not reported
+    /// usage for this turn; never inferred from prose length.
+    pub output_tokens: Option<u64>,
+    /// The newest real tool category, when the server reported one.
+    pub activity: Option<Activity>,
+    /// Stable per-turn seed for slow verb rotation.
+    pub seed: u64,
+    pub reduced_motion: bool,
+    pub ascii: bool,
+}
+
+/// Resolved text and animation weights for one painted row.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Line {
+    pub glyph: &'static str,
+    pub label: String,
+    pub meta: String,
+    /// Whether the label is presently animated. A reduced-motion turn keeps
+    /// its glyph and text but the caller paints both dim and static.
+    pub animated: bool,
+    /// One weight per grapheme of `label`, in thousandths of full intensity.
+    pub shimmer: Vec<u64>,
+}
+
+/// `frameAt`: `Math.max(0, elapsed) / 150 % frames.len()`.
+#[must_use]
+pub fn frame_at(elapsed_ms: u128, ascii: bool) -> &'static str {
+    let frames = if ascii { ASCII_FRAMES } else { ORBIT_FRAMES };
+    let index = (elapsed_ms / FRAME_INTERVAL_MS) as usize % frames.len();
+    frames[index]
+}
+
+/// `formatElapsed`: `42s`, `3m 12s`, `1h 4m`.
+#[must_use]
+pub fn format_elapsed(ms: u128) -> String {
+    let total = ms / 1000;
+    let hours = total / 3600;
+    let minutes = (total % 3600) / 60;
+    let seconds = total % 60;
+    if hours > 0 {
+        format!("{hours}h {minutes}m")
+    } else if minutes > 0 {
+        format!("{minutes}m {seconds}s")
+    } else {
+        format!("{seconds}s")
+    }
+}
+
+/// `compactTokens`: one decimal for thousands and millions.
+#[must_use]
+pub fn compact_tokens(count: u64) -> String {
+    if count < 1000 {
+        return count.to_string();
+    }
+    if count < 1_000_000 {
+        return format!("{}k", trim_zero(count as f64 / 1000.0));
+    }
+    format!("{}M", trim_zero(count as f64 / 1_000_000.0))
+}
+
+fn trim_zero(value: f64) -> String {
+    let rendered = format!("{value:.1}");
+    rendered.strip_suffix(".0").unwrap_or(&rendered).to_owned()
+}
+
+/// `shimmerWeights`. The highlight head starts three characters before the
+/// first grapheme and travels past the last over one 1.8-second period.
+#[must_use]
+pub fn shimmer_weights(length: usize, now_ms: u128) -> Vec<u64> {
+    if length == 0 {
+        return Vec::new();
+    }
+    let span = (length + 6) as f64;
+    let head = (now_ms % SHIMMER_PERIOD_MS) as f64 / SHIMMER_PERIOD_MS as f64 * span - 3.0;
+    (0..length)
+        .map(|index| {
+            let intensity = 1.0 - ((index as f64) - head).abs() / 3.0;
+            (intensity.max(0.0) * 1000.0).round() as u64
+        })
+        .collect()
+}
+
+/// `resolveVariation`: one wording per three-minute period, spread by seed.
+fn resolve_variation<'a>(pool: &'a [&'a str], now_ms: u128, seed: u64) -> Option<&'a str> {
+    if pool.is_empty() {
+        return None;
+    }
+    let step = (now_ms / VERB_PERIOD_MS) as u64;
+    let index = seed.wrapping_add(step) as usize % pool.len();
+    pool.get(index).copied()
+}
+
+/// `verbAt` plus the state-pool override from `describeThrobber`.
+fn label_text(facts: &Facts, now_ms: u128, elapsed_ms: u128) -> String {
+    let wording = match facts.activity {
+        Some(category) => resolve_variation(category.verbs(), now_ms, facts.seed),
+        None => resolve_variation(
+            &DECORATIVE_VERBS,
+            elapsed_ms,
+            facts.seed ^ (facts.started_at_ms as u64),
+        ),
+    };
+    format!("{}…", wording.unwrap_or(FALLBACK_VERB))
+}
+
+/// `fit`: drop metadata first, then leave only the glyph when even that will
+/// not fit. Widths are display cells, not UTF-8 bytes.
+fn fit(label: &str, meta: &str, width: usize, shorter: &str) -> String {
+    let label_width = unicode_width::UnicodeWidthStr::width(label);
+    let meta_width = unicode_width::UnicodeWidthStr::width(meta);
+    if 2 + label_width + 1 + meta_width <= width {
+        return meta.to_owned();
+    }
+    let shorter_width = unicode_width::UnicodeWidthStr::width(shorter);
+    if 2 + label_width + 1 + shorter_width <= width {
+        return shorter.to_owned();
+    }
+    String::new()
+}
+
+/// Resolves the reference text for one row. `now_ms` is supplied by the caller
+/// so the same facts and clock always produce the same row.
+#[must_use]
+pub fn describe(facts: &Facts, now_ms: u128, width: usize) -> Line {
+    let tokens = facts
+        .output_tokens
+        .map(|count| format!("↓ {} tokens", compact_tokens(count)));
+    match facts.phase {
+        Phase::Running => {
+            let elapsed_ms = now_ms.saturating_sub(facts.started_at_ms);
+            let glyph = if !facts.reduced_motion {
+                frame_at(elapsed_ms, facts.ascii)
+            } else if facts.ascii {
+                "*"
+            } else {
+                "◜"
+            };
+            let mut label = label_text(facts, now_ms, elapsed_ms);
+            let elapsed = format_elapsed(elapsed_ms);
+            let parts = match &tokens {
+                Some(tokens) => format!("{elapsed} · {tokens}"),
+                None => elapsed.clone(),
+            };
+            let meta = fit(
+                &label,
+                &format!("({parts})"),
+                width,
+                &format!("({elapsed})"),
+            );
+            // The reference drops metadata first. A terminal must also never
+            // overflow its row, so drop the verb next and keep the glyph.
+            if 2 + unicode_width::UnicodeWidthStr::width(label.as_str()) > width {
+                label.clear();
+            }
+            let shimmer = if facts.reduced_motion {
+                Vec::new()
+            } else {
+                shimmer_weights(label.graphemes(true).count(), now_ms)
+            };
+            Line {
+                glyph,
+                label,
+                meta,
+                animated: true,
+                shimmer,
+            }
+        }
+        _ => {
+            let status = match facts.phase {
+                Phase::Completed => facts
+                    .completed_label
+                    .clone()
+                    .unwrap_or_else(|| "done".to_owned()),
+                Phase::Interrupted => "interrupted - what should we do next?".to_owned(),
+                Phase::Failed => "failed!".to_owned(),
+                Phase::Running => unreachable!("handled above"),
+            };
+            let full = match &tokens {
+                Some(tokens) => format!("{status} · {tokens}"),
+                None => status.clone(),
+            };
+            Line {
+                glyph: "◌",
+                label: String::new(),
+                meta: fit("", &full, width, &status),
+                animated: false,
+                shimmer: Vec::new(),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use unicode_segmentation::UnicodeSegmentation;
+
+    use super::compact_tokens;
+    use super::describe;
+    use super::format_elapsed;
+    use super::frame_at;
+    use super::shimmer_weights;
+    use super::Activity;
+    use super::Facts;
+    use super::Phase;
+
+    const NOW: u128 = 13 * 60_000 + 3_000;
+
+    fn running() -> Facts {
+        Facts {
+            phase: Phase::Running,
+            started_at_ms: 0,
+            completed_label: None,
+            output_tokens: None,
+            activity: Some(Activity::Shell),
+            seed: 3,
+            reduced_motion: false,
+            ascii: false,
+        }
+    }
+
+    #[test]
+    fn orbit_frames_and_ascii_fallback_follow_the_reference() {
+        assert_eq!(frame_at(0, false), "◜");
+        assert_eq!(frame_at(150, false), "◝");
+        assert_eq!(frame_at(300, false), "◞");
+        assert_eq!(frame_at(450, false), "◟");
+        assert_eq!(frame_at(600, false), "◜");
+        assert_eq!(frame_at(150, true), "\\");
+    }
+
+    #[test]
+    fn elapsed_tokens_and_wording_follow_the_reference() {
+        assert_eq!(format_elapsed(42_000), "42s");
+        assert_eq!(format_elapsed(3 * 60_000 + 12_000), "3m 12s");
+        assert_eq!(format_elapsed(3_600_000 + 4 * 60_000), "1h 4m");
+        assert_eq!(compact_tokens(950), "950");
+        assert_eq!(compact_tokens(63_600), "63.6k");
+        assert_eq!(compact_tokens(1_200_000), "1.2M");
+
+        let first = describe(&running(), NOW, 80);
+        let second = describe(&running(), NOW, 80);
+        assert_eq!(
+            first, second,
+            "same facts and clock must produce the same row"
+        );
+        assert!(Activity::Shell
+            .verbs()
+            .contains(&first.label.trim_end_matches('…')));
+        assert!(first.meta.contains("13m 3s"), "meta: {}", first.meta);
+        assert_eq!(first.shimmer.len(), first.label.graphemes(true).count());
+        assert!(first.animated);
+
+        let mut with_tokens = running();
+        with_tokens.output_tokens = Some(63_600);
+        let line = describe(&with_tokens, NOW, 80);
+        assert!(line.meta.contains("↓ 63.6k tokens"), "meta: {}", line.meta);
+    }
+
+    #[test]
+    fn decorative_verb_uses_the_full_reference_pool() {
+        let mut facts = running();
+        facts.activity = None;
+        facts.seed = 0;
+        let label = describe(&facts, NOW, 80).label;
+        let wording = label.trim_end_matches('…');
+        assert!(
+            super::DECORATIVE_VERBS.contains(&wording),
+            "`{wording}` is not in the reference verb pool"
+        );
+    }
+
+    #[test]
+    fn reduced_motion_and_narrow_widths_degrade_without_losing_the_glyph() {
+        let mut facts = running();
+        facts.reduced_motion = true;
+        let reduced = describe(&facts, NOW, 40);
+        assert_eq!(reduced.glyph, "◜");
+        assert!(reduced.shimmer.is_empty(), "no shimmer when motion is off");
+        let narrow = describe(&facts, NOW, 3);
+        assert!(!narrow.glyph.is_empty(), "the glyph survives every width");
+        assert!(
+            narrow.label.is_empty(),
+            "the label is dropped before the glyph"
+        );
+        assert!(narrow.meta.is_empty(), "metadata is dropped first");
+    }
+
+    #[test]
+    fn finished_phases_freeze_the_indicator() {
+        for (phase, word) in [
+            (Phase::Completed, "done"),
+            (Phase::Interrupted, "interrupted - what should we do next?"),
+            (Phase::Failed, "failed!"),
+        ] {
+            let mut facts = running();
+            facts.phase = phase;
+            let line = describe(&facts, NOW, 60);
+            assert_eq!(line.glyph, "◌");
+            assert!(line.label.is_empty(), "no animated verb after the turn");
+            assert!(line.meta.contains(word), "phase {phase:?}: {}", line.meta);
+            assert!(line.shimmer.is_empty());
+            assert!(!line.animated);
+        }
+    }
+
+    #[test]
+    fn shimmer_head_travels_from_before_the_first_grapheme() {
+        let weights = shimmer_weights(8, 0);
+        assert_eq!(weights.len(), 8);
+        assert_eq!(weights[0], 0, "the head starts three cells before index 0");
+        assert!(weights.iter().all(|weight| *weight <= 1000));
+        assert!(shimmer_weights(0, 900).is_empty());
+    }
+}

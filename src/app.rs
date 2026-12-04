@@ -1,0 +1,5431 @@
+mod compaction;
+pub(crate) mod draw;
+mod input;
+mod operations;
+mod queue;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+use std::time::Duration;
+use std::time::Instant;
+
+use anyhow::Context;
+
+use anyhow::Result;
+use client_core::draft_recovery;
+use client_core::draft_recovery::ComposerCapture;
+use client_core::draft_recovery::Recovery;
+use client_core::draft_recovery::StoredComposer;
+use client_core::DiffTicket;
+use client_core::OperationOutcome;
+use crossterm::cursor::Hide;
+use crossterm::event::Event;
+use crossterm::event::EventStream;
+use crossterm::event::KeyCode;
+use crossterm::event::KeyEvent;
+use crossterm::event::KeyEventKind;
+use crossterm::event::KeyModifiers;
+use crossterm::event::MouseButton;
+use crossterm::event::MouseEventKind;
+use crossterm::terminal::BeginSynchronizedUpdate;
+use crossterm::terminal::EndSynchronizedUpdate;
+use futures_util::StreamExt;
+use harness_api::PermissionReply;
+use identity::LocationKey;
+use identity::MessageId;
+use identity::ServerId;
+use identity::SessionId;
+use identity::SessionKey;
+use ratatui::layout::Rect;
+use ratatui::DefaultTerminal;
+use runtime::CommandOutcome;
+use runtime::CreateSessionOutcome;
+use runtime::DiffOutcome;
+use runtime::FormView;
+use runtime::InteractionReplyOutcome;
+use runtime::JobsState;
+use runtime::PermissionView;
+use runtime::ServerSnapshot;
+use runtime::SessionActivity;
+use runtime::SubmissionOutcome;
+use tokio::sync::broadcast::error::RecvError;
+use tokio::sync::broadcast::error::TryRecvError;
+use tokio::task::JoinSet;
+
+use crate::catalog::CatalogKind;
+
+use crate::catalog::CatalogPicker;
+use crate::changes::ChangesPanel;
+use crate::draft_store;
+use crate::editor::Editor;
+use crate::jobs::JobsView;
+use crate::question::QuestionAction;
+use crate::question::QuestionView;
+use crate::service::ClientService;
+use crate::session_overview::OverviewAction;
+use crate::session_overview::SessionOverviewView;
+use harness_api::ModelRef;
+
+use crate::transcript::TranscriptView;
+
+/// Frame cadence of the inline activity spinner (`margarita/src/domain/throbber.ts:8`).
+const SPINNER_FRAME_MS: u64 = 150;
+
+enum Route {
+    Overview,
+    Conversation,
+    Help,
+    Queue,
+    Status,
+    Usage,
+    Search(Editor),
+    Export(Editor),
+    Jobs,
+    Requests,
+    Question(Box<QuestionView>),
+    Catalog(Box<CatalogPicker>),
+    History(Box<crate::history::HistoryView>),
+    Plan(Box<crate::plan::PlanView>),
+    Rewind(Box<crate::rewind::RewindView>),
+    Review(Box<crate::review::ReviewPicker>),
+    Permission(Box<PermissionView>),
+}
+
+/// The route a temporary bounded popup was opened over. Closing the popup
+/// restores exactly this route, including a blank new session's focus.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum OverlayBase {
+    Conversation,
+    Overview,
+    Blank,
+}
+
+impl OverlayBase {
+    /// The background route this base paints.
+    const fn route(self) -> Route {
+        match self {
+            Self::Conversation => Route::Conversation,
+            Self::Overview | Self::Blank => Route::Overview,
+        }
+    }
+}
+
+enum Completion {
+    Prompt {
+        result: Box<OperationOutcome<SubmissionOutcome>>,
+        revision: u64,
+    },
+    Created {
+        result: OperationOutcome<CreateSessionOutcome>,
+        intent: client_core::NavigationIntent,
+        draft: Option<NewDraft>,
+    },
+    Command {
+        result: OperationOutcome<CommandOutcome>,
+        revision: u64,
+    },
+    Compaction {
+        result: OperationOutcome<CommandOutcome>,
+        revision: u64,
+    },
+    NewLocationRead {
+        scope: NewLocationRead,
+        result: Result<NewLocationDefaults>,
+    },
+    Diff {
+        ticket: DiffTicket,
+        outcome: DiffOutcome,
+    },
+    Queue {
+        session: SessionKey,
+        text: String,
+        /// A cancelled prompt's text, to put back in the composer.
+        recalled: Option<String>,
+    },
+    Interaction {
+        session: SessionKey,
+        result: OperationOutcome<InteractionReplyOutcome>,
+    },
+    Notice {
+        session: Option<SessionKey>,
+        text: String,
+    },
+    /// Server files for an `@reference` query.
+    MentionFiles {
+        query: String,
+        entries: Vec<harness_api::FsEntry>,
+    },
+    OlderLoaded {
+        session: SessionKey,
+        text: String,
+    },
+    /// `/fork` or `/rename` finished.
+    Mutation {
+        result: OperationOutcome<runtime::SessionMutationOutcome>,
+        intent: Option<client_core::NavigationIntent>,
+    },
+    /// A local criteria/plan document read or edit finished.
+    Plan {
+        session: SessionKey,
+        state: crate::plan::PlanState,
+        notice: String,
+    },
+    /// A read-only rewind preview finished.
+    RewindPreview {
+        ticket: DiffTicket,
+        result: Result<Vec<harness_api::FileDiff>, String>,
+    },
+    /// A staged rewind step finished.
+    Revert {
+        session: SessionKey,
+        step: RevertStep,
+        result: OperationOutcome<runtime::CommandOutcome>,
+    },
+    /// Removing conversation turns finished.
+    HistoryRevert {
+        session: SessionKey,
+        result: Result<runtime::SessionMutationOutcome, String>,
+    },
+    /// The harness-reported permission policy for the open location.
+    PermissionPolicy {
+        session: SessionKey,
+        location: String,
+        result: Result<harness_api::PermissionPolicy, String>,
+    },
+    /// The account usage windows for the open session.
+    UsageLimits {
+        session: SessionKey,
+        result: Result<Vec<harness_api::UsageLimit>, String>,
+    },
+}
+
+/// One location's last-read permission policy, for the status overlay.
+pub(crate) struct PolicyView {
+    pub(crate) session: SessionKey,
+    pub(crate) location: String,
+    pub(crate) result: Result<harness_api::PermissionPolicy, String>,
+}
+
+/// One authoritative account usage-window read for the open session.
+#[derive(Debug)]
+pub(crate) struct UsageLimitView {
+    pub(crate) session: SessionKey,
+    pub(crate) result: Result<Vec<harness_api::UsageLimit>, String>,
+}
+
+/// Which staged-rewind request a completion answers.
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum RevertStep {
+    Stage(MessageId),
+    Commit(MessageId),
+    Clear,
+}
+
+#[derive(Default)]
+struct Draft {
+    editor: Editor,
+    /// Local correlation counter for completion handling.
+    revision: u64,
+    /// Storage revision of the last persisted draft.
+    storage_revision: u64,
+    pending: bool,
+    history: Option<client_core::PromptHistory>,
+}
+
+struct NewDraft {
+    target: (LocationKey, ServerId),
+    text: String,
+    revision: u64,
+    literal: bool,
+}
+
+struct InitialPrompt {
+    session: SessionKey,
+    epoch: identity::ConnectionEpoch,
+    revision: u64,
+    literal: bool,
+}
+
+struct StoredSubmission {
+    session: SessionKey,
+    revision: u64,
+}
+
+struct NewEditor {
+    editor: Editor,
+    revision: u64,
+    literal: bool,
+}
+
+/// Test-only operation counters for the responsiveness measurements. They are
+/// compiled out of the shipped binary.
+#[cfg(test)]
+#[derive(Default)]
+struct RuntimeCounters {
+    refreshes: u64,
+    projections: u64,
+    renders: u64,
+}
+
+struct ParentConversation {
+    session: SessionKey,
+    transcript: TranscriptView,
+}
+
+/// See [`App::new_choice`].
+#[derive(Clone, Debug, Default)]
+struct NewChoice {
+    model: Option<ModelRef>,
+    agent: Option<String>,
+    /// Whether the defaults were read for the current blank session.
+    seeded: bool,
+    model_source: NewModelSource,
+    explicit_agent: bool,
+    epoch: Option<identity::ConnectionEpoch>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum NewModelSource {
+    #[default]
+    ServerDefault,
+    Inherited,
+    Cli,
+    Picker,
+    /// A project or application pin from the shared preference store.
+    Pin,
+}
+
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+struct NewLocationRead {
+    server: ServerId,
+    location: LocationKey,
+    epoch: identity::ConnectionEpoch,
+}
+
+/// Server default and shared pin values read for one blank-session target.
+struct NewLocationDefaults {
+    server_default: Option<ModelRef>,
+    project_pin: Option<client_core::SessionPreference>,
+    application_pin: Option<client_core::SessionPreference>,
+}
+
+struct App {
+    route: Route,
+    /// Set while a bounded popup owns the foreground; it names the route the
+    /// popup was opened over so Esc restores it exactly.
+    overlay_base: Option<OverlayBase>,
+    working_directory: String,
+    session: Option<SessionKey>,
+    initial: Option<SessionKey>,
+    overview: SessionOverviewView,
+    overview_editor: Editor,
+    overview_revision: u64,
+    overview_literal: bool,
+    overview_project: Option<(LocationKey, ServerId)>,
+    overview_focused: bool,
+    /// Launched without a session: show a blank new session in the launch
+    /// directory (welcome header and prompt) instead of the session list.
+    /// The session is only created on the server when the first prompt is sent.
+    fresh: bool,
+    /// The agent and model a blank new session will start with: the last
+    /// session's here (else on this server), or the server's own default
+    /// when there is none. Changed with the usual keys before it exists.
+    new_choice: NewChoice,
+    new_choice_target: Option<(LocationKey, ServerId)>,
+    new_choices: BTreeMap<(LocationKey, ServerId), NewChoice>,
+    new_snapshot: Option<Arc<ServerSnapshot>>,
+    new_location_reads: BTreeSet<NewLocationRead>,
+    new_editors: BTreeMap<(LocationKey, ServerId), NewEditor>,
+    /// Where margarita was launched: the blank new session's home.
+    home: Option<(LocationKey, ServerId)>,
+    send_new_draft: Option<InitialPrompt>,
+    jobs: JobsView,
+    snapshot: Option<Arc<ServerSnapshot>>,
+    /// The open session's independently subscribed detail stream, used for
+    /// authoritative usage even while a popup or another route is shown.
+    detail: Option<(
+        SessionKey,
+        tokio::sync::watch::Receiver<Arc<runtime::SessionViewSnapshot>>,
+    )>,
+    activity_started: Option<Instant>,
+    reduced_motion: bool,
+    drafts: BTreeMap<SessionKey, Draft>,
+    /// Model or variant choices that apply with the session's next message,
+    /// so a stray keypress never changes a turn already under way.
+    pending_models: BTreeMap<SessionKey, ModelRef>,
+    /// One stable greeting per session for the process lifetime, plus the
+    /// recent picks it avoids repeating (`GreetingSelector`).
+    greetings: BTreeMap<SessionKey, String>,
+    recent_greetings: Vec<String>,
+    /// The greeting for the not-yet-created session shown at launch.
+    fresh_greeting: String,
+    /// Highlighted slash-command candidate, and the draft text the list was
+    /// dismissed for (Esc) so it stays closed until the text changes.
+    completion_index: usize,
+    completion_dismissed: Option<String>,
+    /// The current drag selection and the last painted frame it reads from.
+    selection: Option<crate::selection::Selection>,
+    last_frame: Option<ratatui::buffer::Buffer>,
+    /// Local revision to `(storage revision, operation)` for sent prompts whose
+    /// admission has not been settled yet.
+    submitted: BTreeMap<client_core::OperationId, StoredSubmission>,
+    compaction_requests: BTreeSet<SessionKey>,
+    #[cfg(test)]
+    counters: RuntimeCounters,
+    storage: Option<storage_redb::StorageHandle>,
+    permission_fits: bool,
+    /// Pending permission and form presentation owned by the request inbox.
+    requests: crate::requests::RequestInbox,
+    transcript: TranscriptView,
+    parent: Option<ParentConversation>,
+    restoring_parent: Option<ParentConversation>,
+    transcript_area: Rect,
+    /// Painted footer segments and the actions bound to them, rebuilt each
+    /// frame after width degradation so a click only hits what is visible.
+    footer_hits: Vec<(Rect, crate::footer::FooterAction)>,
+    detailed: bool,
+    search: String,
+    changes: ChangesPanel,
+    changes_open: bool,
+    changes_focused: bool,
+    creating: bool,
+    interaction_pending: BTreeSet<SessionKey>,
+    queue_selection: Option<crate::queues::QueueIdentity>,
+    queue_confirm: Option<crate::queues::QueueIdentity>,
+    queue_pending: bool,
+    /// The open location's last authoritative permission policy read.
+    permission_policy: Option<PolicyView>,
+    /// The open session's last authoritative account usage-window read.
+    usage_limits: Option<UsageLimitView>,
+    loading_older: bool,
+    notice: String,
+    /// The notice text being shown and when it appeared, so it can retire
+    /// on the reference schedule instead of sitting on screen forever.
+    notice_shown: Option<(String, Instant)>,
+    /// The last server error already surfaced, so it is announced once.
+    last_error_seen: Option<String>,
+    /// When the session last stopped reporting busy. A short idle gap
+    /// between agent steps is still the same turn.
+    idle_since: Option<Instant>,
+    /// The activity the throbber is showing and since when.
+    held_activity: Option<HeldActivity>,
+    /// The turn's start on the wall clock, fixed once per turn: it seeds
+    /// the verb, so recomputing it each frame re-picked the word.
+    activity_clock: Option<(Instant, u128)>,
+    /// The inline ↓ panel of running shells and subagents, with its
+    /// selected row; it takes the footer's place while open.
+    jobs_panel: Option<usize>,
+    /// Server files matching the `@reference` being typed: the query they
+    /// answer, the query last asked for, and the entries.
+    mention_files: (String, String, Vec<harness_api::FsEntry>),
+    /// Where the prompt cursor is painted this frame.
+    soft_cursor: Option<ratatui::layout::Position>,
+    /// The first idle Ctrl+C arms exit; only a second press quits.
+    exit_armed: bool,
+}
+
+pub(crate) async fn run(
+    terminal: &mut DefaultTerminal,
+    service: &mut ClientService,
+    server: ServerId,
+    location: LocationKey,
+    launch: crate::startup::Conversation,
+    storage: storage_redb::StorageHandle,
+) -> Result<()> {
+    let mut app = App::new(launch.session.clone(), Some(storage));
+    app.working_directory = location.as_str().to_owned();
+    app.home = Some((location.clone(), server));
+    app.new_choice_target = app.home.clone();
+    // A blank launch still owns the selected server: overview creation and
+    // restart recovery capture their navigation intent against it.
+    let _ = service.coordinator_mut().select_server(server);
+    if launch.overview {
+        app.route = Route::Overview;
+        app.fresh = false;
+    }
+    if let Some(model) = launch.model {
+        if let Some(session) = &launch.session {
+            app.pending_models.insert(session.clone(), model);
+        } else {
+            app.new_choice.model = Some(model);
+            app.new_choice.model_source = NewModelSource::Cli;
+        }
+    }
+    let mut events = EventStream::new();
+    let mut updates = service.subscribe();
+    let mut effects = JoinSet::new();
+    app.refresh(service, server).await;
+    let mut resumed_prompt = None;
+    if let Some(prompt) = launch.prompt {
+        if let Some(session) = launch.session {
+            resumed_prompt = Some((session, prompt));
+        } else {
+            app.overview_editor.set_text(prompt);
+            app.overview_literal = true;
+            app.overview_focused = true;
+            if let Err(error) = app
+                .overview_key(
+                    service,
+                    &mut effects,
+                    server,
+                    &location,
+                    KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+                )
+                .await
+            {
+                app.notice = error.to_string();
+            }
+        }
+    }
+    loop {
+        app.drive_new_location(service, &mut effects);
+        if resumed_prompt
+            .as_ref()
+            .is_some_and(|(session, _)| app.session.as_ref() == Some(session))
+        {
+            if let Some((session, prompt)) = resumed_prompt.take() {
+                if let Some(epoch) = app.snapshot.as_ref().map(|snapshot| snapshot.epoch) {
+                    if let Err(error) = app
+                        .stage_initial_prompt(service, session, epoch, prompt, true)
+                        .await
+                    {
+                        app.notice = error.to_string();
+                    }
+                }
+            }
+        }
+        if let Err(error) = app.send_new_prompt(service, &mut effects).await {
+            app.notice = error.to_string();
+        }
+        app.retire_notice();
+        draw(terminal, &mut app)?;
+        tokio::select! {
+            () = live_redraw(app.next_wakeup()) => {}
+            event = events.next() => {
+                let Some(event) = event else { break };
+                match event.context("read terminal input")? {
+                    Event::Key(key) if key.kind != KeyEventKind::Release => {
+                        if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
+                            match app.ctrl_c(service, &mut effects).await {
+                                Ok(CtrlC::Exit) => break,
+                                Ok(CtrlC::Handled) => {}
+                                Err(error) => app.notice = error.to_string(),
+                            }
+                            continue;
+                        }
+                        app.disarm_exit();
+                        if let Err(error) = app.key(service, &mut effects, server, &location, key).await {
+                            app.notice = error.to_string();
+                        }
+                        app.request_mention_files(service, &mut effects);
+                    }
+                    Event::Mouse(mouse) => {
+                        app.mouse(service, &mut effects, mouse).await;
+                    }
+                    Event::Paste(text) => app.paste(service, &text).await,
+                    _ => {}
+                }
+            }
+            update = updates.recv() => {
+                match update {
+                    Ok(_) | Err(RecvError::Lagged(_)) => {
+                        // A streaming turn emits bursts of updates. Every one
+                        // already queued describes state the next refresh
+                        // reads anyway, so one refresh and one frame cover
+                        // them all instead of a repaint per delta.
+                        let mut closed = false;
+                        loop {
+                            match updates.try_recv() {
+                                Ok(_) | Err(TryRecvError::Lagged(_)) => {}
+                                Err(TryRecvError::Empty) => break,
+                                Err(TryRecvError::Closed) => {
+                                    closed = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if closed {
+                            break;
+                        }
+                        app.refresh(service, server).await;
+                    }
+                    Err(RecvError::Closed) => break,
+                }
+            }
+            Some(result) = effects.join_next(), if !effects.is_empty() => {
+                match result {
+                    Ok(completion) => app.complete(service, completion).await,
+                    Err(error) => return Err(error).context("Margarita operation task failed"),
+                }
+                app.refresh(service, server).await;
+            }
+        }
+    }
+    // Retire unfinished operations before the registry stops.
+    // The registry will stop its own client workers after the terminal is restored.
+    effects.abort_all();
+    while effects.join_next().await.is_some() {}
+    Ok(())
+}
+
+/// `strings.notices.session.exitHint('Ctrl+C')`.
+const EXIT_HINT: &str = "Press Ctrl+C again to exit · sessions keep running";
+
+/// An idle gap shorter than this between agent steps is the same turn.
+const TURN_IDLE_GRACE: Duration = Duration::from_secs(3);
+/// The throbber keeps a named activity at least this long, so a burst of
+/// short calls reads as one steady status instead of flickering wording.
+const ACTIVITY_HOLD: Duration = Duration::from_secs(4);
+/// `showNotice` lifetimes from the reference controller.
+const NOTICE_LIFETIME: Duration = Duration::from_millis(3500);
+const ERROR_NOTICE_LIFETIME: Duration = Duration::from_secs(8);
+
+/// The activity the throbber is currently naming.
+#[derive(Clone, Copy, Debug)]
+struct HeldActivity {
+    activity: Option<crate::throbber::Activity>,
+    since: Instant,
+}
+
+/// What one Ctrl+C press did.
+enum CtrlC {
+    /// The press interrupted, cleared or armed; the program keeps running.
+    Handled,
+    /// The second idle press: leave the program.
+    Exit,
+}
+
+/// Paints one frame inside a synchronized update (DEC mode 2026), so the
+/// terminal presents the whole frame at once instead of showing the cells
+/// ratatui rewrites mid-frame. Terminals without the mode ignore it.
+fn draw(terminal: &mut DefaultTerminal, app: &mut App) -> Result<()> {
+    // The terminal cursor stays hidden: some terminals show it travelling
+    // over every rewritten cell (the throbber repaints each frame) and
+    // blink it on every redraw. The prompt cursor is painted as a cell.
+    crossterm::queue!(std::io::stdout(), BeginSynchronizedUpdate, Hide)?;
+    app.soft_cursor = None;
+    let drawn = terminal
+        .draw(|frame| {
+            app.render(frame);
+            if let Some(at) = app.soft_cursor {
+                if let Some(cell) = frame.buffer_mut().cell_mut(at) {
+                    cell.modifier.insert(ratatui::style::Modifier::REVERSED);
+                }
+            }
+            if let Some(selection) = &app.selection {
+                selection.highlight(frame.buffer_mut());
+            }
+        })
+        .map(|frame| frame.buffer.clone());
+    crossterm::execute!(std::io::stdout(), EndSynchronizedUpdate)?;
+    // Selected text is read back from exactly what was painted.
+    app.last_frame = Some(drawn?);
+    Ok(())
+}
+
+async fn live_redraw(interval: Option<Duration>) {
+    match interval {
+        Some(interval) => tokio::time::sleep(interval).await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Maps a wheel event to the row direction used by `TranscriptView::scroll`.
+/// Positive rows move toward older content, matching `PageUp`.
+fn wheel_rows(kind: MouseEventKind) -> Option<i64> {
+    match kind {
+        MouseEventKind::ScrollUp => Some(3),
+        MouseEventKind::ScrollDown => Some(-3),
+        _ => None,
+    }
+}
+
+impl App {
+    fn new(initial: Option<SessionKey>, storage: Option<storage_redb::StorageHandle>) -> Self {
+        let fresh = initial.is_none();
+        Self {
+            route: Route::Overview,
+            overlay_base: None,
+            working_directory: String::new(),
+            session: None,
+            initial,
+            overview: SessionOverviewView::new(),
+            overview_editor: Editor::new(),
+            overview_revision: 0,
+            overview_literal: false,
+            overview_project: None,
+            overview_focused: fresh,
+            fresh,
+            new_choice: NewChoice::default(),
+            new_choice_target: None,
+            new_choices: BTreeMap::new(),
+            new_snapshot: None,
+            new_location_reads: BTreeSet::new(),
+            new_editors: BTreeMap::new(),
+            home: None,
+            send_new_draft: None,
+            jobs: JobsView::new(),
+            snapshot: None,
+            detail: None,
+            activity_started: None,
+            reduced_motion: std::env::var_os("MARGARITA_REDUCED_MOTION").is_some(),
+            drafts: BTreeMap::new(),
+            submitted: BTreeMap::new(),
+            compaction_requests: BTreeSet::new(),
+            #[cfg(test)]
+            counters: RuntimeCounters::default(),
+            storage,
+            permission_fits: false,
+            requests: crate::requests::RequestInbox::default(),
+            transcript: TranscriptView::new(),
+            parent: None,
+            restoring_parent: None,
+            transcript_area: Rect::default(),
+            footer_hits: Vec::new(),
+            detailed: false,
+            search: String::new(),
+            changes: ChangesPanel::new(),
+            changes_open: false,
+            changes_focused: false,
+            creating: false,
+            interaction_pending: BTreeSet::new(),
+            queue_selection: None,
+            queue_confirm: None,
+            queue_pending: false,
+            permission_policy: None,
+            usage_limits: None,
+            loading_older: false,
+            notice: String::new(),
+            exit_armed: false,
+            notice_shown: None,
+            pending_models: BTreeMap::new(),
+            greetings: BTreeMap::new(),
+            recent_greetings: Vec::new(),
+            fresh_greeting: crate::welcome::greeting(&[]),
+            completion_index: 0,
+            completion_dismissed: None,
+            selection: None,
+            last_frame: None,
+            last_error_seen: None,
+            idle_since: None,
+            held_activity: None,
+            activity_clock: None,
+            soft_cursor: None,
+            mention_files: (String::new(), String::new(), Vec::new()),
+            jobs_panel: None,
+        }
+    }
+
+    async fn refresh(&mut self, service: &mut ClientService, server: ServerId) {
+        #[cfg(test)]
+        {
+            self.counters.refreshes = self.counters.refreshes.saturating_add(1);
+        }
+        if service.coordinator_mut().refresh_overview() {
+            self.overview.sync(service.coordinator().overview());
+        }
+        let display_server = self.session.as_ref().map_or(server, SessionKey::server);
+        let next = service.snapshot(display_server);
+        let changed = match (&self.snapshot, &next) {
+            (Some(previous), Some(next)) => {
+                previous.transcript_revision != next.transcript_revision
+                    || previous.shell_output_revision != next.shell_output_revision
+                    || previous.epoch != next.epoch
+            }
+            (None, None) => false,
+            _ => true,
+        };
+        if self
+            .snapshot
+            .as_ref()
+            .zip(next.as_ref())
+            .is_some_and(|(previous, next)| previous.epoch != next.epoch)
+        {
+            self.close_changes();
+            self.close_overlay();
+            self.queue_selection = None;
+            self.queue_confirm = None;
+        }
+        if let Some(session) = &self.session {
+            let previous = compaction::phase(self.snapshot.as_deref(), session);
+            let current = compaction::phase(next.as_deref(), session);
+            if previous != current && matches!(self.route, Route::Conversation) {
+                if let Some(notice) = current.and_then(compaction::notice) {
+                    self.notice = notice;
+                }
+            }
+        }
+        self.snapshot = next;
+        let resolved = match self.snapshot.as_deref() {
+            Some(snapshot) => self.requests.sync(
+                crate::requests::InboxSource {
+                    sessions: &snapshot.sessions,
+                    permissions: &snapshot.permissions,
+                    forms: &snapshot.forms,
+                    location_forms: &snapshot.location_forms,
+                },
+                self.session.as_ref(),
+            ),
+            None => self.requests.sync(
+                crate::requests::InboxSource {
+                    sessions: &[],
+                    permissions: &[],
+                    forms: &[],
+                    location_forms: &[],
+                },
+                self.session.as_ref(),
+            ),
+        };
+        if resolved && matches!(self.route, Route::Question(_) | Route::Permission(_)) {
+            self.route = Route::Conversation;
+        }
+        // Present a foreground request when it first arrives, but never take
+        // the reader out of a typed prompt or an open overlay.
+        if !resolved
+            && matches!(self.route, Route::Conversation)
+            && self.overlay_base.is_none()
+            && self.parent.is_none()
+            && self.draft_is_empty()
+        {
+            if let Some(session) = self.session.clone() {
+                if let Some(key) = self
+                    .requests
+                    .first_visible_for(&session)
+                    .map(|request| request.key.clone())
+                {
+                    self.open_request(&key);
+                }
+            }
+        }
+        self.sync_new_location(service);
+        // The server reports a brief idle between agent steps. Only a gap
+        // longer than the grace period starts a new turn; otherwise the
+        // throbber keeps its start time, seed and wording.
+        if matches!(
+            self.session_activity(),
+            Some(SessionActivity::Busy | SessionActivity::Retry { .. })
+        ) {
+            if self
+                .idle_since
+                .take()
+                .is_some_and(|since| since.elapsed() > TURN_IDLE_GRACE)
+            {
+                self.activity_started = None;
+                self.held_activity = None;
+            }
+            self.activity_started.get_or_insert_with(Instant::now);
+        } else {
+            self.idle_since.get_or_insert_with(Instant::now);
+        }
+        if matches!(self.route, Route::Jobs) || self.jobs_panel.is_some() {
+            self.refresh_jobs();
+            if let Some(selected) = &mut self.jobs_panel {
+                let count = self.jobs.running().len();
+                if count == 0 {
+                    self.jobs_panel = None;
+                } else {
+                    *selected = (*selected).min(count - 1);
+                }
+            }
+        }
+        if let Some(initial) = &self.initial {
+            if self.snapshot.as_ref().is_some_and(|snapshot| {
+                snapshot
+                    .sessions
+                    .iter()
+                    .any(|session| &session.key == initial)
+                    || snapshot
+                        .active
+                        .as_ref()
+                        .is_some_and(|active| &active.key == initial)
+            }) {
+                let initial = self.initial.take();
+                if let Some(initial) = initial {
+                    if let Err(error) = self.open(service, initial).await {
+                        self.notice = error.to_string();
+                    }
+                }
+            }
+        }
+        if changed {
+            self.project();
+        }
+    }
+
+    /// Reference `key-router.ts`: Ctrl+C interrupts a running agent, else
+    /// clears a non-empty composer, else arms exit; a second press exits.
+    async fn ctrl_c(
+        &mut self,
+        service: &mut ClientService,
+        effects: &mut JoinSet<Completion>,
+    ) -> Result<CtrlC> {
+        let conversation = matches!(self.route, Route::Conversation);
+        let running = conversation
+            && matches!(
+                self.session_activity(),
+                Some(SessionActivity::Busy | SessionActivity::Retry { .. })
+            );
+        if running {
+            self.exit_armed = false;
+            if let Some(session) = self.session.clone() {
+                Self::interrupt(service, effects, session)?;
+            }
+            return Ok(CtrlC::Handled);
+        }
+        let has_draft = conversation
+            && self
+                .session
+                .as_ref()
+                .and_then(|session| self.drafts.get(session))
+                .is_some_and(|draft| !draft.editor.text().is_empty());
+        if has_draft {
+            self.exit_armed = false;
+            self.edit(service, |editor| {
+                editor.set_text(String::new());
+                true
+            })
+            .await;
+            return Ok(CtrlC::Handled);
+        }
+        if self.exit_armed {
+            return Ok(CtrlC::Exit);
+        }
+        self.exit_armed = true;
+        self.notice = EXIT_HINT.to_owned();
+        Ok(CtrlC::Handled)
+    }
+
+    /// Any other key disarms the exit and retires its hint.
+    fn disarm_exit(&mut self) {
+        if std::mem::take(&mut self.exit_armed) && self.notice == EXIT_HINT {
+            self.notice.clear();
+        }
+    }
+
+    /// Steadies the observed activity: a newly named activity shows at once,
+    /// but whatever is shown stays for at least [`ACTIVITY_HOLD`].
+    fn steady_activity(
+        &mut self,
+        observed: Option<crate::throbber::Activity>,
+    ) -> Option<crate::throbber::Activity> {
+        let now = Instant::now();
+        let held = self.held_activity.get_or_insert(HeldActivity {
+            activity: observed,
+            since: now,
+        });
+        // A real activity is only ever replaced by another real one, and
+        // only after it has been shown for a while; it never falls back to
+        // a filler verb mid-turn.
+        let switch = observed.is_some()
+            && held.activity != observed
+            && (held.activity.is_none() || held.since.elapsed() >= ACTIVITY_HOLD);
+        if switch {
+            *held = HeldActivity {
+                activity: observed,
+                since: now,
+            };
+        }
+        held.activity
+    }
+
+    /// Announces a new server error once and retires every notice after
+    /// the reference lifetime (errors linger longer).
+    fn retire_notice(&mut self) {
+        let error = self
+            .snapshot
+            .as_ref()
+            .and_then(|snapshot| snapshot.last_error.clone());
+        if error != self.last_error_seen {
+            if let Some(text) = &error {
+                self.notice = text.clone();
+            }
+            self.last_error_seen = error;
+        }
+        if self.notice.is_empty() {
+            self.notice_shown = None;
+            return;
+        }
+        let fresh = self
+            .notice_shown
+            .as_ref()
+            .is_none_or(|(text, _)| text != &self.notice);
+        if fresh {
+            self.notice_shown = Some((self.notice.clone(), Instant::now()));
+            return;
+        }
+        if self.notice_remaining().is_some_and(|left| left.is_zero()) {
+            self.notice.clear();
+            self.notice_shown = None;
+            // A retired exit hint also disarms, as in the reference.
+            self.exit_armed = false;
+        }
+    }
+
+    fn notice_remaining(&self) -> Option<Duration> {
+        let (text, since) = self.notice_shown.as_ref()?;
+        let lowered = text.to_lowercase();
+        let lifetime = if ["error", "fail", "could not", "unavailable"]
+            .iter()
+            .any(|word| lowered.contains(word))
+        {
+            ERROR_NOTICE_LIFETIME
+        } else {
+            NOTICE_LIFETIME
+        };
+        Some(lifetime.saturating_sub(since.elapsed()))
+    }
+
+    /// The sooner of the next spinner frame and the current notice's expiry.
+    fn next_wakeup(&self) -> Option<Duration> {
+        match (self.activity_redraw(), self.notice_remaining()) {
+            (Some(frame), Some(notice)) => Some(frame.min(notice)),
+            (frame, notice) => frame.or(notice),
+        }
+    }
+
+    /// Pointer gestures, as in the reference app: a press starts a
+    /// selection; a drag extends it and copies on release (auto-copy); a
+    /// release without a drag is a click; a right click copies the
+    /// selection, or pastes when nothing is selected. Wheels scroll.
+    async fn mouse(
+        &mut self,
+        service: &mut ClientService,
+        effects: &mut JoinSet<Completion>,
+        mouse: crossterm::event::MouseEvent,
+    ) {
+        // A bounded popup owns the foreground: no background clicks, drags or
+        // wheels may move the conversation or fire footer actions behind it.
+        if self.overlay_base.is_some() {
+            return;
+        }
+        let at = ratatui::layout::Position::new(mouse.column, mouse.row);
+        match mouse.kind {
+            MouseEventKind::Down(MouseButton::Left) => {
+                self.selection = Some(crate::selection::Selection::begin(at));
+            }
+            MouseEventKind::Drag(MouseButton::Left) => {
+                if let Some(selection) = &mut self.selection {
+                    selection.drag(at);
+                }
+            }
+            MouseEventKind::Up(MouseButton::Left) => match self.selection {
+                Some(selection) if selection.dragged() => {
+                    let text = self.selected_text();
+                    if !text.trim().is_empty() {
+                        self.notice = crate::clipboard::copy(&text).notice("the selection");
+                    }
+                }
+                _ => {
+                    self.selection = None;
+                    self.click(service, effects, mouse.column, mouse.row);
+                }
+            },
+            MouseEventKind::Down(MouseButton::Right) => {
+                let text = self.selected_text();
+                if text.trim().is_empty() {
+                    match crate::clipboard::paste() {
+                        Some(text) => self.paste(service, &text).await,
+                        None => self.notice = "the clipboard could not be read.".to_owned(),
+                    }
+                } else {
+                    self.notice = crate::clipboard::copy(&text).notice("the selection");
+                }
+            }
+            kind => {
+                if let Some(rows) = wheel_rows(kind) {
+                    if matches!(self.route, Route::Conversation) && !self.changes_focused {
+                        self.transcript.scroll(
+                            rows,
+                            self.transcript_area.width,
+                            self.transcript_area.height,
+                        );
+                        if let Err(error) = self.maybe_load_older(service, effects) {
+                            self.notice = error.to_string();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn selected_text(&self) -> String {
+        match (&self.selection, &self.last_frame) {
+            (Some(selection), Some(frame)) if selection.dragged() => selection.text(frame),
+            _ => String::new(),
+        }
+    }
+
+    /// A press and release in the same place: footer actions, the new-rows
+    /// pill and transcript disclosure rows.
+    fn click(
+        &mut self,
+        service: &mut ClientService,
+        effects: &mut JoinSet<Completion>,
+        column: u16,
+        row: u16,
+    ) {
+        let footer = self
+            .footer_hits
+            .iter()
+            .find(|(rect, _)| {
+                row == rect.y && column >= rect.x && column < rect.x.saturating_add(rect.width)
+            })
+            .map(|(_, action)| *action);
+        if let Some(action) = footer {
+            if self.permission().is_none() && self.form().is_none() {
+                if let Err(error) = self.footer_click(service, effects, action) {
+                    self.notice = error.to_string();
+                }
+            }
+            return;
+        }
+        let area = self.transcript_area;
+        let inside = column >= area.x
+            && column < area.x.saturating_add(area.width)
+            && row >= area.y
+            && row < area.y.saturating_add(area.height);
+        if matches!(self.route, Route::Conversation) && !self.changes_focused && inside {
+            if self.transcript.pill_at(column, row) {
+                self.transcript.jump_to_tail();
+            } else {
+                self.transcript.toggle_at(row);
+            }
+        }
+    }
+
+    /// Inserts pasted text into whatever is accepting text.
+    async fn paste(&mut self, service: &mut ClientService, text: &str) {
+        let text = text.replace("\r\n", "\n").replace('\r', "\n");
+        let text: String = text
+            .chars()
+            .filter(|&ch| !ch.is_control() || ch == '\n' || ch == '\t')
+            .collect();
+        match &mut self.route {
+            Route::Search(editor) | Route::Export(editor) => {
+                editor.insert(&text.replace(['\n', '\t'], " "));
+            }
+            Route::Catalog(picker) => picker.insert_query(&text),
+            Route::History(view) => view.insert_query(&text),
+            Route::Conversation if !self.changes_focused => {
+                self.edit(service, |editor| editor.insert(&text)).await;
+            }
+            Route::Overview if !self.creating => {
+                self.overview_focused = true;
+                self.edit_overview(|editor| editor.insert(&text));
+            }
+            Route::Question(question) => {
+                question.insert_text(&text);
+            }
+            _ => {}
+        }
+    }
+
+    /// The open slash-command list for the current draft, if any.
+    pub(super) fn completion_items(&self) -> Vec<crate::completion::Item> {
+        let Some(text) = self
+            .session
+            .as_ref()
+            .and_then(|session| self.drafts.get(session))
+            .map(|draft| draft.editor.text())
+        else {
+            return Vec::new();
+        };
+        if self.completion_dismissed.as_deref() == Some(text) {
+            return Vec::new();
+        }
+        let server = self
+            .snapshot
+            .as_ref()
+            .filter(|snapshot| snapshot.status == runtime::ConnectionStatus::Ready)
+            .zip(self.session.as_ref())
+            .and_then(|(snapshot, session)| snapshot.catalog_for(session))
+            .and_then(|catalog| catalog.commands.loaded())
+            .unwrap_or_default();
+        let cursor = self
+            .session
+            .as_ref()
+            .and_then(|session| self.drafts.get(session))
+            .map_or(text.len(), |draft| draft.editor.cursor());
+        if client_core::file_reference::active_mention(text, cursor).is_some() {
+            let agents = self
+                .snapshot
+                .as_ref()
+                .zip(self.session.as_ref())
+                .and_then(|(snapshot, session)| snapshot.catalog_for(session))
+                .and_then(|catalog| catalog.agents.loaded())
+                .map_or(&[][..], |agents| agents);
+            let mention = client_core::file_reference::active_mention(text, cursor);
+            let files = if mention.is_some_and(|mention| mention.path == self.mention_files.0) {
+                &self.mention_files.2[..]
+            } else {
+                &[]
+            };
+            return crate::completion::mention_items(text, cursor, agents, files);
+        }
+        crate::completion::items(text, server)
+    }
+
+    /// Asks the server for files matching the `@reference` being typed,
+    /// once per query, as Sandcat desktop does.
+    fn request_mention_files(
+        &mut self,
+        service: &ClientService,
+        effects: &mut JoinSet<Completion>,
+    ) {
+        let Some(session) = self.session.clone() else {
+            return;
+        };
+        let Some(draft) = self.drafts.get(&session) else {
+            return;
+        };
+        let Some(mention) =
+            client_core::file_reference::active_mention(draft.editor.text(), draft.editor.cursor())
+        else {
+            return;
+        };
+        if mention.path.is_empty() || mention.path == self.mention_files.1 {
+            return;
+        }
+        let Some(directory) = self
+            .session_summary()
+            .map(|summary| summary.location.clone())
+        else {
+            return;
+        };
+        let Some(handle) = service
+            .coordinator()
+            .servers()
+            .handle(session.server())
+            .cloned()
+        else {
+            return;
+        };
+        self.mention_files.1 = mention.path.clone();
+        let query = mention.path;
+        effects.spawn(async move {
+            let entries = match handle.find_files(directory, query.clone()).await {
+                Ok(Ok(entries)) => entries,
+                _ => Vec::new(),
+            };
+            Completion::MentionFiles { query, entries }
+        });
+    }
+
+    /// `routeCompletion`: Up/Down move, Tab or Enter accept, Esc dismisses.
+    async fn completion_key(&mut self, service: &mut ClientService, key: KeyEvent) -> bool {
+        let items = self.completion_items();
+        if items.is_empty() {
+            self.completion_index = 0;
+            return false;
+        }
+        let count = items.len();
+        let plain = !key
+            .modifiers
+            .intersects(KeyModifiers::SHIFT | KeyModifiers::CONTROL | KeyModifiers::ALT);
+        match key.code {
+            KeyCode::Up => self.completion_index = (self.completion_index + count - 1) % count,
+            KeyCode::Down => self.completion_index = (self.completion_index + 1) % count,
+            KeyCode::Esc => {
+                self.completion_dismissed = self
+                    .session
+                    .as_ref()
+                    .and_then(|session| self.drafts.get(session))
+                    .map(|draft| draft.editor.text().to_owned());
+            }
+            KeyCode::Tab | KeyCode::Enter if plain => {
+                let insert = items[self.completion_index.min(count - 1)].insert.clone();
+                self.completion_index = 0;
+                self.edit(service, |editor| {
+                    *editor = Editor::new();
+                    editor.insert(&insert);
+                    true
+                })
+                .await;
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    async fn steer(
+        &mut self,
+        service: &mut ClientService,
+        effects: &mut JoinSet<Completion>,
+    ) -> Result<()> {
+        if self.draft_is_empty() && self.steer_next_queued(service, effects)? {
+            return Ok(());
+        }
+        self.submit(service, effects, true).await
+    }
+
+    fn draft_is_empty(&self) -> bool {
+        self.session
+            .as_ref()
+            .and_then(|session| self.drafts.get(session))
+            .is_none_or(|draft| draft.editor.text().is_empty())
+    }
+
+    fn session_activity(&self) -> Option<&SessionActivity> {
+        let session = self.session.as_ref()?;
+        let snapshot = self.snapshot.as_ref()?;
+        if snapshot.status != runtime::ConnectionStatus::Ready {
+            return None;
+        }
+        snapshot
+            .sessions
+            .iter()
+            .find(|summary| &summary.key == session)
+            .map(|summary| &summary.activity)
+    }
+
+    fn activity_redraw(&self) -> Option<Duration> {
+        if !matches!(self.route, Route::Conversation)
+            || (self.changes_open && self.transcript_area.is_empty())
+            || self.permission().is_some()
+            || self.form().is_some()
+        {
+            return None;
+        }
+        let elapsed = self.activity_started?.elapsed().as_millis();
+        let step = if self.reduced_motion {
+            1000
+        } else {
+            u128::from(SPINNER_FRAME_MS)
+        };
+        let until_next = step - elapsed % step;
+        Some(Duration::from_millis(until_next as u64))
+    }
+
+    fn project(&mut self) {
+        #[cfg(test)]
+        {
+            self.counters.projections = self.counters.projections.saturating_add(1);
+        }
+        let active = self
+            .snapshot
+            .as_ref()
+            .and_then(|snapshot| snapshot.active.as_deref())
+            .filter(|active| Some(&active.key) == self.session.as_ref());
+        if let Some(active) = active {
+            if self
+                .restoring_parent
+                .as_ref()
+                .is_some_and(|parent| parent.session == active.key)
+            {
+                if let Some(parent) = self.restoring_parent.take() {
+                    self.transcript = parent.transcript;
+                }
+            }
+        }
+        let outputs = self
+            .snapshot
+            .as_ref()
+            .map_or(&[][..], |snapshot| &snapshot.shell_outputs);
+        let _ = self.transcript.apply(active, self.detailed, outputs);
+    }
+
+    async fn open(&mut self, service: &mut ClientService, session: SessionKey) -> Result<()> {
+        if self.session.as_ref() != Some(&session) {
+            self.activity_started = None;
+        }
+        if !self.drafts.contains_key(&session) {
+            self.drafts.insert(session.clone(), Draft::default());
+        }
+        service.select_session(&session).await?;
+        self.detail = None;
+        if let Some(handle) = service
+            .coordinator()
+            .servers()
+            .handle(session.server())
+            .cloned()
+        {
+            if let Ok(receiver) = handle.subscribe_session(session.clone()).await {
+                self.detail = Some((session.clone(), receiver));
+            }
+        }
+        self.close_changes();
+        self.snapshot = service.snapshot(session.server());
+        self.session = Some(session.clone());
+        self.search.clear();
+        self.route = Route::Conversation;
+        self.transcript.reset();
+        self.project();
+        self.notice.clear();
+
+        let Some(storage) = self.storage.clone() else {
+            return Ok(());
+        };
+        let scope = draft_store::scope(&session);
+        let generation = service.coordinator().drafts().generation(&session);
+        let before = self
+            .drafts
+            .get(&session)
+            .map_or(String::new(), |draft| draft.editor.text().to_owned());
+        let captured = ComposerCapture::new(
+            self.session.clone().unwrap_or_else(|| session.clone()),
+            generation,
+            &before,
+        );
+        let awaiting = self
+            .submitted
+            .values()
+            .filter(|submission| submission.session == session)
+            .map(|submission| submission.revision)
+            .collect::<Vec<_>>();
+        let stored = async {
+            let draft = storage.read_draft(session.server(), scope.key()).await?;
+            let submissions = storage
+                .read_submissions(session.server(), scope.key())
+                .await?;
+            Ok::<_, storage_redb::StorageError>(StoredComposer { draft, submissions })
+        };
+        let stored = match stored.await {
+            Ok(stored) => stored,
+            Err(error) => {
+                self.notice = format!("Draft could not be read · {error}");
+                return Ok(());
+            }
+        };
+        let generation = service.coordinator().drafts().generation(&session);
+        let current = self
+            .drafts
+            .get(&session)
+            .map_or(String::new(), |draft| draft.editor.text().to_owned());
+        let now = ComposerCapture::new(
+            self.session.clone().unwrap_or_else(|| session.clone()),
+            generation,
+            &current,
+        );
+        // Draft recovery runs once when a session opens, never per frame. The
+        // shared predicate still takes a flat slice, so collect the pointers
+        // once here rather than teaching this module a second row walk.
+        let items = self
+            .snapshot
+            .as_ref()
+            .and_then(|snapshot| snapshot.active.as_ref())
+            .filter(|active| active.key == session)
+            .map(|active| active.items.to_vec());
+        let recovery = draft_recovery::decide_recovery(
+            stored,
+            &captured,
+            &now,
+            current.is_empty(),
+            &awaiting,
+            |sent| {
+                items
+                    .as_deref()
+                    .is_some_and(|items| draft_recovery::shown_in_transcript(&session, sent, items))
+            },
+        );
+        match recovery {
+            Recovery::KeepCurrent | Recovery::Nothing => {}
+            Recovery::Restore(draft) => {
+                self.load_recovered(service, &session, draft.text, draft.revision);
+            }
+            Recovery::AlreadyConfirmed(sent) => {
+                if let Err(error) = storage
+                    .settle_submission(session.server(), scope.key(), sent.revision, sent.operation)
+                    .await
+                {
+                    self.notice = format!("Sent prompt could not be cleared · {error}");
+                }
+            }
+            Recovery::RequiresReview(sent) => {
+                self.load_recovered(service, &session, sent.text.clone(), 0);
+                self.notice = "A message was not confirmed as sent. Check the conversation before sending it again.".to_owned();
+                let record = draft_store::draft_record(&sent.text, storage.next_draft_revision());
+                if let Err(error) = storage
+                    .recover_submission(
+                        session.server(),
+                        scope.key(),
+                        sent.revision,
+                        sent.operation,
+                        record,
+                    )
+                    .await
+                {
+                    self.notice = format!("Unsent prompt could not be restored · {error}");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Loads stored text without counting as an edit, so a recovered draft has
+    /// the generation it had when it was written.
+    fn load_recovered(
+        &mut self,
+        service: &mut ClientService,
+        session: &SessionKey,
+        text: String,
+        storage_revision: u64,
+    ) {
+        if let Some(draft) = self.drafts.get_mut(session) {
+            draft.editor.set_text(text.clone());
+            draft.history = None;
+            draft.storage_revision = storage_revision;
+        }
+        service
+            .coordinator_mut()
+            .drafts_mut()
+            .baseline(session, &text);
+    }
+
+    async fn edit(&mut self, service: &mut ClientService, edit: impl FnOnce(&mut Editor) -> bool) {
+        let Some(session) = self.session.clone() else {
+            return;
+        };
+        if let Err(error) = self.edit_session(service, &session, edit).await {
+            self.notice = format!("Draft could not be saved · {error}");
+        }
+    }
+
+    async fn edit_session(
+        &mut self,
+        service: &mut ClientService,
+        session: &SessionKey,
+        edit: impl FnOnce(&mut Editor) -> bool,
+    ) -> Result<()> {
+        let mut storage_write = None;
+        if let Some(draft) = self.drafts.get_mut(session) {
+            if edit(&mut draft.editor) {
+                draft.history = None;
+                draft.revision = draft.revision.wrapping_add(1);
+                service.coordinator_mut().drafts_mut().edited(session);
+                if let Some(storage) = self.storage.clone() {
+                    let revision = storage.next_draft_revision();
+                    draft.storage_revision = revision;
+                    let text = draft.editor.text().to_owned();
+                    storage_write = Some((storage, session.clone(), text, revision));
+                }
+            }
+        }
+        if let Some((storage, session, text, revision)) = storage_write {
+            let scope = draft_store::scope(&session);
+            let record = draft_store::draft_record(&text, revision);
+            let result = if text.is_empty() {
+                storage
+                    .remove_draft(session.server(), scope.key(), revision)
+                    .await
+                    .map(|_| ())
+            } else {
+                storage
+                    .write_draft(session.server(), scope.key(), record)
+                    .await
+                    .map(|_| ())
+            };
+            result.context("update the saved draft")?;
+        }
+        Ok(())
+    }
+
+    fn move_cursor(&mut self, action: impl FnOnce(&mut Editor) -> bool) {
+        if let Some(draft) = self
+            .session
+            .as_ref()
+            .and_then(|session| self.drafts.get_mut(session))
+        {
+            action(&mut draft.editor);
+        }
+    }
+
+    async fn overview_key(
+        &mut self,
+        service: &mut ClientService,
+        effects: &mut JoinSet<Completion>,
+        server: ServerId,
+        location: &LocationKey,
+        key: KeyEvent,
+    ) -> Result<()> {
+        self.sync_new_location(service);
+        if !self.creating {
+            let modifiers = key.modifiers;
+            match key.code {
+                KeyCode::BackTab => {
+                    let backwards = modifiers.contains(KeyModifiers::ALT);
+                    return self.cycle_new_agent(if backwards { -1 } else { 1 });
+                }
+                KeyCode::Tab if modifiers.contains(KeyModifiers::SHIFT) => {
+                    return self.cycle_new_agent(1);
+                }
+                KeyCode::Char('p') if modifiers.contains(KeyModifiers::ALT) => {
+                    return self.open_new_catalog(CatalogKind::Model);
+                }
+                KeyCode::Char('e') if modifiers.contains(KeyModifiers::ALT) => {
+                    let backwards = modifiers.contains(KeyModifiers::SHIFT);
+                    return self.cycle_new_effort(if backwards { -1 } else { 1 });
+                }
+                _ => {}
+            }
+        }
+        if key.code == KeyCode::Tab {
+            self.overview_focused = !self.overview_focused;
+            return Ok(());
+        }
+        if self.creating {
+            return Ok(());
+        }
+        let send_prompt = self.overview_focused
+            && key.code == KeyCode::Enter
+            && !key.modifiers.contains(KeyModifiers::SHIFT)
+            && !self.overview_editor.text().trim().is_empty();
+        if key.code == KeyCode::F(7) || send_prompt {
+            self.initial = None;
+            let (location, server) = self
+                .overview_project
+                .as_ref()
+                .map_or((location, server), |(directory, owner)| (directory, *owner));
+            anyhow::ensure!(
+                self.new_snapshot.as_ref().is_some_and(|snapshot| {
+                    snapshot.server == server && snapshot.status == runtime::ConnectionStatus::Ready
+                }),
+                "The selected OpenCode server is not ready"
+            );
+            let model = self.new_model_for_create(location)?;
+            let agent = self.new_choice.agent.clone();
+            let draft = send_prompt.then(|| NewDraft {
+                target: (location.clone(), server),
+                text: self.overview_editor.text().to_owned(),
+                revision: self.overview_revision,
+                literal: self.overview_literal,
+            });
+            let prepared = service
+                .coordinator_mut()
+                .prepare_create_session(server, location.clone(), model, None)?
+                .with_agent(agent);
+            let intent = prepared.navigation_intent().clone();
+            self.creating = true;
+            effects.spawn(async move {
+                Completion::Created {
+                    result: prepared.dispatch().await,
+                    intent,
+                    draft,
+                }
+            });
+            return Ok(());
+        }
+        if self.overview_focused {
+            match key.code {
+                // `← overview`: leave the blank new session for the list.
+                KeyCode::Left | KeyCode::Esc | KeyCode::Up
+                    if self.fresh && self.overview_editor.text().is_empty() =>
+                {
+                    self.fresh = false;
+                    self.overview_focused = false;
+                }
+                KeyCode::Esc | KeyCode::Up if !self.fresh => self.overview_focused = false,
+                KeyCode::Enter if key.modifiers.contains(KeyModifiers::SHIFT) => {
+                    self.edit_overview(|editor| editor.insert("\n"));
+                }
+                KeyCode::Backspace => {
+                    self.edit_overview(Editor::backspace);
+                }
+                KeyCode::Delete => {
+                    self.edit_overview(Editor::delete);
+                }
+                KeyCode::Left => {
+                    self.overview_editor.move_left();
+                }
+                KeyCode::Right => {
+                    self.overview_editor.move_right();
+                }
+                KeyCode::Home => {
+                    self.overview_editor.home();
+                }
+                KeyCode::End => {
+                    self.overview_editor.end();
+                }
+                KeyCode::Char(character)
+                    if !key
+                        .modifiers
+                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                {
+                    self.edit_overview(|editor| editor.insert(character.encode_utf8(&mut [0; 4])));
+                }
+                _ => {}
+            }
+        } else if key.code == KeyCode::Esc && self.session.is_some() {
+            self.route = Route::Conversation;
+        } else if let KeyCode::Char(character) = key.code {
+            if !key
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+            {
+                self.overview_focused = true;
+                self.edit_overview(|editor| editor.insert(character.encode_utf8(&mut [0; 4])));
+            }
+        } else {
+            match self.overview.handle_key(key) {
+                OverviewAction::Moved
+                    if matches!(key.code, KeyCode::Up | KeyCode::Down | KeyCode::Enter) =>
+                {
+                    if self.overview_editor.text().is_empty() {
+                        self.overview_project = self
+                            .overview
+                            .selected_location()
+                            .map(|(location, server)| (location.clone(), server));
+                    }
+                }
+                OverviewAction::Open(selection) => {
+                    self.initial = None;
+                    self.open(service, selection.session().clone()).await?;
+                    self.parent = None;
+                    self.restoring_parent = None;
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn edit_overview(&mut self, edit: impl FnOnce(&mut Editor) -> bool) {
+        if edit(&mut self.overview_editor) {
+            self.overview_revision = self.overview_revision.wrapping_add(1);
+        }
+    }
+
+    async fn stage_initial_prompt(
+        &mut self,
+        service: &mut ClientService,
+        session: SessionKey,
+        epoch: identity::ConnectionEpoch,
+        text: String,
+        literal: bool,
+    ) -> Result<()> {
+        let current = self
+            .drafts
+            .get(&session)
+            .context("The session draft is unavailable")?;
+        anyhow::ensure!(
+            !current.pending && current.editor.text().is_empty(),
+            "The session already has a draft · initial prompt was not sent"
+        );
+        self.edit_session(service, &session, |editor| {
+            editor.set_text(text);
+            true
+        })
+        .await
+        .context("Could not save the initial prompt")?;
+        let revision = self
+            .drafts
+            .get(&session)
+            .context("The session draft is unavailable")?
+            .revision;
+        self.send_new_draft = Some(InitialPrompt {
+            session,
+            epoch,
+            revision,
+            literal,
+        });
+        Ok(())
+    }
+
+    async fn send_new_prompt(
+        &mut self,
+        service: &mut ClientService,
+        effects: &mut JoinSet<Completion>,
+    ) -> Result<()> {
+        let Some(initial) = self.send_new_draft.as_ref() else {
+            return Ok(());
+        };
+        if self.session.as_ref() != Some(&initial.session)
+            || !matches!(self.route, Route::Conversation)
+        {
+            self.send_new_draft = None;
+            return Ok(());
+        }
+        let current = self
+            .drafts
+            .get(&initial.session)
+            .is_some_and(|draft| draft.revision == initial.revision && !draft.pending);
+        if !current {
+            self.send_new_draft = None;
+            anyhow::bail!("Initial prompt kept in the draft · the composer changed");
+        }
+        let Some(snapshot) = self.snapshot.as_ref() else {
+            return Ok(());
+        };
+        if snapshot.server != initial.session.server() || snapshot.epoch != initial.epoch {
+            self.send_new_draft = None;
+            anyhow::bail!("Initial prompt kept in the draft · the connection changed");
+        }
+        let ready = snapshot.status == runtime::ConnectionStatus::Ready
+            && snapshot.active.as_ref().is_some_and(|active| {
+                active.key == initial.session && !active.requires_reconciliation
+            });
+        if ready {
+            let literal = initial.literal;
+            let outcome = self
+                .submit_with_intent(service, effects, false, literal)
+                .await;
+            // Submission either owns the captured revision, or its text is
+            // still in the editor for a deliberate retry.
+            self.send_new_draft = None;
+            outcome?;
+        }
+        Ok(())
+    }
+
+    fn browsing_history(&self) -> bool {
+        self.session
+            .as_ref()
+            .and_then(|session| self.drafts.get(session))
+            .is_some_and(|draft| {
+                draft
+                    .history
+                    .as_ref()
+                    .is_some_and(|history| history.is_browsing(draft.editor.text()))
+            })
+    }
+
+    /// Keys for the open ↓ panel. Returns whether the key was used; any
+    /// other key closes the panel and goes on to the prompt.
+    async fn panel_key(
+        &mut self,
+        service: &mut ClientService,
+        effects: &mut JoinSet<Completion>,
+        key: KeyEvent,
+    ) -> Result<bool> {
+        let Some(selected) = self.jobs_panel else {
+            return Ok(false);
+        };
+        let running = self.jobs.running();
+        let count = running.len();
+        let job = running.get(selected).map(|job| (*job).clone());
+        match key.code {
+            KeyCode::Up => self.jobs_panel = Some(selected.saturating_sub(1)),
+            KeyCode::Down => self.jobs_panel = Some((selected + 1).min(count.saturating_sub(1))),
+            KeyCode::Esc => self.jobs_panel = None,
+            KeyCode::Enter => {
+                let Some(job) = job else { return Ok(true) };
+                self.jobs.select(&job.id);
+                self.jobs_panel = None;
+                if job.child_session_id.is_some() {
+                    self.open_child(service).await?;
+                } else {
+                    // A shell's output is read in the jobs view.
+                    self.route = Route::Jobs;
+                }
+            }
+            KeyCode::Char('x' | 'X')
+                if key.modifiers.difference(KeyModifiers::SHIFT).is_empty() =>
+            {
+                let Some(job) = job else { return Ok(true) };
+                self.jobs.select(&job.id);
+                if crate::jobs::can_kill_shell(&job) {
+                    self.kill_shell(service, effects, &job)?;
+                } else {
+                    self.stop_selected_child(service, effects)?;
+                }
+            }
+            _ => {
+                self.jobs_panel = None;
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    async fn history(&mut self, older: bool) -> Result<()> {
+        let Some(session) = self.session.clone() else {
+            return Ok(());
+        };
+        let mut storage_write = None;
+        if let Some(draft) = self.drafts.get_mut(&session) {
+            let active = self
+                .snapshot
+                .as_ref()
+                .and_then(|snapshot| snapshot.active.as_ref())
+                .filter(|active| active.key == session);
+            let history = draft.history.get_or_insert_with(|| {
+                let input = active
+                    .into_iter()
+                    .flat_map(|active| active.items.iter().rev())
+                    .filter(|item| {
+                        item.kind == projection::ItemKind::UserText && !item.body.trim().is_empty()
+                    })
+                    .take(100)
+                    .map(|item| item.body.clone());
+                let mut entries = input.collect::<Vec<_>>();
+                entries.reverse();
+                client_core::PromptHistory::new(entries)
+            });
+            let next = if older {
+                history.back(draft.editor.text())
+            } else if history.is_browsing(draft.editor.text()) {
+                history.forward()
+            } else {
+                None
+            };
+            if let Some(text) = next {
+                if let Some(storage) = self.storage.clone() {
+                    let revision = storage.next_draft_revision();
+                    draft.storage_revision = revision;
+                    storage_write = Some((storage, session.clone(), text.clone(), revision));
+                }
+                draft.editor.set_text(text);
+                draft.revision = draft.revision.wrapping_add(1);
+            }
+        }
+        if let Some((storage, session, text, revision)) = storage_write {
+            let scope = draft_store::scope(&session);
+            let record = draft_store::draft_record(&text, revision);
+            if let Err(error) = storage
+                .write_draft(session.server(), scope.key(), record)
+                .await
+            {
+                self.notice = format!("Draft could not be saved · {error}");
+            }
+        }
+        Ok(())
+    }
+
+    fn find(&mut self, reverse: bool) {
+        if self.search.trim().is_empty() {
+            return;
+        }
+        self.notice = if self.transcript.find_next(&self.search, reverse) {
+            String::new()
+        } else {
+            format!("No match in loaded transcript · {}", self.search)
+        };
+    }
+
+    async fn open_child(&mut self, service: &mut ClientService) -> Result<()> {
+        let Some(child) = self.jobs.selected_child() else {
+            return Ok(());
+        };
+        let parent = self
+            .session
+            .clone()
+            .context("select a parent session first")?;
+        let child = SessionKey::new(parent.server(), SessionId::try_new(child)?);
+        anyhow::ensure!(
+            child != parent,
+            "the selected job points to the current session"
+        );
+        let previous_transcript = std::mem::take(&mut self.transcript);
+        if let Err(error) = self.open(service, child).await {
+            self.transcript = previous_transcript;
+            return Err(error);
+        }
+        self.restoring_parent = None;
+        self.parent = Some(ParentConversation {
+            session: parent,
+            transcript: previous_transcript,
+        });
+        Ok(())
+    }
+
+    async fn return_to_parent(&mut self, service: &mut ClientService) -> Result<()> {
+        let Some(parent) = self.parent.take() else {
+            return Ok(());
+        };
+        if let Err(error) = self.open(service, parent.session.clone()).await {
+            self.parent = Some(parent);
+            return Err(error);
+        }
+        self.restoring_parent = Some(parent);
+        self.project();
+        Ok(())
+    }
+
+    fn refresh_jobs(&mut self) {
+        let Some(session) = &self.session else { return };
+        let Some(snapshot) = &self.snapshot else {
+            return;
+        };
+        if snapshot
+            .active
+            .as_ref()
+            .is_some_and(|active| &active.key == session)
+        {
+            self.jobs
+                .update(session, &snapshot.jobs, &snapshot.shell_outputs);
+        } else {
+            self.jobs.update(session, &JobsState::Unavailable, &[]);
+        }
+    }
+
+    fn background_tools(
+        &self,
+        service: &ClientService,
+        effects: &mut JoinSet<Completion>,
+    ) -> Result<()> {
+        let session = self.session.clone().context("select a session first")?;
+        let access = service.coordinator().session_access(&session)?;
+        effects.spawn(async move {
+            let text = match access.background_tools().await {
+                Ok(Ok(())) => "Background requested".to_owned(),
+                Ok(Err(reason)) => reason,
+                Err(error) => error.to_string(),
+            };
+            Completion::Notice {
+                session: Some(session),
+                text,
+            }
+        });
+        Ok(())
+    }
+
+    fn form(&self) -> Option<&FormView> {
+        self.snapshot
+            .as_ref()?
+            .forms
+            .iter()
+            .find(|form| !form.stale && Some(form.target.session()) == self.session.as_ref())
+    }
+
+    fn question_key(
+        &mut self,
+        service: &mut ClientService,
+        effects: &mut JoinSet<Completion>,
+        key: KeyEvent,
+    ) -> Result<()> {
+        let Route::Question(question) = &mut self.route else {
+            return Ok(());
+        };
+        let action = question.handle_key(key);
+        let request_key = crate::requests::question_key(question);
+        let session_view = question.session_view().cloned();
+        let location_view = question.location_view().cloned();
+        match action {
+            QuestionAction::DismissRequested => {
+                let Route::Question(question) =
+                    std::mem::replace(&mut self.route, Route::Conversation)
+                else {
+                    return Ok(());
+                };
+                self.requests.stash_question(request_key, *question);
+            }
+            QuestionAction::CancelRequested
+                if key.kind == KeyEventKind::Press
+                    && self
+                        .session
+                        .as_ref()
+                        .is_none_or(|session| !self.interaction_pending.contains(session)) =>
+            {
+                let session = session_view
+                    .as_ref()
+                    .map(|view| view.target.session().clone())
+                    .or_else(|| {
+                        location_view.as_ref().map(|view| {
+                            SessionKey::new(view.target.server(), view.form.session_id.clone())
+                        })
+                    })
+                    .context("select a session first")?;
+                let displayed = self.session.clone().context("select a session first")?;
+                if let Some(form) = &session_view {
+                    let prepared = service
+                        .coordinator_mut()
+                        .prepare_form_cancel(&displayed, form)?;
+                    self.interaction_pending.insert(session.clone());
+                    self.route = Route::Conversation;
+                    self.requests.close();
+                    effects.spawn(async move {
+                        Completion::Interaction {
+                            session,
+                            result: prepared.dispatch().await,
+                        }
+                    });
+                } else if let Some(form) = &location_view {
+                    let prepared = service
+                        .coordinator_mut()
+                        .prepare_location_form_cancel(form)?;
+                    self.interaction_pending.insert(session.clone());
+                    self.route = Route::Conversation;
+                    self.requests.close();
+                    effects.spawn(async move {
+                        Completion::Interaction {
+                            session,
+                            result: prepared.dispatch().await,
+                        }
+                    });
+                }
+            }
+            QuestionAction::SubmitRequested
+                if key.kind == KeyEventKind::Press
+                    && self
+                        .session
+                        .as_ref()
+                        .is_none_or(|session| !self.interaction_pending.contains(session)) =>
+            {
+                let session = session_view
+                    .as_ref()
+                    .map(|view| view.target.session().clone())
+                    .or_else(|| {
+                        location_view.as_ref().map(|view| {
+                            SessionKey::new(view.target.server(), view.form.session_id.clone())
+                        })
+                    })
+                    .context("select a session first")?;
+                let displayed = self.session.clone().context("select a session first")?;
+                let answer = question.validated_answer()?;
+                if let Some(form) = &session_view {
+                    let snapshot = service
+                        .snapshot(session.server())
+                        .context("waiting for the server")?;
+                    let captured = snapshot
+                        .forms
+                        .iter()
+                        .find(|current| {
+                            !current.stale
+                                && current.target == form.target
+                                && current.form == form.form
+                        })
+                        .context("the question has changed or expired")?;
+                    let prepared = service
+                        .coordinator_mut()
+                        .prepare_form_reply(&displayed, captured, answer)?;
+                    self.interaction_pending.insert(session.clone());
+                    self.notice = "Submitting answer…".to_owned();
+                    effects.spawn(async move {
+                        Completion::Interaction {
+                            session,
+                            result: prepared.dispatch().await,
+                        }
+                    });
+                } else if let Some(form) = &location_view {
+                    let prepared = service
+                        .coordinator_mut()
+                        .prepare_location_form_reply(form, answer)?;
+                    self.interaction_pending.insert(session.clone());
+                    self.notice = "Submitting answer…".to_owned();
+                    effects.spawn(async move {
+                        Completion::Interaction {
+                            session,
+                            result: prepared.dispatch().await,
+                        }
+                    });
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn permission(&self) -> Option<&PermissionView> {
+        self.snapshot
+            .as_ref()?
+            .permissions
+            .iter()
+            .find(|permission| {
+                !permission.stale && Some(permission.target.session()) == self.session.as_ref()
+            })
+    }
+
+    /// Opens the request picker's selected row in the editor matching its
+    /// kind. A dismissed question keeps the edits it had when it was put away.
+    fn open_request(&mut self, key: &crate::requests::RequestKey) {
+        self.requests.open_key(key);
+        let permission = self.requests.permission(key).cloned();
+        let form = self.requests.form(key).cloned();
+        let location = self.requests.location_form(key).cloned();
+        if let Some(permission) = permission {
+            self.route = Route::Permission(Box::new(permission));
+        } else if let Some(form) = form {
+            let question = self
+                .requests
+                .take_question(key)
+                .unwrap_or_else(|| QuestionView::new(form));
+            self.route = Route::Question(Box::new(question));
+        } else if let Some(location) = location {
+            let question = self
+                .requests
+                .take_question(key)
+                .unwrap_or_else(|| QuestionView::for_location(location));
+            self.route = Route::Question(Box::new(question));
+        }
+    }
+
+    /// Keys owned by the request picker.
+    fn requests_key(&mut self, key: KeyEvent) -> Result<()> {
+        match key.code {
+            KeyCode::Esc | KeyCode::F(4) => {
+                self.requests.close();
+                self.route = Route::Conversation;
+            }
+            KeyCode::Up => self.requests.move_selection(-1),
+            KeyCode::Down => self.requests.move_selection(1),
+            KeyCode::Enter | KeyCode::Char(' ') => {
+                if let Some(selected) = self.requests.selected_request().map(|row| row.key.clone())
+                {
+                    self.open_request(&selected);
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn permission_key(
+        &mut self,
+        service: &mut ClientService,
+        effects: &mut JoinSet<Completion>,
+        key: KeyEvent,
+    ) -> Result<()> {
+        if key.code == KeyCode::Esc {
+            let Route::Permission(permission) =
+                std::mem::replace(&mut self.route, Route::Conversation)
+            else {
+                return Ok(());
+            };
+            self.requests
+                .dismiss_key(crate::requests::permission_key(&permission));
+            return Ok(());
+        }
+        let Route::Permission(permission) = &self.route else {
+            return Ok(());
+        };
+        let Some(session) = self.session.clone() else {
+            return Ok(());
+        };
+        if self.interaction_pending.contains(&session)
+            || !self.permission_fits
+            || key.kind != KeyEventKind::Press
+            || !key.modifiers.is_empty()
+        {
+            return Ok(());
+        }
+        let reply = match key.code {
+            KeyCode::Char('y') => PermissionReply::Once,
+            KeyCode::Char('n') => PermissionReply::Reject,
+            _ => return Ok(()),
+        };
+        if !self.snapshot.as_ref().is_some_and(|snapshot| {
+            snapshot.permissions.iter().any(|current| {
+                !current.stale
+                    && current.target == permission.target
+                    && current.request == permission.request
+            })
+        }) {
+            self.route = Route::Conversation;
+            anyhow::bail!("Permission request changed");
+        }
+        let prepared = service
+            .coordinator_mut()
+            .prepare_permission_reply(&session, permission, reply)?;
+        self.interaction_pending.insert(session.clone());
+        self.route = Route::Conversation;
+        self.requests.close();
+        effects.spawn(async move {
+            Completion::Interaction {
+                session,
+                result: prepared.dispatch().await,
+            }
+        });
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use crossterm::event::MouseButton;
+    use crossterm::event::MouseEventKind;
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use fake_opencode::server::{FakeConfig, MessageGate};
+    use fake_opencode::FakeServer;
+    use identity::{LocationKey, ServerId, SessionId, SessionKey};
+    use profiles::{ServerEndpoint, TransportSecurity};
+    use runtime::SessionActivity;
+    use tokio::task::JoinSet;
+
+    use super::wheel_rows;
+    use super::{App, Draft, Route};
+    use crate::editor::Editor;
+    use crate::service::ClientService;
+
+    fn connect_fake(fake: &FakeServer) -> (tempfile::TempDir, ClientService, SessionKey) {
+        let state = tempfile::tempdir().expect("isolated Margarita state");
+        let mut service = ClientService::try_new(
+            state.path().join("margarita.redb"),
+            storage_redb::StorageConfig::default(),
+            tokio::runtime::Handle::current(),
+        )
+        .expect("create Margarita service");
+        let server = ServerId::new();
+        let session = SessionKey::new(server, SessionId::try_new("ses_long").expect("fixture ID"));
+        service
+            .register_server(
+                server,
+                ServerEndpoint::parse(&fake.base_url(), TransportSecurity::AllowPlaintext)
+                    .expect("fake endpoint"),
+                None,
+                Some(session.clone()),
+                client_core::ServerLocality::Local,
+            )
+            .expect("register fake server");
+        (state, service, session)
+    }
+
+    async fn submit_text(
+        app: &mut App,
+        service: &mut ClientService,
+        effects: &mut JoinSet<super::Completion>,
+        text: &str,
+    ) {
+        app.edit(service, |editor| {
+            editor.set_text(text.to_owned());
+            true
+        })
+        .await;
+        app.submit(service, effects, false)
+            .await
+            .expect("submit local command");
+    }
+
+    fn row_text(buffer: &ratatui::buffer::Buffer, row: u16) -> String {
+        (0..buffer.area.width)
+            .filter_map(|column| buffer.cell((column, row)))
+            .map(ratatui::buffer::Cell::symbol)
+            .collect()
+    }
+
+    /// Resident bytes of this test process for the manual measurement. No
+    /// unsafe code or extra dependency is needed.
+    #[cfg(windows)]
+    fn resident_bytes() -> Option<u64> {
+        let pid = std::process::id();
+        let script = format!("(Get-Process -Id {pid}).WorkingSet64");
+        let output = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        String::from_utf8_lossy(&output.stdout).trim().parse().ok()
+    }
+
+    #[cfg(unix)]
+    fn resident_bytes() -> Option<u64> {
+        let statm = std::fs::read_to_string("/proc/self/statm").ok()?;
+        let pages: u64 = statm.split_whitespace().nth(1)?.parse().ok()?;
+        Some(pages.saturating_mul(4096))
+    }
+
+    #[cfg(not(any(windows, unix)))]
+    fn resident_bytes() -> Option<u64> {
+        None
+    }
+
+    #[tokio::test]
+    async fn catalog_popup_keeps_the_conversation_and_restores_it_on_escape() {
+        let mut config = FakeConfig::long(1);
+        config.models = vec![serde_json::json!({
+            "modelID": "deepseek-4.1", "providerID": "opencode", "name": "DeepSeek",
+            "type": "chat", "variants": [{"id": "high"}]
+        })];
+        let fake = FakeServer::start(config).await.expect("fake OpenCode");
+        let (_state, mut service, session) = connect_fake(&fake);
+        let server = session.server();
+        let location = LocationKey::try_new("/srv/long").expect("fixture directory");
+        let mut updates = service.subscribe();
+        service
+            .ready_snapshot(server)
+            .await
+            .expect("fake server ready");
+        service
+            .load_catalogs(server, location.clone())
+            .await
+            .expect("load fixture catalogs");
+        let mut app = App::new(None, Some(service.storage()));
+        app.open(&mut service, session.clone())
+            .await
+            .expect("open fixture conversation");
+        app.edit(&mut service, |editor| {
+            editor.set_text("a draft stays behind the popup".to_owned());
+            true
+        })
+        .await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                app.refresh(&mut service, server).await;
+                if app
+                    .snapshot
+                    .as_ref()
+                    .and_then(|snapshot| snapshot.catalog_for(&session))
+                    .is_some_and(|catalog| catalog.models.loaded().is_some())
+                {
+                    break;
+                }
+                updates.recv().await.expect("catalog snapshot");
+            }
+        })
+        .await
+        .expect("models publish");
+
+        app.open_catalog(crate::catalog::CatalogKind::Model)
+            .expect("open bounded model picker");
+        assert_eq!(app.overlay_base, Some(super::OverlayBase::Conversation));
+        let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 24))
+            .expect("test backend");
+        terminal
+            .draw(|frame| app.render(frame))
+            .expect("draw popup");
+        let buffer = terminal.backend().buffer();
+        assert!(
+            row_text(buffer, 0).contains("hey!") || !row_text(buffer, 0).trim().is_empty(),
+            "the conversation header stays painted"
+        );
+        assert!(
+            row_text(buffer, 23).contains("connected"),
+            "the conversation footer stays painted: {:?}",
+            row_text(buffer, 23)
+        );
+        assert!(
+            (0..24).any(|row| row_text(buffer, row).contains("DeepSeek")),
+            "the bounded picker paints its rows"
+        );
+        assert!(app.footer_hits.is_empty(), "footer clicks are disabled");
+
+        let mut tiny = ratatui::Terminal::new(ratatui::backend::TestBackend::new(24, 8))
+            .expect("tiny backend");
+        tiny.draw(|frame| app.render(frame)).expect("tiny popup");
+        let tiny_buffer = tiny.backend().buffer();
+        let tiny_text: String = (0..8)
+            .map(|row| row_text(tiny_buffer, row))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            tiny_text.contains("Esc"),
+            "a tiny terminal keeps an escape hint: {tiny_text}"
+        );
+
+        let escape = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
+        let mut effects = JoinSet::new();
+        app.key(&mut service, &mut effects, server, &location, escape)
+            .await
+            .expect("dismiss picker");
+        assert!(matches!(app.route, Route::Conversation));
+        assert_eq!(app.overlay_base, None);
+        assert_eq!(
+            app.drafts.get(&session).expect("draft").editor.text(),
+            "a draft stays behind the popup"
+        );
+        service.shutdown().await.expect("shut down fixture client");
+    }
+
+    #[tokio::test]
+    async fn refusing_a_permission_targets_the_exact_request_without_a_prompt() {
+        let fake = FakeServer::start(FakeConfig::acceptance(1_700_000_000_000))
+            .await
+            .expect("fake OpenCode");
+        let (_state, mut service, session) = connect_fake(&fake);
+        let server = session.server();
+        let location =
+            LocationKey::try_new("/home/terezi/workdir/acceptance").expect("fixture directory");
+        let mut updates = service.subscribe();
+        service
+            .ready_snapshot(server)
+            .await
+            .expect("fake server ready");
+        let child = SessionKey::new(
+            server,
+            SessionId::try_new("ses_child_running").expect("child session"),
+        );
+        let mut app = App::new(None, None);
+        app.open(&mut service, child)
+            .await
+            .expect("open the child conversation");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                app.refresh(&mut service, server).await;
+                if app.permission().is_some() {
+                    break;
+                }
+                updates.recv().await.expect("permission update");
+            }
+        })
+        .await
+        .expect("the child permission publishes");
+        let mut effects = JoinSet::new();
+        app.key(
+            &mut service,
+            &mut effects,
+            server,
+            &location,
+            KeyEvent::new(KeyCode::F(4), KeyModifiers::NONE),
+        )
+        .await
+        .expect("focus the permission");
+        assert!(
+            matches!(app.route, Route::Permission(_)),
+            "the request needs deliberate focus"
+        );
+        app.permission_fits = true;
+        app.key(
+            &mut service,
+            &mut effects,
+            server,
+            &location,
+            KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE),
+        )
+        .await
+        .expect("refuse the permission");
+        assert!(matches!(app.route, Route::Conversation));
+        let interaction = tokio::time::timeout(Duration::from_secs(5), effects.join_next())
+            .await
+            .expect("permission settles")
+            .expect("permission effect")
+            .expect("permission task");
+        app.complete(&mut service, interaction).await;
+        {
+            let state = fake.state();
+            let state = state.lock().await;
+            assert_eq!(
+                state.permission_replies,
+                vec![("perm_1".to_owned(), "reject".to_owned())]
+            );
+            assert!(
+                state.admitted_prompts.is_empty(),
+                "refusing a permission is not a prompt"
+            );
+        }
+        service.shutdown().await.expect("shut down fixture client");
+    }
+
+    #[tokio::test]
+    async fn dismissing_a_form_sends_no_answer_and_keeps_the_composer() {
+        let fake = FakeServer::start(FakeConfig::acceptance(1_700_000_000_000))
+            .await
+            .expect("fake OpenCode");
+        let (_state, mut service, session) = connect_fake(&fake);
+        let server = session.server();
+        let location =
+            LocationKey::try_new("/home/terezi/workdir/acceptance").expect("fixture directory");
+        let mut updates = service.subscribe();
+        service
+            .ready_snapshot(server)
+            .await
+            .expect("fake server ready");
+        let child = SessionKey::new(
+            server,
+            SessionId::try_new("ses_child_idle").expect("child session"),
+        );
+        let mut app = App::new(None, None);
+        app.open(&mut service, child)
+            .await
+            .expect("open the child conversation");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                app.refresh(&mut service, server).await;
+                if app.form().is_some() {
+                    break;
+                }
+                updates.recv().await.expect("form update");
+            }
+        })
+        .await
+        .expect("the child form publishes");
+        let form = app.form().cloned().expect("form");
+        assert!(!form.stale);
+        let mut effects = JoinSet::new();
+        app.key(
+            &mut service,
+            &mut effects,
+            server,
+            &location,
+            KeyEvent::new(KeyCode::F(4), KeyModifiers::NONE),
+        )
+        .await
+        .expect("focus the form");
+        assert!(
+            matches!(app.route, Route::Question(_)),
+            "the form needs deliberate focus"
+        );
+        app.key(
+            &mut service,
+            &mut effects,
+            server,
+            &location,
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+        )
+        .await
+        .expect("dismiss the form");
+        assert!(matches!(app.route, Route::Conversation));
+        assert!(effects.is_empty(), "dismissing sends nothing");
+        let state = fake.state();
+        let state = state.lock().await;
+        assert!(state.form_replies.is_empty());
+        assert!(state.admitted_prompts.is_empty());
+        service.shutdown().await.expect("shut down fixture client");
+    }
+
+    #[tokio::test]
+    async fn a_dismissed_form_reopens_from_f4_with_its_edits() {
+        let fake = FakeServer::start(FakeConfig::acceptance(1_700_000_000_000))
+            .await
+            .expect("fake OpenCode");
+        let (_state, mut service, _session) = connect_fake(&fake);
+        let server = _session.server();
+        let location =
+            LocationKey::try_new("/home/terezi/workdir/acceptance").expect("fixture directory");
+        let mut updates = service.subscribe();
+        service
+            .ready_snapshot(server)
+            .await
+            .expect("fake server ready");
+        let child = SessionKey::new(
+            server,
+            SessionId::try_new("ses_child_idle").expect("child session"),
+        );
+        let mut app = App::new(None, None);
+        app.open(&mut service, child)
+            .await
+            .expect("open the child conversation");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                app.refresh(&mut service, server).await;
+                if matches!(app.route, Route::Question(_)) {
+                    break;
+                }
+                updates.recv().await.expect("form update");
+            }
+        })
+        .await
+        .expect("the first arrival presents the form");
+        if let Route::Question(question) = &mut app.route {
+            question.insert_text("kept");
+        }
+        let mut effects = JoinSet::new();
+        app.key(
+            &mut service,
+            &mut effects,
+            server,
+            &location,
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+        )
+        .await
+        .expect("dismiss the form");
+        assert!(matches!(app.route, Route::Conversation));
+        assert!(effects.is_empty(), "dismissing sends nothing");
+
+        app.key(
+            &mut service,
+            &mut effects,
+            server,
+            &location,
+            KeyEvent::new(KeyCode::F(4), KeyModifiers::NONE),
+        )
+        .await
+        .expect("open the request picker");
+        assert!(matches!(app.route, Route::Requests));
+        let form_index = app
+            .requests
+            .pending()
+            .iter()
+            .position(|request| {
+                request.session.session().as_str() == "ses_child_idle"
+                    && request.kind == crate::requests::RequestKind::Form
+            })
+            .expect("the child form is in the picker");
+        app.requests.select(form_index);
+        app.key(
+            &mut service,
+            &mut effects,
+            server,
+            &location,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        )
+        .await
+        .expect("reopen the dismissed form");
+        let Route::Question(question) = &app.route else {
+            panic!("the dismissed form reopens");
+        };
+        assert_eq!(
+            question.text_input("reason"),
+            "kept",
+            "a dismissal is presentation-only and keeps safe edits"
+        );
+        assert!(effects.is_empty(), "reopening sends nothing");
+        service.shutdown().await.expect("shut down fixture client");
+    }
+
+    #[tokio::test]
+    async fn f4_lists_a_child_permission_and_dismissal_is_per_instance() {
+        let fake = FakeServer::start(FakeConfig::acceptance(1_700_000_000_000))
+            .await
+            .expect("fake OpenCode");
+        let (_state, mut service, _session) = connect_fake(&fake);
+        let server = _session.server();
+        let location =
+            LocationKey::try_new("/home/terezi/workdir/acceptance").expect("fixture directory");
+        let mut updates = service.subscribe();
+        service
+            .ready_snapshot(server)
+            .await
+            .expect("fake server ready");
+        let child = SessionKey::new(
+            server,
+            SessionId::try_new("ses_child_running").expect("child session"),
+        );
+        let mut app = App::new(None, None);
+        app.open(&mut service, child)
+            .await
+            .expect("open the child conversation");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                app.refresh(&mut service, server).await;
+                if matches!(app.route, Route::Permission(_)) {
+                    break;
+                }
+                updates.recv().await.expect("permission update");
+            }
+        })
+        .await
+        .expect("the first arrival presents the permission");
+        let mut effects = JoinSet::new();
+        app.key(
+            &mut service,
+            &mut effects,
+            server,
+            &location,
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+        )
+        .await
+        .expect("dismiss the permission");
+        assert!(matches!(app.route, Route::Conversation));
+        let permission_index = app
+            .requests
+            .pending()
+            .iter()
+            .position(|request| request.kind == crate::requests::RequestKind::Permission)
+            .expect("the child permission is in the inbox");
+        assert!(
+            app.requests.pending()[permission_index].child,
+            "the request is identified with its child owner"
+        );
+
+        app.key(
+            &mut service,
+            &mut effects,
+            server,
+            &location,
+            KeyEvent::new(KeyCode::F(4), KeyModifiers::NONE),
+        )
+        .await
+        .expect("the picker keeps a dismissed request actionable");
+        assert!(matches!(app.route, Route::Requests));
+        app.requests.select(permission_index);
+        app.key(
+            &mut service,
+            &mut effects,
+            server,
+            &location,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        )
+        .await
+        .expect("reopen the dismissed permission");
+        assert!(matches!(app.route, Route::Permission(_)));
+        assert!(effects.is_empty(), "reviewing sends nothing");
+        service.shutdown().await.expect("shut down fixture client");
+    }
+
+    #[tokio::test]
+    async fn ctrl_x_cancels_the_exact_form_without_sending_an_answer() {
+        let fake = FakeServer::start(FakeConfig::acceptance(1_700_000_000_000))
+            .await
+            .expect("fake OpenCode");
+        let (_state, mut service, _session) = connect_fake(&fake);
+        let server = _session.server();
+        let location =
+            LocationKey::try_new("/home/terezi/workdir/acceptance").expect("fixture directory");
+        let mut updates = service.subscribe();
+        service
+            .ready_snapshot(server)
+            .await
+            .expect("fake server ready");
+        let child = SessionKey::new(
+            server,
+            SessionId::try_new("ses_child_idle").expect("child session"),
+        );
+        let mut app = App::new(None, None);
+        app.open(&mut service, child.clone())
+            .await
+            .expect("open the child conversation");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                app.refresh(&mut service, server).await;
+                if matches!(app.route, Route::Question(_)) {
+                    break;
+                }
+                updates.recv().await.expect("form update");
+            }
+        })
+        .await
+        .expect("the first arrival presents the form");
+        let mut effects = JoinSet::new();
+        app.key(
+            &mut service,
+            &mut effects,
+            server,
+            &location,
+            KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL),
+        )
+        .await
+        .expect("cancel the form");
+        assert!(matches!(app.route, Route::Conversation));
+        assert!(app.interaction_pending.contains(&child));
+        let interaction = tokio::time::timeout(Duration::from_secs(5), effects.join_next())
+            .await
+            .expect("the cancel settles")
+            .expect("one interaction effect")
+            .expect("the interaction task");
+        app.complete(&mut service, interaction).await;
+        let state = fake.state();
+        let state = state.lock().await;
+        assert_eq!(
+            state.form_cancels,
+            vec![("ses_child_idle".to_owned(), "form_1".to_owned())],
+            "the exact form is cancelled"
+        );
+        assert!(state.form_replies.is_empty(), "cancelling is not an answer");
+        service.shutdown().await.expect("shut down fixture client");
+    }
+
+    #[tokio::test]
+    async fn a_failed_shell_stop_is_reported_not_claimed_as_killed() {
+        let mut config = FakeConfig::long(1);
+        config.session_jobs.insert(
+            "ses_long".to_owned(),
+            vec![serde_json::json!({
+                "id": "job_1", "sessionID": "ses_long", "kind": "shell", "status": "running",
+                "command": "cargo test", "shellID": "sh_live"
+            })],
+        );
+        let fake = FakeServer::start(config).await.expect("fake OpenCode");
+        let (_state, mut service, session) = connect_fake(&fake);
+        let server = session.server();
+        let mut updates = service.subscribe();
+        service
+            .ready_snapshot(server)
+            .await
+            .expect("fake server ready");
+        let mut app = App::new(None, None);
+        app.open(&mut service, session)
+            .await
+            .expect("open the fixture conversation");
+        app.route = Route::Jobs;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                app.refresh(&mut service, server).await;
+                if app.jobs.selected_job().is_some() {
+                    break;
+                }
+                updates.recv().await.expect("job update");
+            }
+        })
+        .await
+        .expect("the shell job publishes");
+        let job = app.jobs.selected_job().cloned().expect("running shell");
+        fake.shutdown();
+        let mut effects = JoinSet::new();
+        app.kill_shell(&service, &mut effects, &job)
+            .expect("dispatch the stop");
+        let completion = tokio::time::timeout(Duration::from_secs(5), effects.join_next())
+            .await
+            .expect("stop settles")
+            .expect("stop effect")
+            .expect("stop task");
+        app.complete(&mut service, completion).await;
+        assert_ne!(
+            app.notice, "Shell killed",
+            "a failed stop must not report success"
+        );
+        service.shutdown().await.expect("shut down fixture client");
+    }
+
+    #[tokio::test]
+    async fn a_catalog_completion_for_an_old_epoch_is_ignored() {
+        let fake = FakeServer::start(FakeConfig::long(1))
+            .await
+            .expect("fake OpenCode");
+        let (_state, mut service, session) = connect_fake(&fake);
+        let server = session.server();
+        let location = LocationKey::try_new("/srv/long").expect("fixture directory");
+        service
+            .ready_snapshot(server)
+            .await
+            .expect("fake server ready");
+        let mut app = App::new(None, None);
+        app.home = Some((location.clone(), server));
+        app.new_choice_target = app.home.clone();
+        app.refresh(&mut service, server).await;
+        app.new_choice.model = None;
+        app.new_choice.model_source = super::NewModelSource::ServerDefault;
+        app.new_choice.seeded = false;
+        let model = harness_api::ModelRef {
+            provider_id: "opencode".to_owned(),
+            id: "deepseek-4.1".to_owned(),
+            variant: None,
+        };
+        let epoch = service.snapshot(server).expect("ready snapshot").epoch;
+        app.complete(
+            &mut service,
+            super::Completion::NewLocationRead {
+                scope: super::NewLocationRead {
+                    server,
+                    location: location.clone(),
+                    epoch: identity::ConnectionEpoch::new(epoch.get().saturating_add(1)),
+                },
+                result: Ok(super::NewLocationDefaults {
+                    server_default: Some(model.clone()),
+                    project_pin: None,
+                    application_pin: None,
+                }),
+            },
+        )
+        .await;
+        assert!(
+            app.new_choice.model.is_none(),
+            "an old epoch must not seed the blank session"
+        );
+        app.complete(
+            &mut service,
+            super::Completion::NewLocationRead {
+                scope: super::NewLocationRead {
+                    server,
+                    location,
+                    epoch,
+                },
+                result: Ok(super::NewLocationDefaults {
+                    server_default: Some(model.clone()),
+                    project_pin: None,
+                    application_pin: None,
+                }),
+            },
+        )
+        .await;
+        assert_eq!(
+            app.new_choice.model,
+            Some(model),
+            "the current epoch still applies the server default"
+        );
+        service.shutdown().await.expect("shut down fixture client");
+    }
+
+    #[tokio::test]
+    async fn a_fork_completion_does_not_open_over_a_newer_navigation() {
+        let mut config = FakeConfig::long(1);
+        let mut second = config.sessions[0].clone();
+        second["id"] = serde_json::json!("ses_second");
+        second["title"] = serde_json::json!("Second session");
+        config.sessions.push(second);
+        config.request_delay = Some(Duration::from_millis(200));
+        let fake = FakeServer::start(config).await.expect("fake OpenCode");
+        let (_state, mut service, session) = connect_fake(&fake);
+        let server = session.server();
+        let mut updates = service.subscribe();
+        service
+            .ready_snapshot(server)
+            .await
+            .expect("fake server ready");
+        let mut app = App::new(None, None);
+        app.open(&mut service, session.clone())
+            .await
+            .expect("open the source conversation");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                app.refresh(&mut service, server).await;
+                if app.snapshot.as_ref().is_some_and(|snapshot| {
+                    snapshot
+                        .sessions
+                        .iter()
+                        .any(|summary| summary.key.session().as_str() == "ses_second")
+                }) {
+                    break;
+                }
+                updates.recv().await.expect("second session update");
+            }
+        })
+        .await
+        .expect("both sessions publish");
+        app.edit(&mut service, |editor| {
+            editor.insert("/fork");
+            true
+        })
+        .await;
+        let mut effects = JoinSet::new();
+        app.submit(&mut service, &mut effects, false)
+            .await
+            .expect("dispatch the fork");
+        let second = SessionKey::new(
+            server,
+            SessionId::try_new("ses_second").expect("second session"),
+        );
+        app.open(&mut service, second.clone())
+            .await
+            .expect("navigate to the other conversation");
+        let mutation = tokio::time::timeout(Duration::from_secs(5), effects.join_next())
+            .await
+            .expect("fork settles")
+            .expect("fork effect")
+            .expect("fork task");
+        app.complete(&mut service, mutation).await;
+        assert_eq!(
+            app.session,
+            Some(second),
+            "the later navigation owns the visible session"
+        );
+        assert_ne!(
+            app.notice, "Forked into a new session",
+            "a stale fork must not claim navigation"
+        );
+        let state = fake.state();
+        let state = state.lock().await;
+        assert_eq!(state.config.sessions.len(), 3, "the server still forked");
+        service.shutdown().await.expect("shut down fixture client");
+    }
+
+    #[tokio::test]
+    async fn queue_mutation_refuses_a_row_that_is_no_longer_pending() {
+        let fake = FakeServer::start(FakeConfig::acceptance(1_700_000_000_000))
+            .await
+            .expect("fake OpenCode");
+        let (_state, mut service, session) = connect_fake(&fake);
+        let server = session.server();
+        let mut updates = service.subscribe();
+        service
+            .ready_snapshot(server)
+            .await
+            .expect("fake server ready");
+        let accept = SessionKey::new(
+            server,
+            SessionId::try_new("ses_accept").expect("acceptance session"),
+        );
+        let mut app = App::new(None, None);
+        app.open(&mut service, accept)
+            .await
+            .expect("open the acceptance conversation");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                app.refresh(&mut service, server).await;
+                if app.snapshot.as_ref().is_some_and(|snapshot| {
+                    !snapshot.inbox.is_empty()
+                        && snapshot
+                            .active
+                            .as_ref()
+                            .is_some_and(|active| Some(&active.key) == app.session.as_ref())
+                }) {
+                    break;
+                }
+                updates.recv().await.expect("inbox update");
+            }
+        })
+        .await
+        .expect("the queue publishes");
+        app.open_queue();
+        assert!(matches!(app.route, Route::Queue));
+        let stale = crate::queues::QueueIdentity::Server(
+            identity::MessageId::try_new("msg_gone").expect("stale id"),
+        );
+        app.queue_selection = Some(stale.clone());
+        let mut effects = JoinSet::new();
+        let steal = app.queue_key(
+            &mut service,
+            &mut effects,
+            KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE),
+        );
+        assert!(steal.is_err(), "a vanished row cannot be steered");
+        assert!(effects.is_empty(), "nothing was dispatched");
+        assert!(!app.queue_pending);
+        app.queue_confirm = Some(stale);
+        let cancel = app.queue_key(
+            &mut service,
+            &mut effects,
+            KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE),
+        );
+        assert!(cancel.is_err(), "a vanished row cannot be cancelled");
+        assert!(effects.is_empty(), "nothing was dispatched");
+        assert!(!app.queue_pending);
+        {
+            let state = fake.state();
+            let state = state.lock().await;
+            assert!(state.admitted_prompts.is_empty());
+        }
+        service.shutdown().await.expect("shut down fixture client");
+    }
+
+    #[tokio::test]
+    async fn busy_enter_queues_and_f6_steers_explicitly() {
+        let fake = FakeServer::start(FakeConfig::long(1))
+            .await
+            .expect("fake OpenCode");
+        let (_state, mut service, session) = connect_fake(&fake);
+        let server = session.server();
+        let snapshot = service
+            .ready_snapshot(server)
+            .await
+            .expect("ready fake session");
+        let mut snapshot = (*snapshot).clone();
+        let summary = Arc::make_mut(&mut snapshot.sessions)
+            .iter_mut()
+            .find(|summary| summary.key == session)
+            .expect("fixture session summary");
+        summary.activity = SessionActivity::Busy;
+
+        let mut app = App::new(None, None);
+        app.session = Some(session.clone());
+        app.snapshot = Some(Arc::new(snapshot));
+        app.drafts.insert(session.clone(), Draft::default());
+        let mut effects = JoinSet::new();
+
+        submit_text(&mut app, &mut service, &mut effects, "queued follow-up").await;
+        let completion = tokio::time::timeout(Duration::from_secs(5), effects.join_next())
+            .await
+            .expect("the queued prompt settles")
+            .expect("one prompt task")
+            .expect("prompt completion");
+        app.complete(&mut service, completion).await;
+
+        if let Some(draft) = app.drafts.get_mut(&session) {
+            draft.editor.set_text("steer this now".to_owned());
+            draft.pending = false;
+        }
+        app.submit(&mut service, &mut effects, true)
+            .await
+            .expect("submit explicit steer");
+        let completion = tokio::time::timeout(Duration::from_secs(5), effects.join_next())
+            .await
+            .expect("the steered prompt settles")
+            .expect("one prompt task")
+            .expect("prompt completion");
+        app.complete(&mut service, completion).await;
+
+        let state = fake.state();
+        let state = state.lock().await;
+        let deliveries: Vec<&str> = state
+            .admitted_prompts
+            .iter()
+            .filter_map(|prompt| prompt["delivery"].as_str())
+            .collect();
+        assert_eq!(
+            deliveries,
+            ["queue", "steer"],
+            "a busy Enter queues while the explicit steer key steers"
+        );
+        service.shutdown().await.expect("shut down fixture client");
+    }
+
+    #[tokio::test]
+    async fn pending_permission_never_replaces_a_typed_draft() {
+        let fake = FakeServer::start(FakeConfig::acceptance(1_700_000_000_000))
+            .await
+            .expect("fake OpenCode");
+        let (_state, mut service, _session) = connect_fake(&fake);
+        let server = _session.server();
+        let mut updates = service.subscribe();
+        service
+            .ready_snapshot(server)
+            .await
+            .expect("fake server ready");
+        let child = SessionKey::new(
+            server,
+            SessionId::try_new("ses_child_running").expect("child session"),
+        );
+        let mut app = App::new(None, None);
+        app.open(&mut service, child.clone())
+            .await
+            .expect("open the child conversation");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                app.refresh(&mut service, server).await;
+                if matches!(app.route, Route::Permission(_)) {
+                    break;
+                }
+                updates.recv().await.expect("permission update");
+            }
+        })
+        .await
+        .expect("the first arrival presents the permission");
+
+        let mut effects = JoinSet::new();
+        app.key(
+            &mut service,
+            &mut effects,
+            server,
+            &identity::LocationKey::try_new("/home/terezi/workdir/acceptance")
+                .expect("fixture directory"),
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+        )
+        .await
+        .expect("dismiss the permission");
+        assert!(matches!(app.route, Route::Conversation));
+        if let Some(draft) = app.drafts.get_mut(&child) {
+            draft.editor.set_text("half-written prompt".to_owned());
+        }
+
+        for _ in 0..3 {
+            app.refresh(&mut service, server).await;
+        }
+        assert!(
+            matches!(app.route, Route::Conversation),
+            "a typed draft keeps the request out of the foreground"
+        );
+        assert_eq!(
+            app.drafts.get(&child).expect("draft").editor.text(),
+            "half-written prompt",
+            "the request never overwrites the draft"
+        );
+        assert!(app.requests.needs_input(Some(&child)));
+        service.shutdown().await.expect("shut down fixture client");
+    }
+
+    #[tokio::test]
+    async fn queue_overlay_cancels_the_exact_second_entry() {
+        let fake = FakeServer::start(FakeConfig::acceptance(1_700_000_000_000))
+            .await
+            .expect("fake OpenCode");
+        let (_state, mut service, session) = connect_fake(&fake);
+        let server = session.server();
+        let mut updates = service.subscribe();
+        service
+            .ready_snapshot(server)
+            .await
+            .expect("fake server ready");
+        let accept = SessionKey::new(
+            server,
+            SessionId::try_new("ses_accept").expect("acceptance session"),
+        );
+        let mut app = App::new(None, None);
+        app.open(&mut service, accept)
+            .await
+            .expect("open the acceptance conversation");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                app.refresh(&mut service, server).await;
+                if app.snapshot.as_ref().is_some_and(|snapshot| {
+                    snapshot.inbox.len() == 2
+                        && snapshot
+                            .active
+                            .as_ref()
+                            .is_some_and(|active| Some(&active.key) == app.session.as_ref())
+                }) {
+                    break;
+                }
+                updates.recv().await.expect("inbox update");
+            }
+        })
+        .await
+        .expect("both queued prompts publish");
+
+        app.open_queue();
+        let mut effects = JoinSet::new();
+        app.key(
+            &mut service,
+            &mut effects,
+            server,
+            &identity::LocationKey::try_new("/home/terezi/workdir/acceptance")
+                .expect("fixture directory"),
+            KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
+        )
+        .await
+        .expect("select the second entry");
+        assert_eq!(
+            app.queue_selection,
+            Some(crate::queues::QueueIdentity::Server(
+                identity::MessageId::try_new("msg_queue_2").expect("second id")
+            )),
+            "navigation selects the second row exactly"
+        );
+        let location = identity::LocationKey::try_new("/home/terezi/workdir/acceptance")
+            .expect("fixture directory");
+        app.key(
+            &mut service,
+            &mut effects,
+            server,
+            &location,
+            KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE),
+        )
+        .await
+        .expect("ask to cancel");
+        assert!(app.queue_confirm.is_some());
+        app.key(
+            &mut service,
+            &mut effects,
+            server,
+            &location,
+            KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE),
+        )
+        .await
+        .expect("cancel the selected entry");
+        let completion = tokio::time::timeout(Duration::from_secs(5), effects.join_next())
+            .await
+            .expect("the cancel settles")
+            .expect("one queue task")
+            .expect("queue completion");
+        app.complete(&mut service, completion).await;
+
+        let state = fake.state();
+        let state = state.lock().await;
+        let remaining: Vec<&str> = state
+            .config
+            .inbox
+            .get("ses_accept")
+            .expect("fixture inbox")
+            .iter()
+            .filter_map(|item| item["id"].as_str())
+            .collect();
+        assert_eq!(
+            remaining,
+            ["msg_queue_1"],
+            "only the selected second entry was cancelled"
+        );
+        assert!(app.queue_confirm.is_none());
+        assert!(!app.queue_pending);
+        service.shutdown().await.expect("shut down fixture client");
+    }
+
+    #[tokio::test]
+    async fn a_recall_updates_the_captured_session_after_a_route_switch() {
+        let state = tempfile::tempdir().expect("isolated state");
+        let mut service = ClientService::try_new(
+            state.path().join("margarita.redb"),
+            storage_redb::StorageConfig::default(),
+            tokio::runtime::Handle::current(),
+        )
+        .expect("create Margarita service");
+        let server = ServerId::new();
+        let visible = SessionKey::new(server, SessionId::try_new("ses_visible").expect("session"));
+        let captured =
+            SessionKey::new(server, SessionId::try_new("ses_captured").expect("session"));
+        let mut app = App::new(None, None);
+        app.session = Some(visible.clone());
+        app.drafts.insert(visible.clone(), Draft::default());
+        app.drafts.insert(captured.clone(), Draft::default());
+        app.complete(
+            &mut service,
+            super::Completion::Queue {
+                session: captured.clone(),
+                text: "Recalled the queued prompt".to_owned(),
+                recalled: Some("held prompt".to_owned()),
+            },
+        )
+        .await;
+        assert_eq!(
+            app.drafts
+                .get(&captured)
+                .expect("captured draft")
+                .editor
+                .text(),
+            "held prompt",
+            "the capture, not the visible route, owns the recalled text"
+        );
+        assert_eq!(
+            app.drafts
+                .get(&visible)
+                .expect("visible draft")
+                .editor
+                .text(),
+            "",
+            "switching routes never borrow another session's recall"
+        );
+        service.shutdown().await.expect("shut down fixture client");
+    }
+
+    #[tokio::test]
+    async fn a_stale_permission_policy_never_replaces_the_visible_session() {
+        let state = tempfile::tempdir().expect("isolated state");
+        let mut service = ClientService::try_new(
+            state.path().join("margarita.redb"),
+            storage_redb::StorageConfig::default(),
+            tokio::runtime::Handle::current(),
+        )
+        .expect("create Margarita service");
+        let server = ServerId::new();
+        let visible = SessionKey::new(server, SessionId::try_new("ses_visible").expect("session"));
+        let child = SessionKey::new(server, SessionId::try_new("ses_child").expect("session"));
+        let mut app = App::new(None, None);
+        app.session = Some(visible.clone());
+        app.complete(
+            &mut service,
+            super::Completion::PermissionPolicy {
+                session: child,
+                location: "/srv/child".to_owned(),
+                result: Ok(harness_api::PermissionPolicy::new(
+                    harness_api::ApprovalPolicy::Never,
+                    harness_api::SandboxPolicy::DangerFullAccess,
+                )),
+            },
+        )
+        .await;
+        assert!(
+            app.permission_policy.is_none(),
+            "a child read never describes the visible session"
+        );
+        app.complete(
+            &mut service,
+            super::Completion::PermissionPolicy {
+                session: visible,
+                location: "/srv/visible".to_owned(),
+                result: Ok(harness_api::PermissionPolicy::new(
+                    harness_api::ApprovalPolicy::OnRequest,
+                    harness_api::SandboxPolicy::WorkspaceWrite,
+                )),
+            },
+        )
+        .await;
+        let policy = app.permission_policy.as_ref().expect("visible policy");
+        assert_eq!(policy.location, "/srv/visible");
+        assert!(matches!(
+            policy.result,
+            Ok(harness_api::PermissionPolicy {
+                approval: harness_api::ApprovalPolicy::OnRequest,
+                sandbox: harness_api::SandboxPolicy::WorkspaceWrite,
+                ..
+            })
+        ));
+        service.shutdown().await.expect("shut down fixture client");
+    }
+
+    #[tokio::test]
+    async fn an_unsupported_native_review_explains_itself() {
+        let fake = FakeServer::start(FakeConfig::long(1))
+            .await
+            .expect("fake OpenCode");
+        let (_state, mut service, session) = connect_fake(&fake);
+        let server = session.server();
+        let snapshot = service
+            .ready_snapshot(server)
+            .await
+            .expect("ready fake session");
+        let mut app = App::new(None, None);
+        app.session = Some(session.clone());
+        app.snapshot = Some(snapshot);
+        app.drafts.insert(
+            session,
+            Draft {
+                editor: Editor::with_text("/review".to_owned()),
+                ..Draft::default()
+            },
+        );
+        let mut effects = JoinSet::new();
+        let error = app
+            .submit(&mut service, &mut effects, false)
+            .await
+            .expect_err("native review is refused");
+        assert!(
+            error.to_string().contains("native review is unavailable"),
+            "{error}"
+        );
+        assert!(effects.is_empty());
+        service.shutdown().await.expect("shut down fixture client");
+    }
+
+    #[tokio::test]
+    async fn review_falls_back_to_an_advertised_server_command() {
+        let mut config = FakeConfig::long(1);
+        config.commands = vec![serde_json::json!({"name": "review", "description": "Review"})];
+        let fake = FakeServer::start(config).await.expect("fake OpenCode");
+        let (_state, mut service, session) = connect_fake(&fake);
+        let server = session.server();
+        let location = LocationKey::try_new("/srv/long").expect("fixture directory");
+        let mut updates = service.subscribe();
+        service
+            .ready_snapshot(server)
+            .await
+            .expect("fake server ready");
+        service
+            .load_catalogs(server, location)
+            .await
+            .expect("request precise location catalog");
+        let snapshot = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(snapshot) = service.snapshot(server) {
+                    if snapshot
+                        .catalog_for(&session)
+                        .is_some_and(|catalog| catalog.commands.loaded().is_some())
+                    {
+                        break snapshot;
+                    }
+                }
+                updates.recv().await.expect("next fake server snapshot");
+            }
+        })
+        .await
+        .expect("location catalog publishes");
+        let mut app = App::new(None, None);
+        app.session = Some(session.clone());
+        app.snapshot = Some(snapshot);
+        app.drafts.insert(
+            session,
+            Draft {
+                editor: Editor::with_text("/review".to_owned()),
+                ..Draft::default()
+            },
+        );
+        let mut effects = JoinSet::new();
+        app.submit(&mut service, &mut effects, false)
+            .await
+            .expect("fall through to the advertised command");
+        let completion = tokio::time::timeout(Duration::from_secs(5), effects.join_next())
+            .await
+            .expect("review command settles")
+            .expect("one command effect")
+            .expect("command task");
+        app.complete(&mut service, completion).await;
+        let state = fake.state();
+        let state = state.lock().await;
+        assert!(state.admitted_prompts.is_empty());
+        assert_eq!(state.command_runs.len(), 1);
+        assert_eq!(state.command_runs[0]["name"], "review");
+        service.shutdown().await.expect("shut down fixture client");
+    }
+
+    #[tokio::test]
+    async fn two_pending_interactions_settle_out_of_order_by_session() {
+        let mut config = FakeConfig::acceptance(1_700_000_000_000);
+        config.permissions.insert(
+            "ses_child_idle".to_owned(),
+            vec![serde_json::json!({
+                "id": "perm_2", "sessionID": "ses_child_idle",
+                "action": "shell", "resources": ["/tmp"],
+                "save": ["once"], "message": "Second request?"
+            })],
+        );
+        let fake = FakeServer::start(config).await.expect("fake OpenCode");
+        let (_state, mut service, session) = connect_fake(&fake);
+        let server = session.server();
+        let location =
+            LocationKey::try_new("/home/terezi/workdir/acceptance").expect("fixture directory");
+        let mut updates = service.subscribe();
+        service
+            .ready_snapshot(server)
+            .await
+            .expect("fake server ready");
+        let running = SessionKey::new(
+            server,
+            SessionId::try_new("ses_child_running").expect("running child"),
+        );
+        let idle = SessionKey::new(
+            server,
+            SessionId::try_new("ses_child_idle").expect("idle child"),
+        );
+        let mut app = App::new(None, None);
+        app.open(&mut service, running.clone())
+            .await
+            .expect("open the running child");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                app.refresh(&mut service, server).await;
+                if app.permission().is_some() {
+                    break;
+                }
+                updates.recv().await.expect("first permission");
+            }
+        })
+        .await
+        .expect("the first permission publishes");
+        let mut effects = JoinSet::new();
+        app.key(
+            &mut service,
+            &mut effects,
+            server,
+            &location,
+            KeyEvent::new(KeyCode::F(4), KeyModifiers::NONE),
+        )
+        .await
+        .expect("focus the first permission");
+        app.permission_fits = true;
+        app.key(
+            &mut service,
+            &mut effects,
+            server,
+            &location,
+            KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE),
+        )
+        .await
+        .expect("refuse the first permission");
+        assert!(app.interaction_pending.contains(&running));
+        app.open(&mut service, idle.clone())
+            .await
+            .expect("open the idle child");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                app.refresh(&mut service, server).await;
+                if app.permission().is_some() {
+                    break;
+                }
+                updates.recv().await.expect("second permission");
+            }
+        })
+        .await
+        .expect("the second permission publishes");
+        app.key(
+            &mut service,
+            &mut effects,
+            server,
+            &location,
+            KeyEvent::new(KeyCode::F(4), KeyModifiers::NONE),
+        )
+        .await
+        .expect("focus the second permission");
+        app.permission_fits = true;
+        app.key(
+            &mut service,
+            &mut effects,
+            server,
+            &location,
+            KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE),
+        )
+        .await
+        .expect("refuse the second permission");
+        assert!(app.interaction_pending.contains(&idle));
+        let mut completions = Vec::new();
+        for _ in 0..2 {
+            completions.push(
+                tokio::time::timeout(Duration::from_secs(5), effects.join_next())
+                    .await
+                    .expect("interaction settles")
+                    .expect("interaction effect")
+                    .expect("interaction task"),
+            );
+        }
+        let mut idle_completion = None;
+        let mut running_completion = None;
+        for completion in completions {
+            match &completion {
+                super::Completion::Interaction { session, .. } if *session == idle => {
+                    idle_completion = Some(completion);
+                }
+                super::Completion::Interaction { session, .. } if *session == running => {
+                    running_completion = Some(completion);
+                }
+                _ => panic!("unexpected interaction completion"),
+            }
+        }
+        let idle_completion = idle_completion.expect("idle completion");
+        let running_completion = running_completion.expect("running completion");
+        app.notice.clear();
+        app.complete(&mut service, idle_completion).await;
+        assert_eq!(app.notice, "Reply recorded");
+        assert!(
+            app.interaction_pending.contains(&running),
+            "the other session's reply is still pending"
+        );
+        app.complete(&mut service, running_completion).await;
+        assert!(
+            app.interaction_pending.is_empty(),
+            "both replies have settled"
+        );
+        assert_eq!(
+            app.notice, "Reply recorded",
+            "the later completion for another session does not clear this notice"
+        );
+        {
+            let state = fake.state();
+            let state = state.lock().await;
+            assert_eq!(state.permission_replies.len(), 2);
+            for id in ["perm_1", "perm_2"] {
+                assert!(
+                    state
+                        .permission_replies
+                        .contains(&(id.to_owned(), "reject".to_owned())),
+                    "{id} was answered"
+                );
+            }
+            assert!(state.admitted_prompts.is_empty());
+        }
+        service.shutdown().await.expect("shut down fixture client");
+    }
+
+    #[tokio::test]
+    async fn a_cross_host_child_is_refused_rather_than_opened_on_the_wrong_host() {
+        let mut config_a = FakeConfig::long(1);
+        config_a.session_jobs.insert(
+            "ses_long".to_owned(),
+            vec![serde_json::json!({
+                "id": "job_cross", "sessionID": "ses_long", "kind": "subagent",
+                "status": "running", "title": "child on the other host",
+                "childSessionID": "ses_cross"
+            })],
+        );
+        let mut config_b = FakeConfig::long(1);
+        config_b.sessions[0]["id"] = serde_json::json!("ses_cross");
+        config_b.sessions[0]["title"] = serde_json::json!("Cross-host child");
+        let first_fake = FakeServer::start(config_a)
+            .await
+            .expect("first fake server");
+        let second_fake = FakeServer::start(config_b)
+            .await
+            .expect("second fake server");
+        let state = tempfile::tempdir().expect("temporary Margarita state");
+        let mut service = ClientService::try_new(
+            state.path().join("margarita.redb"),
+            storage_redb::StorageConfig::default(),
+            tokio::runtime::Handle::current(),
+        )
+        .expect("create Margarita service");
+        let first_server = ServerId::new();
+        let second_server = ServerId::new();
+        for (server, fake) in [(first_server, &first_fake), (second_server, &second_fake)] {
+            service
+                .register_server(
+                    server,
+                    ServerEndpoint::parse(&fake.base_url(), TransportSecurity::AllowPlaintext)
+                        .expect("fake endpoint"),
+                    None,
+                    None,
+                    client_core::ServerLocality::Local,
+                )
+                .expect("register fake server");
+            service
+                .ready_snapshot(server)
+                .await
+                .expect("fake server ready");
+        }
+        let parent = SessionKey::new(
+            first_server,
+            SessionId::try_new("ses_long").expect("parent session"),
+        );
+        let cross = SessionKey::new(
+            second_server,
+            SessionId::try_new("ses_cross").expect("cross-host child"),
+        );
+        let mut updates = service.subscribe();
+        let mut app = App::new(None, None);
+        app.open(&mut service, parent.clone())
+            .await
+            .expect("open the parent");
+        app.route = Route::Jobs;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                app.refresh(&mut service, first_server).await;
+                if app.jobs.selected_job().is_some() {
+                    break;
+                }
+                updates.recv().await.expect("job update");
+            }
+        })
+        .await
+        .expect("the cross-host job publishes");
+        let error = app
+            .open_child(&mut service)
+            .await
+            .expect_err("a child on another host is not silently opened here");
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("not in the server snapshot"),
+            "the refusal names the missing local session: {message}"
+        );
+        assert_eq!(app.session, Some(parent), "the parent stays visible");
+        assert!(
+            service.snapshot(second_server).is_some_and(|snapshot| {
+                snapshot.sessions.iter().any(|summary| summary.key == cross)
+            }),
+            "the child really exists on the other host"
+        );
+        assert!(
+            service.snapshot(first_server).is_some_and(|snapshot| {
+                !snapshot
+                    .sessions
+                    .iter()
+                    .any(|summary| summary.key.session() == cross.session())
+            }),
+            "the parent host does not list the child"
+        );
+        service.shutdown().await.expect("shut down fixture client");
+        first_fake.shutdown();
+        second_fake.shutdown();
+    }
+
+    #[tokio::test]
+    async fn usage_popup_reads_the_subscribed_detail_over_the_conversation() {
+        let fake = FakeServer::start(FakeConfig::long(1))
+            .await
+            .expect("fake OpenCode");
+        let (_state, mut service, session) = connect_fake(&fake);
+        let server = session.server();
+        let location = LocationKey::try_new("/srv/long").expect("fixture directory");
+        let mut updates = service.subscribe();
+        service
+            .ready_snapshot(server)
+            .await
+            .expect("fake server ready");
+        let mut app = App::new(None, None);
+        app.open(&mut service, session.clone())
+            .await
+            .expect("open fixture conversation");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                app.refresh(&mut service, server).await;
+                if app.usage_now().is_some() {
+                    break;
+                }
+                updates.recv().await.expect("detail snapshot");
+            }
+        })
+        .await
+        .expect("usage detail publishes");
+        let mut effects = JoinSet::new();
+        app.open_usage(&service, &mut effects)
+            .expect("open usage popup");
+        if let Some(completion) = tokio::time::timeout(Duration::from_secs(5), effects.join_next())
+            .await
+            .expect("usage limits settle")
+        {
+            app.complete(&mut service, completion.expect("usage limit task"))
+                .await;
+        }
+        let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 24))
+            .expect("test backend");
+        terminal
+            .draw(|frame| app.render(frame))
+            .expect("draw usage");
+        let buffer = terminal.backend().buffer();
+        let painted: String = (0..24)
+            .map(|row| row_text(buffer, row))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(painted.contains("Context"), "usage context: {painted}");
+        assert!(
+            painted.contains("Lifetime") && painted.contains("Cost"),
+            "usage totals: {painted}"
+        );
+        assert!(
+            painted.contains("Limits"),
+            "usage windows are read and named: {painted}"
+        );
+        assert!(
+            painted.contains("connected"),
+            "the conversation footer is still visible: {painted}"
+        );
+        let mut tiny = ratatui::Terminal::new(ratatui::backend::TestBackend::new(24, 8))
+            .expect("tiny usage backend");
+        tiny.draw(|frame| app.render(frame)).expect("tiny usage");
+        let tiny_text: String = (0..8)
+            .map(|row| row_text(tiny.backend().buffer(), row))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            tiny_text.contains("Usage"),
+            "tiny usage keeps a title: {tiny_text}"
+        );
+        assert!(
+            tiny_text.contains("Esc"),
+            "tiny usage keeps an escape hint: {tiny_text}"
+        );
+        let escape = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
+        let mut effects = JoinSet::new();
+        app.key(&mut service, &mut effects, server, &location, escape)
+            .await
+            .expect("dismiss usage");
+        assert!(matches!(app.route, Route::Conversation));
+        service.shutdown().await.expect("shut down fixture client");
+    }
+
+    #[tokio::test]
+    #[ignore = "manual performance measurement on this machine"]
+    async fn measure_long_session_draw_latency() {
+        let fake = FakeServer::start(FakeConfig::long(300))
+            .await
+            .expect("fake OpenCode");
+        let (_state, mut service, session) = connect_fake(&fake);
+        let server = session.server();
+        let mut updates = service.subscribe();
+        service
+            .ready_snapshot(server)
+            .await
+            .expect("fake server ready");
+        let mut app = App::new(None, None);
+        app.open(&mut service, session.clone())
+            .await
+            .expect("open long conversation");
+        tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                app.refresh(&mut service, server).await;
+                if app
+                    .snapshot
+                    .as_ref()
+                    .and_then(|snapshot| snapshot.active.as_ref())
+                    .is_some_and(|active| active.items.len() > 100)
+                {
+                    break;
+                }
+                updates.recv().await.expect("long history update");
+            }
+        })
+        .await
+        .expect("long history loads");
+        let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 36))
+            .expect("benchmark backend");
+        for _ in 0..5 {
+            terminal.draw(|frame| app.render(frame)).expect("warmup");
+        }
+        let mut samples = Vec::with_capacity(100);
+        for _ in 0..100 {
+            let started = std::time::Instant::now();
+            terminal
+                .draw(|frame| app.render(frame))
+                .expect("benchmark draw");
+            samples.push(started.elapsed());
+        }
+        samples.sort_unstable();
+        let at = |percent: usize| samples[samples.len() * percent / 100];
+        let row_count = app
+            .snapshot
+            .as_ref()
+            .and_then(|snapshot| snapshot.active.as_ref())
+            .map_or(0, |active| active.items.len());
+        let mut input_samples = Vec::with_capacity(30);
+        let mut effects = JoinSet::new();
+        for _ in 0..30 {
+            let started = std::time::Instant::now();
+            app.key(
+                &mut service,
+                &mut effects,
+                server,
+                &LocationKey::try_new("/srv/long").expect("location"),
+                KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE),
+            )
+            .await
+            .expect("benchmark key");
+            app.key(
+                &mut service,
+                &mut effects,
+                server,
+                &LocationKey::try_new("/srv/long").expect("location"),
+                KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE),
+            )
+            .await
+            .expect("benchmark backspace");
+            input_samples.push(started.elapsed());
+        }
+        input_samples.sort_unstable();
+        let input_at = |percent: usize| input_samples[input_samples.len() * percent / 100];
+        println!(
+            "margarita long-session draw ({row_count} rows, 120x36): p50={:?} p95={:?}",
+            at(50),
+            at(95)
+        );
+        println!(
+            "margarita long-session key edit latency: p50={:?} p95={:?}",
+            input_at(50),
+            input_at(95)
+        );
+        service.shutdown().await.expect("shut down fixture client");
+    }
+
+    #[tokio::test]
+    #[ignore = "manual memory and operation-count measurement on this machine"]
+    async fn measure_session_switch_memory_and_operations() {
+        let mut config = FakeConfig::long(60);
+        let mut second = config.sessions[0].clone();
+        second["id"] = serde_json::json!("ses_second");
+        second["title"] = serde_json::json!("Second session");
+        config.sessions.push(second);
+        let fake = FakeServer::start(config).await.expect("fake OpenCode");
+        let (_state, mut service, session) = connect_fake(&fake);
+        let server = session.server();
+        let mut updates = service.subscribe();
+        service
+            .ready_snapshot(server)
+            .await
+            .expect("fake server ready");
+        let mut app = App::new(None, None);
+        app.open(&mut service, session.clone())
+            .await
+            .expect("open the long conversation");
+        tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                app.refresh(&mut service, server).await;
+                if app
+                    .snapshot
+                    .as_ref()
+                    .and_then(|snapshot| snapshot.active.as_ref())
+                    .is_some_and(|active| active.items.len() >= 60)
+                {
+                    break;
+                }
+                updates.recv().await.expect("long history update");
+            }
+        })
+        .await
+        .expect("long history loads");
+        let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 36))
+            .expect("benchmark backend");
+        let first_paint = std::time::Instant::now();
+        terminal
+            .draw(|frame| app.render(frame))
+            .expect("first paint");
+        let first_paint = first_paint.elapsed();
+        let second = SessionKey::new(
+            server,
+            SessionId::try_new("ses_second").expect("second session"),
+        );
+        let baseline = resident_bytes();
+        let switches = 20;
+        let started = std::time::Instant::now();
+        for _ in 0..switches {
+            app.open(&mut service, second.clone())
+                .await
+                .expect("open the second conversation");
+            app.refresh(&mut service, server).await;
+            terminal
+                .draw(|frame| app.render(frame))
+                .expect("second conversation frame");
+            app.open(&mut service, session.clone())
+                .await
+                .expect("return to the long conversation");
+            app.refresh(&mut service, server).await;
+            terminal
+                .draw(|frame| app.render(frame))
+                .expect("long conversation frame");
+        }
+        let switch_elapsed = started.elapsed();
+        let after = resident_bytes();
+        let rows = app
+            .snapshot
+            .as_ref()
+            .and_then(|snapshot| snapshot.active.as_ref())
+            .map_or(0, |active| active.items.len());
+        println!(
+            "margarita session-switch fixture: {rows} rows, first paint {first_paint:?}, \
+             {switches} round trips in {switch_elapsed:?}"
+        );
+        println!(
+            "margarita session-switch counts: refreshes={} projections={} renders={}",
+            app.counters.refreshes, app.counters.projections, app.counters.renders
+        );
+        match (baseline, after) {
+            (Some(before), Some(after)) => println!(
+                "margarita session-switch resident bytes: before={before} after={after} delta={}",
+                after.saturating_sub(before)
+            ),
+            _ => println!("margarita session-switch resident bytes: unavailable"),
+        }
+        service.shutdown().await.expect("shut down fixture client");
+    }
+
+    #[tokio::test]
+    async fn modeled_initial_prompt_creates_one_session_and_sends_once() {
+        let mut config = FakeConfig::long(1);
+        config.models = vec![serde_json::json!({
+            "modelID": "deepseek-4.1", "providerID": "opencode", "name": "DeepSeek",
+            "type": "chat", "enabled": true, "variants": [{"id": "high"}]
+        })];
+        let fake = FakeServer::start(config).await.expect("fake OpenCode");
+        let (_state, mut service, session) = connect_fake(&fake);
+        let server = session.server();
+        let location = LocationKey::try_new("/srv/long").expect("fixture directory");
+        let mut updates = service.subscribe();
+        service
+            .ready_snapshot(server)
+            .await
+            .expect("fake server ready");
+        let mut app = App::new(None, None);
+        app.home = Some((location.clone(), server));
+        app.new_choice_target = app.home.clone();
+        app.overview_project = Some((location.clone(), server));
+        app.overview_focused = true;
+        app.route = Route::Overview;
+        service
+            .coordinator_mut()
+            .select_server(server)
+            .expect("select the launch server");
+        app.refresh(&mut service, server).await;
+        let model = harness_api::ModelRef {
+            provider_id: "opencode".to_owned(),
+            id: "deepseek-4.1".to_owned(),
+            variant: Some("high".to_owned()),
+        };
+        app.new_choice.model = Some(model.clone());
+        app.new_choice.model_source = super::NewModelSource::Cli;
+        app.edit_overview(|editor| editor.insert("my prompt here"));
+        let mut effects = JoinSet::new();
+        app.drive_new_location(&service, &mut effects);
+        let read = tokio::time::timeout(Duration::from_secs(5), effects.join_next())
+            .await
+            .expect("catalog read settles")
+            .expect("catalog effect")
+            .expect("catalog task");
+        app.complete(&mut service, read).await;
+        app.overview_key(
+            &mut service,
+            &mut effects,
+            server,
+            &location,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        )
+        .await
+        .expect("request creation");
+        let created = tokio::time::timeout(Duration::from_secs(5), effects.join_next())
+            .await
+            .expect("creation settles")
+            .expect("creation effect")
+            .expect("creation task");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                app.refresh(&mut service, server).await;
+                if app.snapshot.as_ref().is_some_and(|snapshot| {
+                    snapshot
+                        .sessions
+                        .iter()
+                        .any(|summary| summary.key.session().as_str() != "ses_long")
+                }) {
+                    break;
+                }
+                updates.recv().await.expect("created session update");
+            }
+        })
+        .await
+        .expect("created session publishes");
+        app.complete(&mut service, created).await;
+        assert!(
+            matches!(app.route, Route::Conversation),
+            "created session did not open: {:?}",
+            app.notice
+        );
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                app.refresh(&mut service, server).await;
+                if let Err(error) = app.send_new_prompt(&mut service, &mut effects).await {
+                    panic!("initial prompt: {error}");
+                }
+                if !effects.is_empty() {
+                    break;
+                }
+                updates.recv().await.expect("active conversation update");
+            }
+        })
+        .await
+        .expect("initial prompt dispatches");
+        let prompt = tokio::time::timeout(Duration::from_secs(5), effects.join_next())
+            .await
+            .expect("prompt settles")
+            .expect("prompt effect")
+            .expect("prompt task");
+        app.complete(&mut service, prompt).await;
+        {
+            let state = fake.state();
+            let state = state.lock().await;
+            assert_eq!(state.config.sessions.len(), 2, "exactly one new session");
+            assert_eq!(
+                state.config.sessions[0]["model"],
+                serde_json::json!({
+                    "providerID": "opencode", "id": "deepseek-4.1", "variant": "high"
+                })
+            );
+            assert_eq!(state.admitted_prompts.len(), 1, "exactly one prompt");
+            assert_eq!(
+                state.admitted_prompts[0]["payload"]["text"],
+                "my prompt here"
+            );
+        }
+        service.shutdown().await.expect("shut down fixture client");
+    }
+
+    #[tokio::test]
+    async fn unknown_create_preserves_the_new_draft_and_target_without_retrying() {
+        let mut config = FakeConfig::long(1);
+        config.drop_create_response = true;
+        let fake = FakeServer::start(config).await.expect("fake OpenCode");
+        let (_state, mut service, session) = connect_fake(&fake);
+        let server = session.server();
+        let location = LocationKey::try_new("/srv/long").expect("fixture directory");
+        service
+            .ready_snapshot(server)
+            .await
+            .expect("fake server ready");
+        let mut app = App::new(None, None);
+        app.home = Some((location.clone(), server));
+        app.new_choice_target = app.home.clone();
+        app.overview_project = Some((location.clone(), server));
+        app.overview_focused = true;
+        app.route = Route::Overview;
+        app.refresh(&mut service, server).await;
+        app.edit_overview(|editor| editor.insert("my prompt here"));
+        let before = app.overview_editor.text().to_owned();
+        let mut effects = JoinSet::new();
+        app.overview_key(
+            &mut service,
+            &mut effects,
+            server,
+            &location,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        )
+        .await
+        .expect("request creation");
+        assert!(app.creating);
+        let created = tokio::time::timeout(Duration::from_secs(5), effects.join_next())
+            .await
+            .expect("creation settles")
+            .expect("creation effect")
+            .expect("creation task");
+        app.complete(&mut service, created).await;
+        assert!(!app.creating);
+        assert_eq!(app.overview_editor.text(), before, "the draft is kept");
+        assert_eq!(
+            app.new_choice_target,
+            Some((location, server)),
+            "the selected target is kept"
+        );
+        assert!(
+            app.session.is_none(),
+            "an unknown create must not synthesize a session"
+        );
+        {
+            let state = fake.state();
+            let state = state.lock().await;
+            assert!(state.admitted_prompts.is_empty());
+        }
+        assert!(effects.is_empty(), "an unknown create is never retried");
+        service.shutdown().await.expect("shut down fixture client");
+    }
+
+    #[tokio::test]
+    async fn delayed_new_catalogs_coalesce_and_keep_keys_responsive() {
+        let gate = MessageGate::default();
+        let mut config = FakeConfig::long(1);
+        config
+            .location_model_gates
+            .insert("/srv/long".into(), gate.clone());
+        let fake = FakeServer::start(config).await.expect("fake OpenCode");
+        let (_state, mut service, session) = connect_fake(&fake);
+        let server = session.server();
+        let location = LocationKey::try_new("/srv/long").expect("fixture directory");
+        service
+            .ready_snapshot(server)
+            .await
+            .expect("fake server ready");
+        let mut app = App::new(None, None);
+        app.home = Some((location.clone(), server));
+        app.new_choice_target = app.home.clone();
+        app.refresh(&mut service, server).await;
+        let mut effects = JoinSet::new();
+        app.drive_new_location(&service, &mut effects);
+        app.drive_new_location(&service, &mut effects);
+        assert_eq!(effects.len(), 1, "one in-flight read per target and epoch");
+
+        app.key(
+            &mut service,
+            &mut effects,
+            server,
+            &location,
+            KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE),
+        )
+        .await
+        .expect("keys are not blocked by the catalog read");
+        assert_eq!(app.overview_editor.text(), "x");
+
+        gate.release.add_permits(1);
+        let read = tokio::time::timeout(Duration::from_secs(5), effects.join_next())
+            .await
+            .expect("catalog read settles")
+            .expect("catalog effect")
+            .expect("catalog task");
+        app.complete(&mut service, read).await;
+        assert!(
+            app.new_snapshot.is_some(),
+            "the target snapshot is retained"
+        );
+        service.shutdown().await.expect("shut down fixture client");
+    }
+
+    #[tokio::test]
+    async fn busy_send_queues_and_explicit_steer_steers_exactly_once() {
+        let fake = FakeServer::start(FakeConfig::long(1))
+            .await
+            .expect("fake OpenCode");
+        let (_state, mut service, session) = connect_fake(&fake);
+        let server = session.server();
+        let mut updates = service.subscribe();
+        service
+            .ready_snapshot(server)
+            .await
+            .expect("fake server ready");
+        let mut app = App::new(None, None);
+        app.open(&mut service, session.clone())
+            .await
+            .expect("open fixture conversation");
+        fake.state()
+            .emit(serde_json::json!({
+                "id": "evt_queue_busy", "created": 81.0,
+                "type": "session.status",
+                "data": {"sessionID": "ses_long", "status": {"type": "busy"}}
+            }))
+            .await
+            .expect("emit busy status");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                app.refresh(&mut service, server).await;
+                if app.session_activity() == Some(&SessionActivity::Busy) {
+                    break;
+                }
+                updates.recv().await.expect("busy update");
+            }
+        })
+        .await
+        .expect("busy state publishes");
+
+        let mut effects = JoinSet::new();
+        app.edit(&mut service, |editor| {
+            editor.set_text("queued while busy".to_owned());
+            true
+        })
+        .await;
+        app.submit(&mut service, &mut effects, false)
+            .await
+            .expect("queue busy prompt");
+        let queued = tokio::time::timeout(Duration::from_secs(5), effects.join_next())
+            .await
+            .expect("queue settles")
+            .expect("queue effect")
+            .expect("queue task");
+        app.complete(&mut service, queued).await;
+
+        app.edit(&mut service, |editor| {
+            editor.set_text("steer into the turn".to_owned());
+            true
+        })
+        .await;
+        assert_eq!(
+            app.action(true),
+            client_core::ComposerAction::Steer,
+            "a busy session with the steer modifier must steer"
+        );
+        app.submit(&mut service, &mut effects, true)
+            .await
+            .expect("steer prompt");
+        let steered = tokio::time::timeout(Duration::from_secs(5), effects.join_next())
+            .await
+            .expect("steer settles")
+            .expect("steer effect")
+            .expect("steer task");
+        app.complete(&mut service, steered).await;
+
+        let state = fake.state();
+        let state = state.lock().await;
+        assert_eq!(state.admitted_prompts.len(), 2, "each action sends once");
+        assert_eq!(state.admitted_prompts[0]["delivery"], "queue");
+        assert_eq!(state.admitted_prompts[1]["delivery"], "steer");
+        assert_eq!(
+            state.admitted_prompts[0]["payload"]["text"],
+            "queued while busy"
+        );
+        assert_eq!(
+            state.admitted_prompts[1]["payload"]["text"],
+            "steer into the turn"
+        );
+        service.shutdown().await.expect("shut down fixture client");
+    }
+
+    #[tokio::test]
+    async fn local_history_plan_and_rewind_use_bounded_views_without_prompt_admission() {
+        let fake = FakeServer::start(FakeConfig::long(2))
+            .await
+            .expect("fake OpenCode");
+        let (_state, mut service, session) = connect_fake(&fake);
+        let server = session.server();
+        let location = LocationKey::try_new("/srv/long").expect("fixture directory");
+        let mut updates = service.subscribe();
+        service
+            .ready_snapshot(server)
+            .await
+            .expect("fake server ready");
+        let mut app = App::new(None, Some(service.storage()));
+        app.open(&mut service, session.clone())
+            .await
+            .expect("open fixture conversation");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                app.refresh(&mut service, server).await;
+                if app
+                    .snapshot
+                    .as_ref()
+                    .and_then(|snapshot| snapshot.active.as_ref())
+                    .is_some_and(|active| !active.items.is_empty())
+                {
+                    break;
+                }
+                updates.recv().await.expect("detail update");
+            }
+        })
+        .await
+        .expect("loaded history");
+        fake.state()
+            .emit(serde_json::json!({
+                "id": "evt_rewind_idle", "created": 80.0,
+                "type": "session.status",
+                "data": {"sessionID": "ses_long", "status": {"type": "idle"}}
+            }))
+            .await
+            .expect("emit idle status");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                app.refresh(&mut service, server).await;
+                if app.session_activity() == Some(&SessionActivity::Idle) {
+                    break;
+                }
+                updates.recv().await.expect("idle update");
+            }
+        })
+        .await
+        .expect("idle state publishes");
+
+        let mut effects = JoinSet::new();
+        app.edit(&mut service, |editor| {
+            editor.set_text("/history".to_owned());
+            true
+        })
+        .await;
+        app.submit(&mut service, &mut effects, false)
+            .await
+            .expect("open history");
+        assert!(matches!(app.route, Route::History(_)));
+        let escape = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
+        app.key(&mut service, &mut effects, server, &location, escape)
+            .await
+            .expect("close history");
+        assert!(matches!(app.route, Route::Conversation));
+
+        app.edit(&mut service, |editor| {
+            editor.set_text("/plan".to_owned());
+            true
+        })
+        .await;
+        app.submit(&mut service, &mut effects, false)
+            .await
+            .expect("read plan");
+        let done = tokio::time::timeout(Duration::from_secs(5), effects.join_next())
+            .await
+            .expect("plan read settles")
+            .expect("plan effect")
+            .expect("plan task");
+        app.complete(&mut service, done).await;
+        assert!(matches!(app.route, Route::Plan(_)));
+        app.key(&mut service, &mut effects, server, &location, escape)
+            .await
+            .expect("close plan");
+
+        app.edit(&mut service, |editor| {
+            editor.set_text("/rewind".to_owned());
+            true
+        })
+        .await;
+        app.submit(&mut service, &mut effects, false)
+            .await
+            .expect("open rewind");
+        assert!(matches!(app.route, Route::Rewind(_)));
+        let preview = tokio::time::timeout(Duration::from_secs(5), effects.join_next())
+            .await
+            .expect("preview settles")
+            .expect("preview effect")
+            .expect("preview task");
+        app.complete(&mut service, preview).await;
+        let key = |character| KeyEvent::new(KeyCode::Char(character), KeyModifiers::NONE);
+        app.key(&mut service, &mut effects, server, &location, key('s'))
+            .await
+            .expect("stage rewind");
+        let stage = tokio::time::timeout(Duration::from_secs(5), effects.join_next())
+            .await
+            .expect("stage settles")
+            .expect("stage effect")
+            .expect("stage task");
+        app.complete(&mut service, stage).await;
+        let staged = match &app.route {
+            Route::Rewind(view) => view.staged().cloned(),
+            _ => None,
+        };
+        let steps = fake.state().lock().await.config.revert_steps.clone();
+        assert!(
+            staged.is_some(),
+            "the stage must be confirmed; steps: {steps:?}, notice: {:?}",
+            app.notice
+        );
+        app.key(&mut service, &mut effects, server, &location, key('c'))
+            .await
+            .expect("commit rewind");
+        let commit = tokio::time::timeout(Duration::from_secs(5), effects.join_next())
+            .await
+            .expect("commit settles")
+            .expect("commit effect")
+            .expect("commit task");
+        app.complete(&mut service, commit).await;
+        {
+            let state = fake.state();
+            let state = state.lock().await;
+            assert_eq!(state.config.revert_steps, ["stage", "commit"]);
+            assert!(state.admitted_prompts.is_empty());
+        }
+        service.shutdown().await.expect("shut down fixture client");
+    }
+
+    #[tokio::test]
+    async fn revert_requires_the_history_only_operation() {
+        let fake = FakeServer::start(FakeConfig::long(1))
+            .await
+            .expect("fake OpenCode");
+        let (_state, mut service, session) = connect_fake(&fake);
+        let server = session.server();
+        service
+            .ready_snapshot(server)
+            .await
+            .expect("fake server ready");
+        let mut app = App::new(None, Some(service.storage()));
+        app.open(&mut service, session)
+            .await
+            .expect("open fixture conversation");
+        app.refresh(&mut service, server).await;
+        let mut effects = JoinSet::new();
+        app.edit(&mut service, |editor| {
+            editor.set_text("/revert".to_owned());
+            true
+        })
+        .await;
+        // OpenCode advertises staged rewind but not history-only removal.
+        let error = app
+            .submit(&mut service, &mut effects, false)
+            .await
+            .expect_err("history removal is refused");
+        assert_eq!(
+            error.to_string(),
+            "/revert is not available on this server."
+        );
+        assert!(effects.is_empty(), "refusal dispatches nothing");
+        service.shutdown().await.expect("shut down fixture client");
+    }
+
+    #[tokio::test]
+    async fn criteria_and_plan_are_saved_on_this_device_only() {
+        let fake = FakeServer::start(FakeConfig::long(1))
+            .await
+            .expect("fake OpenCode");
+        let (_state, mut service, session) = connect_fake(&fake);
+        let server = session.server();
+        let mut updates = service.subscribe();
+        service
+            .ready_snapshot(server)
+            .await
+            .expect("fake server ready");
+        let mut app = App::new(None, Some(service.storage()));
+        app.open(&mut service, session.clone())
+            .await
+            .expect("open fixture conversation");
+        app.refresh(&mut service, server).await;
+        let mut effects = JoinSet::new();
+        app.edit(&mut service, |editor| {
+            editor.set_text("/criteria the build is green; tests pass".to_owned());
+            true
+        })
+        .await;
+        app.submit(&mut service, &mut effects, false)
+            .await
+            .expect("save criteria");
+        let saved = tokio::time::timeout(Duration::from_secs(5), effects.join_next())
+            .await
+            .expect("criteria save settles")
+            .expect("criteria effect")
+            .expect("criteria task");
+        app.complete(&mut service, saved).await;
+        assert!(app.notice.contains("Criteria saved"), "{}", app.notice);
+        let record = service
+            .storage()
+            .read_plan(server, session.session().clone())
+            .await
+            .expect("read stored plan")
+            .expect("criteria document");
+        assert!(record.body.contains("the build is green"));
+        {
+            let state = fake.state();
+            let state = state.lock().await;
+            assert!(state.admitted_prompts.is_empty());
+        }
+        let _ = updates.try_recv();
+        service.shutdown().await.expect("shut down fixture client");
+    }
+
+    #[tokio::test]
+    async fn changed_initial_draft_never_sends_automatically() {
+        let fake = FakeServer::start(FakeConfig::long(1))
+            .await
+            .expect("fake OpenCode");
+        let (_state, mut service, session) = connect_fake(&fake);
+        let ready = service
+            .ready_snapshot(session.server())
+            .await
+            .expect("fake session ready");
+        let mut app = App::new(None, Some(service.storage()));
+        app.open(&mut service, session.clone())
+            .await
+            .expect("open fixture conversation");
+        app.stage_initial_prompt(
+            &mut service,
+            session.clone(),
+            ready.epoch,
+            "captured prompt".to_owned(),
+            true,
+        )
+        .await
+        .expect("stage initial prompt");
+        app.edit(&mut service, |editor| {
+            editor.set_text("newer draft".to_owned());
+            true
+        })
+        .await;
+        let mut effects = JoinSet::new();
+        let error = app
+            .send_new_prompt(&mut service, &mut effects)
+            .await
+            .expect_err("a newer draft cancels the handoff");
+        assert!(error.to_string().contains("composer changed"));
+        assert!(effects.is_empty());
+        assert_eq!(
+            app.drafts
+                .get(&session)
+                .expect("session draft")
+                .editor
+                .text(),
+            "newer draft"
+        );
+        assert!(fake.state().lock().await.admitted_prompts.is_empty());
+        service.shutdown().await.expect("shut down fixture client");
+    }
+
+    #[tokio::test]
+    async fn new_session_reads_follow_the_selected_host_and_restore_its_draft() {
+        let first = FakeServer::start(FakeConfig::long(1))
+            .await
+            .expect("first fake OpenCode");
+        let second = FakeServer::start(FakeConfig::long(1))
+            .await
+            .expect("second fake OpenCode");
+        let (_state, mut service, primary) = connect_fake(&first);
+        let remote = ServerId::new();
+        service
+            .register_server(
+                remote,
+                ServerEndpoint::parse(&second.base_url(), TransportSecurity::AllowPlaintext)
+                    .expect("second fake endpoint"),
+                None,
+                None,
+                client_core::ServerLocality::Remote,
+            )
+            .expect("attach second fake server");
+        let mut updates = service.subscribe();
+        service
+            .ready_snapshot(primary.server())
+            .await
+            .expect("primary ready");
+        service.ready_snapshot(remote).await.expect("remote ready");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !service
+                .snapshot(remote)
+                .is_some_and(|snapshot| snapshot.status == runtime::ConnectionStatus::Ready)
+            {
+                updates.recv().await.expect("registry snapshot");
+            }
+        })
+        .await
+        .expect("remote ready snapshot forwarded");
+        let location = LocationKey::try_new("/srv/long").expect("same directory on both hosts");
+        let mut app = App::new(None, None);
+        app.home = Some((location.clone(), primary.server()));
+        app.session = Some(primary.clone());
+        app.snapshot = service.snapshot(primary.server());
+        app.sync_new_location(&service);
+        app.edit_overview(|editor| editor.insert("primary draft"));
+        app.overview_project = Some((location, remote));
+        let mut effects = JoinSet::new();
+        app.drive_new_location(&service, &mut effects);
+        app.drive_new_location(&service, &mut effects);
+        assert_eq!(effects.len(), 1, "one read effect for the target epoch");
+        assert_eq!(
+            app.snapshot.as_ref().map(|snapshot| snapshot.server),
+            Some(primary.server())
+        );
+        assert_eq!(
+            app.new_snapshot.as_ref().map(|snapshot| snapshot.server),
+            Some(remote)
+        );
+        assert!(app.overview_editor.text().is_empty());
+        app.edit_overview(|editor| editor.insert("remote draft"));
+        let remote_target = app.overview_project.take();
+        app.sync_new_location(&service);
+        assert_eq!(app.overview_editor.text(), "primary draft");
+        let done = tokio::time::timeout(Duration::from_secs(5), effects.join_next())
+            .await
+            .expect("remote read settles")
+            .expect("remote effect")
+            .expect("remote effect succeeds");
+        app.complete(&mut service, done).await;
+        assert_eq!(app.overview_editor.text(), "primary draft");
+        app.overview_project = remote_target;
+        app.sync_new_location(&service);
+        assert_eq!(app.overview_editor.text(), "remote draft");
+        service.shutdown().await.expect("shut down fixture client");
+    }
+
+    #[tokio::test]
+    async fn compaction_acknowledgement_reports_pending_and_blocks_duplicates() {
+        let fake = FakeServer::start(FakeConfig::long(1))
+            .await
+            .expect("fake OpenCode");
+        let (_state, mut service, session) = connect_fake(&fake);
+        let server = session.server();
+        let mut updates = service.subscribe();
+        service
+            .ready_snapshot(server)
+            .await
+            .expect("fake server ready");
+        let mut app = App::new(None, None);
+        app.open(&mut service, session.clone())
+            .await
+            .expect("open fixture conversation");
+        let mut effects = JoinSet::new();
+        app.edit(&mut service, |editor| {
+            editor.set_text("/compact".to_owned());
+            true
+        })
+        .await;
+        app.submit(&mut service, &mut effects, false)
+            .await
+            .expect("request compaction");
+        let done = tokio::time::timeout(Duration::from_secs(5), effects.join_next())
+            .await
+            .expect("compaction request settles")
+            .expect("compaction effect")
+            .expect("compaction effect succeeds");
+        app.complete(&mut service, done).await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                app.refresh(&mut service, server).await;
+                if app.snapshot.as_ref().is_some_and(|snapshot| {
+                    snapshot.compaction == Some(runtime::CompactionPhase::Requested)
+                }) {
+                    break;
+                }
+                updates.recv().await.expect("next fake snapshot");
+            }
+        })
+        .await
+        .expect("requested phase publishes");
+        assert!(
+            app.notice.contains("pending"),
+            "request notice: {:?}",
+            app.notice
+        );
+        app.edit(&mut service, |editor| {
+            editor.set_text("/compact".to_owned());
+            true
+        })
+        .await;
+        let duplicate = app
+            .submit(&mut service, &mut effects, false)
+            .await
+            .expect_err("duplicate compaction is blocked");
+        assert!(duplicate.to_string().contains("already"));
+        assert!(effects.is_empty());
+        assert_eq!(
+            app.drafts
+                .get(&session)
+                .expect("kept command draft")
+                .editor
+                .text(),
+            "/compact"
+        );
+        {
+            let state = fake.state();
+            let state = state.lock().await;
+            assert_eq!(state.compact_requests, 1);
+            assert!(state.admitted_prompts.is_empty());
+        }
+        fake.state()
+            .emit(serde_json::json!({
+                "id": "evt_compaction_ended", "created": 8.0,
+                "type": "session.compaction.ended",
+                "data": {"sessionID": "ses_long", "reason": "manual", "text": "Fixture summary"}
+            }))
+            .await
+            .expect("emit authoritative compaction completion");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                app.refresh(&mut service, server).await;
+                if app.notice == "Context compacted" {
+                    break;
+                }
+                updates.recv().await.expect("next fake snapshot");
+            }
+        })
+        .await
+        .expect("confirmed completion notice");
+        assert_eq!(
+            app.drafts.get(&session).expect("newer draft").editor.text(),
+            "/compact"
+        );
+        service.shutdown().await.expect("shut down fixture client");
+    }
+
+    #[tokio::test]
+    async fn compaction_lost_acknowledgement_preserves_newer_draft_and_never_retries() {
+        let mut config = FakeConfig::long(1);
+        config.drop_compact_response = true;
+        let fake = FakeServer::start(config).await.expect("fake OpenCode");
+        let (_state, mut service, session) = connect_fake(&fake);
+        let mut updates = service.subscribe();
+        service
+            .ready_snapshot(session.server())
+            .await
+            .expect("fake server ready");
+        let mut app = App::new(None, None);
+        app.open(&mut service, session.clone())
+            .await
+            .expect("open fixture conversation");
+        fake.state()
+            .emit(serde_json::json!({
+                "id": "evt_compaction_fixture_busy", "created": 8.0,
+                "type": "session.status",
+                "data": {"sessionID": "ses_long", "status": {"type": "busy"}}
+            }))
+            .await
+            .expect("emit busy status");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                app.refresh(&mut service, session.server()).await;
+                if app.session_activity() == Some(&SessionActivity::Busy) {
+                    break;
+                }
+                updates.recv().await.expect("next fake snapshot");
+            }
+        })
+        .await
+        .expect("busy state publishes before compaction");
+        app.edit(&mut service, |editor| {
+            editor.set_text("/compact".to_owned());
+            true
+        })
+        .await;
+        let mut effects = JoinSet::new();
+        app.submit(&mut service, &mut effects, false)
+            .await
+            .expect("request compaction");
+        app.edit(&mut service, |editor| {
+            editor.set_text("newer draft".to_owned());
+            true
+        })
+        .await;
+        let done = tokio::time::timeout(Duration::from_secs(5), effects.join_next())
+            .await
+            .expect("compaction request settles")
+            .expect("compaction effect")
+            .expect("compaction task succeeds");
+        app.complete(&mut service, done).await;
+        assert!(
+            app.notice.contains("unknown"),
+            "compaction notice: {:?}",
+            app.notice
+        );
+        assert_eq!(
+            app.drafts.get(&session).expect("newer draft").editor.text(),
+            "newer draft"
+        );
+        assert!(effects.is_empty());
+        {
+            let state = fake.state();
+            let state = state.lock().await;
+            assert_eq!(state.compact_requests, 1);
+            assert!(state.admitted_prompts.is_empty());
+        }
+        service.shutdown().await.expect("shut down fixture client");
+    }
+
+    #[tokio::test]
+    async fn escape_closes_search_then_interrupts_the_busy_root_without_editing_draft() {
+        let gate = MessageGate::default();
+        let mut config = FakeConfig::long(1);
+        config.interrupt_gate = Some(gate.clone());
+        let fake = FakeServer::start(config).await.expect("fake OpenCode");
+        let (_state, mut service, session) = connect_fake(&fake);
+        let server = session.server();
+        let snapshot = service
+            .ready_snapshot(server)
+            .await
+            .expect("ready fake session");
+        let mut snapshot = (*snapshot).clone();
+        let summary = Arc::make_mut(&mut snapshot.sessions)
+            .iter_mut()
+            .find(|summary| summary.key == session)
+            .expect("fixture session summary");
+        summary.activity = SessionActivity::Busy;
+        fake.state().lock().await.running = true;
+
+        let mut app = App::new(None, None);
+        app.session = Some(session.clone());
+        app.snapshot = Some(Arc::new(snapshot));
+        app.route = Route::Search(Editor::new());
+        app.drafts.insert(
+            session.clone(),
+            Draft {
+                editor: Editor::with_text("keep my draft".to_owned()),
+                ..Draft::default()
+            },
+        );
+        let location = LocationKey::try_new("/srv/long").expect("fixture directory");
+        let escape = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
+        let mut effects = JoinSet::new();
+        let entered = gate.entered.notified();
+        app.key(&mut service, &mut effects, server, &location, escape)
+            .await
+            .expect("close search");
+        assert!(matches!(app.route, Route::Conversation));
+        assert!(effects.is_empty(), "closing search must not interrupt");
+
+        app.key(&mut service, &mut effects, server, &location, escape)
+            .await
+            .expect("interrupt busy root");
+        assert_eq!(effects.len(), 1, "Escape must issue one prepared interrupt");
+        tokio::time::timeout(Duration::from_secs(5), entered)
+            .await
+            .expect("interrupt reaches the fake server");
+        gate.release.add_permits(1);
+        tokio::time::timeout(Duration::from_secs(5), effects.join_next())
+            .await
+            .expect("interrupt finishes")
+            .expect("interrupt completion")
+            .expect("interrupt task");
+        assert_eq!(fake.state().lock().await.interrupted_sessions, ["ses_long"]);
+        assert_eq!(
+            app.drafts
+                .get(&session)
+                .expect("original draft")
+                .editor
+                .text(),
+            "keep my draft"
+        );
+        service
+            .shutdown()
+            .await
+            .expect("shut down the fixture client");
+    }
+
+    #[tokio::test]
+    async fn native_goal_commands_use_prepared_operations_and_never_admit_a_prompt() {
+        let mut config = FakeConfig::long(1);
+        config.commands = vec![serde_json::json!({"name": "goal", "description": "Manage goal"})];
+        config.goal_commands = true;
+        let fake = FakeServer::start(config).await.expect("fake OpenCode");
+        let (_state, mut service, session) = connect_fake(&fake);
+        let server = session.server();
+        let location = LocationKey::try_new("/srv/long").expect("fixture directory");
+        let mut updates = service.subscribe();
+        service
+            .ready_snapshot(server)
+            .await
+            .expect("fake server ready");
+        service
+            .load_catalogs(server, location)
+            .await
+            .expect("request precise location catalog");
+        let snapshot = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(snapshot) = service.snapshot(server) {
+                    if snapshot
+                        .catalog_for(&session)
+                        .is_some_and(|catalog| catalog.commands.loaded().is_some())
+                    {
+                        break snapshot;
+                    }
+                }
+                updates.recv().await.expect("next fake server snapshot");
+            }
+        })
+        .await
+        .expect("location catalog publishes");
+
+        let mut app = App::new(None, None);
+        app.session = Some(session.clone());
+        app.snapshot = Some(snapshot);
+        app.route = Route::Conversation;
+        app.drafts.insert(
+            session.clone(),
+            Draft {
+                editor: Editor::with_text("/go".to_owned()),
+                ..Draft::default()
+            },
+        );
+        assert!(app
+            .completion_items()
+            .iter()
+            .any(|item| item.label == "/goal"));
+        let mut effects = JoinSet::new();
+
+        // `/goal` alone reads the badge state and dispatches nothing.
+        app.edit(&mut service, |editor| {
+            editor.set_text("/goal".to_owned());
+            true
+        })
+        .await;
+        app.submit(&mut service, &mut effects, false)
+            .await
+            .expect("show the goal");
+        assert!(effects.is_empty(), "showing a goal is not an operation");
+
+        for argument in ["ship  it\n日本語", "pause", "resume", "clear"] {
+            app.edit(&mut service, |editor| {
+                editor.set_text(format!("/goal {argument}"));
+                true
+            })
+            .await;
+            app.submit(&mut service, &mut effects, false)
+                .await
+                .expect("submit native goal action");
+            let completion = tokio::time::timeout(Duration::from_secs(5), effects.join_next())
+                .await
+                .expect("goal action settles")
+                .expect("one goal effect")
+                .expect("goal task");
+            app.complete(&mut service, completion).await;
+        }
+        {
+            let state = fake.state();
+            let state = state.lock().await;
+            assert!(state.admitted_prompts.is_empty());
+            assert_eq!(state.command_runs.len(), 4, "each action ran once");
+            for command in &state.command_runs {
+                assert_eq!(command["name"], "goal");
+            }
+            assert!(
+                !state.config.goals.contains_key("ses_long"),
+                "clear removed the goal"
+            );
+        }
+        service
+            .shutdown()
+            .await
+            .expect("shut down the fixture client");
+    }
+
+    #[tokio::test]
+    async fn an_unsupported_native_goal_explains_itself_and_sends_nothing() {
+        let fake = FakeServer::start(FakeConfig::long(1))
+            .await
+            .expect("fake OpenCode");
+        let (_state, mut service, session) = connect_fake(&fake);
+        let server = session.server();
+        let snapshot = service
+            .ready_snapshot(server)
+            .await
+            .expect("ready fake session");
+        let mut snapshot = (*snapshot).clone();
+        snapshot.capabilities = runtime::Capabilities::default();
+        let mut app = App::new(None, None);
+        app.session = Some(session.clone());
+        app.snapshot = Some(Arc::new(snapshot));
+        app.drafts.insert(
+            session,
+            Draft {
+                editor: Editor::with_text("/goal pause".to_owned()),
+                ..Draft::default()
+            },
+        );
+        let mut effects = JoinSet::new();
+        let error = app
+            .submit(&mut service, &mut effects, false)
+            .await
+            .expect_err("an unsupported goal is refused");
+        assert!(
+            error.to_string().contains("does not support"),
+            "the reason is explicit: {error}"
+        );
+        assert!(effects.is_empty(), "nothing was dispatched");
+        assert!(fake.state().lock().await.admitted_prompts.is_empty());
+        service.shutdown().await.expect("shut down fixture client");
+    }
+
+    #[tokio::test]
+    async fn an_unsupported_agent_picker_explains_itself() {
+        let fake = FakeServer::start(FakeConfig::long(1))
+            .await
+            .expect("fake OpenCode");
+        let (_state, service, session) = connect_fake(&fake);
+        let server = session.server();
+        let snapshot = service
+            .ready_snapshot(server)
+            .await
+            .expect("ready fake session");
+        let mut snapshot = (*snapshot).clone();
+        snapshot.capabilities = runtime::Capabilities::default();
+        let mut app = App::new(None, None);
+        app.session = Some(session);
+        app.snapshot = Some(Arc::new(snapshot));
+        let error = app
+            .open_catalog(crate::catalog::CatalogKind::Agent)
+            .expect_err("an unsupported picker is refused");
+        assert!(
+            error.to_string().contains("does not offer agent selection"),
+            "{error}"
+        );
+        service.shutdown().await.expect("shut down fixture client");
+    }
+
+    #[test]
+    fn the_throbber_holds_a_named_activity_through_short_gaps() {
+        use crate::throbber::Activity;
+
+        let mut app = super::App::new(None, None);
+        assert_eq!(app.steady_activity(None), None);
+        // Naming a real activity is immediate.
+        assert_eq!(
+            app.steady_activity(Some(Activity::Shell)),
+            Some(Activity::Shell)
+        );
+        // The gap between two shell calls keeps the shell status.
+        assert_eq!(app.steady_activity(None), Some(Activity::Shell));
+        assert_eq!(
+            app.steady_activity(Some(Activity::Read)),
+            Some(Activity::Shell)
+        );
+        // After the hold it follows the agent again.
+        if let Some(held) = app.held_activity.as_mut() {
+            held.since -= super::ACTIVITY_HOLD;
+        }
+        assert_eq!(
+            app.steady_activity(Some(Activity::Read)),
+            Some(Activity::Read)
+        );
+    }
+
+    #[tokio::test]
+    async fn model_default_pins_and_clears_the_confirmed_model() {
+        let fake = FakeServer::start(FakeConfig::long(1))
+            .await
+            .expect("fake OpenCode");
+        let (_state, mut service, session) = connect_fake(&fake);
+        let server = session.server();
+        service
+            .ready_snapshot(server)
+            .await
+            .expect("fake server ready");
+        let mut app = App::new(None, Some(service.storage()));
+        app.open(&mut service, session.clone())
+            .await
+            .expect("open fixture conversation");
+        let mut effects = JoinSet::new();
+        let key = crate::model_defaults::key(
+            crate::model_defaults::DefaultScope::Project,
+            server,
+            "/srv/long",
+        );
+
+        submit_text(
+            &mut app,
+            &mut service,
+            &mut effects,
+            "/model default set project",
+        )
+        .await;
+        assert!(
+            app.notice.contains("Pinned"),
+            "set notice: {:?}",
+            app.notice
+        );
+        let stored = service
+            .storage()
+            .read_preference(key.clone())
+            .await
+            .expect("read stored pin");
+        let pinned = crate::model_defaults::decode(stored.as_deref()).expect("stored pin");
+        assert_eq!(
+            pinned.model.expect("pinned model").id,
+            "claude-sonnet",
+            "the open session's confirmed model is pinned"
+        );
+
+        submit_text(&mut app, &mut service, &mut effects, "/model default show").await;
+        assert!(
+            app.notice.contains("project anthropic/claude-sonnet"),
+            "show notice: {:?}",
+            app.notice
+        );
+
+        submit_text(
+            &mut app,
+            &mut service,
+            &mut effects,
+            "/model default clear project",
+        )
+        .await;
+        assert!(
+            app.notice.contains("Cleared"),
+            "clear notice: {:?}",
+            app.notice
+        );
+        let stored = service
+            .storage()
+            .read_preference(key)
+            .await
+            .expect("read cleared pin");
+        assert!(
+            crate::model_defaults::decode(stored.as_deref()).is_none(),
+            "a clear is stored as a tombstone, not a missing write"
+        );
+        service.shutdown().await.expect("shut down fixture client");
+    }
+
+    #[tokio::test]
+    async fn a_bare_effort_opens_the_existing_picker_on_the_current_model() {
+        let fake = FakeServer::start(FakeConfig::long(1))
+            .await
+            .expect("fake OpenCode");
+        let (_state, mut service, session) = connect_fake(&fake);
+        let server = session.server();
+        let mut updates = service.subscribe();
+        service
+            .ready_snapshot(server)
+            .await
+            .expect("fake server ready");
+        let mut app = App::new(None, Some(service.storage()));
+        app.open(&mut service, session.clone())
+            .await
+            .expect("open fixture conversation");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                app.refresh(&mut service, server).await;
+                if app
+                    .snapshot
+                    .as_ref()
+                    .and_then(|snapshot| snapshot.active.as_ref())
+                    .is_some_and(|active| active.key == session)
+                {
+                    break;
+                }
+                updates.recv().await.expect("next fake snapshot");
+            }
+        })
+        .await
+        .expect("the conversation becomes active");
+        let mut effects = JoinSet::new();
+        submit_text(&mut app, &mut service, &mut effects, "/effort").await;
+        assert!(
+            matches!(&app.route, Route::Catalog(picker) if matches!(
+                picker.scope(),
+                crate::catalog::PickerScope::Session(key) if key == &session
+            )),
+            "a bare effort reuses the bounded model picker"
+        );
+        assert!(effects.is_empty());
+        service.shutdown().await.expect("shut down fixture client");
+    }
+
+    #[tokio::test]
+    async fn confirmed_models_are_remembered_per_server() {
+        let fake = FakeServer::start(FakeConfig::long(1))
+            .await
+            .expect("fake OpenCode");
+        let (_state, service, session) = connect_fake(&fake);
+        let server = session.server();
+        let app = App::new(None, Some(service.storage()));
+        let first = harness_api::ModelRef {
+            id: "claude-sonnet".to_owned(),
+            provider_id: "anthropic".to_owned(),
+            variant: Some("high".to_owned()),
+        };
+        let second = harness_api::ModelRef {
+            id: "deepseek-4.1".to_owned(),
+            provider_id: "opencode".to_owned(),
+            variant: None,
+        };
+        app.remember_model(server, first.clone()).await;
+        app.remember_model(server, second.clone()).await;
+        let stored = service
+            .storage()
+            .read_preference(client_core::model_choice::RECENT_MODELS_KEY.to_owned())
+            .await
+            .expect("read recent models")
+            .expect("recent models were written");
+        let recents =
+            client_core::model_choice::RecentModels::decode(&stored).expect("stored recent models");
+        let available: Vec<_> = recents.for_server(server).cloned().collect();
+        assert_eq!(available.first(), Some(&second), "newest choice is first");
+        assert!(
+            available.contains(&first),
+            "the earlier choice is retained: {available:?}"
+        );
+        service.shutdown().await.expect("shut down fixture client");
+    }
+
+    #[tokio::test]
+    async fn a_project_pin_outranks_inheritance_and_the_server_default() {
+        let mut config = FakeConfig::long(1);
+        config.models = vec![
+            serde_json::json!({
+                "providerID": "anthropic", "modelID": "claude-sonnet",
+                "name": "Claude Sonnet", "enabled": true,
+                "variants": [{"id": "high"}, {"id": "low"}]
+            }),
+            serde_json::json!({
+                "providerID": "opencode-go", "modelID": "deepseek-v4.1-flash",
+                "name": "DeepSeek V4.1 Flash", "enabled": true, "variants": []
+            }),
+        ];
+        let fake = FakeServer::start(config).await.expect("fake OpenCode");
+        let (_state, mut service, session) = connect_fake(&fake);
+        let server = session.server();
+        let location = LocationKey::try_new("/srv/long").expect("fixture directory");
+        let mut updates = service.subscribe();
+        service
+            .ready_snapshot(server)
+            .await
+            .expect("fake server ready");
+        service
+            .load_catalogs(server, location.clone())
+            .await
+            .expect("load fixture catalogs");
+        let snapshot = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let snapshot = service.snapshot(server).expect("server snapshot");
+                if snapshot
+                    .catalog_for_location(&location)
+                    .and_then(|catalog| catalog.models.loaded())
+                    .is_some_and(|models| !models.is_empty())
+                {
+                    break snapshot;
+                }
+                updates.recv().await.expect("next fake snapshot");
+            }
+        })
+        .await
+        .expect("the fixture model catalog is loaded");
+        let mut app = App::new(None, Some(service.storage()));
+        app.new_snapshot = Some(snapshot.clone());
+        app.new_choice_target = Some((location.clone(), server));
+        let inherited = harness_api::ModelRef {
+            id: "claude-sonnet".to_owned(),
+            provider_id: "anthropic".to_owned(),
+            variant: Some("low".to_owned()),
+        };
+        app.new_choice.model = Some(inherited.clone());
+        app.new_choice.model_source = super::NewModelSource::Inherited;
+        app.new_choice.seeded = true;
+        let pinned = harness_api::ModelRef {
+            id: "claude-sonnet".to_owned(),
+            provider_id: "anthropic".to_owned(),
+            variant: Some("high".to_owned()),
+        };
+        let server_default = harness_api::ModelRef {
+            id: "deepseek-v4.1-flash".to_owned(),
+            provider_id: "opencode-go".to_owned(),
+            variant: None,
+        };
+        let scope = super::NewLocationRead {
+            server,
+            location: location.clone(),
+            epoch: snapshot.epoch,
+        };
+        let preference = |model: harness_api::ModelRef| client_core::SessionPreference {
+            model: Some(model),
+            agent: None,
+        };
+        app.complete(
+            &mut service,
+            super::Completion::NewLocationRead {
+                scope: scope.clone(),
+                result: Ok(super::NewLocationDefaults {
+                    server_default: Some(server_default.clone()),
+                    project_pin: Some(preference(pinned.clone())),
+                    application_pin: None,
+                }),
+            },
+        )
+        .await;
+        assert_eq!(
+            app.new_choice.model,
+            Some(pinned),
+            "the project pin outranks an inherited model"
+        );
+        assert_eq!(app.new_choice.model_source, super::NewModelSource::Pin);
+
+        app.complete(
+            &mut service,
+            super::Completion::NewLocationRead {
+                scope,
+                result: Ok(super::NewLocationDefaults {
+                    server_default: Some(server_default.clone()),
+                    project_pin: None,
+                    application_pin: None,
+                }),
+            },
+        )
+        .await;
+        assert_eq!(
+            app.new_choice.model,
+            Some(server_default),
+            "a read with no pin falls back to the server default"
+        );
+        assert_eq!(
+            app.new_choice.model_source,
+            super::NewModelSource::ServerDefault
+        );
+        service.shutdown().await.expect("shut down fixture client");
+    }
+
+    #[tokio::test]
+    async fn diff_turn_uses_the_newest_user_message_boundary() {
+        let mut config = FakeConfig::long(4);
+        let mut turn = config.sessions[0].clone();
+        turn["id"] = serde_json::json!("ses_long");
+        config.diffs.insert(
+            "ses_long:msg_user_3".to_owned(),
+            vec![serde_json::json!({
+                "file": "turn-only.rs", "additions": 1, "deletions": 0,
+                "patch": "--- a/turn-only.rs\n+++ b/turn-only.rs\n"
+            })],
+        );
+        config.diffs.insert(
+            "ses_long".to_owned(),
+            vec![serde_json::json!({
+                "file": "whole-session.rs", "additions": 1, "deletions": 0,
+                "patch": "--- a/whole-session.rs\n+++ b/whole-session.rs\n"
+            })],
+        );
+        let fake = FakeServer::start(config).await.expect("fake OpenCode");
+        let (_state, mut service, session) = connect_fake(&fake);
+        let server = session.server();
+        let mut updates = service.subscribe();
+        service
+            .ready_snapshot(server)
+            .await
+            .expect("fake server ready");
+        let mut app = App::new(None, Some(service.storage()));
+        app.open(&mut service, session.clone())
+            .await
+            .expect("open fixture conversation");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                app.refresh(&mut service, server).await;
+                if app.newest_user_message().is_some() {
+                    break;
+                }
+                updates.recv().await.expect("next fake snapshot");
+            }
+        })
+        .await
+        .expect("the newest user message loads");
+        let mut effects = JoinSet::new();
+        submit_text(&mut app, &mut service, &mut effects, "/diff turn").await;
+        let completion = tokio::time::timeout(Duration::from_secs(5), effects.join_next())
+            .await
+            .expect("diff request settles")
+            .expect("diff effect")
+            .expect("diff task");
+        app.complete(&mut service, completion).await;
+        assert!(app.changes_open);
+        assert_eq!(
+            app.changes.files().first().map(|file| file.file.as_str()),
+            Some("turn-only.rs"),
+            "the request names the newest user message, not the whole session"
+        );
+        service.shutdown().await.expect("shut down fixture client");
+    }
+
+    #[test]
+    fn wheel_rows_scroll_toward_older_and_newer_content() {
+        assert_eq!(wheel_rows(MouseEventKind::ScrollUp), Some(3));
+        assert_eq!(wheel_rows(MouseEventKind::ScrollDown), Some(-3));
+        assert_eq!(wheel_rows(MouseEventKind::Down(MouseButton::Left)), None);
+    }
+}

@@ -1,0 +1,57 @@
+Sanitized live trace — throwaway Codex, 2026-12-04
+=================================================
+
+Host: Windows (win32). Terminal: ConPTY, 30x100. Throwaway profile:
+MARGARITA_PROFILE_DB in a temporary directory, working directory a temporary
+git tree, CODEX_HOME a temporary directory with a copied throwaway login.
+Only model: gpt-6-luna.
+
+Connection
+----------
+Observed header:
+  codex/gpt-6-luna · connected · cost —
+
+A prompt started a thread and the first admission reported:
+  thread 01a23fbb-2247-7a23-b13c-4a2f70bae024 is not materialized yet;
+  thread/turns/list is unavailable
+
+A second prompt in the same TUI was accepted:
+  Prompt accepted
+  ◜thinking…
+  ● codex retry again
+
+Resuming that exact thread by id showed the transcript:
+  codex/gpt-6-luna · idle · $0.00
+  ❯ Reply with exactly: codex retry ok
+    Reply with exactly: codex retry again
+  ● codex retry again
+
+History rollback attempt
+------------------------
+The disposable tree had codex-notes.txt = "changed by codex live test" before
+the rollback attempt (set deliberately, so the history-only operation can be
+checked against a file it did not write).
+
+TUI keys: /revert, Enter
+Observed:
+  /revert is not available on this server.
+
+Cause:
+  core/crates/client-core/src/local_command.rs:204 maps both /rewind and
+  /revert to Feature::Rewind. backend-codex advertises HistoryRevert, not
+  Rewind. The shared classifier therefore refuses /revert for Codex before
+  Margarita can open the history-only picker.
+
+The file was unchanged by the refused operation:
+  codex-notes.txt = "changed by codex live test"
+
+Result: BLOCKED on shared core at the time of this run. The Codex history-only
+rollback receipt and its file-not-undone check could not be completed while the
+shared classifier gated `/revert` on `Feature::Rewind`.
+
+Superseded by `2026-12-04-codex-revert.txt`: Margarita now recognizes bare
+`/revert` locally and checks `Feature::HistoryRevert`, and the live rollback
+passed on the disposable tree.
+
+Cleanup: the temporary tree, profile, copied throwaway login and disposable
+app-server daemon were removed after the run.

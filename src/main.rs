@@ -1,0 +1,349 @@
+mod app;
+mod catalog;
+mod changes;
+mod cli;
+mod clipboard;
+mod completion;
+mod diff_view;
+mod draft_store;
+mod editor;
+mod export;
+mod footer;
+mod goal;
+mod history;
+mod jobs;
+mod local_extension;
+mod model_defaults;
+mod plan;
+mod print;
+mod question;
+mod queues;
+mod requests;
+mod review;
+mod rewind;
+mod selection;
+mod service;
+mod session_overview;
+mod startup;
+#[cfg(test)]
+mod test_support;
+mod theme;
+mod throbber;
+mod transcript;
+mod usage;
+mod welcome;
+
+use std::collections::BTreeSet;
+use std::env;
+use std::fs;
+use std::io;
+use std::path::PathBuf;
+
+use anyhow::Context;
+
+use anyhow::Result;
+use crossterm::event::DisableBracketedPaste;
+use crossterm::event::DisableMouseCapture;
+use crossterm::event::EnableBracketedPaste;
+use crossterm::event::EnableMouseCapture;
+use identity::LocationKey;
+use identity::ServerId;
+use identity::SessionKey;
+use profiles::ServerEndpoint;
+use storage_redb::StorageConfig;
+use tokio::runtime::Handle;
+use uuid::Uuid;
+
+use crate::service::ClientService;
+use crate::startup::Primary;
+
+const USAGE: &str = "\
+Usage: marg [options] [<prompt>]
+       marg [options] <server-url> <server-directory> [session-id]
+       marg --pair <link-or-url>
+       marg --unpair <saved-profile>
+
+  -m, --model <provider/model[#variant]>  Select the model at the target
+  -r, --resume <session-id>              Open an exact session
+  -c, --continue                        Open the latest session in the directory
+  -p, --print                           Print the response to a prompt and exit
+      --json                            Print JSON (requires --print)
+      --overview                        Open the session overview
+      --server <url> --cwd <directory>   Attach to an explicit OpenCode server and path
+      --also <url>                      Add a server to the overview
+      --profile <name|id>               Open a saved profile (repeatable)
+      --harness <opencode|codex>        Select the saved profile family
+      --pair <link-or-url>              Pair an OpenCode server, then exit
+      --unpair <name|id>                Forget a saved profile, then exit
+      --allow-plaintext                 Permit non-TLS remote connections
+  -h, --help                            Show this help
+  -v, --version                         Show the version
+
+marg -m opencode/deepseek-4.1#high \"my prompt here\"
+marg --profile Work \"continue where we stopped\"
+marg --harness codex --cwd C:\\src\\project
+
+Without --server, --profile or --harness, attach to the registered local
+OpenCode service and use the current directory.
+Saved profiles are shared with Sandcat; set MARGARITA_PROFILE_DB to use another
+profile database. The backend family comes from the saved profile, never from a
+model or provider name.
+Set MARGARITA_PASSWORD and optionally MARGARITA_USERNAME for Basic authentication.
+Set MARGARITA_STATE_DIR to override the local state directory.";
+
+/// How the primary connection was selected.
+enum Selection {
+    /// Saved profiles from the shared profile database, primary first.
+    Saved {
+        primary: startup::SavedProfile,
+        extras: Vec<startup::SavedProfile>,
+    },
+    /// Explicit OpenCode endpoints from `--server` and `--also`.
+    Explicit {
+        primary: Primary,
+        extras: Vec<(ServerId, ServerEndpoint)>,
+    },
+}
+
+impl Selection {
+    fn server(&self) -> ServerId {
+        match self {
+            Self::Saved { primary, .. } => primary.server,
+            Self::Explicit { primary, .. } => endpoint_id(&primary.endpoint),
+        }
+    }
+
+    fn includes_codex(&self) -> bool {
+        match self {
+            Self::Saved { primary, extras } => {
+                primary.harness == storage_redb::HarnessKind::Codex
+                    || extras
+                        .iter()
+                        .any(|extra| extra.harness == storage_redb::HarnessKind::Codex)
+            }
+            Self::Explicit { .. } => false,
+        }
+    }
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let launch = match cli::parse(env::args().skip(1))? {
+        cli::Command::Help => {
+            println!("{USAGE}");
+            return Ok(());
+        }
+        cli::Command::Version => {
+            println!("marg {}", env!("CARGO_PKG_VERSION"));
+            return Ok(());
+        }
+        cli::Command::Pair { input, security } => {
+            let profiles = startup::SavedProfiles::open()?;
+            let outcome = profiles.pair(&input, security).await?;
+            println!(
+                "Paired {} (OpenCode {}).",
+                outcome.resolved.endpoint().base(),
+                outcome.version
+            );
+            return Ok(());
+        }
+        cli::Command::Unpair { name } => {
+            let profiles = startup::SavedProfiles::open()?;
+            let server = profiles.unpair(&name)?;
+            println!("Removed the saved profile {name} ({server}).");
+            return Ok(());
+        }
+        cli::Command::Run(launch) => launch,
+    };
+
+    let selection = if launch.uses_saved_profiles() {
+        let profiles = startup::SavedProfiles::open()?;
+        let mut resolved = profiles.resolve(&launch.profiles, launch.harness)?;
+        let primary = resolved.remove(0);
+        profiles.select(primary.server)?;
+        Selection::Saved {
+            primary,
+            extras: resolved,
+        }
+    } else {
+        let primary = Primary::resolve(launch.server.as_deref(), launch.security)?;
+        let mut extras = Vec::with_capacity(launch.additional.len());
+        let mut seen = BTreeSet::from([endpoint_id(&primary.endpoint)]);
+        for url in &launch.additional {
+            let endpoint = ServerEndpoint::parse(url, launch.security)?;
+            let id = endpoint_id(&endpoint);
+            anyhow::ensure!(
+                seen.insert(id),
+                "an OpenCode endpoint was supplied more than once"
+            );
+            extras.push((id, endpoint));
+        }
+        Selection::Explicit { primary, extras }
+    };
+    anyhow::ensure!(
+        launch.mode == cli::Mode::Interactive || !selection.includes_codex(),
+        "--print and --json are OpenCode-only for now; Codex profiles open the interactive terminal"
+    );
+
+    let remote = match &selection {
+        Selection::Saved { primary, extras } => std::iter::once(primary)
+            .chain(extras.iter())
+            .any(|profile| profile.locality == client_core::ServerLocality::Remote),
+        Selection::Explicit { .. } => launch.server.is_some(),
+    };
+    let location = startup::location(remote, launch.directory.as_deref())?;
+    let server_id = selection.server();
+    let session = match &launch.target {
+        cli::Target::Resume { id, .. } => Some(SessionKey::new(server_id, id.clone())),
+        _ => None,
+    };
+    let directory = state_directory()?;
+    fs::create_dir_all(&directory).context("create Margarita state directory")?;
+    let mut service = ClientService::try_new(
+        directory.join(format!("{server_id}.redb")),
+        StorageConfig::default(),
+        Handle::current(),
+    )?;
+    match selection {
+        Selection::Saved { primary, extras } => {
+            service.register_connector(
+                primary.server,
+                primary.connector,
+                session.clone(),
+                primary.locality,
+            )?;
+            for extra in extras {
+                service.register_connector(extra.server, extra.connector, None, extra.locality)?;
+            }
+        }
+        Selection::Explicit { primary, extras } => {
+            service.register_server(
+                server_id,
+                primary.endpoint,
+                primary.credential,
+                session.clone(),
+                primary.locality,
+            )?;
+            for (id, endpoint) in extras {
+                service.register_server(
+                    id,
+                    endpoint,
+                    None,
+                    None,
+                    client_core::ServerLocality::Remote,
+                )?;
+            }
+        }
+    }
+
+    let storage = service.storage();
+    let launch_mode = launch.mode;
+    let result = async {
+        let mut session = session;
+        let (prompt, overview) = match launch.target {
+            cli::Target::New { prompt } | cli::Target::Resume { prompt, .. } => (prompt, false),
+            cli::Target::Continue { prompt } => {
+                session = Some(service.continue_session(server_id, &location).await?);
+                (prompt, false)
+            }
+            cli::Target::Overview => (None, true),
+        };
+        let model = launch.model.map(|choice| harness_api::ModelRef {
+            provider_id: choice.provider,
+            id: choice.model,
+            variant: choice.variant,
+        });
+        let model_location = if let Some(session) = &session {
+            let snapshot = service.ready_snapshot(server_id).await?;
+            let summary = snapshot
+                .sessions
+                .iter()
+                .find(|item| &item.key == session)
+                .with_context(|| {
+                    format!("session {session} is unavailable on the selected server")
+                })?;
+            LocationKey::try_new(summary.location.clone())?
+        } else {
+            if prompt.is_some() && launch_mode == cli::Mode::Interactive {
+                service.ready_snapshot(server_id).await?;
+            }
+            location.clone()
+        };
+        if let Some(model) = &model {
+            service
+                .validate_launch_model(server_id, &model_location, model)
+                .await?;
+        }
+        let launch = startup::Conversation {
+            session,
+            model,
+            prompt,
+            overview,
+        };
+        match launch_mode {
+            cli::Mode::Interactive => {
+                run_terminal(&mut service, server_id, location, launch, storage).await
+            }
+            cli::Mode::Text | cli::Mode::Json => {
+                print::run(
+                    &mut service,
+                    server_id,
+                    location,
+                    launch,
+                    launch_mode == cli::Mode::Json,
+                )
+                .await
+            }
+        }
+    }
+    .await;
+    let shutdown = service.shutdown().await;
+    result.and(shutdown.map(|_| ()))
+}
+
+fn endpoint_id(endpoint: &ServerEndpoint) -> ServerId {
+    ServerId::from_uuid(Uuid::new_v5(
+        &Uuid::NAMESPACE_URL,
+        endpoint.base().as_str().as_bytes(),
+    ))
+}
+
+fn state_directory() -> Result<PathBuf> {
+    if let Some(directory) = env::var_os("MARGARITA_STATE_DIR") {
+        return Ok(PathBuf::from(directory));
+    }
+    if cfg!(windows) {
+        return env::var_os("LOCALAPPDATA")
+            .map(|path| PathBuf::from(path).join("margarita"))
+            .context("set LOCALAPPDATA or MARGARITA_STATE_DIR");
+    }
+    env::var_os("XDG_STATE_HOME")
+        .map(PathBuf::from)
+        .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/state")))
+        .map(|path| path.join("margarita"))
+        .context("set XDG_STATE_HOME, HOME, or MARGARITA_STATE_DIR")
+}
+
+async fn run_terminal(
+    service: &mut ClientService,
+    server: ServerId,
+    location: LocationKey,
+    launch: startup::Conversation,
+    storage: storage_redb::StorageHandle,
+) -> Result<()> {
+    let mut terminal = ratatui::try_init().context("initialize terminal")?;
+    let guard = TerminalGuard;
+    crossterm::execute!(io::stdout(), EnableBracketedPaste, EnableMouseCapture)?;
+    let result = app::run(&mut terminal, service, server, location, launch, storage).await;
+    drop(guard);
+    result
+}
+
+struct TerminalGuard;
+
+impl Drop for TerminalGuard {
+    fn drop(&mut self) {
+        let _ = crossterm::execute!(io::stdout(), DisableMouseCapture, DisableBracketedPaste);
+        let _ = ratatui::try_restore();
+    }
+}

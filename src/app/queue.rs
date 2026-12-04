@@ -1,0 +1,489 @@
+//! Scoped navigation and operations for admitted, undelivered prompts.
+//!
+//! Two authorities publish a queue: the OpenCode server inbox, and the shared
+//! core's durable local queue for Codex. [`crate::queues::QueueProjection`]
+//! turns either publication into the same bounded rows. This module renders
+//! those rows and dispatches the operations each row actually allows.
+
+use std::sync::Arc;
+
+use anyhow::Context;
+use anyhow::Result;
+use client_core::QueueMutation;
+use crossterm::event::KeyCode;
+use crossterm::event::KeyEvent;
+use crossterm::event::KeyEventKind;
+use harness_api::Delivery;
+use identity::SessionKey;
+use ratatui::layout::Constraint;
+use ratatui::layout::Layout;
+use ratatui::layout::Rect;
+use ratatui::style::Color;
+use ratatui::style::Style;
+use ratatui::widgets::List;
+use ratatui::widgets::ListItem;
+use ratatui::widgets::ListState;
+use ratatui::widgets::Paragraph;
+use ratatui::Frame;
+use runtime::ConnectionStatus;
+use runtime::InboxMutationOutcome;
+use runtime::QueueRecallOutcome;
+use runtime::QueueRequest;
+use runtime::ServerSnapshot;
+use tokio::task::JoinSet;
+
+use super::App;
+use super::Completion;
+use super::Route;
+use crate::queues::QueueAuthority;
+use crate::queues::QueueIdentity;
+use crate::queues::QueueProjection;
+use crate::service::ClientService;
+
+impl App {
+    pub(super) fn open_queue(&mut self) {
+        self.queue_selection = self.queue_projection().and_then(|(_, projection)| {
+            projection
+                .entries
+                .first()
+                .map(|entry| entry.identity.clone())
+        });
+        self.queue_confirm = None;
+        self.notice.clear();
+        self.route = Route::Queue;
+    }
+
+    /// The queue of the open session from whichever authority publishes it.
+    fn queue_projection(&self) -> Option<(SessionKey, QueueProjection)> {
+        let session = self.session.clone()?;
+        let snapshot = self.snapshot.as_deref()?;
+        QueueProjection::for_session(snapshot, &session).map(|projection| (session, projection))
+    }
+
+    /// The authority behind the open session's queue, for hints only.
+    pub(super) fn queue_authority(&self) -> Option<QueueAuthority> {
+        self.queue_projection()
+            .and_then(|(_, projection)| projection.authority)
+    }
+
+    pub(super) fn queue_key(
+        &mut self,
+        service: &mut ClientService,
+        effects: &mut JoinSet<Completion>,
+        key: KeyEvent,
+    ) -> Result<()> {
+        if key.code == KeyCode::Esc {
+            if self.queue_confirm.take().is_none() {
+                self.route = Route::Conversation;
+            }
+            return Ok(());
+        }
+        let Some(session) = self.session.clone() else {
+            return Ok(());
+        };
+        let Some(snapshot) = service.snapshot(session.server()) else {
+            return Ok(());
+        };
+        let Some(projection) = QueueProjection::for_session(&snapshot, &session) else {
+            return Ok(());
+        };
+        if self.queue_confirm.is_none() && matches!(key.code, KeyCode::Up | KeyCode::Down) {
+            let current = self
+                .queue_selection
+                .as_ref()
+                .and_then(|identity| projection.index_of(identity));
+            let index = match (key.code, current) {
+                (KeyCode::Up, Some(index)) => index.saturating_sub(1),
+                (KeyCode::Down, Some(index)) => {
+                    (index + 1).min(projection.entries.len().saturating_sub(1))
+                }
+                _ => 0,
+            };
+            self.queue_selection = projection
+                .entries
+                .get(index)
+                .map(|entry| entry.identity.clone());
+            return Ok(());
+        }
+        if self.queue_pending || key.kind != KeyEventKind::Press {
+            return Ok(());
+        }
+        if let Some(identity) = self.queue_confirm.clone() {
+            if key.code != KeyCode::Char('y') {
+                return Ok(());
+            }
+            self.queue_confirm = None;
+            return self.dispatch_remove(
+                service,
+                effects,
+                session,
+                &snapshot,
+                &projection,
+                &identity,
+            );
+        }
+        let Some(identity) = self.queue_selection.clone() else {
+            return Ok(());
+        };
+        let Some(entry) = projection.get(&identity) else {
+            anyhow::bail!("the selected prompt is no longer pending");
+        };
+        match key.code {
+            KeyCode::Char('x') if entry.actions.remove => {
+                self.queue_confirm = Some(identity);
+                Ok(())
+            }
+            KeyCode::Char('s') if entry.actions.steer => {
+                let QueueIdentity::Server(inbox_id) = &identity else {
+                    return Ok(());
+                };
+                let mutation = QueueMutation::SetDelivery {
+                    inbox_id: inbox_id.clone(),
+                    delivery: Delivery::Steer,
+                };
+                self.dispatch_server(service, effects, session, &snapshot, mutation, None)
+            }
+            KeyCode::Char('s')
+                if projection.authority == Some(QueueAuthority::Local)
+                    && projection.paused.is_some() =>
+            {
+                self.dispatch_local(service, effects, session, &snapshot, QueueRequest::Resume)
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Reference `promoteNextQueued`: the steer keys on an empty composer send
+    /// the oldest prompt still waiting in the queue now. Returns whether there
+    /// was one, so the caller can fall back to steering the composer.
+    pub(super) fn steer_next_queued(
+        &mut self,
+        service: &mut ClientService,
+        effects: &mut JoinSet<Completion>,
+    ) -> Result<bool> {
+        let Some((session, snapshot)) = self.queue_view(service) else {
+            return Ok(false);
+        };
+        let Some(projection) = QueueProjection::for_session(&snapshot, &session) else {
+            return Ok(false);
+        };
+        let Some(next) = projection.next() else {
+            return Ok(false);
+        };
+        if self.queue_pending {
+            return Ok(true);
+        }
+        match &next.identity {
+            QueueIdentity::Server(inbox_id) => {
+                let mutation = QueueMutation::SetDelivery {
+                    inbox_id: inbox_id.clone(),
+                    delivery: Delivery::Steer,
+                };
+                self.dispatch_server(service, effects, session, &snapshot, mutation, None)?;
+            }
+            QueueIdentity::Local { .. } => {
+                if projection.paused.is_some() {
+                    self.dispatch_local(
+                        service,
+                        effects,
+                        session,
+                        &snapshot,
+                        QueueRequest::Resume,
+                    )?;
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    /// Reference `recallQueuedUp`: Up on an empty composer cancels the newest
+    /// queued prompt and, once the authority confirms, puts its text back in
+    /// the composer to edit. A local queue entry is recalled atomically with
+    /// this reader's durable draft. Returns whether there was one, so the
+    /// caller can fall back to prompt history.
+    pub(super) fn recall_newest_queued(
+        &mut self,
+        service: &mut ClientService,
+        effects: &mut JoinSet<Completion>,
+    ) -> Result<bool> {
+        let Some((session, snapshot)) = self.queue_view(service) else {
+            return Ok(false);
+        };
+        let Some(projection) = QueueProjection::for_session(&snapshot, &session) else {
+            return Ok(false);
+        };
+        let Some(entry) = projection
+            .entries
+            .iter()
+            .rev()
+            .find(|entry| entry.actions.recall)
+        else {
+            return Ok(false);
+        };
+        if self.queue_pending {
+            return Ok(true);
+        }
+        match &entry.identity {
+            QueueIdentity::Local { id, revision } => {
+                self.dispatch_local_recall(service, effects, session, &snapshot, *id, *revision)?;
+            }
+            QueueIdentity::Server(inbox_id) => {
+                let text = entry.text.clone();
+                let mutation = QueueMutation::Cancel {
+                    inbox_id: inbox_id.clone(),
+                };
+                self.dispatch_server(service, effects, session, &snapshot, mutation, Some(text))?;
+            }
+        }
+        Ok(true)
+    }
+
+    fn queue_view(&self, service: &ClientService) -> Option<(SessionKey, Arc<ServerSnapshot>)> {
+        let session = self.session.clone()?;
+        let snapshot = service.snapshot(session.server())?;
+        Some((session, snapshot))
+    }
+
+    /// Removes one entry the projection said was removable.
+    fn dispatch_remove(
+        &mut self,
+        service: &mut ClientService,
+        effects: &mut JoinSet<Completion>,
+        session: SessionKey,
+        snapshot: &ServerSnapshot,
+        projection: &QueueProjection,
+        identity: &QueueIdentity,
+    ) -> Result<()> {
+        let Some(entry) = projection.get(identity) else {
+            anyhow::bail!("the selected prompt is no longer pending");
+        };
+        anyhow::ensure!(
+            entry.actions.remove,
+            "the selected prompt can no longer be removed"
+        );
+        match identity {
+            QueueIdentity::Server(inbox_id) => {
+                let mutation = QueueMutation::Cancel {
+                    inbox_id: inbox_id.clone(),
+                };
+                self.dispatch_server(service, effects, session, snapshot, mutation, None)
+            }
+            QueueIdentity::Local { id, revision } => self.dispatch_local(
+                service,
+                effects,
+                session,
+                snapshot,
+                QueueRequest::Remove {
+                    id: *id,
+                    revision: *revision,
+                },
+            ),
+        }
+    }
+
+    /// Sends one server-inbox mutation. `recalled` carries the text of a
+    /// cancelled prompt that goes back into the composer when the cancel
+    /// succeeds.
+    fn dispatch_server(
+        &mut self,
+        service: &mut ClientService,
+        effects: &mut JoinSet<Completion>,
+        session: SessionKey,
+        snapshot: &ServerSnapshot,
+        mutation: QueueMutation,
+        recalled: Option<String>,
+    ) -> Result<()> {
+        let inbox = &snapshot.inbox;
+        let id = match &mutation {
+            QueueMutation::SetDelivery { inbox_id, .. } | QueueMutation::Cancel { inbox_id } => {
+                inbox_id
+            }
+        };
+        anyhow::ensure!(
+            snapshot.status == ConnectionStatus::Ready,
+            "OpenCode is not connected"
+        );
+        let selected =
+            client_core::resolve_selected_item(Some(id.as_str()), inbox, |item| item.id.as_str())
+                .context("the selected item is no longer pending")?;
+        anyhow::ensure!(
+            &selected.session_id == session.session(),
+            "the selected prompt belongs to a different session"
+        );
+        let prepared = service
+            .coordinator_mut()
+            .prepare_queue_mutation(&session, mutation)?;
+        self.queue_pending = true;
+        effects.spawn(async move {
+            let (text, recalled) = match prepared.dispatch().await.result {
+                Ok(InboxMutationOutcome::Succeeded) if recalled.is_some() => {
+                    (String::new(), recalled)
+                }
+                Ok(InboxMutationOutcome::Succeeded) => ("Queue updated".to_owned(), None),
+                Ok(InboxMutationOutcome::Unknown { reason }) => {
+                    (format!("Queue update unknown · {reason}"), None)
+                }
+                Ok(
+                    InboxMutationOutcome::Failed { reason }
+                    | InboxMutationOutcome::LocalOverload { reason },
+                ) => (reason, None),
+                Err(error) => (error.to_string(), None),
+            };
+            Completion::Queue {
+                session,
+                text,
+                recalled,
+            }
+        });
+        Ok(())
+    }
+
+    /// Sends one operation to the durable local queue.
+    fn dispatch_local(
+        &mut self,
+        service: &mut ClientService,
+        effects: &mut JoinSet<Completion>,
+        session: SessionKey,
+        snapshot: &ServerSnapshot,
+        request: QueueRequest,
+    ) -> Result<()> {
+        anyhow::ensure!(
+            snapshot.status == ConnectionStatus::Ready,
+            "the harness is not connected"
+        );
+        let target = snapshot
+            .active
+            .as_ref()
+            .filter(|active| active.key == session)
+            .map(|active| active.target.clone())
+            .context("the local queue belongs to a different session")?;
+        let handle = service
+            .coordinator()
+            .servers()
+            .handle(session.server())
+            .cloned()
+            .context("the harness is not attached")?;
+        self.queue_pending = true;
+        effects.spawn(async move {
+            let text = match handle.queue(target, request).await {
+                Ok(Ok(_queue)) => "Queue updated".to_owned(),
+                Ok(Err(reason)) => format!("Queue update failed · {reason}"),
+                Err(error) => format!("Queue update failed · {error}"),
+            };
+            Completion::Queue {
+                session,
+                text,
+                recalled: None,
+            }
+        });
+        Ok(())
+    }
+
+    /// Recalls one undispatched local entry into this reader's durable draft.
+    fn dispatch_local_recall(
+        &mut self,
+        service: &mut ClientService,
+        effects: &mut JoinSet<Completion>,
+        session: SessionKey,
+        snapshot: &ServerSnapshot,
+        id: u64,
+        revision: u64,
+    ) -> Result<()> {
+        anyhow::ensure!(
+            snapshot.status == ConnectionStatus::Ready,
+            "the harness is not connected"
+        );
+        let target = snapshot
+            .active
+            .as_ref()
+            .filter(|active| active.key == session)
+            .map(|active| active.target.clone())
+            .context("the local queue belongs to a different session")?;
+        let handle = service
+            .coordinator()
+            .servers()
+            .handle(session.server())
+            .cloned()
+            .context("the harness is not attached")?;
+        let scope = crate::draft_store::scope(&session);
+        self.queue_pending = true;
+        effects.spawn(async move {
+            match scope
+                .recall_local_queue_entry(&handle, target, id, revision)
+                .await
+            {
+                Ok(QueueRecallOutcome::Recalled(record)) => Completion::Queue {
+                    session,
+                    text: "Recalled the queued prompt".to_owned(),
+                    recalled: Some(record.text),
+                },
+                Ok(QueueRecallOutcome::Refused(refusal)) => Completion::Queue {
+                    session,
+                    text: format!("Recall refused · {refusal}"),
+                    recalled: None,
+                },
+                Ok(QueueRecallOutcome::Unavailable(reason)) => Completion::Queue {
+                    session,
+                    text: format!("Recall unavailable · {reason}"),
+                    recalled: None,
+                },
+                Err(error) => Completion::Queue {
+                    session,
+                    text: format!("Recall failed · {error}"),
+                    recalled: None,
+                },
+                Ok(_) => Completion::Queue {
+                    session,
+                    text: "Recall did not complete".to_owned(),
+                    recalled: None,
+                },
+            }
+        });
+        Ok(())
+    }
+
+    pub(super) fn render_queue(&self, frame: &mut Frame<'_>, area: Rect) {
+        let [entries, status] =
+            Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(area);
+        let projection = self.queue_projection().map(|(_, projection)| projection);
+        match &projection {
+            None => frame.render_widget(Paragraph::new("Queue unavailable for this view"), entries),
+            Some(projection) if projection.entries.is_empty() => {
+                let text = if projection.paused.is_some() {
+                    "No queued prompts; the queue is still paused"
+                } else {
+                    "No published pending prompts"
+                };
+                frame.render_widget(Paragraph::new(text), entries)
+            }
+            Some(projection) => {
+                let rows = projection.entries.iter().map(|entry| {
+                    ListItem::new(format!(
+                        "{}  {}",
+                        entry.state,
+                        super::draw::safe_text(&entry.text),
+                    ))
+                });
+                let selected = self
+                    .queue_selection
+                    .as_ref()
+                    .and_then(|identity| projection.index_of(identity));
+                let mut state = ListState::default().with_selected(selected);
+                let list = List::new(rows)
+                    .highlight_symbol("› ")
+                    .highlight_style(Style::new().fg(Color::LightCyan));
+                frame.render_stateful_widget(list, entries, &mut state);
+            }
+        }
+        let message = if self.queue_confirm.is_some() {
+            "Cancel the selected queued prompt?"
+        } else if self.queue_pending {
+            "Waiting for the harness…"
+        } else if let Some(label) = projection.as_ref().and_then(QueueProjection::paused_label) {
+            label
+        } else {
+            self.notice.as_str()
+        };
+        frame.render_widget(Paragraph::new(super::draw::safe_text(message)), status);
+    }
+}

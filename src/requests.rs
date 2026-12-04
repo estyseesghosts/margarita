@@ -1,0 +1,683 @@
+//! Presentation state for the pending-request inbox.
+//!
+//! The runtime publishes what each server is waiting for: permissions,
+//! session forms and location-owned forms. This module owns what the reader
+//! sees: the actionable list across sessions, which request is open, which
+//! presentation dismissals are in force and the safe edits kept when a request
+//! is dismissed. It never answers, refuses or cancels a request by itself.
+//!
+//! A dismissal is presentation-only. It is keyed by the exact request instance
+//! (connection target plus request identity), so a replacement request from the
+//! same session starts visible again. Reopening a dismissed request restores
+//! the same local edits.
+
+use std::collections::BTreeMap;
+use std::collections::BTreeSet;
+
+use identity::BindingRevision;
+use identity::ConnectionEpoch;
+use identity::FormId;
+use identity::LocationKey;
+use identity::PermissionId;
+use identity::ServerId;
+use identity::SessionKey;
+use runtime::FormView;
+use runtime::LocationFormView;
+use runtime::PermissionView;
+use runtime::SessionSummary;
+
+use crate::question::QuestionView;
+
+/// The presentation identity of one request instance.
+///
+/// The target is spelled as its parts because `OperationTarget` deliberately
+/// is not ordered; all three parts still distinguish a moved session or a
+/// replaced connection from the same raw request ID.
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(crate) enum RequestKey {
+    Permission {
+        session: SessionKey,
+        binding: BindingRevision,
+        epoch: ConnectionEpoch,
+        request: PermissionId,
+    },
+    Form {
+        session: SessionKey,
+        binding: BindingRevision,
+        epoch: ConnectionEpoch,
+        form: FormId,
+    },
+    LocationForm {
+        server: ServerId,
+        directory: LocationKey,
+        epoch: ConnectionEpoch,
+        form: FormId,
+    },
+}
+
+/// What the server is waiting for.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum RequestKind {
+    Permission,
+    Form,
+    LocationForm,
+}
+
+impl RequestKind {
+    /// The word used in the picker and the status row.
+    #[must_use]
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::Permission => "permission",
+            Self::Form => "question",
+            Self::LocationForm => "location question",
+        }
+    }
+}
+
+/// The published pieces one inbox rebuild reads.
+pub(crate) struct InboxSource<'a> {
+    pub(crate) sessions: &'a [SessionSummary],
+    pub(crate) permissions: &'a [PermissionView],
+    pub(crate) forms: &'a [FormView],
+    pub(crate) location_forms: &'a [LocationFormView],
+}
+
+/// One actionable request with the context a reader needs to identify it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct PendingRequest {
+    pub(crate) key: RequestKey,
+    pub(crate) kind: RequestKind,
+    /// Owning session. Location forms still name the session that asked.
+    pub(crate) session: SessionKey,
+    /// Owning directory, for a location-owned form.
+    pub(crate) directory: Option<String>,
+    /// Whether the owning session is a child of another session.
+    pub(crate) child: bool,
+    /// Form heading or permission action.
+    pub(crate) title: String,
+    /// A short second line: the requesting session or directory.
+    pub(crate) summary: String,
+}
+
+/// Controller-owned request presentation state.
+#[derive(Debug, Default)]
+pub(crate) struct RequestInbox {
+    pending: Vec<PendingRequest>,
+    permissions: BTreeMap<RequestKey, PermissionView>,
+    forms: BTreeMap<RequestKey, FormView>,
+    location_forms: BTreeMap<RequestKey, LocationFormView>,
+    dismissed: BTreeSet<RequestKey>,
+    open: Option<RequestKey>,
+    editors: BTreeMap<RequestKey, QuestionView>,
+    selected: usize,
+}
+
+impl RequestInbox {
+    /// Rebuilds the pending list from one authoritative publication.
+    ///
+    /// Returns whether the request that was open is no longer actionable. The
+    /// caller closes that editor in response; a request that merely moved
+    /// position stays open.
+    pub(crate) fn sync(&mut self, source: InboxSource<'_>, selected: Option<&SessionKey>) -> bool {
+        self.pending.clear();
+        self.permissions.clear();
+        self.forms.clear();
+        self.location_forms.clear();
+
+        let session_summary =
+            |key: &SessionKey| source.sessions.iter().find(|item| &item.key == key);
+
+        for permission in source.permissions.iter().filter(|view| !view.stale) {
+            let key = permission_key(permission);
+            let session = permission.target.session().clone();
+            let summary = session_summary(&session);
+            self.pending.push(PendingRequest {
+                key: key.clone(),
+                kind: RequestKind::Permission,
+                directory: summary.map(|item| item.location.clone()),
+                child: summary.is_some_and(|item| item.parent.is_some()),
+                title: permission.request.action.clone(),
+                summary: session.to_string(),
+                session,
+            });
+            self.permissions.insert(key, permission.clone());
+        }
+
+        for form in source.forms.iter().filter(|view| !view.stale) {
+            let key = form_key(form);
+            let session = form.target.session().clone();
+            let summary = session_summary(&session);
+            self.pending.push(PendingRequest {
+                key: key.clone(),
+                kind: RequestKind::Form,
+                directory: summary.map(|item| item.location.clone()),
+                child: summary.is_some_and(|item| item.parent.is_some()),
+                title: form.form.title.clone(),
+                summary: session.to_string(),
+                session,
+            });
+            self.forms.insert(key, form.clone());
+        }
+
+        for form in source.location_forms.iter().filter(|view| !view.stale) {
+            let key = location_form_key(form);
+            let session = SessionKey::new(form.target.server(), form.form.session_id.clone());
+            self.pending.push(PendingRequest {
+                key: key.clone(),
+                kind: RequestKind::LocationForm,
+                directory: Some(form.directory.as_str().to_owned()),
+                child: false,
+                title: form.form.title.clone(),
+                summary: form.directory.as_str().to_owned(),
+                session,
+            });
+            self.location_forms.insert(key, form.clone());
+        }
+
+        // The foreground session is first, then children and other sessions.
+        // Within one owner the previous order is stable by request identity.
+        self.pending.sort_by(|left, right| {
+            let left_visible = selected.is_some_and(|session| &left.session == session);
+            let right_visible = selected.is_some_and(|session| &right.session == session);
+            right_visible
+                .cmp(&left_visible)
+                .then_with(|| left.session.cmp(&right.session))
+                .then_with(|| left.key.cmp(&right.key))
+        });
+
+        let live: BTreeSet<&RequestKey> = self.pending.iter().map(|request| &request.key).collect();
+        self.dismissed.retain(|key| live.contains(key));
+        self.editors.retain(|key, _| live.contains(key));
+        self.selected = self.selected.min(self.pending.len().saturating_sub(1));
+
+        if self.open.as_ref().is_some_and(|key| !live.contains(key)) {
+            self.open = None;
+            return true;
+        }
+        false
+    }
+
+    /// Every actionable request, foreground first.
+    #[must_use]
+    pub(crate) fn pending(&self) -> &[PendingRequest] {
+        &self.pending
+    }
+
+    /// Whether any request waits for the given session. `None` means the
+    /// overview, where any request counts.
+    #[must_use]
+    pub(crate) fn needs_input(&self, session: Option<&SessionKey>) -> bool {
+        match session {
+            Some(session) => self
+                .pending
+                .iter()
+                .any(|request| &request.session == session),
+            None => !self.pending.is_empty(),
+        }
+    }
+
+    /// The selected row in the picker, bounded by the pending list.
+    #[must_use]
+    pub(crate) fn selected(&self) -> usize {
+        self.selected
+    }
+
+    /// Moves the picker selection one row, wrapping at both ends.
+    pub(crate) fn move_selection(&mut self, delta: isize) {
+        let count = self.pending.len();
+        if count == 0 {
+            self.selected = 0;
+            return;
+        }
+        let current = isize::try_from(self.selected.min(count - 1)).unwrap_or(isize::MAX);
+        let length = isize::try_from(count).unwrap_or(isize::MAX);
+        let next = (current + delta).rem_euclid(length);
+        self.selected = usize::try_from(next).unwrap_or(0);
+    }
+
+    /// Selects one exact row, clamped to the list.
+    #[cfg(test)]
+    pub(crate) fn select(&mut self, index: usize) {
+        self.selected = index.min(self.pending.len().saturating_sub(1));
+    }
+
+    /// The row currently selected in the picker.
+    #[must_use]
+    pub(crate) fn selected_request(&self) -> Option<&PendingRequest> {
+        self.pending.get(self.selected)
+    }
+
+    /// The first request for the foreground session that the reader has not
+    /// dismissed. Used to present the first arrival without reopening a
+    /// request the reader deliberately put away.
+    #[must_use]
+    pub(crate) fn first_visible_for(&self, session: &SessionKey) -> Option<&PendingRequest> {
+        self.pending
+            .iter()
+            .find(|request| &request.session == session && !self.dismissed.contains(&request.key))
+    }
+
+    /// Whether this request is currently dismissed.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn is_dismissed(&self, key: &RequestKey) -> bool {
+        self.dismissed.contains(key)
+    }
+
+    /// The open request, if the reader has one in front of them.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn open(&self) -> Option<&RequestKey> {
+        self.open.as_ref()
+    }
+
+    /// Marks one request open and clears its presentation dismissal.
+    pub(crate) fn open_key(&mut self, key: &RequestKey) {
+        self.dismissed.remove(key);
+        self.open = Some(key.clone());
+        if let Some(index) = self.pending.iter().position(|request| &request.key == key) {
+            self.selected = index;
+        }
+    }
+
+    /// Clears the open request without dismissing it.
+    pub(crate) fn close(&mut self) {
+        self.open = None;
+    }
+
+    /// Keeps the editor for a dismissed question and marks it dismissed.
+    pub(crate) fn stash_question(&mut self, key: RequestKey, question: QuestionView) {
+        self.editors.insert(key.clone(), question);
+        self.dismissed.insert(key);
+        self.open = None;
+    }
+
+    /// Marks a request dismissed without retaining an editor.
+    pub(crate) fn dismiss_key(&mut self, key: RequestKey) {
+        self.dismissed.insert(key);
+        self.open = None;
+    }
+
+    /// Takes the retained editor for a question, if the reader dismissed it.
+    ///
+    /// Returning the editor also clears the presentation dismissal: the
+    /// request is in front of the reader again.
+    #[must_use]
+    pub(crate) fn take_question(&mut self, key: &RequestKey) -> Option<QuestionView> {
+        self.dismissed.remove(key);
+        self.editors.remove(key)
+    }
+
+    /// The captured session permission for one row.
+    #[must_use]
+    pub(crate) fn permission(&self, key: &RequestKey) -> Option<&PermissionView> {
+        self.permissions.get(key)
+    }
+
+    /// The captured session form for one row.
+    #[must_use]
+    pub(crate) fn form(&self, key: &RequestKey) -> Option<&FormView> {
+        self.forms.get(key)
+    }
+
+    /// The captured location form for one row.
+    #[must_use]
+    pub(crate) fn location_form(&self, key: &RequestKey) -> Option<&LocationFormView> {
+        self.location_forms.get(key)
+    }
+}
+
+/// Presentation key for a session permission.
+#[must_use]
+pub(crate) fn permission_key(view: &PermissionView) -> RequestKey {
+    RequestKey::Permission {
+        session: view.target.session().clone(),
+        binding: view.target.expected_binding(),
+        epoch: view.target.expected_connection(),
+        request: view.request.id.clone(),
+    }
+}
+
+/// Presentation key for a session form.
+#[must_use]
+pub(crate) fn form_key(view: &FormView) -> RequestKey {
+    RequestKey::Form {
+        session: view.target.session().clone(),
+        binding: view.target.expected_binding(),
+        epoch: view.target.expected_connection(),
+        form: view.form.id.clone(),
+    }
+}
+
+/// Presentation key for a location-owned form.
+#[must_use]
+pub(crate) fn location_form_key(view: &LocationFormView) -> RequestKey {
+    RequestKey::LocationForm {
+        server: view.target.server(),
+        directory: view.directory.clone(),
+        epoch: view.target.expected_connection(),
+        form: view.form.id.clone(),
+    }
+}
+
+/// Presentation key for the editor that is open.
+#[must_use]
+pub(crate) fn question_key(view: &QuestionView) -> RequestKey {
+    if let Some(form) = view.session_view() {
+        return form_key(form);
+    }
+    match view.location_view() {
+        Some(form) => location_form_key(form),
+        None => unreachable!("a question always holds one captured form"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use harness_api::FormField;
+    use harness_api::FormInfo;
+    use harness_api::PermissionReply;
+    use harness_api::PermissionRequest;
+    use identity::BindingRevision;
+    use identity::ConnectionEpoch;
+    use identity::FormId;
+    use identity::LocationKey;
+    use identity::LocationTarget;
+    use identity::PermissionId;
+    use identity::ProjectId;
+    use identity::ServerId;
+    use identity::SessionId;
+    use identity::SessionKey;
+    use runtime::FormView;
+    use runtime::LocationFormView;
+    use runtime::PermissionView;
+    use runtime::SessionActivity;
+    use runtime::SessionSummary;
+
+    use super::form_key;
+    use super::location_form_key;
+    use super::permission_key;
+    use super::InboxSource;
+    use super::RequestInbox;
+    use super::RequestKind;
+    use crate::question::QuestionView;
+
+    fn session(server: ServerId, id: &str) -> SessionKey {
+        SessionKey::new(server, SessionId::try_new(id).expect("session id"))
+    }
+
+    fn target(session: &SessionKey) -> identity::OperationTarget {
+        identity::OperationTarget::new(
+            session.clone(),
+            BindingRevision::new(1),
+            ConnectionEpoch::new(1),
+        )
+    }
+
+    fn form(server: ServerId, session_id: &str, id: &str, title: &str) -> FormView {
+        let key = session(server, session_id);
+        FormView {
+            form: FormInfo {
+                id: FormId::try_new(id).expect("form id"),
+                session_id: key.session().clone(),
+                title: title.to_owned(),
+                fields: vec![FormField {
+                    key: "answer".to_owned(),
+                    kind: "string".to_owned(),
+                    title: Some("Answer".to_owned()),
+                    description: None,
+                    required: true,
+                    hidden: false,
+                    options: Vec::new(),
+                    multiline: false,
+                    when: Vec::new(),
+                    default: None,
+                    custom: false,
+                }],
+            },
+            target: target(&key),
+            stale: false,
+        }
+    }
+
+    fn permission(server: ServerId, session_id: &str, id: &str) -> PermissionView {
+        let key = session(server, session_id);
+        PermissionView {
+            request: PermissionRequest {
+                id: PermissionId::try_new(id).expect("permission id"),
+                session_id: key.session().clone(),
+                action: "Run a command".to_owned(),
+                resources: vec!["cargo test".to_owned()],
+                save: Vec::new(),
+                message: None,
+                decisions: vec![PermissionReply::Once, PermissionReply::Reject],
+            },
+            target: target(&key),
+            stale: false,
+        }
+    }
+
+    fn summary(key: &SessionKey, parent: Option<SessionId>) -> SessionSummary {
+        SessionSummary {
+            revert: None,
+            key: key.clone(),
+            title: key.session().to_string(),
+            project_id: ProjectId::try_new("project").expect("project"),
+            location: "/work".to_owned(),
+            parent,
+            updated_ms: 1,
+            agent: None,
+            model: None,
+            cost: 0.0,
+            tokens: harness_api::Usage::default(),
+            outcome: None,
+            viewed: false,
+            idle_ms: None,
+            activity: SessionActivity::Idle,
+            last_execution: None,
+            status_observed_ms: 0,
+            busy: false,
+            archived: false,
+            binding: BindingRevision::INITIAL,
+        }
+    }
+
+    fn source<'a>(
+        sessions: &'a [SessionSummary],
+        forms: &'a [FormView],
+        permissions: &'a [PermissionView],
+        location_forms: &'a [LocationFormView],
+    ) -> InboxSource<'a> {
+        InboxSource {
+            sessions,
+            permissions,
+            forms,
+            location_forms,
+        }
+    }
+
+    #[test]
+    fn pending_lists_inactive_child_and_location_requests() {
+        let server = ServerId::new();
+        let foreground = session(server, "ses_foreground");
+        let child = session(server, "ses_child");
+        let inactive = session(server, "ses_inactive");
+        let sessions = [
+            summary(&foreground, None),
+            summary(&child, Some(foreground.session().clone())),
+            summary(&inactive, None),
+        ];
+        let forms = [
+            form(server, "ses_inactive", "form_1", "Inactive question"),
+            form(server, "ses_child", "form_2", "Child question"),
+        ];
+        let permissions = [permission(server, "ses_inactive", "perm_1")];
+        let location_forms = [LocationFormView {
+            form: form(server, "ses_child", "form_3", "Location question").form,
+            directory: LocationKey::try_new("/work/project").expect("directory"),
+            target: LocationTarget::new(
+                server,
+                LocationKey::try_new("/work/project").expect("directory"),
+                ConnectionEpoch::INITIAL,
+            ),
+            stale: false,
+        }];
+        let mut inbox = RequestInbox::default();
+        assert!(!inbox.sync(
+            source(&sessions, &forms, &permissions, &location_forms),
+            Some(&foreground)
+        ));
+        assert_eq!(inbox.pending().len(), 4);
+        assert!(inbox
+            .pending()
+            .iter()
+            .any(|request| request.kind == RequestKind::LocationForm));
+        assert!(inbox.pending().iter().any(|request| request.child));
+        assert!(inbox
+            .pending()
+            .iter()
+            .any(|request| request.session == inactive));
+    }
+
+    #[test]
+    fn dismissal_is_presentation_only_and_keeps_safe_edits() {
+        let server = ServerId::new();
+        let foreground = session(server, "ses_foreground");
+        let view = form(server, "ses_foreground", "form_1", "Choose");
+        let sessions = [summary(&foreground, None)];
+        let forms = [view.clone()];
+        let mut inbox = RequestInbox::default();
+        inbox.sync(source(&sessions, &forms, &[], &[]), Some(&foreground));
+        let key = form_key(&view);
+        let mut question = QuestionView::new(view.clone());
+        question.insert_text("kept");
+        inbox.stash_question(key.clone(), question);
+
+        assert!(inbox.is_dismissed(&key));
+        assert!(inbox.first_visible_for(&foreground).is_none());
+        let reopened = inbox.take_question(&key).expect("retained editor");
+        assert_eq!(reopened.form().title, "Choose");
+        assert!(!inbox.is_dismissed(&key));
+    }
+
+    #[test]
+    fn a_replaced_request_starts_visible_again() {
+        let server = ServerId::new();
+        let foreground = session(server, "ses_foreground");
+        let first = form(server, "ses_foreground", "form_1", "First");
+        let sessions = [summary(&foreground, None)];
+        let forms = [first.clone()];
+        let mut inbox = RequestInbox::default();
+        inbox.sync(source(&sessions, &forms, &[], &[]), Some(&foreground));
+        inbox.stash_question(form_key(&first), QuestionView::new(first));
+
+        // The same raw form ID on a newer binding is a new instance.
+        let mut replaced = form(server, "ses_foreground", "form_1", "Replaced");
+        replaced.target = identity::OperationTarget::new(
+            foreground.clone(),
+            BindingRevision::new(2),
+            ConnectionEpoch::new(2),
+        );
+        let forms = [replaced.clone()];
+        inbox.sync(source(&sessions, &forms, &[], &[]), Some(&foreground));
+        assert!(!inbox.is_dismissed(&form_key(&replaced)));
+        assert!(inbox.first_visible_for(&foreground).is_some());
+    }
+
+    #[test]
+    fn resolution_closes_only_the_matching_open_request() {
+        let server = ServerId::new();
+        let foreground = session(server, "ses_foreground");
+        let first = form(server, "ses_foreground", "form_1", "First");
+        let second = permission(server, "ses_foreground", "perm_1");
+        let sessions = [summary(&foreground, None)];
+        let both_forms = [first.clone()];
+        let both_permissions = [second];
+        let mut inbox = RequestInbox::default();
+        inbox.sync(
+            source(&sessions, &both_forms, &both_permissions, &[]),
+            Some(&foreground),
+        );
+        inbox.open_key(&form_key(&first));
+        assert!(!inbox.sync(
+            source(&sessions, &both_forms, &both_permissions, &[]),
+            Some(&foreground)
+        ));
+
+        // Answering the permission leaves the question open.
+        assert!(!inbox.sync(source(&sessions, &both_forms, &[], &[]), Some(&foreground)));
+        assert_eq!(inbox.open(), Some(&form_key(&first)));
+
+        // Resolving the question closes it.
+        assert!(inbox.sync(source(&sessions, &[], &[], &[]), Some(&foreground)));
+        assert!(inbox.open().is_none());
+    }
+
+    #[test]
+    fn navigation_wraps_and_identity_includes_the_server() {
+        let first = ServerId::new();
+        let second = ServerId::new();
+        let one = session(first, "ses_same");
+        let two = session(second, "ses_same");
+        let sessions = [summary(&one, None)];
+        let forms = [
+            form(first, "ses_same", "form_1", "One"),
+            form(second, "ses_same", "form_1", "Two"),
+        ];
+        let mut inbox = RequestInbox::default();
+        inbox.sync(source(&sessions, &forms, &[], &[]), Some(&one));
+        assert_eq!(inbox.pending().len(), 2);
+        assert_ne!(inbox.pending()[0].key, inbox.pending()[1].key);
+        inbox.select(0);
+        inbox.move_selection(-1);
+        assert_eq!(inbox.selected(), 1);
+        inbox.move_selection(1);
+        assert_eq!(inbox.selected(), 0);
+        let _ = two;
+    }
+
+    #[test]
+    fn location_forms_keep_their_own_target_and_directory() {
+        let server = ServerId::new();
+        let owner = session(server, "ses_child");
+        let sessions = [summary(&owner, None)];
+        let location = LocationFormView {
+            form: form(server, "ses_child", "form_9", "Location").form,
+            directory: LocationKey::try_new("/work/other").expect("directory"),
+            target: LocationTarget::new(
+                server,
+                LocationKey::try_new("/work/other").expect("directory"),
+                ConnectionEpoch::INITIAL,
+            ),
+            stale: false,
+        };
+        let locations = [location.clone()];
+        let mut inbox = RequestInbox::default();
+        inbox.sync(source(&sessions, &[], &[], &locations), Some(&owner));
+        let key = location_form_key(&location);
+        assert_eq!(inbox.pending()[0].key, key);
+        assert_eq!(inbox.pending()[0].directory.as_deref(), Some("/work/other"));
+        assert!(inbox.location_form(&key).is_some());
+        assert!(inbox.permission(&key).is_none());
+        assert_eq!(inbox.pending()[0].kind, RequestKind::LocationForm);
+
+        // A stale instance is not offered.
+        let mut stale = location;
+        stale.stale = true;
+        let locations = [stale];
+        inbox.sync(source(&sessions, &[], &[], &locations), Some(&owner));
+        assert!(inbox.pending().is_empty());
+    }
+
+    #[test]
+    fn permission_key_is_qualified_by_its_connection_target() {
+        let server = ServerId::new();
+        let key = session(server, "ses_1");
+        let first = permission(server, "ses_1", "perm_same");
+        let mut second = first.clone();
+        second.target =
+            identity::OperationTarget::new(key, BindingRevision::new(3), ConnectionEpoch::new(4));
+        assert_ne!(permission_key(&first), permission_key(&second));
+    }
+}

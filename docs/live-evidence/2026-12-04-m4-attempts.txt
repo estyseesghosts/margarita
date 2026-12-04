@@ -1,0 +1,52 @@
+Sanitized live M4 attempts — 2026-12-04
+=======================================
+
+All services were disposable. No user service, session or configuration was
+touched. Temporary profiles, trees and daemons were removed after the runs.
+
+OpenCode 2.4.3
+--------------
+Server: `@opencode/cli@2.4.3` on `127.0.0.1:59324`, temporary XDG data, state,
+cache and config directories, throwaway profile DB. Model:
+`opencode/seaglass-alpha-free`.
+
+One long streaming prompt completed and painted the final assistant text. Two
+live diagnostics appeared during the run:
+
+  unrecognized server event
+  conversation update rejected: content ordinal 0 has an inconsistent part kind
+
+The second notice appeared while the response streamed and is a rejected
+conversation update, not a rendering artifact. The final text still appeared,
+but stream parity can not be called verified while an update is rejected. This
+needs a shared-core reproducer, not a Margarita-side workaround.
+
+A second run attempted busy-send queueing: a long prompt, then a second prompt
+while the first was running, then `/queue` and Up to recall. The TUI closed
+before the second scripted key; the PTY driver reported `Pty is closed` near
+22 seconds. No queue/steer receipt is claimed from this attempt.
+
+Codex 0.173.0-alpha.4.1
+-----------------------
+Daemon: disposable app-server with a temporary `CODEX_HOME` under `%TEMP%`,
+throwaway profile DB, only `gpt-6-luna`.
+
+- Connection and prompts worked; history rollback was already verified in this
+  environment.
+- A fresh thread's first prompt still reports
+  `thread … is not materialized yet; thread/turns/list is unavailable` and keeps
+  the draft. The next prompt is admitted.
+- The CLI refuses to create PATH aliases under `%TEMP%`. During a goal turn the
+  model reported `the code-mode host executable is missing` and looped without
+  making repository progress.
+- `/goal set` text was also observed being submitted as an ordinary prompt in a
+  contaminated draft, so no native goal receipt is claimed.
+- Live Codex goals and review are therefore blocked in this disposable
+  `%TEMP%` environment. A CODEX_HOME outside the temporary directory, or a
+  packaged Codex install with working helper binaries, is required.
+
+Result
+------
+Neither goal/review nor queue/steer is claimed as a live pass. The OpenCode
+streaming decode rejection is an open defect. The remaining M4 rows and the
+Linux/physical-terminal passes stay blocked or explicitly waived.

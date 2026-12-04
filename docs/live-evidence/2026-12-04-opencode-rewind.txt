@@ -1,0 +1,56 @@
+Sanitized live trace — throwaway OpenCode 2.4.3, 2026-12-04
+=========================================================
+
+Host: Windows (win32). Terminal: ConPTY, 30x100. Server: @opencode/cli@2.4.3
+on 127.0.0.1:59323 with temporary XDG data/state/cache and a temporary
+MARGARITA_PROFILE_DB. Model: opencode/seaglass-alpha-free (public free model).
+No user service, storage or provider credential was used.
+
+Pairing
+-------
+Paired http://127.0.0.1:59323/ (OpenCode 2.4.3).
+
+Print receipt
+-------------
+Command:
+  marg --harness opencode --allow-plaintext --cwd <sandcat>
+    -m opencode/seaglass-alpha-free --print "Reply with exactly: live 2.4.3 receipt"
+
+Output:
+  live 2.4.3 receipt
+
+Rewind receipt (throwaway git tree)
+-----------------------------------
+Tracked file before: notes.txt = "original contents"
+Prompt in the TUI:
+  Replace the contents of notes.txt with exactly: changed by margarita live test
+
+Observed transcript excerpts:
+  ● Write(notes.txt)
+    └ Added 1 line, removed 0 lines
+    +changed by margarita live test
+  ● Done. notes.txt now contains exactly changed by margarita live test.
+
+File after the turn:
+  changed by margarita live test
+
+TUI keys: /rewind, S (stage), C (commit), Esc
+Observed picker excerpts:
+  ┌ Rewind · staged files ─────────────────────────────┐
+  │›  1796364391424 Replace the contents of notes.txt…│
+  │ Files: loading preview…                            │
+  │ Esc Close  ↑/↓ Turn  S Stage after preview         │
+  └────────────────────────────────────────────────────┘
+  Staging the selected revert…
+  Files staged reversibly. C commit · X clear.
+  Committing the staged revert…
+  Revert committed.
+
+File after the commit:
+  original contents
+
+Exact blob check:
+  worktree=0ad0579c8da2ba956d3d62e8962fa3739debe65a
+  head=    0ad0579c8da2ba956d3d62e8962fa3739debe65a
+
+Result: PASS for the OpenCode staged rewind and disposable-tree check.

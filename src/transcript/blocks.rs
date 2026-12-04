@@ -1,0 +1,648 @@
+//! Tool, group and shell blocks laid out like the reference transcript.
+//!
+//! Core hands Margarita one routine row per activity burst. The reference
+//! (`margarita/src/domain/transcript.ts`, `foldAssistant`) folds that burst
+//! into separate nodes: failures stand alone, edit and inspection runs split,
+//! a lone edit keeps its diff on its own row, and Detailed lists every call.
+//! This module performs that fold locally and paints each node the way
+//! `margarita/src/ui/transcript-view.tsx` does, one blank row before each.
+
+use std::collections::BTreeSet;
+
+use presentation::PresentationRow;
+use projection::DiffLineKind;
+use projection::DiffPreview;
+use projection::ItemStatus;
+use projection::ToolCategory;
+use projection::ToolChild;
+use projection::TranscriptItemId;
+use ratatui::style::Style;
+use ratatui::text::Span;
+
+use super::Hit;
+use super::LayoutLine;
+use crate::theme;
+
+/// Preview row budgets from `previewBudgets` in the reference domain.
+const COMPACT_OUTPUT_ROWS: usize = 12;
+const DETAILED_OUTPUT_ROWS: usize = 48;
+const COMPACT_SHELL_ROWS: usize = 20;
+const DETAILED_SHELL_ROWS: usize = 60;
+const COMPACT_DIFF_ROWS: usize = 16;
+const DETAILED_DIFF_ROWS: usize = 64;
+/// `maxInlinePreviewRows`: the ceiling once the user expands one item.
+const EXPANDED_ROWS: usize = 100;
+
+/// Whether a block is laid out in the Compact or the Detailed mode.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Mode {
+    Compact,
+    Detailed,
+}
+
+/// Local disclosure state and the live facts a block needs.
+pub(super) struct Context<'a> {
+    pub width: usize,
+    pub mode: Mode,
+    /// Groups the user opened, keyed by their first call.
+    pub groups: &'a BTreeSet<TranscriptItemId>,
+    /// Calls the user opened.
+    pub tools: &'a BTreeSet<TranscriptItemId>,
+    /// Whether the live shell call has run long enough to be backgrounded.
+    pub background_hint: bool,
+}
+
+/// One folded node of a routine burst.
+enum Node<'a> {
+    Tool(&'a ToolChild),
+    Group(Vec<&'a ToolChild>),
+}
+
+/// Lays out a routine burst (or a single activity call) as reference nodes.
+#[must_use]
+pub(super) fn routine(row: &PresentationRow, context: &Context<'_>) -> Vec<LayoutLine> {
+    let mut lines = Vec::new();
+    for node in fold(&row.children, context.mode) {
+        match node {
+            Node::Tool(child) => tool_block(&mut lines, child, context),
+            Node::Group(children) => group_block(&mut lines, &children, context),
+        }
+    }
+    lines
+}
+
+/// Whether any call on this row is opened locally, so its layout cannot be
+/// served from the content-revision cache.
+#[must_use]
+pub(super) fn locally_expanded(row: &PresentationRow, context: &Context<'_>) -> bool {
+    row.children
+        .iter()
+        .any(|child| context.groups.contains(&child.id) || context.tools.contains(&child.id))
+}
+
+fn fold(children: &[ToolChild], mode: Mode) -> Vec<Node<'_>> {
+    let mut nodes = Vec::new();
+    if mode == Mode::Detailed {
+        for child in children {
+            nodes.push(Node::Tool(child));
+        }
+        return nodes;
+    }
+    let mut segment: Vec<&ToolChild> = Vec::new();
+    let mut segment_edit = false;
+    for child in children {
+        if !is_foldable(child) {
+            emit_segment(&mut nodes, &mut segment, segment_edit);
+            nodes.push(Node::Tool(child));
+            continue;
+        }
+        let is_edit = projection::classify(&child.name) == ToolCategory::Edit;
+        if !segment.is_empty() && is_edit != segment_edit {
+            emit_segment(&mut nodes, &mut segment, segment_edit);
+        }
+        segment_edit = is_edit;
+        segment.push(child);
+    }
+    emit_segment(&mut nodes, &mut segment, segment_edit);
+    merge_adjacent_groups(nodes)
+}
+
+/// `mergeAdjacentGroups`: neighbouring groups read as one activity segment,
+/// so an inspection run and an edit run share a single summary line.
+fn merge_adjacent_groups(nodes: Vec<Node<'_>>) -> Vec<Node<'_>> {
+    let mut merged: Vec<Node<'_>> = Vec::new();
+    for node in nodes {
+        match (merged.last_mut(), node) {
+            (Some(Node::Group(previous)), Node::Group(next)) => previous.extend(next),
+            (_, node) => merged.push(node),
+        }
+    }
+    merged
+}
+
+/// A lone edit keeps its own row; every other run folds into one summary.
+fn emit_segment<'a>(nodes: &mut Vec<Node<'a>>, segment: &mut Vec<&'a ToolChild>, edit: bool) {
+    match segment.len() {
+        0 => {}
+        1 if edit => nodes.push(Node::Tool(segment[0])),
+        _ => nodes.push(Node::Group(std::mem::take(segment))),
+    }
+    segment.clear();
+}
+
+/// `isFoldable`: failed calls and delegations are never folded away.
+fn is_foldable(child: &ToolChild) -> bool {
+    child.status != ItemStatus::Failed
+        && projection::classify(&child.name) != ToolCategory::Delegate
+}
+
+/// `summarizeTools`: buckets in first-appearance order, later ones lowercase.
+#[must_use]
+fn summarize(children: &[&ToolChild]) -> String {
+    let mut buckets: Vec<(ToolCategory, usize)> = Vec::new();
+    for child in children {
+        let category = projection::classify(&child.name);
+        match buckets.iter_mut().find(|(known, _)| *known == category) {
+            Some((_, count)) => *count += 1,
+            None => buckets.push((category, 1)),
+        }
+    }
+    let mut summary = String::new();
+    for (index, (category, count)) in buckets.into_iter().enumerate() {
+        let phrase = phrase(category, count);
+        if index == 0 {
+            summary.push_str(&phrase);
+        } else {
+            summary.push_str(", ");
+            let mut characters = phrase.chars();
+            if let Some(first) = characters.next() {
+                summary.extend(first.to_lowercase());
+                summary.push_str(characters.as_str());
+            }
+        }
+    }
+    summary
+}
+
+/// `strings.transcript.tools` from the reference English catalogue.
+fn phrase(category: ToolCategory, count: usize) -> String {
+    let (verb, one, many) = match category {
+        ToolCategory::Read => ("Read", "file", "files"),
+        ToolCategory::Search => ("Searched for", "pattern", "patterns"),
+        ToolCategory::Edit => ("Edited", "file", "files"),
+        ToolCategory::Shell => ("Ran", "shell command", "shell commands"),
+        ToolCategory::Code => ("Ran", "code script", "code scripts"),
+        ToolCategory::Web => ("Fetched", "page", "pages"),
+        ToolCategory::Delegate => ("Delegated", "task", "tasks"),
+        // Margarita has no configured MCP server list, so an unknown name is
+        // honestly external rather than attributed to a server.
+        ToolCategory::Other => ("Called", "external tool", "external tools"),
+    };
+    format!("{verb} {count} {}", if count == 1 { one } else { many })
+}
+
+fn status_label(status: ItemStatus) -> &'static str {
+    match status {
+        ItemStatus::Failed => "failed",
+        ItemStatus::Completed => "done",
+        ItemStatus::Running => "running",
+        ItemStatus::None | ItemStatus::Marker => "pending",
+    }
+}
+
+fn blank(lines: &mut Vec<LayoutLine>) {
+    push(lines, String::new(), Style::default(), None);
+}
+
+fn push(lines: &mut Vec<LayoutLine>, text: String, style: Style, hit: Option<Hit>) {
+    let start = lines.len();
+    lines.push(LayoutLine {
+        spans: vec![Span::styled(text, style)],
+        start,
+        hit,
+    });
+}
+
+fn push_spans(lines: &mut Vec<LayoutLine>, spans: Vec<Span<'static>>, hit: Option<Hit>) {
+    let start = lines.len();
+    lines.push(LayoutLine { spans, start, hit });
+}
+
+fn group_block(lines: &mut Vec<LayoutLine>, children: &[&ToolChild], context: &Context<'_>) {
+    let Some(first) = children.first() else {
+        return;
+    };
+    let key = Hit::Group(first.id.clone());
+    let expanded = context.groups.contains(&first.id);
+    let running = children
+        .iter()
+        .any(|child| child.status == ItemStatus::Running);
+    blank(lines);
+    let summary = format!(
+        "   {}{}",
+        summarize(children),
+        if running { "…" } else { "" }
+    );
+    push(
+        lines,
+        super::clip(&summary, context.width),
+        Style::default().fg(theme::DIM),
+        Some(key),
+    );
+    if !expanded {
+        let live = children
+            .iter()
+            .rev()
+            .find(|child| child.status == ItemStatus::Running);
+        if let Some(live) = live {
+            push(
+                lines,
+                super::clip(&format!("    └ {}", live_text(live)), context.width),
+                Style::default().fg(theme::DIM),
+                None,
+            );
+            if context.background_hint && projection::classify(&live.name) == ToolCategory::Shell {
+                push(
+                    lines,
+                    super::clip("      └ Shift+F12 to move to background", context.width),
+                    Style::default().fg(theme::DIM),
+                    None,
+                );
+            }
+        }
+        return;
+    }
+    for child in children {
+        let open = context.tools.contains(&child.id) || child.status == ItemStatus::Failed;
+        let tone = match child.status {
+            ItemStatus::Failed => theme::ERROR,
+            ItemStatus::Running => theme::ACCENT,
+            _ => theme::TEXT,
+        };
+        let disclosure = format!(
+            "  {} {} · {}",
+            if open { "▾" } else { "▸" },
+            super::sanitize(&child.label),
+            status_label(child.status)
+        );
+        push(
+            lines,
+            super::clip(&disclosure, context.width.saturating_sub(4).max(8)),
+            Style::default().fg(tone),
+            Some(Hit::Tool(child.id.clone())),
+        );
+        if open {
+            tool_body(lines, child, context, true);
+        }
+    }
+}
+
+/// `liveToolLine`: a shell names its command; other calls use their label.
+fn live_text(child: &ToolChild) -> String {
+    let label = super::sanitize(child.label.lines().next().unwrap_or_default());
+    if projection::classify(&child.name) != ToolCategory::Shell {
+        return label;
+    }
+    let command = label
+        .split_once(' ')
+        .map_or(label.as_str(), |(_, rest)| rest)
+        .trim();
+    format!("$ {command}")
+}
+
+fn tool_block(lines: &mut Vec<LayoutLine>, child: &ToolChild, context: &Context<'_>) {
+    blank(lines);
+    let bullet = match child.status {
+        ItemStatus::Failed => theme::ERROR,
+        ItemStatus::Completed => theme::SUCCESS,
+        _ => theme::DIM,
+    };
+    let title = match &child.diff {
+        Some(diff) if projection::classify(&child.name) == ToolCategory::Edit => {
+            let verb = if child.name == "write" {
+                "Write"
+            } else {
+                "Update"
+            };
+            // `describeTool(...).slice(name.length + 1)`: the argument alone.
+            let path = diff.path.clone().unwrap_or_else(|| {
+                let label = child.label.lines().next().unwrap_or_default();
+                label
+                    .split_once(' ')
+                    .map_or(label, |(_, argument)| argument)
+                    .to_owned()
+            });
+            format!("{verb}({})", super::sanitize(&path))
+        }
+        _ => super::sanitize(child.label.lines().next().unwrap_or_default()),
+    };
+    push_spans(
+        lines,
+        vec![
+            Span::styled("● ", Style::default().fg(bullet)),
+            Span::styled(
+                super::clip(&title, context.width.saturating_sub(2)),
+                Style::default().fg(theme::TEXT),
+            ),
+        ],
+        Some(Hit::Tool(child.id.clone())),
+    );
+    let open = context.mode == Mode::Detailed
+        || context.tools.contains(&child.id)
+        || child.status == ItemStatus::Failed;
+    tool_body(lines, child, context, open);
+}
+
+/// The `ToolView` body: failure tail, edit diff, or opened output.
+fn tool_body(lines: &mut Vec<LayoutLine>, child: &ToolChild, context: &Context<'_>, open: bool) {
+    let user_expanded = context.tools.contains(&child.id);
+    let output_rows = if user_expanded {
+        EXPANDED_ROWS
+    } else if context.mode == Mode::Detailed {
+        DETAILED_OUTPUT_ROWS
+    } else {
+        COMPACT_OUTPUT_ROWS
+    };
+    let body = super::sanitize(&child.body);
+    if child.status == ItemStatus::Failed {
+        if !body.trim().is_empty() {
+            preview(lines, &body, output_rows, true, theme::ERROR, context.width);
+        }
+    } else if let Some(diff) = child
+        .diff
+        .as_ref()
+        .filter(|_| projection::classify(&child.name) == ToolCategory::Edit)
+    {
+        diff_body(lines, child, diff, context);
+    } else if open && !body.trim().is_empty() {
+        preview(lines, &body, output_rows, false, theme::DIM, context.width);
+    }
+    if child.truncated {
+        push(
+            lines,
+            super::clip(
+                "  └ output truncated by the server; the full text is not available here",
+                context.width,
+            ),
+            Style::default().fg(theme::WARN),
+            None,
+        );
+    }
+}
+
+/// `  └ first` then four-space continuation rows, with the reference
+/// overflow note. A failure keeps its tail, where the error usually is.
+fn preview(
+    lines: &mut Vec<LayoutLine>,
+    text: &str,
+    budget: usize,
+    tail: bool,
+    color: ratatui::style::Color,
+    width: usize,
+) {
+    let all: Vec<&str> = text.trim_end().lines().collect();
+    let hidden = all.len().saturating_sub(budget);
+    let shown = if tail {
+        &all[hidden..]
+    } else {
+        &all[..all.len() - hidden]
+    };
+    let style = Style::default().fg(color);
+    for (index, line) in shown.iter().enumerate() {
+        let gutter = if index == 0 { "  └ " } else { "    " };
+        push(
+            lines,
+            super::clip(&format!("{gutter}{line}"), width),
+            style,
+            None,
+        );
+    }
+    if hidden > 0 {
+        let note = if tail {
+            format!("    … {hidden} earlier rows hidden · inspect for the full error")
+        } else {
+            format!("    … {hidden} more rows · inspect to read the rest")
+        };
+        push(lines, super::clip(&note, width), style, None);
+    }
+}
+
+fn noun(count: usize) -> &'static str {
+    if count == 1 {
+        "line"
+    } else {
+        "lines"
+    }
+}
+
+fn plural_lines(count: usize) -> String {
+    format!("{count} {}", if count == 1 { "line" } else { "lines" })
+}
+
+/// `└ Added N lines, removed M lines`, then the clamped diff. A clamped
+/// preview colours the text only; an opened diff paints full-width
+/// add/remove backgrounds like the reference `<diff>` element.
+fn diff_body(
+    lines: &mut Vec<LayoutLine>,
+    child: &ToolChild,
+    diff: &DiffPreview,
+    context: &Context<'_>,
+) {
+    push(
+        lines,
+        super::clip(
+            &format!(
+                "  └ Added {}, removed {}",
+                plural_lines(diff.additions),
+                plural_lines(diff.deletions)
+            ),
+            context.width,
+        ),
+        Style::default().fg(theme::DIM),
+        None,
+    );
+    let user_expanded = context.tools.contains(&child.id);
+    let budget = if user_expanded {
+        EXPANDED_ROWS
+    } else if context.mode == Mode::Detailed {
+        DETAILED_DIFF_ROWS
+    } else {
+        COMPACT_DIFF_ROWS
+    };
+    let inner = context.width.saturating_sub(2);
+    for line in diff.lines.iter().take(budget) {
+        let text = super::sanitize(&line.text);
+        let (fg, bg) = match line.kind {
+            DiffLineKind::Add => (theme::SUCCESS, theme::ADDED_BG),
+            DiffLineKind::Remove => (theme::ERROR, theme::REMOVED_BG),
+            DiffLineKind::Header => (theme::ACCENT, ratatui::style::Color::Reset),
+            DiffLineKind::Context => (theme::DIM, ratatui::style::Color::Reset),
+        };
+        let mut spans = vec![Span::raw("  ")];
+        if user_expanded && matches!(line.kind, DiffLineKind::Add | DiffLineKind::Remove) {
+            let style = Style::default().fg(theme::TEXT).bg(bg);
+            spans.extend(crate::diff_view::padded_spans(&text, style, inner));
+        } else {
+            spans.push(Span::styled(
+                super::clip(&text, inner),
+                Style::default().fg(fg),
+            ));
+        }
+        push_spans(lines, spans, None);
+    }
+    let hidden = diff.lines.len().saturating_sub(budget) + diff.hidden;
+    if hidden > 0 {
+        let (text, hit) = if context.mode == Mode::Detailed || user_expanded {
+            (
+                format!(
+                    "    … {hidden} more {} · inspect to read the rest",
+                    noun(hidden)
+                ),
+                None,
+            )
+        } else {
+            (
+                format!("    … {hidden} more {} · Enter to expand", noun(hidden)),
+                Some(Hit::Tool(child.id.clone())),
+            )
+        };
+        push(
+            lines,
+            super::clip(&text, context.width),
+            Style::default().fg(theme::DIM),
+            hit,
+        );
+    }
+}
+
+/// The reference shell node: `! command`, `  └ status (exit N)`, then output.
+#[must_use]
+pub(super) fn shell(
+    row: &PresentationRow,
+    exit_code: Option<i32>,
+    full_body: Option<&str>,
+    context: &Context<'_>,
+    row_hit: Hit,
+    expanded: bool,
+) -> Vec<LayoutLine> {
+    let mut lines = Vec::new();
+    blank(&mut lines);
+    push(
+        &mut lines,
+        format!(
+            "! {}",
+            super::clip(
+                &super::sanitize(&row.heading),
+                context.width.saturating_sub(3).max(8)
+            )
+        ),
+        Style::default().fg(theme::TEXT),
+        Some(row_hit.clone()),
+    );
+    let status = match row.status {
+        ItemStatus::Running if row.shell_waiting => "running · waiting for output",
+        other => status_label(other),
+    };
+    let exit = exit_code.map_or_else(String::new, |code| format!(" (exit {code})"));
+    let failed = exit_code.is_some_and(|code| code != 0) || row.status == ItemStatus::Failed;
+    push(
+        &mut lines,
+        super::clip(&format!("  └ {status}{exit}"), context.width),
+        Style::default().fg(if failed { theme::ERROR } else { theme::DIM }),
+        Some(row_hit),
+    );
+    let budget = if expanded {
+        EXPANDED_ROWS
+    } else if context.mode == Mode::Detailed {
+        DETAILED_SHELL_ROWS
+    } else {
+        COMPACT_SHELL_ROWS
+    };
+    // The retained canonical body is the evidence; core's three-line live
+    // tail is only the fallback when nothing has been retained yet.
+    let output: Vec<String> = match full_body.filter(|body| !body.trim().is_empty()) {
+        Some(body) => body.trim_end().lines().map(super::sanitize).collect(),
+        None => row
+            .shell_tail
+            .iter()
+            .map(|line| super::sanitize(line))
+            .collect(),
+    };
+    // A running shell shows its newest rows; a finished one reads from the top.
+    let skip = if row.status == ItemStatus::Running {
+        output.len().saturating_sub(budget)
+    } else {
+        0
+    };
+    let hidden = output.len().saturating_sub(budget);
+    let dim = Style::default().fg(theme::DIM);
+    for line in output.iter().skip(skip).take(budget) {
+        push(
+            &mut lines,
+            super::clip(&format!("    {line}"), context.width),
+            dim,
+            None,
+        );
+    }
+    if hidden > 0 {
+        let action = if context.mode == Mode::Detailed {
+            "inspect"
+        } else {
+            "Ctrl+O"
+        };
+        push(
+            &mut lines,
+            super::clip(
+                &format!("    … {hidden} more rows · {action} to read the rest"),
+                context.width,
+            ),
+            dim,
+            None,
+        );
+    }
+    if row.shell_truncated {
+        push(
+            &mut lines,
+            super::clip(
+                "  └ output truncated by the server; full text not shown",
+                context.width,
+            ),
+            Style::default().fg(theme::WARN),
+            None,
+        );
+    }
+    if context.background_hint && row.status == ItemStatus::Running {
+        push(
+            &mut lines,
+            super::clip("      └ Shift+F12 to move to background", context.width),
+            dim,
+            None,
+        );
+    }
+    lines
+}
+
+#[cfg(test)]
+mod tests {
+    use projection::ItemStatus;
+    use projection::ToolChild;
+    use projection::TranscriptItemId;
+
+    use super::fold;
+    use super::summarize;
+    use super::Mode;
+    use super::Node;
+
+    fn call(id: &str, name: &str) -> ToolChild {
+        ToolChild {
+            id: TranscriptItemId::from_encoded(id),
+            name: name.to_owned(),
+            label: String::new(),
+            status: ItemStatus::Completed,
+            body: String::new(),
+            diff: None,
+            has_full_content: false,
+            truncated: false,
+        }
+    }
+
+    #[test]
+    fn adjacent_inspection_and_edit_runs_share_one_summary() {
+        let calls = [
+            call("a", "bash"),
+            call("b", "read"),
+            call("c", "edit"),
+            call("d", "edit"),
+            call("e", "bash"),
+        ];
+        let nodes = fold(&calls, Mode::Compact);
+        assert_eq!(nodes.len(), 1, "mergeAdjacentGroups leaves one group");
+        let Node::Group(group) = &nodes[0] else {
+            panic!("expected a group");
+        };
+        assert_eq!(
+            summarize(group),
+            "Ran 2 shell commands, read 1 file, edited 2 files"
+        );
+    }
+}

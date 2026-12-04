@@ -1,0 +1,504 @@
+//! Pure, width-aware footer projection.
+//!
+//! The footer is exactly one stable row. Every figure here is either reported
+//! by the server or an explicit unavailable marker; nothing is derived from
+//! transcript length, cached reads, or a guessed model limit. The frontend
+//! only chooses colors and binds the returned actions to its own routes.
+
+use harness_api::ModelRef;
+use harness_api::Usage;
+use unicode_width::UnicodeWidthStr;
+
+/// Server-backed execution state, plus the one local needs-input condition.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ExecutionState {
+    /// No snapshot yet.
+    Connecting,
+    /// The server cannot be reached.
+    Offline,
+    /// The server rejected the credential.
+    Unauthorized,
+    /// The server supervisor has stopped.
+    Disconnected,
+    /// The server is too old for this client.
+    Incompatible,
+    /// The overview route, which has no single session to report.
+    Overview,
+    /// A turn is running.
+    Working,
+    /// A retry is in progress.
+    Retrying,
+    /// No turn is running.
+    Idle,
+    /// Ready with no session-specific activity to report.
+    Connected,
+    /// A permission or form is waiting for the reader.
+    NeedsInput,
+}
+
+impl ExecutionState {
+    /// The status word painted in the footer.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Connecting => "connecting",
+            Self::Offline => "offline",
+            Self::Unauthorized => "unauthorized",
+            Self::Disconnected => "disconnected",
+            Self::Incompatible => "incompatible server",
+            Self::Overview => "overview",
+            Self::Working => "working",
+            Self::Retrying => "retrying",
+            Self::Idle => "idle",
+            Self::Connected => "connected",
+            Self::NeedsInput => "needs input · F4 review",
+        }
+    }
+}
+
+/// What one visible footer segment means.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SegmentRole {
+    /// Selected agent identity.
+    Agent,
+    /// Selected model, provider and variant.
+    Model,
+    /// Backend execution state.
+    State,
+    /// Lifetime input and output tokens.
+    Tokens,
+    /// Server-reported session spend.
+    Cost,
+    /// Authoritative queue depth.
+    Queue,
+}
+
+/// A route owned by the frontend and bound to a visible segment only.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FooterAction {
+    /// Open the agent chooser.
+    AgentPicker,
+    /// Open the model and variant picker.
+    ModelPicker,
+    /// Open the authoritative queue disclosure.
+    QueueInspect,
+    /// Open the detailed status view.
+    Status,
+    /// Open the bounded authoritative usage popup.
+    Usage,
+}
+
+/// One painted run of the footer row.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FooterSegment {
+    /// Display text after width degradation.
+    pub text: String,
+    /// Semantic meaning, for styling and hit testing.
+    pub role: SegmentRole,
+    /// Action bound to this segment, when it is visible.
+    pub action: Option<FooterAction>,
+}
+
+/// All facts needed for one footer projection.
+///
+/// Lifetimes are borrowed from the authoritative snapshot; the selector never
+/// retains a competing copy of server state.
+#[derive(Clone, Copy, Debug)]
+pub struct FooterFacts<'a> {
+    /// Server-reported selected agent.
+    pub agent: Option<&'a str>,
+    /// Server-reported selected model, including variant.
+    pub model: Option<&'a ModelRef>,
+    /// Backend state, or the local needs-input condition.
+    pub state: ExecutionState,
+    /// Server-authoritative inbox count.
+    pub queued: usize,
+    /// Lifetime server token totals.
+    pub lifetime: Option<&'a Usage>,
+    /// Lifetime server-reported cost in US dollars.
+    pub cost: Option<f64>,
+    /// Whether the underlying figures may be out of date.
+    pub stale: bool,
+}
+
+#[derive(Clone, Debug)]
+struct Candidate {
+    segment: FooterSegment,
+    priority: u8,
+    min_width: u16,
+}
+
+const SEPARATOR: &str = " · ";
+
+/// Projects footer facts into the segments that fit `width`.
+///
+/// At ordinary widths every available figure is shown. Narrow widths drop
+/// detail in a fixed priority order: the state and an actionable queue survive
+/// first, then agent, tokens and spend, then the model. No segment is painted
+/// outside the row and no unavailable figure is rendered as zero.
+#[must_use]
+pub fn footer_segments(facts: &FooterFacts<'_>, width: u16) -> Vec<FooterSegment> {
+    let mut candidates = Vec::new();
+    if let Some(agent) = facts.agent {
+        let name = truncate(agent, width);
+        if !name.is_empty() {
+            candidates.push(Candidate {
+                segment: FooterSegment {
+                    text: name,
+                    role: SegmentRole::Agent,
+                    action: Some(FooterAction::AgentPicker),
+                },
+                priority: 2,
+                min_width: 44,
+            });
+        }
+    }
+    if let Some(model) = facts.model {
+        let text = if width >= 90 {
+            let variant = model
+                .variant
+                .as_ref()
+                .map_or_else(String::new, |variant| format!("#{variant}"));
+            format!("{}/{}", model.provider_id, model.id) + &variant
+        } else {
+            let variant = model
+                .variant
+                .as_ref()
+                .map_or_else(String::new, |variant| format!("#{variant}"));
+            format!("{}{variant}", model.id)
+        };
+        candidates.push(Candidate {
+            segment: FooterSegment {
+                text: truncate(&text, width),
+                role: SegmentRole::Model,
+                action: Some(FooterAction::ModelPicker),
+            },
+            priority: 5,
+            min_width: 64,
+        });
+    }
+    let mut state = facts.state.label().to_owned();
+    if facts.stale {
+        state.push_str(" · stale");
+    }
+    candidates.push(Candidate {
+        segment: FooterSegment {
+            text: truncate(&state, width),
+            role: SegmentRole::State,
+            action: Some(FooterAction::Status),
+        },
+        priority: 0,
+        min_width: 1,
+    });
+    if let Some(tokens) = facts.lifetime.filter(|tokens| {
+        tokens.input.is_finite()
+            && tokens.output.is_finite()
+            && (tokens.input > 0.0 || tokens.output > 0.0)
+    }) {
+        candidates.push(Candidate {
+            segment: FooterSegment {
+                text: format!(
+                    "{} in/{} out",
+                    compact(tokens.input),
+                    compact(tokens.output)
+                ),
+                role: SegmentRole::Tokens,
+                action: Some(FooterAction::Usage),
+            },
+            priority: 3,
+            min_width: 50,
+        });
+    }
+    let cost = facts.cost.filter(|cost| cost.is_finite() && *cost >= 0.0);
+    let cost_text = cost.map_or_else(|| "cost —".to_owned(), |cost| format!("${cost:.2}"));
+    candidates.push(Candidate {
+        segment: FooterSegment {
+            text: cost_text,
+            role: SegmentRole::Cost,
+            action: Some(FooterAction::Usage),
+        },
+        priority: 4,
+        min_width: 50,
+    });
+    if facts.queued > 0 {
+        candidates.push(Candidate {
+            segment: FooterSegment {
+                text: format!("queued {}", facts.queued),
+                role: SegmentRole::Queue,
+                action: Some(FooterAction::QueueInspect),
+            },
+            priority: 1,
+            min_width: 1,
+        });
+    }
+
+    let eligible = candidates
+        .iter()
+        .filter(|candidate| candidate.min_width <= width)
+        .collect::<Vec<_>>();
+    let mut kept: Vec<&Candidate> = Vec::new();
+    let mut used = 0usize;
+    let mut by_priority = eligible.clone();
+    by_priority.sort_by_key(|candidate| candidate.priority);
+    for candidate in by_priority {
+        let extra = candidate.segment.text.width();
+        let needed = extra + usize::from(!kept.is_empty()) * SEPARATOR.width();
+        if used + needed <= usize::from(width) {
+            used += needed;
+            kept.push(candidate);
+        }
+    }
+    kept.sort_by_key(|candidate| display_order(candidate.segment.role));
+    kept.into_iter()
+        .map(|candidate| candidate.segment.clone())
+        .collect()
+}
+
+fn display_order(role: SegmentRole) -> u8 {
+    match role {
+        SegmentRole::Agent => 0,
+        SegmentRole::Model => 1,
+        SegmentRole::State => 2,
+        SegmentRole::Tokens => 3,
+        SegmentRole::Cost => 4,
+        SegmentRole::Queue => 5,
+    }
+}
+
+/// Renders the projected segments as one line. This is the deterministic
+/// assertion surface for the projection tests; the renderer paints styled
+/// spans at the same cell positions it reports in its hit map.
+#[cfg(test)]
+#[must_use]
+pub fn footer_text(segments: &[FooterSegment]) -> String {
+    segments
+        .iter()
+        .map(|segment| segment.text.as_str())
+        .collect::<Vec<_>>()
+        .join(SEPARATOR)
+}
+
+fn truncate(text: &str, width: u16) -> String {
+    let limit = usize::from(width);
+    if text.width() <= limit {
+        return text.to_owned();
+    }
+    let mut out = String::new();
+    for character in text.chars() {
+        let next = out.width() + UnicodeWidthStr::width(character.to_string().as_str());
+        if next > limit.saturating_sub(1) {
+            break;
+        }
+        out.push(character);
+    }
+    out.push('…');
+    out
+}
+
+fn compact(value: f64) -> String {
+    if !value.is_finite() || value < 0.0 {
+        return "—".to_owned();
+    }
+    if value >= 1_000_000.0 {
+        return format!("{:.1}M", value / 1_000_000.0);
+    }
+    if value >= 1_000.0 {
+        return format!("{:.0}k", value / 1_000.0);
+    }
+    format!("{value:.0}")
+}
+
+#[cfg(test)]
+mod tests {
+    use harness_api::ModelRef;
+    use harness_api::Usage;
+    use unicode_width::UnicodeWidthStr;
+
+    use super::footer_segments;
+    use super::footer_text;
+    use super::ExecutionState;
+    use super::FooterAction;
+    use super::FooterFacts;
+    use super::SegmentRole;
+
+    fn facts<'a>(
+        agent: Option<&'a str>,
+        model: Option<&'a ModelRef>,
+        tokens: Option<&'a Usage>,
+        cost: Option<f64>,
+    ) -> FooterFacts<'a> {
+        FooterFacts {
+            agent,
+            model,
+            state: ExecutionState::Idle,
+            queued: 0,
+            lifetime: tokens,
+            cost,
+            stale: false,
+        }
+    }
+
+    fn roles(width: u16, facts: &FooterFacts<'_>) -> Vec<SegmentRole> {
+        footer_segments(facts, width)
+            .into_iter()
+            .map(|segment| segment.role)
+            .collect()
+    }
+
+    #[test]
+    fn ordinary_width_shows_every_verified_figure() {
+        let model = ModelRef {
+            id: "qwen/model".to_owned(),
+            provider_id: "local".to_owned(),
+            variant: Some("high".to_owned()),
+        };
+        let tokens = Usage {
+            input: 84_000.0,
+            output: 12_000.0,
+            ..Usage::default()
+        };
+        let line = footer_text(&footer_segments(
+            &facts(Some("build"), Some(&model), Some(&tokens), Some(0.38)),
+            120,
+        ));
+        assert!(line.contains("build"), "agent identity: {line}");
+        assert!(
+            line.contains("local/qwen/model#high"),
+            "model identity: {line}"
+        );
+        assert!(
+            line.contains("working") || line.contains("idle"),
+            "state: {line}"
+        );
+        assert!(line.contains("84k in/12k out"), "lifetime tokens: {line}");
+        assert!(line.ends_with("$0.38"), "server-reported spend: {line}");
+    }
+
+    #[test]
+    fn absent_usage_never_becomes_zero_or_a_fresh_looking_percentage() {
+        let line = footer_text(&footer_segments(&facts(None, None, None, None), 100));
+        assert!(
+            line.contains("cost —"),
+            "absent cost must be explicit: {line}"
+        );
+        assert!(
+            !line.contains("0 in/0 out"),
+            "absent tokens must not read as zero: {line}"
+        );
+        assert!(
+            !line.contains('%'),
+            "no percentage without a verified limit: {line}"
+        );
+    }
+
+    #[test]
+    fn server_reported_zero_is_exact() {
+        let line = footer_text(&footer_segments(&facts(None, None, None, Some(0.0)), 100));
+        assert!(line.ends_with("$0.00"), "reported zero spend: {line}");
+    }
+
+    #[test]
+    fn narrow_widths_keep_state_and_queue_but_drop_detail() {
+        let mut input = facts(None, None, None, Some(1.25));
+        input.state = ExecutionState::Working;
+        input.queued = 3;
+        let narrow = roles(40, &input);
+        assert_eq!(narrow, [SegmentRole::State, SegmentRole::Queue]);
+        let line = footer_text(&footer_segments(&input, 40));
+        assert!(line.contains("working"), "state survives: {line}");
+        assert!(
+            line.contains("queued 3"),
+            "actionable queue survives: {line}"
+        );
+        assert!(
+            !line.contains('$'),
+            "spend is dropped at 40 columns: {line}"
+        );
+    }
+
+    #[test]
+    fn mid_width_keeps_agent_and_money_but_shortens_the_model() {
+        let model = ModelRef {
+            id: "qwen/model".to_owned(),
+            provider_id: "local".to_owned(),
+            variant: Some("high".to_owned()),
+        };
+        let tokens = Usage {
+            input: 84_000.0,
+            output: 12_000.0,
+            ..Usage::default()
+        };
+        let line = footer_text(&footer_segments(
+            &facts(Some("build"), Some(&model), Some(&tokens), Some(0.38)),
+            80,
+        ));
+        assert!(line.contains("build"), "agent survives at 80: {line}");
+        assert!(line.contains("qwen/model#high"), "short model: {line}");
+        assert!(
+            !line.contains("local/"),
+            "provider is dropped at 80: {line}"
+        );
+        assert!(
+            line.contains("84k in/12k out"),
+            "tokens survive at 80: {line}"
+        );
+        assert!(line.ends_with("$0.38"), "spend survives at 80: {line}");
+    }
+
+    #[test]
+    fn usage_segments_open_the_usage_popup_and_state_opens_status() {
+        let model = ModelRef {
+            id: "qwen/model".to_owned(),
+            provider_id: "local".to_owned(),
+            variant: None,
+        };
+        let tokens = Usage {
+            input: 84_000.0,
+            output: 12_000.0,
+            ..Usage::default()
+        };
+        let segments = footer_segments(
+            &facts(Some("build"), Some(&model), Some(&tokens), Some(0.38)),
+            120,
+        );
+        let action = |role| {
+            segments
+                .iter()
+                .find(|segment| segment.role == role)
+                .and_then(|segment| segment.action)
+        };
+        assert_eq!(action(SegmentRole::State), Some(FooterAction::Status));
+        assert_eq!(action(SegmentRole::Tokens), Some(FooterAction::Usage));
+        assert_eq!(action(SegmentRole::Cost), Some(FooterAction::Usage));
+    }
+
+    #[test]
+    fn only_visible_segments_carry_click_actions() {
+        let segments = footer_segments(&facts(Some("build"), None, None, Some(0.0)), 40);
+        assert_eq!(segments.len(), 1, "only state fits at 40 columns");
+        assert_eq!(
+            segments[0].role,
+            SegmentRole::State,
+            "agent is not painted at 40 columns"
+        );
+        assert_eq!(
+            segments[0].action,
+            Some(FooterAction::Status),
+            "state still binds to status"
+        );
+        assert!(
+            segments
+                .iter()
+                .all(|segment| segment.action.is_none() || segment.text.width() <= 40),
+            "no painted action may overflow its row"
+        );
+    }
+
+    #[test]
+    fn stale_state_is_marked_without_pretending_to_be_fresh() {
+        let mut stale = facts(None, None, None, Some(0.0));
+        stale.stale = true;
+        let line = footer_text(&footer_segments(&stale, 100));
+        assert!(line.contains("stale"), "staleness is visible: {line}");
+    }
+}

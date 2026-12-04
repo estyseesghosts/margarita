@@ -1,0 +1,327 @@
+{
+  "schema": "margarita.fixture-corpus.v1",
+  "baseline_sandcat": "1d3d1860282d81fb8e9eb2d3e1d6cebc4f66844f",
+  "baseline_ts": "fe212134632c198b65c69b723a318c6e42823b9b",
+  "size_matrix": [[40, 12], [60, 18], [80, 24], [100, 30], [120, 35], [160, 48]],
+  "cases": [
+    {
+      "id": "many-reads-live-call",
+      "task": "03",
+      "severity": "P2",
+      "source": { "ts": "src/domain/transcript.ts:foldAssistant", "audit": "A02 §5" },
+      "reference": "One compact count with a single live continuation; all calls inspectable",
+      "defect": "A collapsed group could hide its live call behind a bare count",
+      "items": [
+        { "kind": "UserText", "heading": "", "body": "survey the repo" },
+        { "kind": "ToolGroup", "heading": "Work", "children": [
+          { "repeat": 20, "of": { "name": "read", "label": "Read src/f{index}.rs", "status": "Completed", "body": "contents of f{index}" } },
+          { "repeat": 5, "of": { "name": "grep", "label": "Search p{index}", "status": "Completed", "body": "1 match" } },
+          { "name": "bash", "label": "Shell cargo test", "status": "Running", "body": "" }
+        ] }
+      ],
+      "expected": {
+        "compact": ["Read 20 files, searched for 5 patterns, ran 1 shell command…", "└ $ cargo test"],
+        "detailed": ["● Search p04"],
+        "absent": ["Ran 1 tool"],
+        "max_rows": 40
+      }
+    },
+    {
+      "id": "read-edit-read",
+      "task": "03",
+      "severity": "P1",
+      "source": { "ts": "src/domain/transcript.ts:mergeAdjacentGroups", "audit": "A02 §4" },
+      "reference": "Mixed investigation and edit stay in source order; edit evidence separate",
+      "defect": "A mixed group could swap all rows for a single diff blob",
+      "items": [
+        { "kind": "ToolGroup", "heading": "Work", "children": [
+          { "name": "read", "label": "Read a.rs", "status": "Completed", "body": "before" },
+          { "name": "edit", "label": "Edit a.rs", "status": "Completed", "body": "a.rs +2 -1", "patch": ["@@ -1 +1 @@", "-old", "+new", "+extra"] },
+          { "name": "read", "label": "Read a.rs", "status": "Completed", "body": "after" }
+        ] }
+      ],
+      "expected": {
+        "compact": ["Read 1 file", "● Update(a.rs)", "└ Added 2 lines, removed 1 line"],
+        "detailed": ["-old", "+new"],
+        "absent": [],
+        "max_rows": 60
+      }
+    },
+    {
+      "id": "three-edits-same-file",
+      "task": "03",
+      "severity": "P1",
+      "source": { "ts": "docs/05-conversation-rendering.md", "audit": "A05 §6" },
+      "reference": "Three edits each remain targetable; no fabricated net diff",
+      "defect": "Repeated edits could be deduplicated into one synthetic patch",
+      "items": [
+        { "kind": "ToolGroup", "heading": "Work", "children": [
+          { "repeat": 3, "of": { "name": "edit", "label": "Edit a.rs", "status": "Completed", "body": "a.rs +1", "patch": ["@@ -{index} +0,1 @@", "+line {index}"] } }
+        ] }
+      ],
+      "expected": {
+        "compact": ["Edited 3 files"],
+        "detailed": ["+line 00", "+line 02"],
+        "absent": ["net diff"],
+        "max_rows": 60
+      }
+    },
+    {
+      "id": "success-and-failed-tool-results",
+      "task": "06",
+      "severity": "P1",
+      "source": { "ts": "src/ui/transcript-view.tsx:ToolView", "audit": "A02 §4" },
+      "reference": "A failed tool is named with an actionable error beside successful work",
+      "defect": "Failures could be folded into a successful aggregate",
+      "items": [
+        { "kind": "ToolGroup", "heading": "Work", "children": [
+          { "name": "read", "label": "Read ok.rs", "status": "Completed", "body": "ok" },
+          { "name": "bash", "label": "Shell make", "status": "Failed", "body": "error: target 'all' not found" }
+        ] }
+      ],
+      "expected": {
+        "compact": ["● Shell make", "error: target 'all' not found"],
+        "detailed": ["error: target 'all' not found"],
+        "absent": [],
+        "max_rows": 40
+      }
+    },
+    {
+      "id": "shell-running-done-failed",
+      "task": "11",
+      "severity": "P1",
+      "source": { "ts": "src/domain/transcript.ts:boundedTailPreview", "audit": "A03 §2" },
+      "reference": "Live tail newest lines; final status and exit only when server reports them",
+      "defect": "All shells were rendered as a permanent three-line tail with no status",
+      "items": [
+        { "kind": "Shell", "heading": "cargo test", "status": "Running", "body": "l1\nl2\nl3\nl4\nl5\nl6" },
+        { "kind": "Shell", "heading": "cargo build", "status": "Completed", "body": "finished", "exit_code": 0 },
+        { "kind": "Shell", "heading": "cargo clippy", "status": "Failed", "body": "error: lint failed", "exit_code": 101 }
+      ],
+      "expected": {
+        "compact": ["cargo test", "running", "cargo build", "cargo clippy", "failed"],
+        "detailed": ["l5", "l6", "error: lint failed"],
+        "absent": [],
+        "max_rows": 80
+      }
+    },
+    {
+      "id": "nested-execute-late-failure",
+      "task": "07",
+      "severity": "P1",
+      "source": { "ts": "src/domain/tool-children.ts:pagedToolChildren", "audit": "A02 §3" },
+      "reference": "100 children, failures prioritized, one bounded page, true totals",
+      "defect": "A flat wall of child names hid the late failure and had no total",
+      "items": [
+        { "kind": "ToolGroup", "heading": "Execute", "children": [
+          { "repeat": 100, "of": { "name": "read", "label": "Nested {index}", "status": "Completed", "body": "ok" } },
+          { "name": "bash", "label": "Nested 99", "status": "Failed", "body": "late failure" }
+        ] }
+      ],
+      "expected": {
+        "compact": ["Read 100 files", "late failure"],
+        "detailed": ["late failure"],
+        "absent": [],
+        "max_rows": 60
+      }
+    },
+    {
+      "id": "child-agent",
+      "task": "12",
+      "severity": "P2",
+      "source": { "ts": "src/domain/worker.ts", "audit": "A04 §4" },
+      "reference": "Delegation is a long-lived child with its own real status",
+      "defect": "Delegation could be shown as a completed one-line tool",
+      "items": [
+        { "kind": "ToolGroup", "heading": "Work", "children": [
+          { "name": "task", "label": "Agent reviewer", "status": "Running", "body": "" }
+        ] }
+      ],
+      "expected": {
+        "compact": ["Agent reviewer"],
+        "detailed": ["Agent reviewer"],
+        "absent": [],
+        "max_rows": 20
+      }
+    },
+    {
+      "id": "interrupted-work",
+      "task": "13",
+      "severity": "P2",
+      "source": { "ts": "src/ui/transcript-view.tsx:ExecutionMarkerView", "audit": "A01 §1" },
+      "reference": "An interrupted turn becomes a static marker; no running animation remains",
+      "defect": "A finished turn could keep the orbital marker",
+      "items": [
+        { "kind": "AssistantText", "heading": "", "body": "working" },
+        { "kind": "Marker", "heading": "Interrupted", "body": "" }
+      ],
+      "expected": {
+        "compact": [],
+        "detailed": ["Interrupted"],
+        "absent": ["Running"],
+        "max_rows": 20
+      }
+    },
+    {
+      "id": "actual-and-unavailable-reasoning",
+      "task": "04",
+      "severity": "P1",
+      "source": { "ts": "src/domain/transcript.ts:reasoningVisible", "audit": "A08 §2" },
+      "reference": "Reasoning text only when supplied; tokens alone never become invented prose",
+      "defect": "Token-only reasoning could be rendered as fabricated text",
+      "items": [
+        { "kind": "Reasoning", "heading": "Reasoning", "body": "checked the cache" },
+        { "kind": "Reasoning", "heading": "Reasoning", "body": "" }
+      ],
+      "expected": {
+        "compact": [],
+        "detailed": ["checked the cache"],
+        "absent": ["Ran 1 tool"],
+        "max_rows": 20
+      }
+    },
+    {
+      "id": "large-diff",
+      "task": "09",
+      "severity": "P1",
+      "source": { "ts": "src/domain/edit-diff.ts", "audit": "A05 §3" },
+      "reference": "Bounded inline preview, truthful hidden count, full-row backgrounds",
+      "defect": "A 400-line patch could occupy the whole transcript",
+      "items": [
+        { "kind": "ToolGroup", "heading": "Work", "children": [
+          { "repeat": 400, "of": { "name": "edit", "label": "Edit big.rs", "status": "Completed", "body": "big.rs +1", "patch": ["@@ -{index} +0,1 @@", "+line {index}"] } }
+        ] }
+      ],
+      "expected": {
+        "compact": ["Edited 400 files"],
+        "detailed": ["+line 399"],
+        "absent": [],
+        "max_rows": 120
+      }
+    },
+    {
+      "id": "huge-minified-json",
+      "task": "19",
+      "severity": "P2",
+      "source": { "ts": "src/ui/transcript-view.tsx:MarkdownBody", "audit": "A08 §1" },
+      "reference": "One bounded physical row; exact source retained for copy",
+      "defect": "A minified payload could be word-wrapped into hundreds of rows",
+      "items": [
+        { "kind": "ToolGroup", "heading": "Work", "children": [
+          { "name": "read", "label": "Read bundle.json", "status": "Completed", "body": "{\"k\":\"vvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvv\"}" }
+        ] }
+      ],
+      "expected": {
+        "compact": ["Read 1 file"],
+        "detailed": ["bundle.json"],
+        "absent": [],
+        "max_rows": 40
+      }
+    },
+    {
+      "id": "ten-thousand-short-messages",
+      "task": "21",
+      "severity": "P1",
+      "source": { "ts": "docs/27-performance.md", "audit": "A08 §5" },
+      "reference": "Visible work is bounded and does not grow with all loaded rows",
+      "defect": "Per-frame source lookup scanned the whole history",
+      "items": [
+        { "repeat": 10000, "of": { "kind": "AssistantText", "heading": "", "body": "short {index}" } }
+      ],
+      "expected": {
+        "compact": ["short 9999"],
+        "detailed": [],
+        "absent": [],
+        "max_rows": 80
+      }
+    },
+    {
+      "id": "two-servers-same-id",
+      "task": "12",
+      "severity": "P1",
+      "source": { "ts": "src/app/controller.ts", "audit": "A07 §2" },
+      "reference": "Equal upstream IDs on two servers remain distinct operations",
+      "defect": "An unqualified ID could target the wrong server",
+      "items": [
+        { "kind": "UserText", "heading": "", "body": "same upstream id on second server", "server": "second" }
+      ],
+      "expected": {
+        "compact": ["same upstream id on second server"],
+        "detailed": [],
+        "absent": [],
+        "max_rows": 20
+      }
+    },
+    {
+      "id": "moved-project",
+      "task": "17",
+      "severity": "P2",
+      "source": { "ts": "src/app/overview-projection.ts", "audit": "A09 §1" },
+      "reference": "A moved project keeps its session identity and new location",
+      "defect": "Grouping by basename could merge two projects",
+      "items": [
+        { "kind": "UserText", "heading": "", "body": "resume after move", "location": "/new/path/repo" }
+      ],
+      "expected": {
+        "compact": ["resume after move"],
+        "detailed": [],
+        "absent": [],
+        "max_rows": 20
+      }
+    },
+    {
+      "id": "stale-offline-snapshot",
+      "task": "14",
+      "severity": "P1",
+      "source": { "ts": "src/domain/footer.ts", "audit": "A09 §4" },
+      "reference": "Stale or offline figures are labeled, never shown as fresh",
+      "defect": "Cached figures could look live after disconnect",
+      "items": [
+        { "kind": "UserText", "heading": "", "body": "offline" }
+      ],
+      "expected": {
+        "compact": ["offline"],
+        "detailed": [],
+        "absent": [],
+        "max_rows": 20
+      }
+    },
+    {
+      "id": "usage-before-after-compaction",
+      "task": "14",
+      "severity": "P1",
+      "source": { "ts": "src/domain/usage-analytics.ts", "audit": "A09 §4" },
+      "reference": "Lifetime tokens stay cumulative while context resets at a completed compaction",
+      "defect": "Lifetime totals could be mistaken for current context occupancy",
+      "items": [
+        { "kind": "Marker", "heading": "Compacted", "body": "" },
+        { "kind": "AssistantText", "heading": "", "body": "after compaction" }
+      ],
+      "expected": {
+        "compact": [],
+        "detailed": ["Compacted", "after compaction"],
+        "absent": [],
+        "max_rows": 20
+      }
+    },
+    {
+      "id": "non-ascii-paths",
+      "task": "19",
+      "severity": "P2",
+      "source": { "ts": "src/domain/text-width.ts", "audit": "A08 §4" },
+      "reference": "Wide and combining characters stay inside their cell budget",
+      "defect": "Byte length could be mistaken for terminal cell width",
+      "items": [
+        { "kind": "ToolGroup", "heading": "Work", "children": [
+          { "name": "read", "label": "Read 日本語/ファイル.rs", "status": "Completed", "body": "e\u0301界" }
+        ] }
+      ],
+      "expected": {
+        "compact": ["Read"],
+        "detailed": ["Read"],
+        "absent": [],
+        "max_rows": 40
+      }
+    }
+  ]
+}

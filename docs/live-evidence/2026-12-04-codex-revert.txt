@@ -1,0 +1,71 @@
+Sanitized live trace — throwaway Codex history rollback, 2026-12-04
+==================================================================
+
+Host: Windows (win32). Terminal: ConPTY, 30x100. Throwaway profile DB,
+temporary `CODEX_HOME` with a copied throwaway login, and a disposable git
+tree. Only model: `gpt-6-luna`.
+
+Connection
+----------
+Observed header:
+  codex/gpt-6-luna · connected · cost —
+
+Daemon: disposable app-server 0.173.0-alpha.4.1 on a temporary control socket.
+The user's own Codex daemon and configuration were not used or changed.
+
+First-turn admission
+--------------------
+On a brand-new thread the first prompt still reports:
+  thread 01a23fc7-ee33-7001-81e2-b98023dcf097 is not materialized yet;
+  thread/turns/list is unavailable
+  Initial prompt kept in the draft · the composer changed
+
+Ctrl+C clears the kept draft. The next prompts are accepted and answered:
+  ❯ Reply with exactly: keep this turn
+  ● keep this turn
+  ❯ Reply with exactly: drop this turn
+  ● drop this turn
+
+History-only rollback
+---------------------
+TUI keys: /revert, Enter (leave the default newest selection), Esc
+
+Observed picker:
+  ┌ Revert · remove turns ───────────────────────────────────────────────┐
+  │ History only — files on disk are not changed                         │
+  │ 1796366415598 Reply with exactly: keep this turn                     │
+  │› 1796366443215 Reply with exactly: drop this turn                    │
+  │ Files: unchanged by a history-only revert                           │
+  │ Esc Close  ↑/↓ Turn  Enter Remove this and later turns               │
+  └──────────────────────────────────────────────────────────────────────┘
+
+Observed result:
+  Removing the selected turns…
+  Turns removed. Files were not changed.
+
+The same thread was then resumed by id in a fresh Margarita process:
+  codex/gpt-6-luna · idle · $0.00
+  ❯ Reply with exactly: keep this turn
+  ● keep this turn
+
+The newest turn ("drop this turn") is gone; the earlier turn and its reply
+remain.
+
+File check
+----------
+The disposable tree contained `notes.txt = "original contents"` and was clean
+before the run.
+  git status --short        (no output)
+  git hash-object notes.txt 0ad0579c8da2ba956d3d62e8962fa3739debe65a
+  git rev-parse HEAD:notes.txt
+                            0ad0579c8da2ba956d3d62e8962fa3739debe65a
+
+Result: PASS. Codex history removal dropped the selected later turn, kept the
+earlier transcript, and left every file byte-for-byte unchanged.
+
+A second run selected the oldest boundary and removed all turns, also reporting
+`Turns removed. Files were not changed.` with the same clean tree. Raw screen
+captures were kept only in the temporary directory and were deleted with it.
+
+Cleanup: the temporary tree, profile, copied throwaway login and disposable
+app-server daemon were removed after the run.

@@ -1,0 +1,2708 @@
+//! Typed OpenCode operations and asynchronous completion reconciliation.
+
+use std::path::PathBuf;
+
+use anyhow::Context;
+
+use anyhow::Result;
+use client_core::ComposerIntent;
+use client_core::LocalInvocation;
+use client_core::OperationOutcome;
+use client_core::SessionMutation;
+use client_core::{CommandCatalog, IntentContext};
+use crossterm::event::KeyEvent;
+use crossterm::event::KeyEventKind;
+use harness_api::ModelRef;
+use harness_api::PromptDraft;
+use identity::SessionId;
+use identity::SessionKey;
+use runtime::CommandOutcome;
+use runtime::CreateSessionOutcome;
+use runtime::DiffOutcome;
+use runtime::InteractionReplyOutcome;
+use runtime::SubmissionOutcome;
+use tokio::task::JoinSet;
+
+use crate::catalog::CatalogChoice;
+
+use crate::catalog::CatalogKind;
+
+use crate::catalog::CatalogPicker;
+
+use crate::catalog::PickerAction;
+use crate::catalog::PickerScope;
+use identity::LocationKey;
+use identity::ServerId;
+
+use super::{
+    NewChoice, NewEditor, NewLocationDefaults, NewLocationRead, NewModelSource, StoredSubmission,
+};
+use crate::draft_store;
+use crate::editor::Editor;
+use crate::export;
+use crate::history::HistoryAction;
+use crate::history::HistoryView;
+use crate::local_extension::LocalExtension;
+use crate::model_defaults;
+use crate::model_defaults::DefaultScope;
+use crate::model_defaults::ModelDefaultAction;
+use crate::plan::PlanState;
+use crate::plan::PlanView;
+use crate::rewind::RewindAction;
+use crate::rewind::RewindMode;
+use crate::rewind::RewindView;
+use crate::service::ClientService;
+
+use super::App;
+
+use super::Completion;
+use super::RevertStep;
+
+use super::Route;
+
+impl App {
+    pub(super) fn action(&self, steer: bool) -> client_core::ComposerAction {
+        let busy = self.snapshot.as_ref().is_some_and(|snapshot| {
+            snapshot.sessions.iter().any(|summary| {
+                Some(&summary.key) == self.session.as_ref() && summary.activity.is_working()
+            })
+        });
+        client_core::resolve_composer_action(busy, steer)
+    }
+
+    pub(super) async fn submit(
+        &mut self,
+        service: &mut ClientService,
+        effects: &mut JoinSet<Completion>,
+        steer: bool,
+    ) -> Result<()> {
+        self.submit_with_intent(service, effects, steer, false)
+            .await
+    }
+
+    pub(super) async fn submit_with_intent(
+        &mut self,
+        service: &mut ClientService,
+        effects: &mut JoinSet<Completion>,
+        steer: bool,
+        literal: bool,
+    ) -> Result<()> {
+        let Some(session) = self.session.clone() else {
+            return Ok(());
+        };
+        let Some(draft) = self.drafts.get(&session) else {
+            return Ok(());
+        };
+        if draft.pending || draft.editor.text().trim().is_empty() {
+            return Ok(());
+        }
+        let input = draft.editor.text().to_owned();
+        let revision = draft.revision;
+        if !literal {
+            if let Some(extension) = crate::local_extension::parse(&input) {
+                return self
+                    .local_extension(service, effects, &session, revision, extension)
+                    .await;
+            }
+            if let Some(command) = crate::goal::parse_command(&input) {
+                // The visible snapshot is the one the reader acted on; refuse
+                // before dispatch when it says this harness has no goals.
+                if matches!(command, Ok(crate::goal::GoalCommand::Change(_))) {
+                    if let Some(reason) = self.snapshot.as_ref().and_then(|snapshot| {
+                        snapshot
+                            .capabilities
+                            .state(harness_api::Feature::Goals)
+                            .reason()
+                    }) {
+                        anyhow::bail!("native goals are unavailable: {reason}");
+                    }
+                }
+                return self.native_goal(service, effects, &session, command).await;
+            }
+            if crate::review::is_command(&input) && self.open_review()? {
+                return Ok(());
+            }
+        }
+        let intent = if literal {
+            ComposerIntent::Prompt(input.clone())
+        } else {
+            let snapshot = service.snapshot(session.server());
+            let ready = snapshot
+                .as_deref()
+                .filter(|snapshot| snapshot.status == runtime::ConnectionStatus::Ready);
+            let commands = ready
+                .and_then(|snapshot| snapshot.catalog_for(&session))
+                .and_then(|catalog| catalog.commands.loaded());
+            client_core::classify_composer_text(
+                &input,
+                IntentContext {
+                    has_session: true,
+                    connected: ready.is_some(),
+                    has_attachments: false,
+                    catalog: commands.map_or(CommandCatalog::Unavailable, CommandCatalog::Current),
+                    capabilities: ready.map(|snapshot| snapshot.capabilities),
+                },
+            )
+        };
+        match intent {
+            ComposerIntent::Prompt(text) => {
+                self.dispatch_prompt(service, effects, &session, input, text, steer)
+                    .await?;
+            }
+            ComposerIntent::LocalCommand(LocalInvocation::Steer(text)) => {
+                self.dispatch_prompt(service, effects, &session, input, text, true)
+                    .await?;
+            }
+            ComposerIntent::Invalid(error) => return Err(error.into()),
+            ComposerIntent::ShellCommand(command) => {
+                let prepared = service.coordinator_mut().prepare_shell(&session, command)?;
+                effects.spawn(async move {
+                    Completion::Command {
+                        result: prepared.dispatch().await,
+                        revision,
+                    }
+                });
+                self.mark_pending(&session);
+            }
+            ComposerIntent::ServerCommand { name, arguments } => {
+                let args = PromptDraft {
+                    text: arguments,
+                    ..PromptDraft::default()
+                };
+                let prepared = service
+                    .coordinator_mut()
+                    .prepare_named_command(&session, name, args)?;
+                effects.spawn(async move {
+                    Completion::Command {
+                        result: prepared.dispatch().await,
+                        revision,
+                    }
+                });
+                self.mark_pending(&session);
+            }
+            ComposerIntent::LocalCommand(LocalInvocation::Compact) => {
+                self.request_compaction(service, effects, &session, revision)?;
+            }
+            ComposerIntent::LocalCommand(command) => {
+                match command {
+                    LocalInvocation::Transcript => {
+                        self.detailed = !self.detailed;
+                        self.project();
+                    }
+                    LocalInvocation::Diff => self.request_changes(service, effects, None)?,
+                    LocalInvocation::History => self.open_history()?,
+                    LocalInvocation::Rewind => {
+                        self.open_rewind(service, effects, RewindMode::Staged)?
+                    }
+                    LocalInvocation::Revert => {
+                        self.open_rewind(service, effects, RewindMode::RemoveTurns)?
+                    }
+                    LocalInvocation::Criteria(text) => {
+                        self.criteria_command(service, effects, &session, text)?
+                    }
+                    LocalInvocation::Plan(request) => {
+                        self.plan_command(service, effects, &session, request)
+                            .await?
+                    }
+                    LocalInvocation::Sessions => {
+                        self.overview.select_session(&session);
+                        self.route = Route::Overview;
+                    }
+                    LocalInvocation::Help => self.route = Route::Help,
+                    LocalInvocation::Queue => self.open_queue(),
+                    LocalInvocation::Export => self.route = Route::Export(Editor::new()),
+                    LocalInvocation::Status => self.open_status(service, effects)?,
+                    LocalInvocation::Usage => self.open_usage(service, effects)?,
+                    LocalInvocation::Agent(None) => self.open_catalog(CatalogKind::Agent)?,
+                    LocalInvocation::Model(None) => self.open_catalog(CatalogKind::Model)?,
+                    LocalInvocation::Interrupt => {
+                        Self::interrupt(service, effects, session.clone())?
+                    }
+                    LocalInvocation::CopyLastResponse => {
+                        self.notice = self.copy_last_response();
+                    }
+                    LocalInvocation::New => {
+                        // A blank new session in this conversation's directory,
+                        // created on the server with its first prompt.
+                        self.overview_project = self
+                            .session_summary()
+                            .and_then(|summary| {
+                                identity::LocationKey::try_new(summary.location.clone()).ok()
+                            })
+                            .map(|location| (location, session.server()));
+                        self.fresh = true;
+                        self.overview_focused = true;
+                        self.fresh_greeting = crate::welcome::greeting(&self.recent_greetings);
+                        self.route = Route::Overview;
+                    }
+                    LocalInvocation::Fork => {
+                        self.mutate(
+                            service,
+                            effects,
+                            &session,
+                            SessionMutation::Fork { before: None },
+                        )?;
+                    }
+                    LocalInvocation::Rename(title) => {
+                        self.mutate(
+                            service,
+                            effects,
+                            &session,
+                            SessionMutation::Rename { title },
+                        )?;
+                    }
+                    LocalInvocation::Agent(Some(id)) => {
+                        let prepared = service
+                            .coordinator_mut()
+                            .prepare_switch_agent(&session, id)?;
+                        let target = session.clone();
+                        effects.spawn(async move {
+                            Completion::Notice {
+                                session: Some(target),
+                                text: switch_notice(prepared.dispatch().await),
+                            }
+                        });
+                    }
+                    LocalInvocation::Model(Some(choice)) => {
+                        let snapshot = service
+                            .snapshot(session.server())
+                            .context("waiting for the server snapshot")?;
+                        let model = ModelRef {
+                            id: choice.model,
+                            provider_id: choice.provider,
+                            variant: choice.variant,
+                        };
+                        self.defer_model(&snapshot, session.clone(), model);
+                    }
+                    LocalInvocation::Effort(variant) => {
+                        let snapshot = service
+                            .snapshot(session.server())
+                            .context("waiting for the server snapshot")?;
+                        let current = self.pending_models.get(&session).cloned().or_else(|| {
+                            snapshot
+                                .sessions
+                                .iter()
+                                .find(|summary| summary.key == session)
+                                .and_then(|summary| summary.model.clone())
+                        });
+                        let mut model = current.context("this session has no model yet")?;
+                        model.variant = Some(variant);
+                        self.defer_model(&snapshot, session.clone(), model);
+                    }
+                    LocalInvocation::Steer(_) => {
+                        anyhow::bail!("steer is dispatched before local command handling")
+                    }
+                    LocalInvocation::Compact => {
+                        anyhow::bail!("compaction is dispatched before local command handling")
+                    }
+                }
+                self.finish_command_draft(service, &session, revision, true)
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn local_extension(
+        &mut self,
+        service: &mut ClientService,
+        effects: &mut JoinSet<Completion>,
+        session: &SessionKey,
+        revision: u64,
+        extension: LocalExtension,
+    ) -> Result<()> {
+        match extension {
+            LocalExtension::ModelDefault(action) => {
+                self.model_default_command(session, action).await?;
+            }
+            LocalExtension::Effort => self.open_effort()?,
+            LocalExtension::Revert => {
+                // `/revert` removes turns only; it needs the harness's
+                // history-only operation, not staged rewinds.
+                let snapshot = self
+                    .snapshot
+                    .as_ref()
+                    .context("waiting for the server snapshot")?;
+                if snapshot
+                    .capabilities
+                    .state(harness_api::Feature::HistoryRevert)
+                    .reason()
+                    .is_some()
+                {
+                    anyhow::bail!("/revert is not available on this server.");
+                }
+                self.open_rewind(service, effects, RewindMode::RemoveTurns)?;
+            }
+            LocalExtension::DiffTurn => {
+                let from = self.newest_user_message();
+                if from.is_none() {
+                    self.notice =
+                        "No user message is loaded; showing the whole session.".to_owned();
+                }
+                self.request_changes(service, effects, from)?;
+            }
+        }
+        self.finish_command_draft(service, session, revision, true)
+            .await
+    }
+
+    /// `/model default show|set|clear [user|project]`.
+    ///
+    /// Only an explicit command writes a pin. A pin is stored through the
+    /// shared revisioned [`client_core::model_choice`] record so another
+    /// process's unrelated scope is never overwritten.
+    async fn model_default_command(
+        &mut self,
+        session: &SessionKey,
+        action: Option<ModelDefaultAction>,
+    ) -> Result<()> {
+        let Some(action) = action else {
+            self.notice = "Usage: /model default [show|set|clear] [user|project]".to_owned();
+            return Ok(());
+        };
+        let Some(storage) = self.storage.clone() else {
+            self.notice = "Local storage is not available.".to_owned();
+            return Ok(());
+        };
+        let location = self
+            .session_summary()
+            .map(|summary| summary.location.clone())
+            .unwrap_or_default();
+        if location.is_empty()
+            && matches!(
+                action,
+                ModelDefaultAction::Set(DefaultScope::Project)
+                    | ModelDefaultAction::Clear(DefaultScope::Project)
+            )
+        {
+            self.notice =
+                "This session's directory is not available for a project default.".to_owned();
+            return Ok(());
+        }
+        match action {
+            ModelDefaultAction::Show => {
+                let user_key = model_defaults::key(DefaultScope::User, session.server(), &location);
+                let project_key =
+                    model_defaults::key(DefaultScope::Project, session.server(), &location);
+                let user = storage
+                    .read_preference(user_key)
+                    .await
+                    .context("read the application model default")?;
+                let project = storage
+                    .read_preference(project_key)
+                    .await
+                    .context("read the project model default")?;
+                let current = self
+                    .session_summary()
+                    .and_then(|summary| summary.model.as_ref())
+                    .or_else(|| self.pending_models.get(session));
+                let current = current.map_or_else(
+                    || "no confirmed model".to_owned(),
+                    model_defaults::format_model,
+                );
+                let mut pins = Vec::new();
+                if let Some(model) =
+                    model_defaults::decode(user.as_deref()).and_then(|preference| preference.model)
+                {
+                    pins.push(format!("user {}", model_defaults::format_model(&model)));
+                }
+                if let Some(model) = model_defaults::decode(project.as_deref())
+                    .and_then(|preference| preference.model)
+                {
+                    pins.push(format!("project {}", model_defaults::format_model(&model)));
+                }
+                let pins = if pins.is_empty() {
+                    "nothing pinned".to_owned()
+                } else {
+                    pins.join(" · ")
+                };
+                self.notice = format!("New sessions use {current}. Pins: {pins}.");
+            }
+            ModelDefaultAction::Set(scope) => {
+                if self.pending_models.contains_key(session) {
+                    self.notice =
+                        "Apply or cancel the pending model change before pinning.".to_owned();
+                    return Ok(());
+                }
+                let Some(model) = self
+                    .session_summary()
+                    .and_then(|summary| summary.model.clone())
+                else {
+                    self.notice = "This session reports no model to pin.".to_owned();
+                    return Ok(());
+                };
+                let preference = client_core::SessionPreference {
+                    model: Some(model.clone()),
+                    agent: None,
+                };
+                let key = model_defaults::key(scope, session.server(), &location);
+                let value = Some(preference);
+                storage
+                    .update_preference(key, move |stored| {
+                        client_core::model_choice::write_pin(stored.as_deref(), value)
+                    })
+                    .await
+                    .context("save the model default")?;
+                self.notice = format!(
+                    "Pinned {} for {}.",
+                    model_defaults::format_model(&model),
+                    scope.label()
+                );
+                self.invalidate_new_location_pins(scope, session.server(), &location, false);
+            }
+            ModelDefaultAction::Clear(scope) => {
+                let key = model_defaults::key(scope, session.server(), &location);
+                let stored = storage
+                    .read_preference(key.clone())
+                    .await
+                    .context("read the model default")?;
+                if model_defaults::decode(stored.as_deref()).is_none() {
+                    self.notice = format!("No {} default is pinned.", scope.label());
+                    return Ok(());
+                }
+                storage
+                    .update_preference(key, |stored| {
+                        client_core::model_choice::write_pin(stored.as_deref(), None)
+                    })
+                    .await
+                    .context("clear the model default")?;
+                self.notice = format!("Cleared the {} default.", scope.label());
+                self.invalidate_new_location_pins(scope, session.server(), &location, true);
+            }
+        }
+        Ok(())
+    }
+
+    /// Drops a cached blank-session read so a pin written or cleared now is
+    /// observed the next time that target is shown. An explicit CLI or picker
+    /// choice is never replaced.
+    fn invalidate_new_location_pins(
+        &mut self,
+        scope: DefaultScope,
+        server: ServerId,
+        location: &str,
+        cleared: bool,
+    ) {
+        match scope {
+            DefaultScope::Project => {
+                self.new_location_reads
+                    .retain(|read| read.server != server || read.location.as_str() != location);
+                let current = self
+                    .new_choice_target
+                    .as_ref()
+                    .is_some_and(|(target, owner)| target.as_str() == location && *owner == server);
+                if current {
+                    Self::reset_choice_for_cleared_pin(&mut self.new_choice, cleared);
+                }
+                for (target, choice) in &mut self.new_choices {
+                    if target.0.as_str() == location && target.1 == server {
+                        Self::reset_choice_for_cleared_pin(choice, cleared);
+                    }
+                }
+            }
+            DefaultScope::User => {
+                self.new_location_reads.clear();
+                Self::reset_choice_for_cleared_pin(&mut self.new_choice, cleared);
+                for choice in self.new_choices.values_mut() {
+                    Self::reset_choice_for_cleared_pin(choice, cleared);
+                }
+            }
+        }
+    }
+
+    fn reset_choice_for_cleared_pin(choice: &mut NewChoice, cleared: bool) {
+        let relevant = if cleared {
+            matches!(choice.model_source, NewModelSource::Pin)
+        } else {
+            matches!(
+                choice.model_source,
+                NewModelSource::Pin | NewModelSource::Inherited | NewModelSource::ServerDefault
+            )
+        };
+        if relevant {
+            choice.model = None;
+            choice.model_source = NewModelSource::ServerDefault;
+            choice.seeded = false;
+        }
+    }
+
+    async fn dispatch_prompt(
+        &mut self,
+        service: &mut ClientService,
+        effects: &mut JoinSet<Completion>,
+        session: &SessionKey,
+        input: String,
+        text: String,
+        steer: bool,
+    ) -> Result<()> {
+        self.apply_pending_model(service, session).await?;
+        let revision = self
+            .drafts
+            .get(session)
+            .context("draft is missing")?
+            .revision;
+        let action = self.action(steer);
+        // `@` references become the server's file and agent attachments,
+        // resolved against this session's location, as Sandcat desktop
+        // sends them. A reference that cannot be sent stops the send.
+        let references = {
+            let snapshot = self.snapshot.as_ref();
+            let directory = snapshot
+                .and_then(|snapshot| snapshot.sessions.iter().find(|item| &item.key == session))
+                .map(|summary| summary.location.clone())
+                .unwrap_or_default();
+            let agents = snapshot
+                .and_then(|snapshot| snapshot.catalog_for(session))
+                .and_then(|catalog| catalog.agents.loaded())
+                .map(|agents| agents.iter().map(|agent| agent.id.clone()).collect())
+                .unwrap_or_default();
+            client_core::file_reference::draft_references(&text, &directory, &agents).map_err(
+                |refused| {
+                    anyhow::anyhow!("{} can't be sent: {}", refused.mention.text, refused.error)
+                },
+            )?
+        };
+        let draft = PromptDraft {
+            text,
+            files: references.files,
+            agents: references.agents,
+            delivery: Some(action.delivery()),
+            ..PromptDraft::default()
+        };
+        let record_text = input.clone();
+        let prepared = service
+            .coordinator_mut()
+            .prepare_prompt(session, action, input, draft)?;
+        let operation = prepared.operation();
+        if let Some(storage) = self.storage.clone() {
+            // Keep the prompt recoverable until the server proves admission.
+            // The record is separate from the unsent draft, so newer typing is
+            // never overwritten and accepting this prompt removes only it.
+            let storage_revision = storage.next_draft_revision();
+            let record =
+                draft_store::submission_record(&record_text, storage_revision, operation.get());
+            let scope = draft_store::scope(session);
+            storage
+                .submit_draft(session.server(), scope.key(), record)
+                .await
+                .context("save the prompt before submitting it")?;
+            self.submitted.insert(
+                operation,
+                StoredSubmission {
+                    session: session.clone(),
+                    revision: storage_revision,
+                },
+            );
+        }
+        let dispatch = prepared.dispatch();
+        effects.spawn(async move {
+            Completion::Prompt {
+                result: Box::new(dispatch.await),
+                revision,
+            }
+        });
+        self.mark_pending(session);
+        Ok(())
+    }
+
+    /// Routes `/goal` to the shared native operation for either harness.
+    ///
+    /// A goal change is a control operation, never a model prompt. `Show`
+    /// changes nothing; an unsupported harness explains why instead of
+    /// falling back to prose.
+    async fn native_goal(
+        &mut self,
+        service: &mut ClientService,
+        effects: &mut JoinSet<Completion>,
+        session: &SessionKey,
+        parsed: Result<crate::goal::GoalCommand, String>,
+    ) -> Result<()> {
+        let command = parsed.map_err(anyhow::Error::msg)?;
+        let snapshot = service
+            .snapshot(session.server())
+            .context("waiting for the server snapshot")?;
+        anyhow::ensure!(
+            snapshot.status == runtime::ConnectionStatus::Ready,
+            "the harness is not connected"
+        );
+        match command {
+            crate::goal::GoalCommand::Show => {
+                self.notice = crate::goal::status_text(&snapshot.goal);
+                Ok(())
+            }
+            crate::goal::GoalCommand::Change(action) => {
+                let capability = snapshot.capabilities.state(harness_api::Feature::Goals);
+                if let Some(reason) = capability.reason() {
+                    anyhow::bail!("native goals are unavailable: {reason}");
+                }
+                let target = snapshot
+                    .active
+                    .as_ref()
+                    .filter(|active| &active.key == session)
+                    .map(|active| active.target.clone())
+                    .context("the session is not the loaded conversation")?;
+                let handle = service
+                    .coordinator()
+                    .servers()
+                    .handle(session.server())
+                    .cloned()
+                    .context("the harness is not attached")?;
+                self.edit_session(service, session, |editor| {
+                    if editor.text().is_empty() {
+                        false
+                    } else {
+                        editor.set_text(String::new());
+                        true
+                    }
+                })
+                .await?;
+                let target_session = session.clone();
+                effects.spawn(async move {
+                    let text = match handle.change_native_goal(target, action).await {
+                        Ok(CommandOutcome::Succeeded) => "Goal updated".to_owned(),
+                        Ok(
+                            CommandOutcome::Rejected { reason }
+                            | CommandOutcome::NotAdmitted { reason }
+                            | CommandOutcome::LocalOverload { reason }
+                            | CommandOutcome::Stale { reason },
+                        ) => format!("Goal not changed · {reason}"),
+                        Ok(CommandOutcome::Unknown { reason }) => {
+                            format!("Goal change unknown · {reason}")
+                        }
+                        Ok(_) => "Goal change not confirmed".to_owned(),
+                        Err(error) => format!("Goal change failed · {error}"),
+                    };
+                    Completion::Notice {
+                        session: Some(target_session),
+                        text,
+                    }
+                });
+                Ok(())
+            }
+        }
+    }
+
+    pub(super) fn mark_pending(&mut self, session: &SessionKey) {
+        if let Some(draft) = self.drafts.get_mut(session) {
+            draft.pending = true;
+        }
+        self.notice.clear();
+    }
+
+    async fn finish_command_draft(
+        &mut self,
+        service: &mut ClientService,
+        session: &SessionKey,
+        revision: u64,
+        accepted: bool,
+    ) -> Result<()> {
+        let clear = self.drafts.get_mut(session).is_some_and(|draft| {
+            draft.pending = false;
+            accepted && draft.revision == revision
+        });
+        if clear {
+            self.edit_session(service, session, |editor| {
+                editor.set_text(String::new());
+                true
+            })
+            .await?;
+        }
+        Ok(())
+    }
+
+    async fn finish_prompt_draft(
+        &mut self,
+        session: &SessionKey,
+        revision: u64,
+        outcome: &OperationOutcome<SubmissionOutcome>,
+    ) -> Result<()> {
+        let accepted = matches!(&outcome.result, Ok(SubmissionOutcome::Accepted { .. }));
+        let unchanged = self.drafts.get_mut(session).is_some_and(|draft| {
+            draft.pending = false;
+            let unchanged = draft.revision == revision;
+            if accepted && unchanged {
+                draft.editor.set_text(String::new());
+                draft.history = None;
+            }
+            unchanged
+        });
+        let Some(pending) = self.submitted.remove(&outcome.operation) else {
+            return Ok(());
+        };
+        let Some(storage) = self.storage.clone() else {
+            return Ok(());
+        };
+        let scope = draft_store::scope(session);
+        let server = session.server();
+        let operation = outcome.operation.get();
+        let rejected = matches!(&outcome.result, Ok(SubmissionOutcome::NotAdmitted { .. }));
+        if accepted || (rejected && !unchanged) {
+            storage
+                .settle_submission(server, scope.key(), pending.revision, operation)
+                .await
+                .context("could not clear the saved prompt")?;
+        } else if rejected {
+            let text = self
+                .drafts
+                .get(session)
+                .map_or(String::new(), |draft| draft.editor.text().to_owned());
+            let record = draft_store::draft_record(&text, storage.next_draft_revision());
+            storage
+                .recover_submission(server, scope.key(), pending.revision, operation, record)
+                .await
+                .context("could not restore the unsent prompt")?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn interrupt(
+        service: &mut ClientService,
+        effects: &mut JoinSet<Completion>,
+        session: SessionKey,
+    ) -> Result<()> {
+        let prepared = service.coordinator_mut().prepare_interrupt(&session)?;
+        effects.spawn(async move {
+            let text = match prepared.dispatch().await.result {
+                Ok(()) => "Interrupt requested".to_owned(),
+                Err(error) => error.to_string(),
+            };
+            Completion::Notice {
+                session: Some(session),
+                text,
+            }
+        });
+        Ok(())
+    }
+
+    /// Stops the selected running subagent job through its qualified child
+    /// session. Shell jobs are deliberately excluded: core has no per-shell kill.
+    pub(super) fn stop_selected_child(
+        &self,
+        service: &ClientService,
+        effects: &mut JoinSet<Completion>,
+    ) -> Result<()> {
+        let Some(job) = self.jobs.selected_job() else {
+            return Ok(());
+        };
+        if !crate::jobs::can_stop_child(job) {
+            return Ok(());
+        }
+        let Some(child_id) = job.child_session_id.as_deref() else {
+            return Ok(());
+        };
+        let Some(parent) = self.session.clone() else {
+            return Ok(());
+        };
+        let child = SessionKey::new(
+            parent.server(),
+            SessionId::try_new(child_id).context("invalid child session id")?,
+        );
+        let access = service.coordinator().session_access(&child)?;
+        effects.spawn(async move {
+            let text = match access.interrupt_child().await {
+                Ok(Ok(())) => "Child session interrupted".to_owned(),
+                Ok(Err(reason)) => reason,
+                Err(error) => error.to_string(),
+            };
+            Completion::Notice {
+                session: Some(parent),
+                text,
+            }
+        });
+        Ok(())
+    }
+
+    /// Kills one running background shell on the server.
+    pub(super) fn kill_shell(
+        &self,
+        service: &ClientService,
+        effects: &mut JoinSet<Completion>,
+        job: &runtime::JobInfo,
+    ) -> Result<()> {
+        let shell_id = job.shell_id.clone().context("this job has no shell")?;
+        let session = self.session.clone().context("select a session first")?;
+        let coordinator = service.coordinator();
+        let target = coordinator.action_target(&session)?;
+        let handle = coordinator
+            .servers()
+            .handle(session.server())
+            .context("the session’s server is detached")?
+            .clone();
+        effects.spawn(async move {
+            let text = match handle.remove_shell(target, shell_id).await {
+                Ok(Ok(())) => "Shell killed".to_owned(),
+                Ok(Err(reason)) => reason,
+                Err(error) => error.to_string(),
+            };
+            Completion::Notice {
+                session: Some(session),
+                text,
+            }
+        });
+        Ok(())
+    }
+
+    pub(super) fn request_changes(
+        &mut self,
+        service: &ClientService,
+        effects: &mut JoinSet<Completion>,
+        from: Option<identity::MessageId>,
+    ) -> Result<()> {
+        let session = self
+            .session
+            .clone()
+            .context("open a session to read its changes")?;
+        let coordinator = service.coordinator();
+        let target = coordinator.action_target(&session)?;
+        let handle = coordinator
+            .servers()
+            .handle(session.server())
+            .context("the session's server is detached")?
+            .clone();
+        let ticket = self.changes.begin_turn(session, from.clone());
+        self.changes_open = true;
+        self.changes_focused = true;
+        effects.spawn(async move {
+            let outcome = handle
+                .session_diff(target, from, None, None)
+                .await
+                .unwrap_or_else(|error| DiffOutcome::Unavailable {
+                    reason: error.to_string(),
+                });
+            Completion::Diff { ticket, outcome }
+        });
+        Ok(())
+    }
+
+    /// The newest projected user message, as the bare upstream identity the
+    /// diff endpoint names. `None` when no user turn is loaded yet.
+    pub(super) fn newest_user_message(&self) -> Option<identity::MessageId> {
+        let active = self
+            .snapshot
+            .as_ref()?
+            .active
+            .as_ref()
+            .filter(|active| Some(&active.key) == self.session.as_ref())?;
+        let message = active
+            .items
+            .iter()
+            .rev()
+            .find(|item| item.kind == projection::ItemKind::UserText)?
+            .message
+            .as_ref()?;
+        identity::MessageId::try_new(message.native()).ok()
+    }
+
+    /// A bare `/effort` opens the existing model picker on the current
+    /// model's variants. The default row clears an explicit variant.
+    pub(super) fn open_effort(&mut self) -> Result<()> {
+        let session = self.session.clone().context("select a session first")?;
+        let snapshot = self
+            .snapshot
+            .as_ref()
+            .context("waiting for the server snapshot")?;
+        let current = self
+            .pending_models
+            .get(&session)
+            .cloned()
+            .or_else(|| {
+                snapshot
+                    .sessions
+                    .iter()
+                    .find(|summary| summary.key == session)
+                    .and_then(|summary| summary.model.clone())
+            })
+            .context("this session has no model yet")?;
+        let mut picker = CatalogPicker::from_snapshot(snapshot, &session, CatalogKind::Model)?;
+        picker.select_effort(&current);
+        self.overlay_base = Some(super::OverlayBase::Conversation);
+        self.route = Route::Catalog(Box::new(picker));
+        Ok(())
+    }
+
+    pub(super) fn close_changes(&mut self) {
+        self.changes.close();
+        self.changes_open = false;
+        self.changes_focused = false;
+    }
+
+    pub(super) fn export_to(
+        &mut self,
+        service: &ClientService,
+        effects: &mut JoinSet<Completion>,
+        path: &str,
+    ) -> Result<()> {
+        anyhow::ensure!(!path.trim().is_empty(), "enter a local export destination");
+        let session = self.session.clone().context("select a session first")?;
+        let coordinator = service.coordinator();
+        let target = coordinator.action_target(&session)?;
+        let handle = coordinator
+            .servers()
+            .handle(session.server())
+            .context("the session’s server is detached")?
+            .clone();
+        let destination = PathBuf::from(path);
+        self.route = Route::Conversation;
+        self.notice = "Exporting transcript…".to_owned();
+        effects.spawn(async move {
+            let text = match export::export(handle, target, destination).await {
+                Ok(messages) => format!("Exported {messages} messages"),
+                Err(error) => format!("Export failed · {error:#}"),
+            };
+            Completion::Notice {
+                session: Some(session),
+                text,
+            }
+        });
+        Ok(())
+    }
+
+    /// Requests one older history page when the reader reaches the oldest
+    /// loaded row and the server reports more. The reading anchor is preserved
+    /// by the presentation layer's prepend reconciliation.
+    pub(super) fn maybe_load_older(
+        &mut self,
+        service: &ClientService,
+        effects: &mut JoinSet<Completion>,
+    ) -> Result<()> {
+        if self.loading_older || !self.transcript.at_oldest() {
+            return Ok(());
+        }
+        let Some(session) = self.session.clone() else {
+            return Ok(());
+        };
+        let access = service.coordinator().session_access(&session)?;
+        self.loading_older = true;
+        effects.spawn(async move {
+            let text = match access.load_older().await {
+                Ok(runtime::HistoryOutcome::Loaded { added, more }) => {
+                    let suffix = if more { " · more available" } else { "" };
+                    format!("Loaded {added} older messages{suffix}")
+                }
+                Ok(runtime::HistoryOutcome::Exhausted) => "No older messages".to_owned(),
+                Ok(runtime::HistoryOutcome::Unavailable { reason }) => reason,
+                Err(error) => error.to_string(),
+            };
+            Completion::OlderLoaded { session, text }
+        });
+        Ok(())
+    }
+
+    /// Cycles the agent for the open session. The shared coordinator validates
+    /// the exact catalog entry before dispatch; no local ID is trusted.
+    pub(super) fn cycle_agent(
+        &self,
+        service: &mut ClientService,
+        effects: &mut JoinSet<Completion>,
+        delta: isize,
+    ) -> Result<()> {
+        let session = self.session.clone().context("select a session first")?;
+        let snapshot = service
+            .snapshot(session.server())
+            .context("waiting for the server snapshot")?;
+        let mut picker = CatalogPicker::from_snapshot(&snapshot, &session, CatalogKind::Agent)?;
+        picker.step(delta);
+        let CatalogChoice::Agent { id, .. } = picker
+            .selected_if_current(&snapshot, Some(&session))
+            .context("the next agent is unavailable")?
+        else {
+            anyhow::bail!("the next agent is unavailable");
+        };
+        let prepared = service
+            .coordinator_mut()
+            .prepare_switch_agent(&session, id)?;
+        effects.spawn(async move {
+            Completion::Notice {
+                session: Some(session),
+                text: switch_notice(prepared.dispatch().await),
+            }
+        });
+        Ok(())
+    }
+
+    /// Cycles model variants for the open session's model (or the change
+    /// already waiting for the next message). Nothing is sent until then.
+    pub(super) fn cycle_effort(&mut self, service: &mut ClientService, delta: isize) -> Result<()> {
+        let session = self.session.clone().context("select a session first")?;
+        let snapshot = service
+            .snapshot(session.server())
+            .context("waiting for the server snapshot")?;
+        let mut picker = CatalogPicker::from_snapshot(&snapshot, &session, CatalogKind::Model)?;
+        if let Some(pending) = self.pending_models.get(&session) {
+            picker.select_model(pending);
+        }
+        picker.step_variant(delta);
+        let CatalogChoice::Model(model) = picker
+            .selected_if_current(&snapshot, Some(&session))
+            .context("the next model variant is unavailable")?
+        else {
+            anyhow::bail!("the next model variant is unavailable");
+        };
+        self.defer_model(&snapshot, session, model);
+        Ok(())
+    }
+
+    /// `/copy`: the whole latest response, byte for byte.
+    fn copy_last_response(&self) -> String {
+        let Some(active) = self
+            .snapshot
+            .as_ref()
+            .and_then(|snapshot| snapshot.active.as_ref())
+            .filter(|active| Some(&active.key) == self.session.as_ref())
+        else {
+            return "No response to copy yet.".to_owned();
+        };
+        let latest = active
+            .items
+            .iter()
+            .rev()
+            .find(|item| item.kind == projection::ItemKind::AssistantText);
+        let candidate = latest.and_then(|item| {
+            // A copy action is user-triggered; the shared helper still takes a
+            // slice, so pay one pointer collection here, not on render.
+            projection::copy::copy_candidates(&active.items.to_vec(), &active.responses, &item.id)
+                .into_iter()
+                .find(|candidate| candidate.kind == projection::copy::CopyKind::WholeResponse)
+        });
+        match candidate {
+            Some(candidate) => crate::clipboard::copy(&candidate.text).notice("the last response"),
+            None => "No response to copy yet.".to_owned(),
+        }
+    }
+
+    /// Dispatches a `/fork` or `/rename` for the open session.
+    fn mutate(
+        &mut self,
+        service: &mut ClientService,
+        effects: &mut JoinSet<Completion>,
+        session: &SessionKey,
+        mutation: SessionMutation,
+    ) -> Result<()> {
+        let prepared = service
+            .coordinator_mut()
+            .prepare_session_mutation(session, mutation)?;
+        let intent = prepared.navigation_intent().cloned();
+        effects.spawn(async move {
+            Completion::Mutation {
+                result: prepared.dispatch().await,
+                intent,
+            }
+        });
+        Ok(())
+    }
+
+    /// Records a model choice for the next message instead of switching the
+    /// session now. Choosing the session's current model drops the change.
+    fn defer_model(
+        &mut self,
+        snapshot: &runtime::ServerSnapshot,
+        session: SessionKey,
+        model: ModelRef,
+    ) {
+        let current = snapshot
+            .sessions
+            .iter()
+            .find(|summary| summary.key == session)
+            .and_then(|summary| summary.model.as_ref());
+        if current == Some(&model) {
+            self.pending_models.remove(&session);
+            self.notice = "Model unchanged".to_owned();
+        } else {
+            self.pending_models.insert(session, model);
+            self.notice = "Applies to your next message".to_owned();
+        }
+    }
+
+    /// The location and server a blank new session will be created at.
+    pub(super) fn new_target(&self) -> Option<(LocationKey, ServerId)> {
+        self.overview_project.clone().or_else(|| self.home.clone())
+    }
+
+    /// Reads the blank session's starting agent and model once its server
+    /// has listed sessions: the newest top-level session at the same
+    /// location, else on the server. With none, both stay unset and the
+    /// server applies its configured default.
+    /// Whether a new session's agent and model are being chosen: in the
+    /// blank new session, or anywhere on the overview.
+    pub(super) fn choosing_new(&self) -> bool {
+        self.fresh
+            || matches!(self.route, Route::Overview)
+            || matches!(&self.route, Route::Catalog(picker) if matches!(picker.scope(), PickerScope::New(_)))
+    }
+
+    pub(super) fn sync_new_location(&mut self, service: &ClientService) {
+        if !self.choosing_new() {
+            return;
+        }
+        let target = self.new_target();
+        if self.new_choice_target != target {
+            if let Some(previous) = self.new_choice_target.take() {
+                self.new_choices
+                    .insert(previous.clone(), std::mem::take(&mut self.new_choice));
+                self.new_editors.insert(
+                    previous,
+                    NewEditor {
+                        editor: std::mem::take(&mut self.overview_editor),
+                        revision: std::mem::take(&mut self.overview_revision),
+                        literal: std::mem::take(&mut self.overview_literal),
+                    },
+                );
+            }
+            if let Some(target) = &target {
+                self.new_choice = self.new_choices.remove(target).unwrap_or_default();
+                if let Some(draft) = self.new_editors.remove(target) {
+                    self.overview_editor = draft.editor;
+                    self.overview_revision = draft.revision;
+                    self.overview_literal = draft.literal;
+                }
+            }
+            self.new_choice.seeded = false;
+            self.new_choice_target = target.clone();
+        }
+        let Some((location, server)) = target else {
+            return;
+        };
+        let next = service.snapshot(server);
+        let epoch = next.as_ref().map(|snapshot| snapshot.epoch);
+        if self.new_choice.epoch != epoch {
+            self.new_choice.epoch = epoch;
+            self.new_choice.seeded = false;
+            if matches!(
+                self.new_choice.model_source,
+                NewModelSource::Inherited | NewModelSource::ServerDefault | NewModelSource::Pin
+            ) {
+                self.new_choice.model = None;
+                self.new_choice.model_source = NewModelSource::ServerDefault;
+            }
+            if !self.new_choice.explicit_agent {
+                self.new_choice.agent = None;
+            }
+        }
+        self.new_snapshot = next;
+        self.seed_new_choice(&location);
+    }
+
+    fn seed_new_choice(&mut self, location: &LocationKey) {
+        if self.new_choice.seeded {
+            return;
+        }
+        let Some(snapshot) = self
+            .new_snapshot
+            .as_ref()
+            .filter(|snapshot| snapshot.status == runtime::ConnectionStatus::Ready)
+        else {
+            return;
+        };
+        let Some(catalog) = snapshot.catalog_for_location(location) else {
+            return;
+        };
+        let (Some(models), Some(agents)) = (catalog.models.loaded(), catalog.agents.loaded())
+        else {
+            return;
+        };
+        let last = snapshot
+            .sessions
+            .iter()
+            .filter(|item| {
+                item.parent.is_none() && !item.archived && item.location == location.as_str()
+            })
+            .max_by_key(|item| item.updated_ms);
+        if !self.new_choice.explicit_agent {
+            self.new_choice.agent = last
+                .and_then(|item| item.agent.as_ref())
+                .filter(|id| {
+                    agents
+                        .iter()
+                        .any(|agent| &agent.id == *id && !agent.hidden && agent.mode.selectable())
+                })
+                .cloned();
+        }
+        if self.new_choice.model_source == NewModelSource::ServerDefault {
+            if let Some(model) = last
+                .and_then(|item| item.model.as_ref())
+                .filter(|model| harness_api::check_model(model, Some(models)).is_ok())
+            {
+                self.new_choice.model = Some(model.clone());
+                self.new_choice.model_source = NewModelSource::Inherited;
+            }
+        }
+        self.new_choice.seeded = true;
+    }
+
+    pub(super) fn drive_new_location(
+        &mut self,
+        service: &ClientService,
+        effects: &mut JoinSet<Completion>,
+    ) {
+        self.sync_new_location(service);
+        if !self.choosing_new() {
+            return;
+        }
+        let (Some((location, server)), Some(snapshot)) = (self.new_target(), &self.new_snapshot)
+        else {
+            return;
+        };
+        if snapshot.status != runtime::ConnectionStatus::Ready || snapshot.server != server {
+            return;
+        }
+        let scope = NewLocationRead {
+            server,
+            location,
+            epoch: snapshot.epoch,
+        };
+        if !self.new_location_reads.insert(scope.clone()) {
+            return;
+        }
+        self.new_location_reads
+            .retain(|read| read.server != scope.server || read.epoch == scope.epoch);
+        let request = service.request_location_catalogs(scope.server, scope.location.clone());
+        let default =
+            service.request_default_model(scope.server, scope.location.as_str().to_owned());
+        let storage = self.storage.clone();
+        let pin_server = scope.server;
+        let pin_location = scope.location.as_str().to_owned();
+        effects.spawn(async move {
+            let result = async {
+                request?.await?;
+                let server_default = default?.await?;
+                let (project_pin, application_pin) = match storage {
+                    Some(storage) => {
+                        let project = storage
+                            .read_preference(model_defaults::key(
+                                DefaultScope::Project,
+                                pin_server,
+                                &pin_location,
+                            ))
+                            .await
+                            .context("read the project model default")?;
+                        let application = storage
+                            .read_preference(model_defaults::key(
+                                DefaultScope::User,
+                                pin_server,
+                                &pin_location,
+                            ))
+                            .await
+                            .context("read the application model default")?;
+                        (
+                            model_defaults::decode(project.as_deref()),
+                            model_defaults::decode(application.as_deref()),
+                        )
+                    }
+                    None => (None, None),
+                };
+                Ok(NewLocationDefaults {
+                    server_default,
+                    project_pin,
+                    application_pin,
+                })
+            }
+            .await;
+            Completion::NewLocationRead { scope, result }
+        });
+    }
+
+    pub(super) fn new_model_for_create(&self, location: &LocationKey) -> Result<Option<ModelRef>> {
+        if self.new_choice.model_source == NewModelSource::ServerDefault {
+            return Ok(None);
+        }
+        let Some(model) = &self.new_choice.model else {
+            return Ok(None);
+        };
+        let models = self
+            .new_snapshot
+            .as_ref()
+            .filter(|snapshot| snapshot.status == runtime::ConnectionStatus::Ready)
+            .and_then(|snapshot| snapshot.catalog_for_location(location))
+            .and_then(|catalog| catalog.models.loaded());
+        match harness_api::check_model(model, models) {
+            Ok(()) => Ok(Some(model.clone())),
+            Err(reason)
+                if matches!(
+                    self.new_choice.model_source,
+                    NewModelSource::Cli | NewModelSource::Picker
+                ) =>
+            {
+                anyhow::bail!(
+                    "The selected model or variant is unavailable in this directory: {reason}"
+                )
+            }
+            Err(_) => Ok(None),
+        }
+    }
+
+    fn new_picker(&self, kind: CatalogKind) -> Result<CatalogPicker> {
+        let (location, server) = self
+            .new_target()
+            .context("no directory for a new session")?;
+        let snapshot = self
+            .new_snapshot
+            .as_ref()
+            .filter(|snapshot| snapshot.server == server)
+            .context("waiting for the server snapshot")?;
+        Ok(CatalogPicker::for_new_session(
+            snapshot,
+            &location,
+            kind,
+            self.new_choice.model.as_ref(),
+            self.new_choice.agent.as_deref(),
+        )?)
+    }
+
+    pub(super) fn open_new_catalog(&mut self, kind: CatalogKind) -> Result<()> {
+        let picker = self.new_picker(kind)?;
+        self.overlay_base = Some(if self.fresh {
+            super::OverlayBase::Blank
+        } else {
+            super::OverlayBase::Overview
+        });
+        self.route = Route::Catalog(Box::new(picker));
+        Ok(())
+    }
+
+    pub(super) fn cycle_new_agent(&mut self, delta: isize) -> Result<()> {
+        let mut picker = self.new_picker(CatalogKind::Agent)?;
+        picker.step(delta);
+        self.choose_new(&picker)
+    }
+
+    pub(super) fn cycle_new_effort(&mut self, delta: isize) -> Result<()> {
+        let mut picker = self.new_picker(CatalogKind::Model)?;
+        picker.step_variant(delta);
+        self.choose_new(&picker)
+    }
+
+    /// Keeps a picker's choice for the blank session; nothing is sent.
+    fn choose_new(&mut self, picker: &CatalogPicker) -> Result<()> {
+        let snapshot = self
+            .new_snapshot
+            .as_ref()
+            .context("waiting for the server snapshot")?;
+        match picker
+            .selected_if_current(snapshot, None)
+            .context("that choice is unavailable")?
+        {
+            CatalogChoice::Model(model) => {
+                self.new_choice.model = Some(model);
+                self.new_choice.model_source = NewModelSource::Picker;
+            }
+            CatalogChoice::Agent { id, .. } => {
+                self.new_choice.agent = Some(id);
+                self.new_choice.explicit_agent = true;
+            }
+        }
+        Ok(())
+    }
+
+    async fn apply_pending_model(
+        &mut self,
+        service: &mut ClientService,
+        session: &SessionKey,
+    ) -> Result<()> {
+        let Some(model) = self.pending_models.get(session).cloned() else {
+            return Ok(());
+        };
+        let prepared = service
+            .coordinator_mut()
+            .prepare_switch_model(session, model.clone())?;
+        match prepared.dispatch().await.result {
+            Ok(Ok(())) => {
+                self.pending_models.remove(session);
+                self.remember_model(session.server(), model).await;
+                Ok(())
+            }
+            Ok(Err(reason)) => anyhow::bail!("Model change failed · {reason}"),
+            Err(error) => anyhow::bail!("Model change failed · {error}"),
+        }
+    }
+
+    /// Records a server-confirmed model in the shared per-server recent list.
+    ///
+    /// This is best-effort: a preference write failure never turns a confirmed
+    /// model switch into a user-visible failure.
+    pub(super) async fn remember_model(&self, server: ServerId, model: ModelRef) {
+        let Some(storage) = self.storage.clone() else {
+            return;
+        };
+        let mut recents = client_core::model_choice::RecentModels::default();
+        recents.remember(server, model, unix_millis());
+        let _ = storage
+            .update_preference(
+                client_core::model_choice::RECENT_MODELS_KEY.to_owned(),
+                move |stored| recents.merge_into_stored(stored.as_deref()),
+            )
+            .await;
+    }
+
+    /// Handles a click on a visible footer segment. The hit map is rebuilt
+    /// every frame after width degradation, so a truncated-away action has no
+    /// rectangle and cannot be activated.
+    pub(super) fn footer_click(
+        &mut self,
+        service: &mut ClientService,
+        effects: &mut JoinSet<Completion>,
+        action: crate::footer::FooterAction,
+    ) -> Result<()> {
+        if matches!(self.route, Route::Overview) {
+            return match action {
+                crate::footer::FooterAction::AgentPicker => {
+                    self.open_new_catalog(CatalogKind::Agent)
+                }
+                crate::footer::FooterAction::ModelPicker => {
+                    self.open_new_catalog(CatalogKind::Model)
+                }
+                _ => Ok(()),
+            };
+        }
+        match action {
+            crate::footer::FooterAction::AgentPicker => {
+                self.open_catalog(CatalogKind::Agent)?;
+            }
+            crate::footer::FooterAction::ModelPicker => {
+                self.open_catalog(CatalogKind::Model)?;
+            }
+            crate::footer::FooterAction::QueueInspect => self.open_queue(),
+            crate::footer::FooterAction::Status => self.open_status(service, effects)?,
+            crate::footer::FooterAction::Usage => self.open_usage(service, effects)?,
+        }
+        Ok(())
+    }
+
+    pub(super) fn open_catalog(&mut self, kind: CatalogKind) -> Result<()> {
+        let session = self.session.as_ref().context("select a session first")?;
+        let snapshot = self
+            .snapshot
+            .as_ref()
+            .context("waiting for the server snapshot")?;
+        let feature = match kind {
+            CatalogKind::Model => harness_api::Feature::ModelSelection,
+            CatalogKind::Agent => harness_api::Feature::AgentSelection,
+        };
+        if let Some(reason) = snapshot.capabilities.state(feature).reason() {
+            anyhow::bail!(
+                "the selected harness does not offer {} selection: {reason}",
+                match kind {
+                    CatalogKind::Model => "model",
+                    CatalogKind::Agent => "agent",
+                }
+            );
+        }
+        let mut picker = CatalogPicker::from_snapshot(snapshot, session, kind)?;
+        if let Some(pending) = self.pending_models.get(session) {
+            picker.select_model(pending);
+        }
+        self.overlay_base = Some(super::OverlayBase::Conversation);
+        self.route = Route::Catalog(Box::new(picker));
+        Ok(())
+    }
+
+    /// Restores the route a bounded popup was opened over.
+    pub(super) fn close_overlay(&mut self) {
+        let base = self.overlay_base.take();
+        if let Some(base) = base {
+            self.route = base.route();
+        }
+    }
+
+    /// The authoritative usage projection for the open session, only while the
+    /// subscribed detail still describes the same target as the live snapshot.
+    #[must_use]
+    pub(super) fn usage_now(&self) -> Option<projection::usage::UsageSnapshot> {
+        let session = self.session.as_ref()?;
+        let snapshot = self.snapshot.as_ref()?;
+        let (key, receiver) = self.detail.as_ref()?;
+        if key != session {
+            return None;
+        }
+        let detail = receiver.borrow().clone();
+        if detail.key != *session {
+            return None;
+        }
+        let active = snapshot
+            .active
+            .as_ref()
+            .filter(|active| &active.key == session)?;
+        if detail.target.as_ref() != Some(&active.target) {
+            return None;
+        }
+        client_core::usage_snapshot(snapshot, &detail)
+    }
+
+    /// The account usage windows, only while they describe the open session.
+    #[must_use]
+    pub(super) fn usage_limits_now(&self) -> Option<&Result<Vec<harness_api::UsageLimit>, String>> {
+        let session = self.session.as_ref()?;
+        self.usage_limits
+            .as_ref()
+            .filter(|view| &view.session == session)
+            .map(|view| &view.result)
+    }
+
+    /// Opens the status overlay and reads the harness's own permission policy
+    /// for the conversation's location. Reading never changes the policy.
+    pub(super) fn open_status(
+        &mut self,
+        service: &ClientService,
+        effects: &mut JoinSet<Completion>,
+    ) -> Result<()> {
+        let session = self.session.clone().context("select a session first")?;
+        self.route = Route::Status;
+        let Some(snapshot) = service.snapshot(session.server()) else {
+            return Ok(());
+        };
+        if snapshot.status != runtime::ConnectionStatus::Ready {
+            return Ok(());
+        }
+        let Some(summary) = snapshot
+            .sessions
+            .iter()
+            .find(|summary| summary.key == session)
+        else {
+            return Ok(());
+        };
+        let location = summary.location.clone();
+        let Some(handle) = service
+            .coordinator()
+            .servers()
+            .handle(session.server())
+            .cloned()
+        else {
+            return Ok(());
+        };
+        effects.spawn(async move {
+            let result = match handle.permission_policy(location.clone()).await {
+                Ok(result) => result,
+                Err(error) => Err(error.to_string()),
+            };
+            Completion::PermissionPolicy {
+                session,
+                location,
+                result,
+            }
+        });
+        Ok(())
+    }
+
+    /// Opens the native review picker when the visible harness supports one.
+    ///
+    /// Returns `false` when this harness has no native review but advertises a
+    /// `review` command, so the ordinary command path can run it instead.
+    fn open_review(&mut self) -> Result<bool> {
+        let session = self.session.as_ref().context("select a session first")?;
+        let snapshot = self
+            .snapshot
+            .as_ref()
+            .context("waiting for the server snapshot")?;
+        let capability = snapshot
+            .capabilities
+            .state(harness_api::Feature::NativeReview);
+        if let Some(reason) = capability.reason() {
+            let advertised = snapshot
+                .catalog_for(session)
+                .and_then(|catalog| catalog.commands.loaded())
+                .is_some_and(|commands| commands.iter().any(|command| command.name == "review"));
+            if advertised {
+                return Ok(false);
+            }
+            anyhow::bail!("native review is unavailable: {reason}");
+        }
+        self.overlay_base = Some(super::OverlayBase::Conversation);
+        self.route = Route::Review(Box::default());
+        Ok(true)
+    }
+
+    /// Keys owned by the native review target picker.
+    pub(super) fn review_key(
+        &mut self,
+        service: &mut ClientService,
+        effects: &mut JoinSet<Completion>,
+        key: KeyEvent,
+    ) -> Result<()> {
+        let action = {
+            let Route::Review(picker) = &mut self.route else {
+                return Ok(());
+            };
+            picker.handle_key(key)
+        };
+        match action {
+            crate::review::ReviewAction::Cancel => self.close_overlay(),
+            crate::review::ReviewAction::Unhandled | crate::review::ReviewAction::Moved => {}
+            crate::review::ReviewAction::Accept => {
+                if key.kind != KeyEventKind::Press {
+                    return Ok(());
+                }
+                let target = {
+                    let Route::Review(picker) = &self.route else {
+                        return Ok(());
+                    };
+                    picker.target()
+                };
+                let target = match target {
+                    Ok(target) => target,
+                    Err(reason) => {
+                        self.notice = reason;
+                        return Ok(());
+                    }
+                };
+                let session = self.session.clone().context("select a session first")?;
+                let snapshot = service
+                    .snapshot(session.server())
+                    .context("waiting for the server snapshot")?;
+                anyhow::ensure!(
+                    snapshot.status == runtime::ConnectionStatus::Ready,
+                    "the harness is not connected"
+                );
+                let captured = snapshot
+                    .active
+                    .as_ref()
+                    .filter(|active| active.key == session)
+                    .map(|active| active.target.clone())
+                    .context("the session is not the loaded conversation")?;
+                let handle = service
+                    .coordinator()
+                    .servers()
+                    .handle(session.server())
+                    .cloned()
+                    .context("the harness is not attached")?;
+                self.close_overlay();
+                self.notice = "Starting native review…".to_owned();
+                let target_session = session.clone();
+                effects.spawn(async move {
+                    let text = match handle.start_confirmed_review(captured, target).await {
+                        Ok(CommandOutcome::Succeeded) => "Review started".to_owned(),
+                        Ok(
+                            CommandOutcome::Rejected { reason }
+                            | CommandOutcome::NotAdmitted { reason }
+                            | CommandOutcome::LocalOverload { reason }
+                            | CommandOutcome::Stale { reason },
+                        ) => format!("Review not started · {reason}"),
+                        Ok(CommandOutcome::Unknown { reason }) => {
+                            format!("Review start unknown · {reason}")
+                        }
+                        Ok(_) => "Review start not confirmed".to_owned(),
+                        Err(error) => format!("Review failed · {error}"),
+                    };
+                    Completion::Notice {
+                        session: Some(target_session),
+                        text,
+                    }
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Opens the bounded usage popup over the current conversation and reads
+    /// the account's own usage windows without changing anything.
+    pub(super) fn open_usage(
+        &mut self,
+        service: &ClientService,
+        effects: &mut JoinSet<Completion>,
+    ) -> Result<()> {
+        let session = self
+            .session
+            .clone()
+            .context("open a session to read usage")?;
+        self.overlay_base = Some(super::OverlayBase::Conversation);
+        self.route = Route::Usage;
+        self.usage_limits = None;
+        let Some(handle) = service
+            .coordinator()
+            .servers()
+            .handle(session.server())
+            .cloned()
+        else {
+            self.usage_limits = Some(super::UsageLimitView {
+                session,
+                result: Err("the harness is not attached".to_owned()),
+            });
+            return Ok(());
+        };
+        effects.spawn(async move {
+            let result = match handle.usage_limits().await {
+                Ok(result) => result,
+                Err(error) => Err(error.to_string()),
+            };
+            Completion::UsageLimits { session, result }
+        });
+        Ok(())
+    }
+
+    /// Opens the bounded prompt-history picker from the loaded canonical
+    /// user messages (the same prompts the portable history navigates).
+    pub(super) fn open_history(&mut self) -> Result<()> {
+        let session = self.session.clone().context("open a session first")?;
+        let active = self
+            .snapshot
+            .as_ref()
+            .and_then(|snapshot| snapshot.active.as_ref())
+            .filter(|active| active.key == session)
+            .context("the conversation is not loaded yet")?;
+        let entries: Vec<String> = active
+            .items
+            .iter()
+            .filter(|item| {
+                item.kind == projection::ItemKind::UserText && !item.body.trim().is_empty()
+            })
+            .map(|item| item.body.clone())
+            .collect();
+        let title = active.key.session().as_str().to_owned();
+        self.overlay_base = Some(super::OverlayBase::Conversation);
+        self.route = Route::History(Box::new(HistoryView::new(entries, title)));
+        Ok(())
+    }
+
+    /// Handles one key while the history picker owns the foreground.
+    pub(super) async fn history_key(
+        &mut self,
+        service: &mut ClientService,
+        key: KeyEvent,
+    ) -> Result<()> {
+        let action = {
+            let Route::History(view) = &mut self.route else {
+                return Ok(());
+            };
+            view.handle_key(key)
+        };
+        match action {
+            HistoryAction::Cancel => self.close_overlay(),
+            HistoryAction::Accept if key.kind == KeyEventKind::Press => {
+                let selected = {
+                    let Route::History(view) = &self.route else {
+                        return Ok(());
+                    };
+                    view.selected().map(str::to_owned)
+                };
+                if let (Some(text), Some(session)) = (selected, self.session.clone()) {
+                    self.edit_session(service, &session, |editor| {
+                        editor.set_text(text);
+                        true
+                    })
+                    .await
+                    .context("put the chosen prompt in the composer")?;
+                }
+                self.close_overlay();
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// Opens the staged rewind or turn-removal picker at the loaded history.
+    pub(super) fn open_rewind(
+        &mut self,
+        service: &mut ClientService,
+        effects: &mut JoinSet<Completion>,
+        mode: RewindMode,
+    ) -> Result<()> {
+        let session = self.session.clone().context("open a session first")?;
+        let items = self
+            .snapshot
+            .as_ref()
+            .and_then(|snapshot| snapshot.active.as_ref())
+            .filter(|active| active.key == session)
+            .map(|active| active.items.to_vec())
+            .context("the conversation is not loaded yet")?;
+        let view = RewindView::from_items(&session, &items, mode)
+            .context("No earlier prompt is loaded.")?;
+        self.overlay_base = Some(super::OverlayBase::Conversation);
+        self.route = Route::Rewind(Box::new(view));
+        self.start_rewind_preview(service, effects)?;
+        Ok(())
+    }
+
+    /// Reads the read-only diff after the selected turn; never stages.
+    fn start_rewind_preview(
+        &mut self,
+        service: &ClientService,
+        effects: &mut JoinSet<Completion>,
+    ) -> Result<()> {
+        let session = self.session.clone().context("open a session first")?;
+        let Route::Rewind(view) = &mut self.route else {
+            return Ok(());
+        };
+        if view.mode() != RewindMode::Staged {
+            return Ok(());
+        }
+        let Some(ticket) = view.review_mut().begin_preview() else {
+            return Ok(());
+        };
+        let coordinator = service.coordinator();
+        let target = coordinator.action_target(&session)?;
+        let handle = coordinator
+            .servers()
+            .handle(session.server())
+            .context("the session’s server is detached")?
+            .clone();
+        let from = ticket.range().from.clone();
+        let to = ticket.range().to.clone();
+        effects.spawn(async move {
+            let result = match handle.session_diff(target, from, to, Some(3)).await {
+                Ok(DiffOutcome::Loaded { files }) => Ok(files),
+                Ok(DiffOutcome::Unavailable { reason }) => Err(reason),
+                Err(error) => Err(error.to_string()),
+            };
+            Completion::RewindPreview { ticket, result }
+        });
+        Ok(())
+    }
+
+    /// Handles one key while the rewind/revert picker owns the foreground.
+    pub(super) async fn rewind_key(
+        &mut self,
+        service: &mut ClientService,
+        effects: &mut JoinSet<Completion>,
+        key: KeyEvent,
+    ) -> Result<()> {
+        let action = {
+            let Route::Rewind(view) = &mut self.route else {
+                return Ok(());
+            };
+            view.handle_key(key)
+        };
+        match action {
+            RewindAction::Moved => self.start_rewind_preview(service, effects)?,
+            RewindAction::Stage => {
+                let confirmation = {
+                    let Route::Rewind(view) = &self.route else {
+                        return Ok(());
+                    };
+                    view.confirmation()
+                };
+                let Some(confirmation) = confirmation else {
+                    if let Route::Rewind(view) = &mut self.route {
+                        view.set_status(
+                            "The file preview must be shown before staging.".to_owned(),
+                            None,
+                        );
+                    }
+                    return Ok(());
+                };
+                let prepared = {
+                    let Route::Rewind(view) = &mut self.route else {
+                        return Ok(());
+                    };
+                    match service
+                        .coordinator_mut()
+                        .prepare_revert_stage(view.review(), &confirmation)
+                    {
+                        Some(Ok(prepared)) => Some(prepared),
+                        Some(Err(error)) => {
+                            view.set_status(error.to_string(), None);
+                            None
+                        }
+                        None => {
+                            view.set_status(
+                                "The selection changed after its preview.".to_owned(),
+                                None,
+                            );
+                            None
+                        }
+                    }
+                };
+                if let Some(prepared) = prepared {
+                    let session = confirmation.session.clone();
+                    let boundary = confirmation.boundary.clone();
+                    if let Route::Rewind(view) = &mut self.route {
+                        view.set_status("Staging the selected revert…".to_owned(), None);
+                    }
+                    effects.spawn(async move {
+                        Completion::Revert {
+                            session,
+                            step: super::RevertStep::Stage(boundary),
+                            result: prepared.dispatch().await,
+                        }
+                    });
+                }
+            }
+            RewindAction::Commit => {
+                let staged = {
+                    let Route::Rewind(view) = &self.route else {
+                        return Ok(());
+                    };
+                    view.staged().cloned()
+                };
+                let Some(boundary) = staged else {
+                    return Ok(());
+                };
+                let session = self.session.clone().context("open a session first")?;
+                let prepared = service
+                    .coordinator_mut()
+                    .prepare_revert_commit(&session, boundary.clone())?;
+                if let Route::Rewind(view) = &mut self.route {
+                    view.set_status(
+                        "Committing the staged revert…".to_owned(),
+                        Some(boundary.clone()),
+                    );
+                }
+                effects.spawn(async move {
+                    Completion::Revert {
+                        session,
+                        step: super::RevertStep::Commit(boundary),
+                        result: prepared.dispatch().await,
+                    }
+                });
+            }
+            RewindAction::Clear => {
+                let session = self.session.clone().context("open a session first")?;
+                let prepared = service.coordinator_mut().prepare_revert_clear(&session)?;
+                effects.spawn(async move {
+                    Completion::Revert {
+                        session,
+                        step: super::RevertStep::Clear,
+                        result: prepared.dispatch().await,
+                    }
+                });
+            }
+            RewindAction::Remove => {
+                let session = self.session.clone().context("open a session first")?;
+                let before = {
+                    let Route::Rewind(view) = &self.route else {
+                        return Ok(());
+                    };
+                    view.review()
+                        .selected()
+                        .map(|boundary| boundary.message.clone())
+                };
+                let Some(before) = before else {
+                    return Ok(());
+                };
+                let target = service.coordinator().action_target(&session)?;
+                let confirmed =
+                    client_core::PendingHistoryRevert::new(target.clone(), before.clone())
+                        .confirm(&target);
+                let Some((target, before)) = confirmed else {
+                    if let Route::Rewind(view) = &mut self.route {
+                        view.set_status(
+                            "The conversation changed; nothing was removed.".to_owned(),
+                            None,
+                        );
+                    }
+                    return Ok(());
+                };
+                let handle = service
+                    .coordinator()
+                    .servers()
+                    .handle(session.server())
+                    .context("the session’s server is detached")?
+                    .clone();
+                if let Route::Rewind(view) = &mut self.route {
+                    view.set_status("Removing the selected turns…".to_owned(), None);
+                }
+                effects.spawn(async move {
+                    let result = handle
+                        .revert_history(target, before)
+                        .await
+                        .map_err(|error| error.to_string());
+                    Completion::HistoryRevert { session, result }
+                });
+            }
+            RewindAction::Cancel => {
+                let staged = {
+                    let Route::Rewind(view) = &self.route else {
+                        return Ok(());
+                    };
+                    view.staged().cloned()
+                };
+                if staged.is_some() {
+                    let session = self.session.clone().context("open a session first")?;
+                    if let Ok(prepared) = service.coordinator_mut().prepare_revert_clear(&session) {
+                        effects.spawn(async move {
+                            Completion::Revert {
+                                session,
+                                step: super::RevertStep::Clear,
+                                result: prepared.dispatch().await,
+                            }
+                        });
+                    }
+                }
+                self.close_overlay();
+            }
+            RewindAction::Unhandled => {}
+        }
+        Ok(())
+    }
+
+    /// `/criteria [criterion; criterion]`
+    fn criteria_command(
+        &mut self,
+        _service: &mut ClientService,
+        effects: &mut JoinSet<Completion>,
+        session: &SessionKey,
+        text: Option<String>,
+    ) -> Result<()> {
+        match text {
+            None => self.request_plan_read(effects, session, "Plan read".to_owned()),
+            Some(text) => self.request_plan_save(
+                effects,
+                session,
+                client_core::PlanEdit::SetCriteria(client_core::parse_steps(&text)),
+                "Criteria saved on this device.".to_owned(),
+            ),
+        }
+        Ok(())
+    }
+
+    /// `/plan [show|propose|adopt|accept|reject|clear|steps]`
+    async fn plan_command(
+        &mut self,
+        service: &mut ClientService,
+        effects: &mut JoinSet<Completion>,
+        session: &SessionKey,
+        request: client_core::PlanRequest,
+    ) -> Result<()> {
+        match request {
+            client_core::PlanRequest::Show => {
+                self.request_plan_read(effects, session, "Plan read".to_owned())
+            }
+            client_core::PlanRequest::Propose => {
+                const PROPOSAL_PROMPT: &str =
+                    "Propose a short numbered plan for the work in this session. \
+Reply with the numbered steps only; do not start working yet.";
+                anyhow::ensure!(
+                    self.drafts.get(session).is_some_and(|draft| !draft.pending),
+                    "wait for the current prompt to settle first"
+                );
+                let text = PROPOSAL_PROMPT.to_owned();
+                self.dispatch_prompt(service, effects, session, text.clone(), text, false)
+                    .await?;
+            }
+            client_core::PlanRequest::Adopt => {
+                let steps = self.steps_from_last_response()?;
+                self.request_plan_save(
+                    effects,
+                    session,
+                    client_core::PlanEdit::Propose(steps),
+                    "Proposed plan held for review.".to_owned(),
+                );
+            }
+            client_core::PlanRequest::Accept => self.request_plan_save(
+                effects,
+                session,
+                client_core::PlanEdit::Accept,
+                "Plan accepted.".to_owned(),
+            ),
+            client_core::PlanRequest::Reject => self.request_plan_save(
+                effects,
+                session,
+                client_core::PlanEdit::Reject,
+                "Proposal rejected; plan unchanged.".to_owned(),
+            ),
+            client_core::PlanRequest::Clear => self.request_plan_save(
+                effects,
+                session,
+                client_core::PlanEdit::ClearPlan,
+                "Plan cleared.".to_owned(),
+            ),
+            client_core::PlanRequest::Set(text) => self.request_plan_save(
+                effects,
+                session,
+                client_core::PlanEdit::SetPlan(client_core::parse_steps(&text)),
+                "Plan saved on this device.".to_owned(),
+            ),
+        }
+        Ok(())
+    }
+
+    fn request_plan_read(
+        &mut self,
+        effects: &mut JoinSet<Completion>,
+        session: &SessionKey,
+        notice: String,
+    ) {
+        self.overlay_base = Some(super::OverlayBase::Conversation);
+        self.route = Route::Plan(Box::new(PlanView::new(
+            PlanState::Loading,
+            self.session_summary()
+                .map_or_else(String::new, |summary| summary.title.clone()),
+        )));
+        let Some(storage) = self.storage.clone() else {
+            if let Route::Plan(view) = &mut self.route {
+                view.set_state(PlanState::Missing);
+            }
+            return;
+        };
+        let session = session.clone();
+        effects.spawn(async move {
+            let state = match storage
+                .read_plan(session.server(), session.session().clone())
+                .await
+            {
+                Ok(Some(record)) => match client_core::GoalPlan::decode(&session, &record.body) {
+                    Ok(plan) => PlanState::Loaded(plan),
+                    Err(error) => PlanState::Unreadable(error.to_string()),
+                },
+                Ok(None) => PlanState::Missing,
+                Err(error) => PlanState::Unreadable(error.to_string()),
+            };
+            Completion::Plan {
+                session,
+                state,
+                notice,
+            }
+        });
+    }
+
+    fn request_plan_save(
+        &mut self,
+        effects: &mut JoinSet<Completion>,
+        session: &SessionKey,
+        edit: client_core::PlanEdit,
+        done: String,
+    ) {
+        let Some(storage) = self.storage.clone() else {
+            self.notice = "Local storage is not available.".to_owned();
+            return;
+        };
+        let session = session.clone();
+        let project = self
+            .session_summary()
+            .map(|summary| summary.project_id.as_str().to_owned())
+            .unwrap_or_default();
+        effects.spawn(async move {
+            let (state, notice) =
+                match save_plan_document(&storage, &session, &project, &edit).await {
+                    Ok((plan, merged)) => (
+                        PlanState::Loaded(plan),
+                        if merged {
+                            format!("{done} Merged with a newer change.")
+                        } else {
+                            done
+                        },
+                    ),
+                    Err(reason) => (
+                        PlanState::Unreadable(reason.clone()),
+                        format!("Not saved: {reason}"),
+                    ),
+                };
+            Completion::Plan {
+                session,
+                state,
+                notice,
+            }
+        });
+    }
+
+    fn steps_from_last_response(&self) -> Result<Vec<String>> {
+        let active = self
+            .snapshot
+            .as_ref()
+            .and_then(|snapshot| snapshot.active.as_ref())
+            .filter(|active| Some(&active.key) == self.session.as_ref())
+            .context("No complete assistant response is loaded.")?;
+        let latest = active
+            .items
+            .iter()
+            .rev()
+            .find(|item| item.kind == projection::ItemKind::AssistantText)
+            .context("No complete assistant response is loaded.")?;
+        // `/plan propose` is a user action; collect the row pointers once for
+        // the shared helper instead of on any render path.
+        let candidate = projection::copy::copy_candidates(
+            &active.items.to_vec(),
+            &active.responses,
+            &latest.id,
+        )
+        .into_iter()
+        .find(|candidate| candidate.kind == projection::copy::CopyKind::WholeResponse)
+        .context("No complete assistant response is loaded.")?;
+        let steps = client_core::parse_steps(&candidate.text);
+        anyhow::ensure!(
+            !steps.is_empty(),
+            "No steps were found in the last response."
+        );
+        Ok(steps)
+    }
+
+    pub(super) fn catalog_key(
+        &mut self,
+        service: &mut ClientService,
+        effects: &mut JoinSet<Completion>,
+        key: KeyEvent,
+    ) -> Result<()> {
+        let Route::Catalog(picker) = &mut self.route else {
+            return Ok(());
+        };
+        if let PickerScope::New(_) = picker.scope() {
+            match picker.handle_key(key) {
+                PickerAction::Cancel => self.close_overlay(),
+                PickerAction::Accept if key.kind == KeyEventKind::Press => {
+                    let picker = std::mem::replace(&mut self.route, Route::Overview);
+                    if let Route::Catalog(picker) = picker {
+                        self.choose_new(&picker)?;
+                    }
+                    self.close_overlay();
+                }
+                _ => {}
+            }
+            return Ok(());
+        }
+        match picker.handle_key(key) {
+            PickerAction::Cancel => self.close_overlay(),
+            PickerAction::Accept if key.kind == KeyEventKind::Press => {
+                let PickerScope::Session(session) = picker.scope().clone() else {
+                    return Ok(());
+                };
+                let snapshot = service
+                    .snapshot(session.server())
+                    .context("waiting for the server snapshot")?;
+                let current = self.session.as_ref().context("select a session first")?;
+                let choice = picker
+                    .selected_if_current(&snapshot, Some(current))
+                    .context("the selected catalog entry is unavailable")?;
+                match choice {
+                    CatalogChoice::Model(model) => self.defer_model(&snapshot, session, model),
+                    CatalogChoice::Agent { id, name: _ } => {
+                        let action = service
+                            .coordinator_mut()
+                            .prepare_switch_agent(&session, id)?;
+                        effects.spawn(async move {
+                            Completion::Notice {
+                                session: Some(session),
+                                text: switch_notice(action.dispatch().await),
+                            }
+                        });
+                    }
+                }
+                self.close_overlay();
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    pub(super) async fn complete(&mut self, service: &mut ClientService, completion: Completion) {
+        match completion {
+            Completion::Prompt { result, revision } => {
+                let session = result.session.clone();
+                let current = session.is_some() && self.session == session;
+                let mut notice = match &result.result {
+                    Ok(SubmissionOutcome::Accepted { .. }) => "Prompt accepted".to_owned(),
+                    Ok(SubmissionOutcome::NotAdmitted { reason, .. }) => {
+                        format!("Prompt kept · {reason}")
+                    }
+                    Ok(SubmissionOutcome::Unknown { reason, .. }) => {
+                        format!("Admission unknown · {reason}")
+                    }
+                    Err(error) => format!("Prompt kept · {error}"),
+                };
+                if let Some(session) = &session {
+                    if let Err(error) = self.finish_prompt_draft(session, revision, &result).await {
+                        notice = format!("Prompt · could not reconcile saved draft · {error}");
+                    }
+                }
+                let _ =
+                    service
+                        .coordinator_mut()
+                        .settle_prompt(*result, self.session.as_ref(), false);
+                if current {
+                    self.notice = notice;
+                }
+            }
+            Completion::Created {
+                result,
+                intent,
+                draft,
+            } => {
+                self.creating = false;
+                match result.result {
+                    Ok(CreateSessionOutcome::Created { session }) => {
+                        let confirmed_model =
+                            service.snapshot(session.server()).and_then(|snapshot| {
+                                snapshot
+                                    .sessions
+                                    .iter()
+                                    .find(|summary| summary.key == session)
+                                    .and_then(|summary| summary.model.clone())
+                            });
+                        if service
+                            .coordinator()
+                            .navigation_eligible(&intent, session.server())
+                        {
+                            if let Err(error) = self.open(service, session.clone()).await {
+                                self.notice = error.to_string();
+                            } else {
+                                self.fresh = false;
+                                if let Some(draft) = draft {
+                                    match self
+                                        .stage_initial_prompt(
+                                            service,
+                                            session.clone(),
+                                            intent.epoch,
+                                            draft.text,
+                                            draft.literal,
+                                        )
+                                        .await
+                                    {
+                                        Ok(()) => {
+                                            if self.new_choice_target.as_ref()
+                                                == Some(&draft.target)
+                                                && self.overview_revision == draft.revision
+                                            {
+                                                self.overview_editor = Editor::new();
+                                                self.overview_literal = false;
+                                            }
+                                            self.overview_focused = false;
+                                        }
+                                        Err(error) => self.notice = error.to_string(),
+                                    }
+                                }
+                            }
+                        } else {
+                            self.notice = format!("Session {session} created · initial draft kept");
+                        }
+                        if let Some(model) = confirmed_model {
+                            self.remember_model(session.server(), model).await;
+                        }
+                    }
+                    Ok(
+                        CreateSessionOutcome::Rejected { reason }
+                        | CreateSessionOutcome::Unknown { reason }
+                        | CreateSessionOutcome::Stale { reason }
+                        | CreateSessionOutcome::LocalOverload { reason },
+                    ) => self.notice = reason,
+                    Ok(_) => self.notice = "Session creation could not be confirmed".to_owned(),
+                    Err(error) => self.notice = error.to_string(),
+                }
+            }
+            Completion::Mutation { result, intent } => match result.result {
+                Ok(runtime::SessionMutationOutcome::Forked { session }) => {
+                    let current = intent.as_ref().is_none_or(|intent| {
+                        service
+                            .coordinator()
+                            .navigation_eligible(intent, session.server())
+                    });
+                    if current {
+                        if let Err(error) = self.open(service, session).await {
+                            self.notice = error.to_string();
+                        } else {
+                            self.notice = "Forked into a new session".to_owned();
+                        }
+                    }
+                }
+                Ok(runtime::SessionMutationOutcome::Succeeded) => {}
+                Ok(
+                    runtime::SessionMutationOutcome::Failed { reason }
+                    | runtime::SessionMutationOutcome::Unknown { reason },
+                ) => self.notice = reason,
+                Ok(runtime::SessionMutationOutcome::LocalOverload { reason }) => {
+                    self.notice = reason;
+                }
+                Err(error) => self.notice = error.to_string(),
+            },
+            Completion::Plan {
+                session,
+                state,
+                notice,
+            } => {
+                if self.session.as_ref() == Some(&session) {
+                    if let Route::Plan(view) = &mut self.route {
+                        view.set_state(state);
+                    } else if !notice.is_empty() {
+                        self.notice = notice;
+                    }
+                }
+            }
+            Completion::RewindPreview { ticket, result } => {
+                if let Route::Rewind(view) = &mut self.route {
+                    view.review_mut().finish_preview(&ticket, result);
+                }
+            }
+            Completion::Revert {
+                session,
+                step,
+                result,
+            } => {
+                let succeeded = matches!(result.result, Ok(runtime::CommandOutcome::Succeeded));
+                let reason = match &result.result {
+                    Ok(runtime::CommandOutcome::Succeeded) => String::new(),
+                    Ok(
+                        runtime::CommandOutcome::Rejected { reason }
+                        | runtime::CommandOutcome::NotAdmitted { reason }
+                        | runtime::CommandOutcome::LocalOverload { reason }
+                        | runtime::CommandOutcome::Unknown { reason }
+                        | runtime::CommandOutcome::Stale { reason },
+                    ) => reason.clone(),
+                    Ok(_) => "The revert result is unknown".to_owned(),
+                    Err(error) => error.to_string(),
+                };
+                if let Route::Rewind(view) = &mut self.route {
+                    match step {
+                        RevertStep::Stage(boundary) if succeeded => {
+                            view.confirm_staged(boundary.clone());
+                            view.set_status(
+                                "Files staged reversibly. C commit · X clear.".to_owned(),
+                                Some(boundary),
+                            );
+                        }
+                        RevertStep::Commit(_) if succeeded => {
+                            view.set_status("Revert committed.".to_owned(), None);
+                        }
+                        RevertStep::Clear if succeeded => {
+                            view.set_status("Staged revert cancelled.".to_owned(), None);
+                        }
+                        _ => {
+                            let staged = view.staged().cloned();
+                            view.set_status(reason.clone(), staged);
+                        }
+                    }
+                }
+                if !reason.is_empty() {
+                    self.notice = reason;
+                }
+                let _ = session;
+            }
+            Completion::HistoryRevert { session, result } => {
+                if self.session.as_ref() == Some(&session) {
+                    match result {
+                        Ok(runtime::SessionMutationOutcome::Succeeded) => {
+                            self.close_overlay();
+                            self.notice = "Turns removed. Files were not changed.".to_owned();
+                        }
+                        Ok(
+                            runtime::SessionMutationOutcome::Failed { reason }
+                            | runtime::SessionMutationOutcome::Unknown { reason }
+                            | runtime::SessionMutationOutcome::LocalOverload { reason },
+                        ) => self.notice = reason,
+                        Ok(_) => self.notice = "The turns were not removed.".to_owned(),
+                        Err(error) => self.notice = error,
+                    }
+                }
+            }
+            Completion::PermissionPolicy {
+                session,
+                location,
+                result,
+            } => {
+                if self.session.as_ref() == Some(&session) {
+                    self.permission_policy = Some(super::PolicyView {
+                        session,
+                        location,
+                        result,
+                    });
+                }
+            }
+            Completion::UsageLimits { session, result } => {
+                if self.session.as_ref() == Some(&session) {
+                    self.usage_limits = Some(super::UsageLimitView { session, result });
+                }
+            }
+            Completion::Compaction { result, revision } => {
+                self.finish_compaction(service, result, revision).await;
+            }
+            Completion::NewLocationRead { scope, result } => {
+                let current_epoch = service
+                    .snapshot(scope.server)
+                    .map(|snapshot| snapshot.epoch);
+                let target = (scope.location.clone(), scope.server);
+                if current_epoch == Some(scope.epoch) {
+                    let models = self
+                        .new_snapshot
+                        .as_ref()
+                        .filter(|snapshot| snapshot.server == target.1)
+                        .and_then(|snapshot| snapshot.catalog_for_location(&target.0))
+                        .and_then(|catalog| catalog.models.loaded());
+                    let choice = if self.new_choice_target.as_ref() == Some(&target) {
+                        Some(&mut self.new_choice)
+                    } else {
+                        self.new_choices.get_mut(&target)
+                    };
+                    match result {
+                        Ok(defaults) => {
+                            // A pin is a chosen default, so it outranks both
+                            // inheritance from the newest session and the
+                            // server's value. An explicit CLI or picker choice
+                            // is never replaced.
+                            let pinned = [defaults.project_pin, defaults.application_pin]
+                                .into_iter()
+                                .flatten()
+                                .filter_map(|preference| preference.model)
+                                .find(|model| harness_api::check_model(model, models).is_ok());
+                            if let Some(choice) = choice.filter(|choice| {
+                                matches!(
+                                    choice.model_source,
+                                    NewModelSource::ServerDefault
+                                        | NewModelSource::Inherited
+                                        | NewModelSource::Pin
+                                )
+                            }) {
+                                if let Some(model) = pinned {
+                                    choice.model = Some(model);
+                                    choice.model_source = NewModelSource::Pin;
+                                } else if matches!(
+                                    choice.model_source,
+                                    NewModelSource::ServerDefault | NewModelSource::Pin
+                                ) {
+                                    choice.model = defaults.server_default;
+                                    choice.model_source = NewModelSource::ServerDefault;
+                                }
+                            }
+                        }
+                        Err(error)
+                            if self.choosing_new()
+                                && self.new_choice_target.as_ref() == Some(&target) =>
+                        {
+                            self.notice = format!("Could not read new-session defaults · {error}");
+                        }
+                        Err(_) => {} // A detached target cannot replace the visible notice.
+                    }
+                }
+            }
+            Completion::Command { result, revision } => {
+                let accepted = matches!(result.result, Ok(CommandOutcome::Succeeded));
+                let mut notice = match result.result {
+                    // Success shows in the transcript; only refusals need words.
+                    Ok(CommandOutcome::Succeeded) => String::new(),
+                    Ok(
+                        CommandOutcome::Rejected { reason }
+                        | CommandOutcome::NotAdmitted { reason }
+                        | CommandOutcome::LocalOverload { reason }
+                        | CommandOutcome::Unknown { reason }
+                        | CommandOutcome::Stale { reason },
+                    ) => reason,
+                    Ok(_) => "The command's result is unknown".to_owned(),
+                    Err(error) => error.to_string(),
+                };
+                if let Some(session) = &result.session {
+                    if let Err(error) = self
+                        .finish_command_draft(service, session, revision, accepted)
+                        .await
+                    {
+                        notice = format!("Command · could not reconcile saved draft · {error}");
+                    }
+                }
+                if result.session == self.session {
+                    self.notice = notice;
+                }
+            }
+            Completion::Diff { ticket, outcome } => {
+                let _ = self.changes.apply_result(ticket, outcome);
+            }
+            Completion::Queue {
+                session,
+                text,
+                recalled,
+            } => {
+                self.queue_pending = false;
+                // The captured session owns the recalled text even when the
+                // reader has since switched routes or conversations.
+                let mut recalled_ok = true;
+                if let Some(recalled) = recalled {
+                    let result = self
+                        .edit_session(service, &session, |editor| {
+                            // A draft typed while the cancel ran is kept; the
+                            // recalled prompt follows it rather than replacing
+                            // it.
+                            let joined = if editor.text().is_empty() {
+                                recalled
+                            } else {
+                                format!("{}\n{recalled}", editor.text())
+                            };
+                            editor.set_text(joined);
+                            true
+                        })
+                        .await;
+                    if let Err(error) = result {
+                        recalled_ok = false;
+                        self.notice = format!("Recalled draft could not be saved · {error}");
+                    }
+                }
+                if recalled_ok && self.session.as_ref() == Some(&session) {
+                    self.notice = text;
+                }
+            }
+            Completion::Interaction { session, result } => {
+                self.interaction_pending.remove(&session);
+                if self.session.as_ref() == Some(&session) {
+                    self.notice = match result.result {
+                        Ok(InteractionReplyOutcome::Settled) => {
+                            if matches!(self.route, Route::Question(_)) {
+                                self.route = Route::Conversation;
+                            }
+                            "Reply recorded".to_owned()
+                        }
+                        Ok(InteractionReplyOutcome::Stale { .. }) => {
+                            "The request changed; the reply was not applied".to_owned()
+                        }
+                        Ok(
+                            InteractionReplyOutcome::Unavailable { reason }
+                            | InteractionReplyOutcome::Rejected { reason }
+                            | InteractionReplyOutcome::Unknown { reason }
+                            | InteractionReplyOutcome::LocalOverload { reason },
+                        ) => reason,
+                        Ok(_) => "The reply outcome is unknown".to_owned(),
+                        Err(error) => error.to_string(),
+                    };
+                }
+            }
+            Completion::Notice { session, text } => {
+                if session == self.session {
+                    self.notice = text;
+                }
+            }
+            Completion::MentionFiles { query, entries } => {
+                if query == self.mention_files.1 {
+                    self.mention_files = (query.clone(), query, entries);
+                }
+            }
+            Completion::OlderLoaded { session, text } => {
+                self.loading_older = false;
+                if Some(session) == self.session {
+                    self.notice = text;
+                }
+            }
+        }
+    }
+}
+
+/// Applies one edit to whatever plan document is newest on disk. The flag
+/// says another writer got there first and the edit was merged on top.
+async fn save_plan_document(
+    storage: &storage_redb::StorageHandle,
+    owner: &SessionKey,
+    project: &str,
+    edit: &client_core::PlanEdit,
+) -> Result<(client_core::GoalPlan, bool), String> {
+    for attempt in 0..5 {
+        let stored = storage
+            .read_plan(owner.server(), owner.session().clone())
+            .await
+            .map_err(|error| error.to_string())?;
+        let (revision, mut plan) = match stored {
+            Some(record) => (
+                record.revision,
+                client_core::GoalPlan::decode(owner, &record.body)
+                    .map_err(|error| error.to_string())?,
+            ),
+            None => (0, client_core::GoalPlan::new(owner, project)),
+        };
+        plan.project = project.to_owned();
+        plan.apply(edit).map_err(|error| error.to_string())?;
+        let body = plan.encode().map_err(|error| error.to_string())?;
+        match storage
+            .write_plan(owner.server(), owner.session().clone(), revision, body)
+            .await
+            .map_err(|error| error.to_string())?
+        {
+            storage_redb::PlanWrite::Written(_) => return Ok((plan, attempt > 0)),
+            storage_redb::PlanWrite::Conflict(_) => {}
+        }
+    }
+    Err("The plan kept changing elsewhere. Try again.".to_owned())
+}
+
+/// Wall-clock milliseconds for the shared recent-model ordering.
+fn unix_millis() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| {
+            u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
+        })
+}
+
+fn switch_notice(result: OperationOutcome<Result<(), String>>) -> String {
+    match result.result {
+        Ok(Ok(())) => "Selection applied".to_owned(),
+        Ok(Err(reason)) => reason,
+        Err(error) => error.to_string(),
+    }
+}
