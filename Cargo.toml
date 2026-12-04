@@ -1,6 +1,6 @@
 [package]
 name = "margarita"
-version = "0.1.0"
+version = "0.2.2"
 edition = "2021"
 rust-version = "1.98"
 license = "MIT OR Apache-2.0"
@@ -23,22 +23,22 @@ resolver = "2"
 [dependencies]
 anyhow = "1"
 arboard = { version = "3", default-features = false }
-client-core = { path = "../core/crates/client-core" }
+client-core = { path = "../openclient/crates/client-core" }
 crossterm = { version = "0.29", features = ["event-stream"] }
 fastrand = "2"
 futures-util = "0.3"
-harness-api = { path = "../core/crates/harness-api" }
-identity = { path = "../core/crates/identity" }
-interactions = { path = "../core/crates/interactions" }
-platform-api = { path = "../core/crates/platform-api" }
-presentation = { path = "../core/crates/presentation" }
-projection = { path = "../core/crates/projection" }
-profiles = { path = "../core/crates/profiles" }
+harness-api = { path = "../openclient/crates/harness-api" }
+identity = { path = "../openclient/crates/identity" }
+interactions = { path = "../openclient/crates/interactions" }
+platform-api = { path = "../openclient/crates/platform-api" }
+presentation = { path = "../openclient/crates/presentation" }
+projection = { path = "../openclient/crates/projection" }
+profiles = { path = "../openclient/crates/profiles" }
 pulldown-cmark = { version = "0.13", default-features = false }
 ratatui = { version = "0.30.2", default-features = false, features = ["crossterm", "crossterm_0_29", "layout-cache", "std", "underline-color"] }
-runtime = { path = "../core/crates/runtime" }
+runtime = { path = "../openclient/crates/runtime" }
 serde_json = "1"
-storage-redb = { path = "../core/crates/storage-redb" }
+storage-redb = { path = "../openclient/crates/storage-redb" }
 tempfile = "3"
 time = { version = "0.3", features = ["local-offset"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
@@ -47,10 +47,10 @@ unicode-width = "0.2"
 uuid = { version = "1", features = ["v5"] }
 
 [dev-dependencies]
-backend-codex = { path = "../core/crates/backend-codex" }
-protocol-v2 = { path = "../core/crates/protocol-v2" }
-backend-opencode = { path = "../core/crates/backend-opencode" }
-fake-opencode = { path = "../core/tools/fake-server" }
+backend-codex = { path = "../openclient/crates/backend-codex" }
+protocol-v2 = { path = "../openclient/crates/protocol-v2" }
+backend-opencode = { path = "../openclient/crates/backend-opencode" }
+fake-opencode = { path = "../openclient/tools/fake-server" }
 
 [lints.rust]
 unsafe_code = "forbid"

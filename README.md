@@ -1,9 +1,8 @@
 # Margarita
 
-Margarita is a terminal client written in Rust with Ratatui. It is similar in
-form to Claude Code and consumes the OpenCode and Codex clients from the
-[shared core](../core/README.md). It is its own Cargo workspace and never
-depends on `sandcat`.
+Margarita is a terminal client written in Rust with Ratatui. It consumes the
+OpenCode and Codex clients from OpenClient and is its own Cargo workspace. It
+never depends on Sandcat.
 
 From your working directory, attach to the registered local OpenCode service
 and start an interactive conversation with a specific model and variant.
@@ -56,6 +55,5 @@ Known gaps:
 | [Ratatui reference](docs/ratatui.md) | Ratatui notes |
 | [Test fixtures](tests/fixtures/README.md) | Transcript corpus format |
 
-The original TypeScript Margarita is a separate repository and remains the
-behavioural reference. The [reuse notes](../core/docs/margarita.md) describe what
-carries over from it.
+The original TypeScript implementation is a historical behavioural reference;
+it is not a build dependency.

@@ -146,7 +146,7 @@ dependencies = [
 
 [[package]]
 name = "backend-codex"
-version = "0.2.0"
+version = "0.2.2"
 dependencies = [
  "futures-util",
  "harness-api",
@@ -161,7 +161,7 @@ dependencies = [
 
 [[package]]
 name = "backend-opencode"
-version = "0.2.0"
+version = "0.2.2"
 dependencies = [
  "harness-api",
  "identity",
@@ -297,7 +297,7 @@ dependencies = [
 
 [[package]]
 name = "client-core"
-version = "0.2.0"
+version = "0.2.2"
 dependencies = [
  "harness-api",
  "identity",
@@ -351,7 +351,7 @@ checksum = "be95d4a884358a21a199689323c29e9256b4a1b315e22f183d155422041d3a9a"
 
 [[package]]
 name = "conversations"
-version = "0.2.0"
+version = "0.2.2"
 dependencies = [
  "harness-api",
  "identity",
@@ -650,7 +650,7 @@ dependencies = [
 
 [[package]]
 name = "fake-opencode"
-version = "0.2.0"
+version = "0.2.2"
 dependencies = [
  "async-stream",
  "axum",
@@ -871,7 +871,7 @@ dependencies = [
 
 [[package]]
 name = "harness-api"
-version = "0.2.0"
+version = "0.2.2"
 dependencies = [
  "identity",
  "serde",
@@ -1120,7 +1120,7 @@ checksum = "b9e0384b61958566e926dc50660321d12159025e767c18e043daf26b70104c39"
 
 [[package]]
 name = "identity"
-version = "0.2.0"
+version = "0.2.2"
 dependencies = [
  "serde",
  "thiserror 2.0.21",
@@ -1172,7 +1172,7 @@ dependencies = [
 
 [[package]]
 name = "interactions"
-version = "0.2.0"
+version = "0.2.2"
 dependencies = [
  "harness-api",
  "identity",
@@ -1375,7 +1375,7 @@ dependencies = [
 
 [[package]]
 name = "margarita"
-version = "0.1.0"
+version = "0.2.2"
 dependencies = [
  "anyhow",
  "arboard",
@@ -1890,7 +1890,7 @@ checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 
 [[package]]
 name = "platform-api"
-version = "0.2.0"
+version = "0.2.2"
 dependencies = [
  "identity",
  "keyring-core",
@@ -1927,7 +1927,7 @@ checksum = "4a6394b9e965e73d0a289ee54f589087e2c676aedf60885baf52c76b771e4958"
 
 [[package]]
 name = "presentation"
-version = "0.2.0"
+version = "0.2.2"
 dependencies = [
  "identity",
  "projection",
@@ -1945,7 +1945,7 @@ dependencies = [
 
 [[package]]
 name = "profiles"
-version = "0.2.0"
+version = "0.2.2"
 dependencies = [
  "backend-codex",
  "backend-opencode",
@@ -1961,7 +1961,7 @@ dependencies = [
 
 [[package]]
 name = "projection"
-version = "0.2.0"
+version = "0.2.2"
 dependencies = [
  "conversations",
  "harness-api",
@@ -1973,7 +1973,7 @@ dependencies = [
 
 [[package]]
 name = "protocol-v2"
-version = "0.2.0"
+version = "0.2.2"
 dependencies = [
  "identity",
  "serde",
@@ -2252,7 +2252,7 @@ dependencies = [
 
 [[package]]
 name = "runtime"
-version = "0.2.0"
+version = "0.2.2"
 dependencies = [
  "conversations",
  "fastrand",
@@ -2402,7 +2402,7 @@ checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
 
 [[package]]
 name = "secrets"
-version = "0.2.0"
+version = "0.2.2"
 dependencies = [
  "zeroize",
 ]
@@ -2647,7 +2647,7 @@ checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
 
 [[package]]
 name = "storage-redb"
-version = "0.2.0"
+version = "0.2.2"
 dependencies = [
  "harness-api",
  "identity",
@@ -3096,7 +3096,7 @@ dependencies = [
 
 [[package]]
 name = "transport"
-version = "0.2.0"
+version = "0.2.2"
 dependencies = [
  "identity",
  "protocol-v2",

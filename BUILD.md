@@ -1,7 +1,7 @@
 # Build and run Margarita
 
-Margarita is an independent Rust workspace. Its OpenCode connection, session state,
-and prompt admission use the shared crates in the neighboring `core/` project.
+Margarita is an independent Rust workspace. Its OpenCode connection, session
+state, and prompt admission use shared OpenClient crates.
 
 From this directory, run:
 
