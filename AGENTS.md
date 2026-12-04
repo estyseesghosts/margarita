@@ -39,8 +39,10 @@ You are encouraged to come up with creative solutions for the obscure and arcane
 # Agent instructions
 
 - Rust code also follows [Google Rust style](https://google.github.io/styleguide/rust/).
-- Frontends reach a harness only through `core`'s neutral crates and
-  `profiles`; see `../core/adr/0005-harness-identity.md`.
+- Consume harnesses through OpenClient's neutral contracts and `profiles`.
+  Preserve qualified identities and captured operation targets; see the
+  compatibility and architecture notes in the OpenClient source and this
+  repository's `docs/`.
 - Follow `style-guides/rust-style-guide.md` and `CODE-STYLE.md` (Rust workspace; `cargo fmt`, Clippy, `cargo test`).
 - Specification lives in `README.md`, `BUILD.md` and `docs/`.
 - Never start, stop, or reconfigure the user's OpenCode service or touch OpenCode's own config/storage. Margarita only connects to an existing service. Live tests are opt-in (`MARGARITA_LIVE=1`).

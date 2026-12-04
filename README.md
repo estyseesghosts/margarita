@@ -44,6 +44,8 @@ Known gaps:
 | Document | Contents |
 | --- | --- |
 | [BUILD.md](BUILD.md) | Build, run, keys and commands |
+| [CODE-STYLE.md](CODE-STYLE.md) | Rust, terminal and test conventions |
+| [PROJECT-RULES.md](PROJECT-RULES.md) | Runtime and persistence invariants |
 | [Verification](docs/opencode-verification.md) | Commands, evidence and unverified host limits |
 | [Performance](docs/opencode-performance.md) | Measured draw and input latency |
 | [Parity matrix](docs/opencode-parity.md) | Feature-by-feature OpenCode coverage |
