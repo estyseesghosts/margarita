@@ -253,6 +253,7 @@ on Linux with Rust 1.98.1. One commit per task; see each commit message.
 | B0 | Done — `measure_key_latency_with_storage` added; Linux baseline recorded (storage p50 ~50 µs); Linux waiver lines replaced, physical-terminal waiver kept until B9; CI skipped (ask-first rule, not added unasked). |
 | B1 | Done — debounced background draft saves (`draft_saves`, `Completion::DraftSaved`, flush-time revisions); tests `typing_does_not_wait_for_storage`, `a_submit_is_never_resurrected_by_a_late_draft_save`, `exit_flushes_pending_drafts`; storage key p95 now within 2× of no-storage. |
 | B2 | Done — pastes over 10,000 chars collapse to [Pasted text #N · M chars]; expand_pastes on submit, expanded text stored, restored drafts re-collapse; tests a_large_paste_shows_a_placeholder_and_submits_the_full_text, expand_pastes_keeps_unknown_placeholders_literal. |
+| B3 | Done — Moved mouse events neither call app.mouse nor redraw (event_needs_draw helper); Drag/wheel/Resize/keys/updates/effects still redraw; test mouse_motion_does_not_need_a_redraw. |
 
 ## Rewrite cleanup after the plan tasks
 

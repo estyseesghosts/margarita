@@ -486,6 +486,18 @@ struct App {
     exit_armed: bool,
 }
 
+/// Whether a terminal event can change what is painted. Pointer motion
+/// alone must not redraw (any-motion tracking would burn CPU on every
+/// move); presses, drags, wheel, keys, resizes and pastes do.
+fn event_needs_draw(event: &Event) -> bool {
+    match event {
+        Event::Mouse(mouse) => mouse.kind != MouseEventKind::Moved,
+        Event::Key(key) => key.kind != KeyEventKind::Release,
+        Event::FocusGained | Event::FocusLost => false,
+        _ => true,
+    }
+}
+
 pub(crate) async fn run(
     terminal: &mut DefaultTerminal,
     service: &mut ClientService,
@@ -539,6 +551,7 @@ pub(crate) async fn run(
             }
         }
     }
+    let mut needs_draw = true;
     loop {
         app.flush_due_drafts(&mut effects, false);
         app.drive_new_location(service, &mut effects);
@@ -559,14 +572,23 @@ pub(crate) async fn run(
         }
         if let Err(error) = app.send_new_prompt(service, &mut effects).await {
             app.notice = error.to_string();
+            needs_draw = true;
         }
         app.retire_notice();
-        draw(terminal, &mut app)?;
+        if std::mem::take(&mut needs_draw) {
+            draw(terminal, &mut app)?;
+        }
         tokio::select! {
-            () = live_redraw(app.next_wakeup()) => {}
+            () = live_redraw(app.next_wakeup()) => {
+                needs_draw = true;
+            }
             event = events.next() => {
                 let Some(event) = event else { break };
-                match event.context("read terminal input")? {
+                let event = event.context("read terminal input")?;
+                if event_needs_draw(&event) {
+                    needs_draw = true;
+                }
+                match event {
                     Event::Key(key) if key.kind != KeyEventKind::Release => {
                         if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
                             match app.ctrl_c(service, &mut effects).await {
@@ -582,7 +604,7 @@ pub(crate) async fn run(
                         }
                         app.request_mention_files(service, &mut effects);
                     }
-                    Event::Mouse(mouse) => {
+                    Event::Mouse(mouse) if mouse.kind != MouseEventKind::Moved => {
                         app.mouse(service, &mut effects, mouse).await;
                     }
                     Event::Paste(text) => app.paste(service, &text).await,
@@ -611,13 +633,17 @@ pub(crate) async fn run(
                             break;
                         }
                         app.refresh(service, server).await;
+                        needs_draw = true;
                     }
                     Err(RecvError::Closed) => break,
                 }
             }
             Some(result) = effects.join_next(), if !effects.is_empty() => {
                 match result {
-                    Ok(completion) => app.complete(service, completion).await,
+                    Ok(completion) => {
+                        app.complete(service, completion).await;
+                        needs_draw = true;
+                    }
                     Err(error) => return Err(error).context("Margarita operation task failed"),
                 }
                 app.refresh(service, server).await;
@@ -2389,6 +2415,7 @@ mod tests {
     use runtime::SessionActivity;
     use tokio::task::JoinSet;
 
+    use super::event_needs_draw;
     use super::wheel_rows;
     use super::{App, Draft, Route};
     use crate::draft_store;
@@ -4138,6 +4165,44 @@ mod tests {
         assert_eq!(state.admitted_prompts.len(), 1);
         assert_eq!(state.admitted_prompts[0]["payload"]["text"], big);
         service.shutdown().await.expect("shut down fixture client");
+    }
+
+    #[test]
+    fn mouse_motion_does_not_need_a_redraw() {
+        use crossterm::event::Event;
+        use crossterm::event::MouseEvent;
+        let moved = MouseEvent {
+            kind: crossterm::event::MouseEventKind::Moved,
+            column: 3,
+            row: 4,
+            modifiers: KeyModifiers::NONE,
+        };
+        assert!(!event_needs_draw(&Event::Mouse(moved)));
+        let down = MouseEvent {
+            kind: crossterm::event::MouseEventKind::Down(MouseButton::Left),
+            column: 3,
+            row: 4,
+            modifiers: KeyModifiers::NONE,
+        };
+        assert!(event_needs_draw(&Event::Mouse(down)));
+        let drag = MouseEvent {
+            kind: crossterm::event::MouseEventKind::Drag(MouseButton::Left),
+            column: 5,
+            row: 6,
+            modifiers: KeyModifiers::NONE,
+        };
+        assert!(event_needs_draw(&Event::Mouse(drag)));
+        let wheel = MouseEvent {
+            kind: crossterm::event::MouseEventKind::ScrollDown,
+            column: 1,
+            row: 1,
+            modifiers: KeyModifiers::NONE,
+        };
+        assert!(event_needs_draw(&Event::Mouse(wheel)));
+        assert!(event_needs_draw(&Event::Resize(80, 24)));
+        let mut release = KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE);
+        release.kind = crossterm::event::KeyEventKind::Release;
+        assert!(!event_needs_draw(&Event::Key(release)));
     }
 
     #[tokio::test]
