@@ -2931,6 +2931,21 @@ line two"
                 println!("{row:02}|{text}| bg:{bg}");
             }
         }
+        // C2-11 session header at 40 and 120 columns (via welcome::lines).
+        for w in [40usize, 120] {
+            let header = crate::welcome::lines(
+                &crate::welcome::Facts {
+                    greeting: "hey!",
+                    detail: "build · anthropic/claude#fast".to_owned(),
+                    directory: "/work/margarita",
+                },
+                w,
+            );
+            println!("header-{w}");
+            for line in &header {
+                println!("{}|", line.to_string().trim_end());
+            }
+        }
         // C2-10 subagent groups: 3 agents with a failure, and expansion.
         {
             let d = |id: &str, who: &str, status: ItemStatus| {

@@ -6,18 +6,13 @@ use ratatui::style::Modifier;
 use ratatui::style::Style;
 use ratatui::text::Line;
 use ratatui::text::Span;
-use unicode_width::UnicodeWidthStr;
 
 use crate::theme;
+#[cfg(test)]
+use unicode_width::UnicodeWidthStr;
 
 const CAT: [&str; 3] = [" /\\_/\\ ", "( o.o )", " > ^ < "];
 const CAT_WIDTH: usize = 7;
-const HINT_WIDTH: usize = 34;
-const HINTS: [&str; 3] = [
-    "← overview",
-    "alt+p model",
-    "ctrl+o full transcript · f1 binds",
-];
 const RECENT_LIMIT: usize = 4;
 const TIMED_WEIGHT: f64 = 0.7;
 
@@ -95,47 +90,39 @@ fn local_hour() -> Option<u8> {
     time::OffsetDateTime::now_local().ok().map(|now| now.hour())
 }
 
-/// Lays the header out for `width` columns: cat, then text one row lower,
-/// then hints only when everything fits unsqueezed. Ends with a blank row.
+/// Lays the header out for `width` columns (C2-11): the cat in ACCENT in a
+/// 7-cell column, greeting and `margarita vX.Y.Z` bold TEXT_STRONG on the
+/// first two rows, then the DIM detail and directory rows, then a blank.
+/// The detail is truncated at its end and the directory keeps its end.
 #[must_use]
 pub fn lines(facts: &Facts<'_>, width: usize) -> Vec<Line<'static>> {
     let version = format!("margarita v{}", env!("CARGO_PKG_VERSION"));
-    let text_width = facts.detail.width().max(facts.directory.width()).max(16);
-    let wide = width >= CAT_WIDTH + 2 + text_width + 2 + HINT_WIDTH;
+    let strong = Style::default()
+        .fg(theme::TEXT_STRONG)
+        .add_modifier(Modifier::BOLD);
     let dim = Style::default().fg(theme::DIM);
-    let text: [Span<'static>; 4] = [
-        Span::styled(
-            facts.greeting.to_owned(),
-            Style::default()
-                .fg(theme::TEXT)
-                .add_modifier(Modifier::BOLD),
+    let text_width = width.saturating_sub(CAT_WIDTH + 2).max(1);
+    let rows: [(&str, Span<'static>); 4] = [
+        ("", Span::styled(facts.greeting.to_owned(), strong)),
+        (CAT[0], Span::styled(version, strong)),
+        (
+            CAT[1],
+            Span::styled(crate::ui::truncate_end(&facts.detail, text_width), dim),
         ),
-        Span::styled(facts.detail.clone(), dim),
-        Span::styled(facts.directory.to_owned(), dim),
-        Span::styled(version, dim),
+        (
+            CAT[2],
+            Span::styled(crate::ui::truncate_start(facts.directory, text_width), dim),
+        ),
     ];
     let mut out = Vec::with_capacity(5);
-    for (row, text) in text.into_iter().enumerate() {
-        let cat = row
-            .checked_sub(1)
-            .and_then(|index| CAT.get(index))
-            .copied()
-            .unwrap_or("");
-        let mut spans = vec![
+    for (cat, text) in rows {
+        out.push(Line::from(vec![
             Span::styled(
                 format!("{cat:<CAT_WIDTH$}  "),
                 Style::default().fg(theme::ACCENT),
             ),
-            text.clone(),
-        ];
-        if wide {
-            if let Some(hint) = row.checked_sub(1).and_then(|index| HINTS.get(index)) {
-                let pad = text_width.saturating_sub(text.content.width()) + 2;
-                spans.push(Span::raw(" ".repeat(pad)));
-                spans.push(Span::styled(*hint, dim));
-            }
-        }
-        out.push(Line::from(spans));
+            text,
+        ]));
     }
     out.push(Line::default());
     out
@@ -152,20 +139,45 @@ mod tests {
             detail: "build · anthropic/claude".to_owned(),
             directory: "C:/work/project",
         };
-        let narrow: Vec<String> = lines(&facts, 40)
+        let version = format!("margarita v{}", env!("CARGO_PKG_VERSION"));
+        for width in [40usize, 120] {
+            let rows: Vec<String> = lines(&facts, width)
+                .iter()
+                .map(|line| line.to_string().trim_end().to_owned())
+                .collect();
+            assert_eq!(rows[0], "         hey!", "width {width}");
+            assert_eq!(rows[1], format!(" /\\_/\\   {version}"), "width {width}");
+            assert_eq!(
+                rows[2], "( o.o )  build · anthropic/claude",
+                "width {width}"
+            );
+            assert_eq!(rows[3], " > ^ <   C:/work/project", "width {width}");
+            assert_eq!(rows[4], "", "width {width}");
+            assert!(
+                !rows.iter().any(|row| row.contains("ctrl+o")),
+                "no hint column"
+            );
+        }
+        // Detail truncates at its end; the directory keeps its end.
+        let long = Facts {
+            greeting: "hey!",
+            detail: "agent · very/long/provider/model#variant-that-keeps-going".to_owned(),
+            directory: "/very/long/path/to/the/project/directory/name",
+        };
+        let rows: Vec<String> = lines(&long, 30)
             .iter()
             .map(|line| line.to_string().trim_end().to_owned())
             .collect();
-        assert_eq!(narrow[0], "         hey!");
-        assert_eq!(narrow[1], " /\\_/\\   build · anthropic/claude");
-        assert_eq!(narrow[2], "( o.o )  C:/work/project");
-        assert!(narrow[3].starts_with(" > ^ <   margarita v"));
-        assert_eq!(narrow[4], "");
-        let wide = lines(&facts, 120);
-        assert!(wide[1].to_string().ends_with("← overview"));
-        assert!(wide[3]
-            .to_string()
-            .ends_with("ctrl+o full transcript · f1 binds"));
+        assert!(rows[2].ends_with('…'), "detail cut at end: {}", rows[2]);
+        assert!(
+            rows[3].contains("…"),
+            "directory keeps its end: {}",
+            rows[3]
+        );
+        assert!(rows[3].ends_with("directory/name"), "{}", rows[3]);
+        for row in &rows {
+            assert!(row.width() <= 30, "row fits 30: {row:?}");
+        }
     }
 
     #[test]

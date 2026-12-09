@@ -392,6 +392,12 @@ struct RuntimeCounters {
     refreshes: u64,
     projections: u64,
     renders: u64,
+    welcome_rebuilds: u64,
+}
+
+struct WelcomeCache {
+    key: (String, String, String, usize),
+    lines: Vec<ratatui::text::Line<'static>>,
 }
 
 struct ParentConversation {
@@ -482,6 +488,8 @@ struct App {
         tokio::sync::watch::Receiver<Arc<runtime::SessionViewSnapshot>>,
     )>,
     activity_started: Option<Instant>,
+    /// Cached session header: last `(greeting, detail, directory, width)` and lines.
+    welcome_cache: Option<WelcomeCache>,
     /// Last server progress (changed snapshot or usage change); drives the stall fade.
     last_progress: Option<Instant>,
     /// Last painted stall weight, smoothed 10% per frame toward the target.
@@ -935,6 +943,7 @@ impl App {
             snapshot: None,
             detail: None,
             activity_started: None,
+            welcome_cache: None,
             last_progress: None,
             painted_stall: 0,
             server_clock: None,

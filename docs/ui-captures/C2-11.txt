@@ -1,0 +1,13 @@
+C2-11 captures: session header (src/welcome.rs lines) — cat/greeting zoom layout: bold greeting, bold 'margarita vX.Y.Z', DIM detail (truncate_end), DIM directory (truncate_start); hint column removed; App caches by (greeting, detail, directory, width). 40 and 120 columns:
+header-40
+         hey!|
+ /\_/\   margarita v0.2.2|
+( o.o )  build · anthropic/claude#fast|
+ > ^ <   /work/margarita|
+|
+header-120
+         hey!|
+ /\_/\   margarita v0.2.2|
+( o.o )  build · anthropic/claude#fast|
+ > ^ <   /work/margarita|
+|

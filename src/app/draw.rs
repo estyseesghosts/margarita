@@ -720,14 +720,30 @@ impl App {
             (None, None) => "agent unavailable".to_owned(),
         };
         let directory = safe_text(&directory);
-        crate::welcome::lines(
+        let detail = safe_text(&detail);
+        let key = (greeting.clone(), detail.clone(), directory.clone(), width);
+        if let Some(cache) = &self.welcome_cache {
+            if cache.key == key {
+                return cache.lines.clone();
+            }
+        }
+        #[cfg(test)]
+        {
+            self.counters.welcome_rebuilds = self.counters.welcome_rebuilds.saturating_add(1);
+        }
+        let built = crate::welcome::lines(
             &crate::welcome::Facts {
                 greeting: &greeting,
-                detail: safe_text(&detail),
+                detail: detail.clone(),
                 directory: &directory,
             },
             width,
-        )
+        );
+        self.welcome_cache = Some(super::WelcomeCache {
+            key,
+            lines: built.clone(),
+        });
+        built
     }
 
     /// Whether the bottom overlay slot is open over the base route.
@@ -2194,8 +2210,17 @@ mod tests {
         let buffer = terminal.backend().buffer();
         assert!(screen_row(buffer, 0).contains("hey!"));
         assert!(screen_row(buffer, 2).contains("( o.o )"));
-        assert!(screen_row(buffer, 2).contains(r"C:\work\margarita"));
-        assert!(screen_row(buffer, 3).contains("ctrl+o full transcript"));
+        // C2-11 rows: greeting, version, detail, directory.
+        assert!(
+            screen_row(buffer, 1).contains("margarita v"),
+            "version row: {}",
+            screen_row(buffer, 1)
+        );
+        assert!(
+            screen_row(buffer, 3).contains(r"C:\work\margarita"),
+            "directory row: {}",
+            screen_row(buffer, 3)
+        );
         assert!(screen_row(buffer, 40).starts_with('─'));
         assert_eq!(
             screen_row(buffer, 41).trim_end(),
@@ -2220,8 +2245,34 @@ mod tests {
             "{}",
             screen_row(buffer, 0)
         );
-        assert!(screen_row(buffer, 2).contains("/work/margarita"));
+        assert!(
+            screen_row(buffer, 3).contains("/work/margarita"),
+            "directory row: {}",
+            screen_row(buffer, 3)
+        );
         assert!(screen_row(buffer, 21).starts_with("❯ working in margarita · ← overview"));
+    }
+
+    #[test]
+    fn welcome_lines_are_cached_across_identical_frames() {
+        let mut app = App::new(None, None);
+        app.working_directory = "/work/margarita".to_owned();
+        app.fresh_greeting = "hey!".to_owned();
+        let _ = app.welcome_lines(80);
+        let after_first = app.counters.welcome_rebuilds;
+        assert_eq!(after_first, 1);
+        let _ = app.welcome_lines(80);
+        let _ = app.welcome_lines(80);
+        assert_eq!(
+            app.counters.welcome_rebuilds, after_first,
+            "same inputs do not rebuild"
+        );
+        let _ = app.welcome_lines(120);
+        assert_eq!(
+            app.counters.welcome_rebuilds,
+            after_first + 1,
+            "width change rebuilds"
+        );
     }
 
     #[test]
