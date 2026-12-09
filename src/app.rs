@@ -4745,6 +4745,96 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn question_help_requests_alias_and_ctrl_b_bindings() {
+        let fake = FakeServer::start(FakeConfig::long(1))
+            .await
+            .expect("fake OpenCode");
+        let (_state, mut service, session) = connect_fake(&fake);
+        let server = session.server();
+        service
+            .ready_snapshot(server)
+            .await
+            .expect("fake server ready");
+        let mut app = App::new(None, None);
+        app.open(&mut service, session.clone())
+            .await
+            .expect("open fixture conversation");
+        let location = LocationKey::try_new("/srv/long").expect("fixture directory");
+        let mut effects = JoinSet::new();
+        // `?` on an empty draft opens help.
+        app.key(
+            &mut service,
+            &mut effects,
+            server,
+            &location,
+            KeyEvent::new(KeyCode::Char('?'), KeyModifiers::NONE),
+        )
+        .await
+        .expect("question mark help");
+        assert!(matches!(app.route, Route::Help));
+        app.route = Route::Conversation;
+        // `?` on a non-empty draft types a question mark.
+        app.edit(&mut service, |editor| {
+            editor.set_text("draft".to_owned());
+            true
+        });
+        app.key(
+            &mut service,
+            &mut effects,
+            server,
+            &location,
+            KeyEvent::new(KeyCode::Char('?'), KeyModifiers::NONE),
+        )
+        .await
+        .expect("question mark typed");
+        assert!(matches!(app.route, Route::Conversation));
+        assert_eq!(
+            app.drafts.get(&session).expect("draft").editor.text(),
+            "draft?"
+        );
+        // `/requests` with nothing pending explains instead of opening.
+        app.edit(&mut service, |editor| {
+            editor.set_text("/requests".to_owned());
+            true
+        });
+        app.submit(&mut service, &mut effects, false)
+            .await
+            .expect("requests alias");
+        assert!(matches!(app.route, Route::Conversation));
+        assert!(
+            app.notice.contains("No request is waiting"),
+            "{}",
+            app.notice
+        );
+        assert!(effects.is_empty(), "nothing dispatched");
+        assert!(fake.state().lock().await.admitted_prompts.is_empty());
+
+        // Ctrl+B backgrounds tools like Shift+F12 (spawns one effect).
+        app.edit(&mut service, |editor| {
+            editor.set_text(String::new());
+            true
+        });
+        app.key(
+            &mut service,
+            &mut effects,
+            server,
+            &location,
+            KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL),
+        )
+        .await
+        .expect("ctrl+b");
+        assert_eq!(effects.len(), 1, "Ctrl+B spawns the background effect");
+        while let Some(done) = tokio::time::timeout(Duration::from_secs(5), effects.join_next())
+            .await
+            .expect("background settles")
+        {
+            app.complete(&mut service, done.expect("background effect"))
+                .await;
+        }
+        service.shutdown().await.expect("shut down fixture client");
+    }
+
+    #[tokio::test]
     async fn typing_does_not_wait_for_storage() {
         let fake = FakeServer::start(FakeConfig::long(1))
             .await

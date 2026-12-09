@@ -124,6 +124,15 @@ impl App {
             if crate::review::is_command(&input) && self.open_review()? {
                 return Ok(());
             }
+            // `/requests` is the typed alias for F4 (the request inbox).
+            if input.trim() == "/requests" {
+                if self.requests.pending().is_empty() {
+                    self.notice = "No request is waiting for input.".to_owned();
+                } else {
+                    self.route = Route::Requests;
+                }
+                return Ok(());
+            }
         }
         let intent = if literal {
             ComposerIntent::Prompt(input.clone())

@@ -367,6 +367,12 @@ impl App {
             KeyCode::F(8) => self.transcript.toggle_top(),
             KeyCode::F(10) => self.open_catalog(CatalogKind::Model)?,
             KeyCode::F(11) => self.open_catalog(CatalogKind::Agent)?,
+            KeyCode::Char('?') if modifiers.is_empty() && self.draft_is_empty() => {
+                self.route = Route::Help;
+            }
+            KeyCode::Char('b') if modifiers == KeyModifiers::CONTROL => {
+                self.background_tools(service, effects)?;
+            }
             KeyCode::F(12) if modifiers.contains(KeyModifiers::SHIFT) => {
                 self.background_tools(service, effects)?;
             }

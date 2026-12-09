@@ -123,12 +123,12 @@ why the event loop ended — never prompt or draft text.
 | Left / Right in the overview | Switch session filters |
 | Tab in the overview | Switch between the list and the new-session prompt |
 | F7 | Create an empty session from the overview |
-| F4 | Review a pending permission or question |
+| F4 or `/requests` | Review a pending permission or question |
 | `/review` | Choose and start a native review target (where supported) |
 | F5 | Interrupt the current session |
 | F9 | Open or close changes for the latest turn |
 | F12 | Review jobs and shell output; X kills a shell or stops a subagent |
-| Shift+F12 | Ask OpenCode to background tools in the current session |
+| Shift+F12 or Ctrl+B | Ask OpenCode to background tools in the current session (inside tmux, Ctrl+B is the tmux prefix: press it twice) |
 | Enter in the job view | Open the selected job's child session |
 | Esc | Close the focused panel or completion, interrupt a running session, or return from an idle child to its parent |
 | Up / Down in /history | Select an earlier accepted prompt; type to filter; Enter uses it |
@@ -136,7 +136,7 @@ why the event loop ended — never prompt or draft text.
 | Enter in /revert | Remove the selected and later turns after the preview |
 | S in /queue | Steer the selected queued prompt into the running turn |
 | X, then Y in /queue | Cancel the selected queued prompt |
-| F1 | Show command help |
+| F1 or `?` on an empty prompt | Show command help |
 | Ctrl+C | Interrupt a running turn, else clear the prompt, else press twice to exit |
 
 A model or variant change applies when you send the next message. On the

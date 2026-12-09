@@ -206,13 +206,13 @@ impl App {
             }
             Route::Overview => " ↑/↓ Select   Enter Open   F7 New   F2 Back   Ctrl+C Quit",
             Route::Conversation if self.requests.needs_input(self.session.as_ref()) => {
-                " F4 Input requested   F2 Sessions"
+                " /requests Input requested   F2 Sessions"
             }
             Route::Conversation if self.parent.is_some() => {
-                " Esc Parent   Enter Send   F2 Sessions   F1 Help"
+                " Esc Parent   Enter Send   F2 Sessions   ? Help"
             }
             Route::Conversation => {
-                " Enter Send   Shift+Enter or Ctrl+J Newline   Ctrl+O Detail   F8 Expand   [/] Children   Shift+Tab Agent   Alt+E Effort   F2 Sessions   F9 Changes   F12 Jobs   F1 Help"
+                " Enter Send   Shift+Enter or Ctrl+J Newline   Ctrl+O Detail   F8 Expand   [/] Children   Shift+Tab Agent   Alt+E Effort   F2 Sessions   F9 Changes   F12 Jobs   Ctrl+B Background   ? Help"
             }
             Route::Permission(_) if self.permission_fits => " Y Allow once   N Deny   Esc Back",
             Route::Permission(_) => " Enlarge terminal to review this request   Esc Back",
