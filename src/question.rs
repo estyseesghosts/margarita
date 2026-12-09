@@ -18,20 +18,10 @@ use interactions::FormEditorState;
 use interactions::FormKey;
 use interactions::FormValue;
 use interactions::InteractionError;
-use ratatui::layout::Constraint;
-use ratatui::layout::Direction;
-use ratatui::layout::Layout;
-use ratatui::layout::Rect;
 use ratatui::style::Modifier;
 use ratatui::style::Style;
 use ratatui::text::Line;
 use ratatui::text::Span;
-use ratatui::text::Text;
-use ratatui::widgets::Block;
-use ratatui::widgets::Borders;
-use ratatui::widgets::Paragraph;
-use ratatui::widgets::Wrap;
-use ratatui::Frame;
 use runtime::FormView;
 use runtime::LocationFormView;
 
@@ -418,28 +408,9 @@ impl QuestionView {
         }
     }
 
-    /// Renders this question form into `area`.
-    pub fn render(&self, frame: &mut Frame<'_>, area: Rect) {
-        let title = if self.stale() {
-            format!("{} · stale request", self.form().title)
-        } else {
-            self.form().title.clone()
-        };
-        let block = Block::default()
-            .borders(Borders::ALL)
-            .title(title)
-            .border_style(Style::default().fg(crate::theme::PERMISSION));
-        let inner = block.inner(area);
-        frame.render_widget(block, area);
-        if inner.width == 0 || inner.height == 0 {
-            return;
-        }
-
-        let chunks = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([Constraint::Min(1), Constraint::Length(1)])
-            .split(inner);
-        let mut lines = Vec::new();
+    /// Overlay body lines (C1-06): the form without its border box.
+    pub fn overlay_lines(&self) -> crate::app::overlay::LinesContent {
+        let mut lines: Vec<Line<'static>> = Vec::new();
         for &index in &self.visible_fields {
             let field = &self.form().fields[index];
             let selected = self.selected_field == Some(index);
@@ -457,7 +428,6 @@ impl QuestionView {
                 Span::styled(marker, heading_style),
                 Span::styled(format!("{label}{required}"), heading_style),
             ]));
-
             if let Some(description) = field.description.as_deref() {
                 lines.push(Line::from(Span::styled(
                     format!("    {description}"),
@@ -467,18 +437,26 @@ impl QuestionView {
             self.render_field_value(field, selected, &mut lines);
             lines.push(Line::from(""));
         }
-
-        frame.render_widget(
-            Paragraph::new(Text::from(lines)).wrap(Wrap { trim: false }),
-            chunks[0],
-        );
-        frame.render_widget(
-            Paragraph::new(Line::from(Span::styled(
-                "Tab/↑↓ field · ←→ option · Space toggle · Ctrl+Enter/F6 answer · Ctrl+X cancel · Esc back",
-                Style::default().fg(crate::theme::DIM),
-            ))),
-            chunks[1],
-        );
+        let title = if self.stale() {
+            format!("{} · stale request", self.form().title)
+        } else {
+            self.form().title.clone()
+        };
+        crate::app::overlay::LinesContent {
+            title,
+            subtitle: None,
+            hints: vec![
+                "tab to switch field".to_owned(),
+                "↑/↓ to switch field".to_owned(),
+                "←/→ to select option".to_owned(),
+                "space to toggle".to_owned(),
+                "ctrl+enter/f6 to answer".to_owned(),
+                "ctrl+x to cancel".to_owned(),
+                "esc to close".to_owned(),
+            ],
+            lines,
+            scroll: 0,
+        }
     }
 
     fn move_option(&mut self, key: &str, forward: bool) -> QuestionAction {
