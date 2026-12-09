@@ -5299,6 +5299,73 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn notice_and_idle_grace_do_not_move_the_transcript() {
+        let fake = FakeServer::start(FakeConfig::long(6))
+            .await
+            .expect("fake OpenCode");
+        let (_state, mut service, session) = connect_fake(&fake);
+        let server = session.server();
+        service
+            .ready_snapshot(server)
+            .await
+            .expect("fake server ready");
+        let mut app = App::new(None, None);
+        app.open(&mut service, session.clone())
+            .await
+            .expect("open fixture conversation");
+        let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24))
+            .expect("test backend");
+        let last_line = |terminal: &ratatui::Terminal<ratatui::backend::TestBackend>| {
+            let buffer = terminal.backend().buffer();
+            (0..buffer.area.height)
+                .rev()
+                .find_map(|row| {
+                    let text: String = (0..buffer.area.width)
+                        .map(|column| buffer[(column, row)].symbol())
+                        .collect();
+                    let text = text.trim_end().to_owned();
+                    if text.is_empty() {
+                        None
+                    } else {
+                        Some((row, text))
+                    }
+                })
+                .expect("a painted line")
+        };
+        terminal
+            .draw(|frame| app.render(frame))
+            .expect("draw without notice");
+        let (row_without, _) = last_line(&terminal);
+        app.notice = "something happened".to_owned();
+        terminal
+            .draw(|frame| app.render(frame))
+            .expect("draw with notice");
+        let (row_with, _) = last_line(&terminal);
+        assert_eq!(
+            row_with, row_without,
+            "setting a notice must not move the last transcript line"
+        );
+        app.notice.clear();
+        // Idle grace: a 2 s idle gap keeps the throbber facts, 4 s drops them.
+        app.activity_started = Some(Instant::now() - Duration::from_secs(20));
+        app.idle_since = Some(Instant::now() - Duration::from_secs(2));
+        assert!(
+            app.activity_facts().is_some(),
+            "a 2 s idle gap keeps the throbber row"
+        );
+        assert!(
+            app.activity_redraw().is_some(),
+            "the row keeps waking during the grace period"
+        );
+        app.idle_since = Some(Instant::now() - Duration::from_secs(4));
+        assert!(
+            app.activity_facts().is_none(),
+            "a 4 s idle gap removes the throbber row"
+        );
+        service.shutdown().await.expect("shut down fixture client");
+    }
+
+    #[tokio::test]
     async fn typing_does_not_wait_for_storage() {
         let fake = FakeServer::start(FakeConfig::long(1))
             .await

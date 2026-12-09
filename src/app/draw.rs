@@ -868,9 +868,14 @@ impl App {
         };
         let completions = self.completion_items();
         let completion_rows = completions.len().min(crate::completion::VISIBLE) as u16;
+        let notice_rows = if area.height >= 8 {
+            1
+        } else {
+            u16::from(has_notice)
+        };
         let [document, notice, queued_area, composer] = Layout::vertical([
             Constraint::Min(0),
-            Constraint::Length(u16::from(has_notice)),
+            Constraint::Length(notice_rows),
             Constraint::Length(queued_rows),
             Constraint::Length(rows.saturating_add(2)),
         ])
@@ -895,9 +900,7 @@ impl App {
         self.transcript_area = transcript;
         self.transcript.set_activity(activity);
         self.transcript.render(frame, transcript);
-        if has_notice {
-            self.render_notice(frame, notice);
-        }
+        self.render_notice(frame, notice);
         if queued_count > 0 && !queued_area.is_empty() {
             frame.render_widget(Paragraph::new(queued_lines), queued_area);
         }
@@ -956,15 +959,25 @@ impl App {
         !self.notice.is_empty() || self.creating || self.opening || self.parent.is_some()
     }
 
-    fn activity_facts(&mut self) -> Option<crate::throbber::Facts> {
+    pub(super) fn activity_facts(&mut self) -> Option<crate::throbber::Facts> {
         if self.requests.needs_input(self.session.as_ref()) {
             return None;
         }
-        if !matches!(
-            self.session_activity()?,
-            SessionActivity::Busy | SessionActivity::Retry { .. }
-        ) {
-            return None;
+        let busy = matches!(
+            self.session_activity(),
+            Some(SessionActivity::Busy | SessionActivity::Retry { .. })
+        );
+        if !busy {
+            // Brief idle between agent steps keeps the same throbber row
+            // (same start and seed) until the grace period expires, so the
+            // transcript does not jump.
+            let within_grace = self
+                .idle_since
+                .is_some_and(|since| since.elapsed() <= super::TURN_IDLE_GRACE)
+                && self.activity_started.is_some();
+            if !within_grace {
+                return None;
+            }
         }
         let instant = self.activity_started?;
         let started = match self.activity_clock {
