@@ -16,6 +16,7 @@ use projection::ItemStatus;
 use projection::ToolCategory;
 use projection::ToolChild;
 use projection::TranscriptItemId;
+use ratatui::style::Modifier;
 use ratatui::style::Style;
 use ratatui::text::Span;
 
@@ -50,6 +51,51 @@ pub(super) struct Context<'a> {
     pub tools: &'a BTreeSet<TranscriptItemId>,
     /// Whether the live shell call has run long enough to be backgrounded.
     pub background_hint: bool,
+    /// Whether running dots must not blink (reduced motion).
+    pub reduced_motion: bool,
+}
+
+/// Splits a core tool label into (name, arguments, counts).
+/// "Shell cargo test" -> ("Shell", Some("cargo test"), None)
+/// "Edit src/a.rs  +3 -1" -> ("Edit", Some("src/a.rs"), Some("+3 -1"))
+/// "glob" -> ("glob", None, None)
+fn split_label(label: &str) -> (&str, Option<&str>, Option<&str>) {
+    let first = label.lines().next().unwrap_or_default();
+    let first = first.trim_end();
+    let (name, rest) = match first.find(' ') {
+        Some(index) => (&first[..index], first[index..].trim_start_matches(' ')),
+        None => (first, ""),
+    };
+    if name.is_empty() || rest.is_empty() {
+        return (name, None, None);
+    }
+    // Counts: a trailing two-space run plus text starting with + or -.
+    if let Some(index) = rest.rfind("  ") {
+        let tail = &rest[index + 2..];
+        if tail.starts_with('+') || tail.starts_with('-') {
+            let args = rest[..index].trim_end();
+            return (
+                name,
+                if args.is_empty() { None } else { Some(args) },
+                Some(tail.trim_end()),
+            );
+        }
+    }
+    (name, Some(rest), None)
+}
+
+fn dot_color(status: ItemStatus, reduced_motion: bool) -> ratatui::style::Color {
+    match status {
+        ItemStatus::Completed => theme::SUCCESS,
+        ItemStatus::Failed => theme::ERROR,
+        ItemStatus::Running | ItemStatus::None | ItemStatus::Marker => {
+            if reduced_motion || (crate::throbber::now_ms() / 600).is_multiple_of(2) {
+                theme::DIM
+            } else {
+                theme::TEXT
+            }
+        }
+    }
 }
 
 /// One folded node of a routine burst.
@@ -254,21 +300,9 @@ fn group_block(lines: &mut Vec<LayoutLine>, children: &[&ToolChild], context: &C
     }
     for child in children {
         let open = context.tools.contains(&child.id) || child.status == ItemStatus::Failed;
-        let tone = match child.status {
-            ItemStatus::Failed => theme::ERROR,
-            ItemStatus::Running => theme::ACCENT,
-            _ => theme::TEXT,
-        };
-        let disclosure = format!(
-            "  {} {} · {}",
-            if open { "▾" } else { "▸" },
-            super::sanitize(&child.label),
-            status_label(child.status)
-        );
-        push(
+        push_spans(
             lines,
-            super::clip(&disclosure, context.width.saturating_sub(4).max(8)),
-            Style::default().fg(tone),
+            title_spans(child, context.width, context.reduced_motion, "   "),
             Some(Hit::Tool(child.id.clone())),
         );
         if open {
@@ -290,41 +324,87 @@ fn live_text(child: &ToolChild) -> String {
     format!("$ {command}")
 }
 
-fn tool_block(lines: &mut Vec<LayoutLine>, child: &ToolChild, context: &Context<'_>) {
-    blank(lines);
-    let bullet = match child.status {
-        ItemStatus::Failed => theme::ERROR,
-        ItemStatus::Completed => theme::SUCCESS,
-        _ => theme::DIM,
-    };
-    let title = match &child.diff {
-        Some(diff) if projection::classify(&child.name) == ToolCategory::Edit => {
+/// The `● Name(args)` title spans for one call, fitted to `width` cells.
+/// `prefix` is prepended untouched (three spaces in an expanded group), so a
+/// focusable line still begins with exactly that prefix.
+fn title_spans(
+    child: &ToolChild,
+    width: usize,
+    reduced_motion: bool,
+    prefix: &str,
+) -> Vec<Span<'static>> {
+    let bullet = Span::styled(
+        format!("{prefix}● "),
+        Style::default().fg(dot_color(child.status, reduced_motion)),
+    );
+    // Edits with a diff keep the Write/Update title.
+    if let Some(diff) = &child.diff {
+        if projection::classify(&child.name) == ToolCategory::Edit {
             let verb = if child.name == "write" {
                 "Write"
             } else {
                 "Update"
             };
-            // `describeTool(...).slice(name.length + 1)`: the argument alone.
             let path = diff.path.clone().unwrap_or_else(|| {
                 let label = child.label.lines().next().unwrap_or_default();
                 label
                     .split_once(' ')
                     .map_or(label, |(_, argument)| argument)
+                    .split("  ")
+                    .next()
+                    .unwrap_or_default()
                     .to_owned()
             });
-            format!("{verb}({})", super::sanitize(&path))
+            let title = format!("{verb}({})", super::sanitize(&path));
+            let used = unicode_width::UnicodeWidthStr::width(prefix) + 2;
+            let fitted = crate::ui::truncate_end(&title, width.saturating_sub(used).max(1));
+            return vec![
+                bullet,
+                Span::styled(
+                    fitted,
+                    Style::default()
+                        .fg(theme::TEXT_STRONG)
+                        .add_modifier(Modifier::BOLD),
+                ),
+            ];
         }
-        _ => super::sanitize(child.label.lines().next().unwrap_or_default()),
-    };
+    }
+    let label = super::sanitize(child.label.lines().next().unwrap_or_default());
+    let (name, args, counts) = split_label(&label);
+    let mut spans = vec![
+        bullet,
+        Span::styled(
+            name.to_owned(),
+            Style::default()
+                .fg(theme::TEXT_STRONG)
+                .add_modifier(Modifier::BOLD),
+        ),
+    ];
+    let base = unicode_width::UnicodeWidthStr::width(prefix)
+        + 2
+        + unicode_width::UnicodeWidthStr::width(name);
+    if let Some(args) = args {
+        let suffix = counts.map_or(0, |c| 2 + unicode_width::UnicodeWidthStr::width(c));
+        let budget = width.saturating_sub(base + 2 + suffix).max(1);
+        let fitted = crate::ui::truncate_end(args, budget);
+        spans.push(Span::styled("(", Style::default().fg(theme::TEXT)));
+        spans.push(Span::styled(fitted, Style::default().fg(theme::TEXT)));
+        spans.push(Span::styled(")", Style::default().fg(theme::TEXT)));
+    }
+    if let Some(counts) = counts {
+        spans.push(Span::styled(
+            format!("  {counts}"),
+            Style::default().fg(theme::DIM),
+        ));
+    }
+    spans
+}
+
+fn tool_block(lines: &mut Vec<LayoutLine>, child: &ToolChild, context: &Context<'_>) {
+    blank(lines);
     push_spans(
         lines,
-        vec![
-            Span::styled("● ", Style::default().fg(bullet)),
-            Span::styled(
-                super::clip(&title, context.width.saturating_sub(2)),
-                Style::default().fg(theme::TEXT),
-            ),
-        ],
+        title_spans(child, context.width, context.reduced_motion, ""),
         Some(Hit::Tool(child.id.clone())),
     );
     let open = context.mode == Mode::Detailed
@@ -610,8 +690,14 @@ mod tests {
     use projection::ToolChild;
     use projection::TranscriptItemId;
 
+    use ratatui::style::Modifier;
+
+    use crate::theme;
+
     use super::fold;
+    use super::split_label;
     use super::summarize;
+    use super::title_spans;
     use super::Mode;
     use super::Node;
 
@@ -646,5 +732,82 @@ mod tests {
             summarize(group),
             "Ran 2 shell commands, read 1 file, edited 2 files"
         );
+    }
+    #[test]
+    fn split_label_handles_every_prefix_and_odd_input() {
+        for prefix in [
+            "Read", "Search", "Edit", "Shell", "Code", "Fetch", "Delegate", "glob",
+        ] {
+            let label = format!("{prefix} subject here");
+            assert_eq!(split_label(&label), (prefix, Some("subject here"), None));
+        }
+        assert_eq!(
+            split_label("Edit src/a.rs  +3 -1"),
+            ("Edit", Some("src/a.rs"), Some("+3 -1"))
+        );
+        assert_eq!(split_label("glob"), ("glob", None, None));
+        assert_eq!(split_label(""), ("", None, None));
+        assert_eq!(split_label("   "), ("", None, None));
+        assert_eq!(
+            split_label("Read a\nsecond line"),
+            ("Read", Some("a"), None)
+        );
+        assert_eq!(
+            split_label("Fetch https://exämple.invalid/päth"),
+            ("Fetch", Some("https://exämple.invalid/päth"), None)
+        );
+        // A single space is not a counts separator.
+        assert_eq!(split_label("Edit a.rs +3"), ("Edit", Some("a.rs +3"), None));
+    }
+
+    #[test]
+    fn title_line_spans_carry_status_colours_and_bold_name() {
+        let mut done = call("a", "read");
+        done.label = "Read a.rs".to_owned();
+        done.status = ItemStatus::Completed;
+        let spans = title_spans(&done, 80, true, "");
+        assert_eq!(spans[0].content, "● ");
+        assert_eq!(spans[0].style.fg, Some(theme::SUCCESS));
+        assert_eq!(spans[1].content, "Read");
+        assert_eq!(spans[1].style.fg, Some(theme::TEXT_STRONG));
+        assert!(spans[1].style.add_modifier.contains(Modifier::BOLD));
+        assert_eq!(spans[2].content, "(");
+        assert_eq!(spans[3].content, "a.rs");
+        assert_eq!(spans[3].style.fg, Some(theme::TEXT));
+        let joined: String = spans.iter().map(|s| s.content.as_ref()).collect();
+        assert_eq!(joined, "● Read(a.rs)");
+        // Failed dot is ERROR; running under reduced motion is DIM.
+        let mut failed = done.clone();
+        failed.status = ItemStatus::Failed;
+        assert_eq!(
+            title_spans(&failed, 80, true, "")[0].style.fg,
+            Some(theme::ERROR)
+        );
+        let mut running = done;
+        running.status = ItemStatus::Running;
+        assert_eq!(
+            title_spans(&running, 80, true, "")[0].style.fg,
+            Some(theme::DIM)
+        );
+        // Counts ride after the arguments in DIM.
+        let mut counted = call("c", "edit");
+        counted.label = "Edit src/a.rs  +3 -1".to_owned();
+        let spans = title_spans(&counted, 80, true, "");
+        let joined: String = spans.iter().map(|s| s.content.as_ref()).collect();
+        assert_eq!(joined, "● Edit(src/a.rs)  +3 -1");
+        assert_eq!(spans.last().expect("counts").content, "  +3 -1");
+    }
+
+    #[test]
+    fn title_line_fits_forty_columns_without_overflow() {
+        let mut child = call("a", "bash");
+        child.label = format!("Shell {}", "x".repeat(200));
+        child.status = ItemStatus::Running;
+        let spans = title_spans(&child, 40, true, "");
+        let width: usize = spans
+            .iter()
+            .map(|span| unicode_width::UnicodeWidthStr::width(span.content.as_ref()))
+            .sum();
+        assert!(width <= 40, "title fits: {width}");
     }
 }

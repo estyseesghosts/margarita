@@ -21,7 +21,7 @@
       ],
       "expected": {
         "compact": ["Read 20 files, searched for 5 patterns, ran 1 shell command…", "└ $ cargo test"],
-        "detailed": ["● Search p04"],
+        "detailed": ["● Search(p04)"],
         "absent": ["Ran 1 tool"],
         "max_rows": 40
       }
@@ -80,7 +80,7 @@
         ] }
       ],
       "expected": {
-        "compact": ["● Shell make", "error: target 'all' not found"],
+        "compact": ["● Shell(make)", "error: target 'all' not found"],
         "detailed": ["error: target 'all' not found"],
         "absent": [],
         "max_rows": 40
@@ -138,8 +138,8 @@
         ] }
       ],
       "expected": {
-        "compact": ["Agent reviewer"],
-        "detailed": ["Agent reviewer"],
+        "compact": ["● Agent(reviewer)"],
+        "detailed": ["● Agent(reviewer)"],
         "absent": [],
         "max_rows": 20
       }

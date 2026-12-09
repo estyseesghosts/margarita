@@ -1,0 +1,66 @@
+C2-03 captures: tool rows '● Name(args)' (src/transcript/blocks.rs title_spans/split_label), Detailed, Completed/Failed/Running at 80x24:
+
+tools-80x24
+00||
+01|● Read(src/a.rs)|
+02|  └ fn main() {}|
+03||
+04|● Shell(cargo test)|
+05|  └ error: 3 tests failed|
+06||
+07|● Shell(cargo build)|
+08||
+09||
+10||
+11||
+12||
+13||
+14||
+15||
+16||
+17||
+18||
+19||
+20||
+21||
+22||
+23||
+tools-120x35
+120x35:
+tools-120x35
+00||
+01|● Read(src/a.rs)|
+02|  └ fn main() {}|
+03||
+04|● Shell(cargo test)|
+05|  └ error: 3 tests failed|
+06||
+07|● Shell(cargo build)|
+08||
+09||
+10||
+11||
+12||
+13||
+14||
+15||
+16||
+17||
+18||
+19||
+20||
+21||
+22||
+23||
+24||
+25||
+26||
+27||
+28||
+29||
+30||
+31||
+32||
+33||
+34||
+markdown-80x24

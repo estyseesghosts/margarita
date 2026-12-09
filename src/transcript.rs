@@ -179,6 +179,7 @@ pub struct TranscriptView {
     /// Running-turn label owned by the live turn and painted as a transcript
     /// row. It is never a notice and never reserves composer space.
     activity: Option<crate::throbber::Facts>,
+    reduced_motion: bool,
     layout_cache: RefCell<VecDeque<CachedLayout>>,
     stream_prefix: RefCell<Option<StreamPrefix>>,
 }
@@ -213,6 +214,7 @@ impl TranscriptView {
             running_since: None,
             child_pages: BTreeMap::new(),
             activity: None,
+            reduced_motion: std::env::var_os("MARGARITA_REDUCED_MOTION").is_some(),
             layout_cache: RefCell::new(VecDeque::new()),
             stream_prefix: RefCell::new(None),
         }
@@ -999,6 +1001,7 @@ impl TranscriptView {
             groups: &self.expanded_groups,
             tools: &self.expanded_tools,
             background_hint: self.background_hint(),
+            reduced_motion: self.reduced_motion,
         };
         // Local disclosures and live hints change the layout without changing
         // the row's content revision, so those layouts are never cached.
@@ -1831,7 +1834,7 @@ mod tests {
         );
         assert!(
             text.contains(
-                "● Shell make
+                "● Shell(make)
   └ error: no target"
             ),
             "{text}"
@@ -1858,7 +1861,7 @@ line two"
         let text = rendered(&view.row_lines(0, 80));
         assert!(
             text.contains(
-                "● Read a.rs
+                "● Read(a.rs)
   └ line one
     line two"
             ),
@@ -1915,7 +1918,7 @@ line two"
         // Row 0 is the block's leading blank row; row 1 is the summary.
         assert!(!view.toggle_at(0));
         assert!(view.toggle_at(1));
-        assert!(rendered(&view.row_lines(0, 40)).contains("▸ Read a.rs · done"));
+        assert!(rendered(&view.row_lines(0, 40)).contains("   ● Read(a.rs)"));
     }
 
     #[test]
@@ -2326,9 +2329,7 @@ line two"
         assert!(view.toggle_focused());
         let screen = draw(&mut terminal, &mut view);
         assert!(
-            screen
-                .iter()
-                .any(|line| line.contains("▸ Read a.rs · done")),
+            screen.iter().any(|line| line.contains("   ● Read(a.rs)")),
             "{screen:?}"
         );
         view.clear_focus();
@@ -2739,6 +2740,45 @@ line two"
                     })
                     .collect();
                 println!("{row:02}|{text}| bg:{bg}");
+            }
+        }
+        // C2-03 tool rows at 80x24 and 120x35, completed/failed/running.
+        let show = |id: &str, label: &str, status: ItemStatus, body: &str| {
+            let mut c = child(id, label, status);
+            c.body = body.to_owned();
+            c
+        };
+        let tools = conversation_items(
+            key.clone(),
+            vec![group_item(
+                "tools",
+                vec![
+                    show("t1", "Read src/a.rs", ItemStatus::Completed, "fn main() {}"),
+                    show(
+                        "t2",
+                        "Shell cargo test",
+                        ItemStatus::Failed,
+                        "error: 3 tests failed",
+                    ),
+                    show("t3", "Shell cargo build", ItemStatus::Running, ""),
+                ],
+            )],
+        );
+        for (w, h) in [(80u16, 24u16), (120, 35)] {
+            let mut v = TranscriptView::new();
+            v.apply(Some(&tools), true, &[]);
+            let mut term = Terminal::new(TestBackend::new(w, h)).expect("tools terminal");
+            term.draw(|f| v.render(f, f.area())).expect("draw");
+            let buf = term.backend().buffer();
+            println!("tools-{w}x{h}");
+            for row in 0..h {
+                let text: String = (0..w)
+                    .filter_map(|col| buf.cell((col, row)))
+                    .map(|cell| cell.symbol().to_owned())
+                    .collect::<String>()
+                    .trim_end()
+                    .to_owned();
+                println!("{row:02}|{text}|");
             }
         }
         // C2-02 markdown details through the real prose path.
