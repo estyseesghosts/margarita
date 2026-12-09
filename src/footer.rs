@@ -6,7 +6,6 @@
 //! only chooses colors and binds the returned actions to its own routes.
 
 use harness_api::ModelRef;
-use harness_api::Usage;
 use unicode_width::UnicodeWidthStr;
 
 /// Server-backed execution state, plus the one local needs-input condition.
@@ -65,12 +64,12 @@ pub enum SegmentRole {
     Model,
     /// Backend execution state.
     State,
-    /// Lifetime input and output tokens.
-    Tokens,
     /// Server-reported session spend.
     Cost,
     /// Authoritative queue depth.
     Queue,
+    /// Running background shells/agents counts.
+    Background,
 }
 
 /// A route owned by the frontend and bound to a visible segment only.
@@ -82,6 +81,8 @@ pub enum FooterAction {
     ModelPicker,
     /// Open the authoritative queue disclosure.
     QueueInspect,
+    /// Open the background-work overlay.
+    Jobs,
     /// Open the detailed status view.
     Status,
     /// Open the bounded authoritative usage popup.
@@ -113,8 +114,12 @@ pub struct FooterFacts<'a> {
     pub state: ExecutionState,
     /// Server-authoritative inbox count.
     pub queued: usize,
-    /// Lifetime server token totals.
-    pub lifetime: Option<&'a Usage>,
+    /// A turn is running, so Esc interrupts it.
+    pub interruptible: bool,
+    /// Running shell jobs.
+    pub shells: usize,
+    /// Running agent (subagent) jobs.
+    pub agents: usize,
     /// Lifetime server-reported cost in US dollars.
     pub cost: Option<f64>,
     /// Whether the underlying figures may be out of date.
@@ -190,25 +195,6 @@ pub fn footer_segments(facts: &FooterFacts<'_>, width: u16) -> Vec<FooterSegment
         priority: 0,
         min_width: 1,
     });
-    if let Some(tokens) = facts.lifetime.filter(|tokens| {
-        tokens.input.is_finite()
-            && tokens.output.is_finite()
-            && (tokens.input > 0.0 || tokens.output > 0.0)
-    }) {
-        candidates.push(Candidate {
-            segment: FooterSegment {
-                text: format!(
-                    "{} in/{} out",
-                    compact(tokens.input),
-                    compact(tokens.output)
-                ),
-                role: SegmentRole::Tokens,
-                action: Some(FooterAction::Usage),
-            },
-            priority: 3,
-            min_width: 50,
-        });
-    }
     let cost = facts.cost.filter(|cost| cost.is_finite() && *cost >= 0.0);
     let cost_text = cost.map_or_else(|| "cost —".to_owned(), |cost| format!("${cost:.2}"));
     candidates.push(Candidate {
@@ -254,14 +240,87 @@ pub fn footer_segments(facts: &FooterFacts<'_>, width: u16) -> Vec<FooterSegment
         .collect()
 }
 
+/// Right-hand footer parts after the left segments fit (C3-02).
+/// Returns `(text, role, action)` parts in paint order (interruptible,
+/// counts, manage) dropping manage first, then interruptible, when the
+/// right side plus a 3-cell gap does not fit after `left_cells`.
+#[must_use]
+pub fn footer_right(facts: &FooterFacts<'_>, width: u16, left_cells: usize) -> Vec<FooterSegment> {
+    let mut parts: Vec<FooterSegment> = Vec::new();
+    if facts.interruptible {
+        parts.push(FooterSegment {
+            text: "esc to interrupt".to_owned(),
+            role: SegmentRole::State,
+            action: None,
+        });
+    }
+    let mut counts = Vec::new();
+    if facts.shells > 0 {
+        counts.push(if facts.shells == 1 {
+            "1 shell".to_owned()
+        } else {
+            format!("{} shells", facts.shells)
+        });
+    }
+    if facts.agents > 0 {
+        counts.push(if facts.agents == 1 {
+            "1 agent".to_owned()
+        } else {
+            format!("{} agents", facts.agents)
+        });
+    }
+    let has_counts = !counts.is_empty();
+    if has_counts {
+        parts.push(FooterSegment {
+            text: counts.join(", "),
+            role: SegmentRole::Background,
+            action: Some(FooterAction::Jobs),
+        });
+    }
+    if has_counts {
+        parts.push(FooterSegment {
+            text: "↓ to manage".to_owned(),
+            role: SegmentRole::State,
+            action: Some(FooterAction::Jobs),
+        });
+    }
+    // Width rule: fits after left + 3 gap. Drop manage, then interruptible.
+    let total = |items: &[FooterSegment]| -> usize {
+        items.iter().map(|p| p.text.width()).sum::<usize>() + items.len().saturating_sub(1) * 3
+    };
+    let available = usize::from(width).saturating_sub(left_cells + 3);
+    while parts.len() > 1 && total(&parts) > available {
+        // drop ↓ to manage first; if only counts+interruptible, drop interruptible next
+        if parts.last().is_some_and(|p| p.text == "↓ to manage") {
+            parts.pop();
+        } else if parts.first().is_some_and(|p| p.text == "esc to interrupt") && parts.len() > 1 {
+            parts.remove(0);
+        } else {
+            break;
+        }
+    }
+    if total(&parts) > available {
+        // Keep counts as long as possible; if counts alone don't fit, drop all.
+        let counts_only: Vec<FooterSegment> = parts
+            .into_iter()
+            .filter(|p| p.role == SegmentRole::Background)
+            .collect();
+        if !counts_only.is_empty() && total(&counts_only) <= available {
+            return counts_only;
+        }
+        return Vec::new();
+    }
+    parts
+}
+
 fn display_order(role: SegmentRole) -> u8 {
     match role {
         SegmentRole::Agent => 0,
         SegmentRole::Model => 1,
         SegmentRole::State => 2,
-        SegmentRole::Tokens => 3,
-        SegmentRole::Cost => 4,
-        SegmentRole::Queue => 5,
+        SegmentRole::Cost => 3,
+        SegmentRole::Queue => 4,
+        SegmentRole::Background => 5,
     }
 }
 
@@ -276,19 +335,6 @@ pub fn footer_text(segments: &[FooterSegment]) -> String {
         .map(|segment| segment.text.as_str())
         .collect::<Vec<_>>()
         .join(SEPARATOR)
-}
-
-fn compact(value: f64) -> String {
-    if !value.is_finite() || value < 0.0 {
-        return "—".to_owned();
-    }
-    if value >= 1_000_000.0 {
-        return format!("{:.1}M", value / 1_000_000.0);
-    }
-    if value >= 1_000.0 {
-        return format!("{:.0}k", value / 1_000.0);
-    }
-    format!("{value:.0}")
 }
 
 #[cfg(test)]
@@ -307,7 +353,7 @@ mod tests {
     fn facts<'a>(
         agent: Option<&'a str>,
         model: Option<&'a ModelRef>,
-        tokens: Option<&'a Usage>,
+        _tokens: Option<&'a harness_api::Usage>,
         cost: Option<f64>,
     ) -> FooterFacts<'a> {
         FooterFacts {
@@ -315,7 +361,9 @@ mod tests {
             model,
             state: ExecutionState::Idle,
             queued: 0,
-            lifetime: tokens,
+            interruptible: false,
+            shells: 0,
+            agents: 0,
             cost,
             stale: false,
         }
@@ -353,7 +401,11 @@ mod tests {
             line.contains("working") || line.contains("idle"),
             "state: {line}"
         );
-        assert!(line.contains("84k in/12k out"), "lifetime tokens: {line}");
+        assert!(
+            !line.contains("in/"),
+            "tokens moved to /usage (C3-02): {line}"
+        );
+        assert!(!line.contains("▶▶"), "no play glyph in footer: {line}");
         assert!(line.ends_with("$0.38"), "server-reported spend: {line}");
     }
 
@@ -421,10 +473,7 @@ mod tests {
             !line.contains("local/"),
             "provider is dropped at 80: {line}"
         );
-        assert!(
-            line.contains("84k in/12k out"),
-            "tokens survive at 80: {line}"
-        );
+        assert!(!line.contains("in/"), "tokens gone at 80: {line}");
         assert!(line.ends_with("$0.38"), "spend survives at 80: {line}");
     }
 
@@ -451,7 +500,6 @@ mod tests {
                 .and_then(|segment| segment.action)
         };
         assert_eq!(action(SegmentRole::State), Some(FooterAction::Status));
-        assert_eq!(action(SegmentRole::Tokens), Some(FooterAction::Usage));
         assert_eq!(action(SegmentRole::Cost), Some(FooterAction::Usage));
     }
 
@@ -475,6 +523,45 @@ mod tests {
                 .all(|segment| segment.action.is_none() || segment.text.width() <= 40),
             "no painted action may overflow its row"
         );
+    }
+
+    #[test]
+    fn right_side_shows_all_at_120_and_drops_hints_before_counts() {
+        use super::footer_right;
+        let mut input = facts(Some("build"), None, None, Some(0.38));
+        input.interruptible = true;
+        input.shells = 1;
+        input.agents = 2;
+        let left = footer_text(&footer_segments(&input, 120));
+        let left_cells = left.width();
+        let right = footer_right(&input, 120, left_cells);
+        let texts: Vec<&str> = right.iter().map(|p| p.text.as_str()).collect();
+        assert_eq!(
+            texts,
+            ["esc to interrupt", "1 shell, 2 agents", "↓ to manage"],
+            "{texts:?}"
+        );
+        assert_eq!(right[1].role, SegmentRole::Background);
+        assert_eq!(right[1].action, Some(FooterAction::Jobs));
+        assert_eq!(right[2].action, Some(FooterAction::Jobs));
+        // At 60 the hints drop before counts: construct left_cells so only counts fit.
+        let right60 = footer_right(&input, 60, 38);
+        let texts60: Vec<&str> = right60.iter().map(|p| p.text.as_str()).collect();
+        assert!(
+            !texts60.contains(&"↓ to manage"),
+            "manage dropped first: {texts60:?}"
+        );
+        // At 40 with a wide left, right side is gone.
+        let right40 = footer_right(&input, 40, 34);
+        assert!(
+            right40.is_empty(),
+            "gone at 40: {:?}",
+            right40.iter().map(|p| &p.text).collect::<Vec<_>>()
+        );
+        // Counts wording singular/plural.
+        let mut one = facts(None, None, None, Some(0.0));
+        one.shells = 2;
+        assert_eq!(footer_right(&one, 120, 0)[0].text, "2 shells");
     }
 
     #[test]

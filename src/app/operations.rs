@@ -1485,6 +1485,11 @@ impl App {
             crate::footer::FooterAction::QueueInspect => self.open_queue(),
             crate::footer::FooterAction::Status => self.open_status(service, effects)?,
             crate::footer::FooterAction::Usage => self.open_usage(service, effects)?,
+            crate::footer::FooterAction::Jobs => {
+                self.refresh_jobs();
+                self.base_for_overlay();
+                self.route = Route::Jobs;
+            }
         }
         Ok(())
     }
