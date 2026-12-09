@@ -105,7 +105,7 @@ why the event loop ended — never prompt or draft text.
 | Down past the newest prompt | List running shells and subagents |
 | Enter / X in that list | Open the selected item / kill the shell or stop the subagent |
 | Ctrl+Up / Ctrl+Down | Select a group, tool call or shell in the transcript |
-| Enter or Space on an empty prompt | Expand or collapse the selection |
+| Enter on an empty prompt | Expand or collapse the selection |
 | F8 | Toggle details for the transcript row at the reading position |
 | [ / ] on an empty prompt | Page through nested tool calls |
 | Ctrl+O or F3 | Toggle transcript detail |

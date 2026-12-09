@@ -228,8 +228,9 @@ impl App {
             KeyCode::Char('j') if modifiers == KeyModifiers::CONTROL => {
                 self.edit(service, |editor| editor.insert("\n"));
             }
-            // An empty prompt gives Enter and Space to the selected item.
-            KeyCode::Enter | KeyCode::Char(' ')
+            // An empty prompt gives Enter to the selected item. Space is
+            // never swallowed: it is the first character of a prompt.
+            KeyCode::Enter
                 if modifiers.is_empty()
                     && self.draft_is_empty()
                     && self.transcript.toggle_focused() => {}

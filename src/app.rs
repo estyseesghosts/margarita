@@ -4637,6 +4637,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn space_is_never_swallowed_by_a_focused_group() {
+        let fake = FakeServer::start(FakeConfig::long(1))
+            .await
+            .expect("fake OpenCode");
+        let (_state, mut service, session) = connect_fake(&fake);
+        let server = session.server();
+        service
+            .ready_snapshot(server)
+            .await
+            .expect("fake server ready");
+        let mut app = App::new(None, None);
+        app.open(&mut service, session.clone())
+            .await
+            .expect("open fixture conversation");
+        app.transcript
+            .move_focus(crate::transcript::FocusStep::Previous, 80, 24);
+        let location = LocationKey::try_new("/srv/long").expect("fixture directory");
+        let mut effects = JoinSet::new();
+        app.key(
+            &mut service,
+            &mut effects,
+            server,
+            &location,
+            KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE),
+        )
+        .await
+        .expect("type space");
+        assert_eq!(
+            app.drafts.get(&session).expect("draft").editor.text(),
+            " ",
+            "the space lands in the draft instead of toggling the group"
+        );
+        service.shutdown().await.expect("shut down fixture client");
+    }
+
+    #[tokio::test]
     async fn typing_does_not_wait_for_storage() {
         let fake = FakeServer::start(FakeConfig::long(1))
             .await
