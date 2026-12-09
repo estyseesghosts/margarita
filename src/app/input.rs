@@ -12,6 +12,8 @@ use crossterm::event::KeyModifiers;
 use identity::LocationKey;
 use identity::ServerId;
 use runtime::SessionActivity;
+use std::time::Duration;
+use std::time::Instant;
 use tokio::task::JoinSet;
 
 use crate::catalog::CatalogKind;
@@ -32,6 +34,12 @@ impl App {
         location: &LocationKey,
         key: KeyEvent,
     ) -> Result<()> {
+        // Any key other than Esc disarms double-esc draft clearing. The
+        // loop's disarm_exit also covers this, but direct key() callers
+        // (tests, ctrl_c path) need the same rule here.
+        if key.code != KeyCode::Esc {
+            self.esc_armed = None;
+        }
         let exporting = matches!(self.route, Route::Export(_));
         if let Route::Search(editor) | Route::Export(editor) = &mut self.route {
             return match key.code {
@@ -265,6 +273,21 @@ impl App {
                     }
                 } else if self.parent.is_some() {
                     self.return_to_parent(service).await?;
+                } else if !self.draft_is_empty() {
+                    // Double Esc clears the draft; the first press only arms.
+                    let armed = self
+                        .esc_armed
+                        .is_some_and(|at| at.elapsed() <= Duration::from_millis(800));
+                    if armed {
+                        self.esc_armed = None;
+                        self.edit(service, |editor| {
+                            editor.set_text(String::new());
+                            true
+                        });
+                    } else {
+                        self.esc_armed = Some(Instant::now());
+                        self.notice = "Esc again to clear the draft".to_owned();
+                    }
                 }
             }
             KeyCode::Left

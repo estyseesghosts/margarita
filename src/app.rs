@@ -494,6 +494,8 @@ struct App {
     soft_cursor: Option<ratatui::layout::Position>,
     /// The first idle Ctrl+C arms exit; only a second press quits.
     exit_armed: bool,
+    /// When the first Esc armed draft-clearing; a second within 800 ms clears.
+    esc_armed: Option<Instant>,
     /// The composer input width recorded each frame, for visual-row caret
     /// movement between logical lines.
     composer_width: usize,
@@ -822,6 +824,7 @@ impl App {
             loading_older: false,
             notice: String::new(),
             exit_armed: false,
+            esc_armed: None,
             composer_width: 0,
             notice_shown: None,
             pending_models: BTreeMap::new(),
@@ -1024,6 +1027,7 @@ impl App {
 
     /// Any other key disarms the exit and retires its hint.
     fn disarm_exit(&mut self) {
+        self.esc_armed = None;
         if std::mem::take(&mut self.exit_armed) && self.notice == EXIT_HINT {
             self.notice.clear();
         }
@@ -4669,6 +4673,74 @@ mod tests {
             " ",
             "the space lands in the draft instead of toggling the group"
         );
+        service.shutdown().await.expect("shut down fixture client");
+    }
+
+    #[tokio::test]
+    async fn double_esc_clears_the_draft_within_the_window() {
+        let fake = FakeServer::start(FakeConfig::long(1))
+            .await
+            .expect("fake OpenCode");
+        let (_state, mut service, session) = connect_fake(&fake);
+        let server = session.server();
+        service
+            .ready_snapshot(server)
+            .await
+            .expect("fake server ready");
+        let mut app = App::new(None, None);
+        app.open(&mut service, session.clone())
+            .await
+            .expect("open fixture conversation");
+        let location = LocationKey::try_new("/srv/long").expect("fixture directory");
+        let mut effects = JoinSet::new();
+        let esc = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
+        let text = |app: &App| {
+            app.drafts
+                .get(&session)
+                .expect("draft")
+                .editor
+                .text()
+                .to_owned()
+        };
+        // One Esc arms only.
+        app.edit(&mut service, |editor| {
+            editor.set_text("long draft".to_owned());
+            true
+        });
+        app.key(&mut service, &mut effects, server, &location, esc)
+            .await
+            .expect("first esc");
+        assert_eq!(text(&app), "long draft");
+        assert_eq!(app.notice, "Esc again to clear the draft");
+        // A second Esc within 800 ms clears.
+        app.key(&mut service, &mut effects, server, &location, esc)
+            .await
+            .expect("second esc");
+        assert_eq!(text(&app), "");
+        // Two Esc presses 1 s apart do not clear.
+        app.edit(&mut service, |editor| {
+            editor.set_text("keep me".to_owned());
+            true
+        });
+        app.key(&mut service, &mut effects, server, &location, esc)
+            .await
+            .expect("arm again");
+        app.esc_armed = Some(Instant::now() - Duration::from_secs(1));
+        app.key(&mut service, &mut effects, server, &location, esc)
+            .await
+            .expect("stale second esc");
+        assert_eq!(text(&app), "keep me");
+        // Any other key disarms.
+        app.key(
+            &mut service,
+            &mut effects,
+            server,
+            &location,
+            KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE),
+        )
+        .await
+        .expect("type x");
+        assert!(app.esc_armed.is_none(), "typing disarms the esc");
         service.shutdown().await.expect("shut down fixture client");
     }
 

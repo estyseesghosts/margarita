@@ -263,6 +263,7 @@ on Linux with Rust 1.98.1. One commit per task; see each commit message.
 | B10 | Done — composer_lines/ComposerLayout moved to editor.rs (pub(crate)), composer_width recorded per frame, Editor::move_vertical + set_cursor added, plain Up/Down move within the draft before history/jobs fall-through; tests editor move_vertical (wrapped, explicit, CJK, ends) and up_moves_within_the_draft_before_recalling_history. |
 | B11 | Done — Editor word/kill methods via split_word_bound_indices; Ctrl+A/E/K/U/W, Alt+Backspace, Ctrl+Backspace, Alt+D, Ctrl+Delete, Alt+B/F, Ctrl+Left/Right bound before the plain-char arm (verified unused); tests word_motion_and_kills_follow_word_boundaries, readline_keys_edit_and_move_by_word; BUILD key table updated. |
 | B12 | Done — Space removed from the empty-draft toggle arm (Enter alone toggles); character insertion already clears transcript focus; BUILD hint updated; tests space_is_never_swallowed_by_a_focused_group beside the unchanged keyboard_focus_selects_and_discloses_groups. |
+| B13 | Done — esc_armed (800 ms) after busy/parent cases: first Esc arms with Esc again to clear the draft notice, second clears via edit(); any other key disarms (key() + disarm_exit); completion-menu Esc still consumed first; tests double_esc_clears_the_draft_within_the_window and the unchanged escape_closes_search... busy test. |
 
 ## Rewrite cleanup after the plan tasks
 
