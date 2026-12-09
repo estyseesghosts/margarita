@@ -254,6 +254,7 @@ on Linux with Rust 1.98.1. One commit per task; see each commit message.
 | B1 | Done — debounced background draft saves (`draft_saves`, `Completion::DraftSaved`, flush-time revisions); tests `typing_does_not_wait_for_storage`, `a_submit_is_never_resurrected_by_a_late_draft_save`, `exit_flushes_pending_drafts`; storage key p95 now within 2× of no-storage. |
 | B2 | Done — pastes over 10,000 chars collapse to [Pasted text #N · M chars]; expand_pastes on submit, expanded text stored, restored drafts re-collapse; tests a_large_paste_shows_a_placeholder_and_submits_the_full_text, expand_pastes_keeps_unknown_placeholders_literal. |
 | B3 | Done — Moved mouse events neither call app.mouse nor redraw (event_needs_draw helper); Drag/wheel/Resize/keys/updates/effects still redraw; test mouse_motion_does_not_need_a_redraw. |
+| B4 | Done — src/log.rs (1 MB cap, one rotation, errors ignored), panic hook chains ratatui restore hook, App::task_failed keeps UI alive with margarita.log notice, loop-exit reasons logged; tests a_panicking_task_sets_a_notice_instead_of_exiting, log::tests::*. Manual panic terminal-restore hand check pending owner verification. |
 
 ## Rewrite cleanup after the plan tasks
 

@@ -85,6 +85,9 @@ under `%LOCALAPPDATA%\margarita` on Windows or under
 `${XDG_STATE_HOME:-$HOME/.local/state}/margarita` on other platforms.
 `MARGARITA_STATE_DIR` overrides that path. Drafts are keyed by connection endpoint
 and session ID. Set `MARGARITA_REDUCED_MOTION=1` for a static activity marker.
+Diagnostics go to `margarita.log` in the same directory (capped at 1 MB with
+one rotated generation); it records panics, failed background operations and
+why the event loop ended — never prompt or draft text.
 
 ## Keys
 

@@ -13,6 +13,7 @@ mod goal;
 mod history;
 mod jobs;
 mod local_extension;
+mod log;
 mod model_defaults;
 mod plan;
 mod print;
@@ -308,7 +309,7 @@ fn endpoint_id(endpoint: &ServerEndpoint) -> ServerId {
     ))
 }
 
-fn state_directory() -> Result<PathBuf> {
+pub(crate) fn state_directory() -> Result<PathBuf> {
     if let Some(directory) = env::var_os("MARGARITA_STATE_DIR") {
         return Ok(PathBuf::from(directory));
     }
@@ -332,6 +333,16 @@ async fn run_terminal(
     storage: storage_redb::StorageHandle,
 ) -> Result<()> {
     let mut terminal = ratatui::try_init().context("initialize terminal")?;
+    // Log panics, then still run ratatui's restore hook so the shell
+    // stays usable after a crash.
+    let previous_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let location = info
+            .location()
+            .map_or_else(|| "unknown location".to_owned(), |at| at.to_string());
+        crate::log::append(&format!("panic at {location}: {info}"));
+        previous_hook(info);
+    }));
     let guard = TerminalGuard;
     crossterm::execute!(io::stdout(), EnableBracketedPaste, EnableMouseCapture)?;
     let result = app::run(&mut terminal, service, server, location, launch, storage).await;

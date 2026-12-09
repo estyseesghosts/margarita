@@ -552,6 +552,7 @@ pub(crate) async fn run(
         }
     }
     let mut needs_draw = true;
+    let mut loop_reason = "user exit";
     loop {
         app.flush_due_drafts(&mut effects, false);
         app.drive_new_location(service, &mut effects);
@@ -583,7 +584,10 @@ pub(crate) async fn run(
                 needs_draw = true;
             }
             event = events.next() => {
-                let Some(event) = event else { break };
+                let Some(event) = event else {
+                    loop_reason = "input stream ended";
+                    break;
+                };
                 let event = event.context("read terminal input")?;
                 if event_needs_draw(&event) {
                     needs_draw = true;
@@ -630,12 +634,16 @@ pub(crate) async fn run(
                             }
                         }
                         if closed {
+                            loop_reason = "update stream closed";
                             break;
                         }
                         app.refresh(service, server).await;
                         needs_draw = true;
                     }
-                    Err(RecvError::Closed) => break,
+                    Err(RecvError::Closed) => {
+                        loop_reason = "update stream closed";
+                        break;
+                    }
                 }
             }
             Some(result) = effects.join_next(), if !effects.is_empty() => {
@@ -644,12 +652,13 @@ pub(crate) async fn run(
                         app.complete(service, completion).await;
                         needs_draw = true;
                     }
-                    Err(error) => return Err(error).context("Margarita operation task failed"),
+                    Err(error) => app.task_failed(error),
                 }
                 app.refresh(service, server).await;
             }
         }
     }
+    crate::log::append(&format!("event loop ended: {loop_reason}"));
     // Flush pending drafts (bounded, so a quick exit cannot hang) before
     // retiring unfinished operations; the registry stops its client
     // workers after the terminal is restored.
@@ -1082,6 +1091,17 @@ impl App {
             .map(|due| due.saturating_duration_since(Instant::now()));
         let wakeups = [self.activity_redraw(), self.notice_remaining(), draft];
         wakeups.into_iter().flatten().min()
+    }
+
+    /// Handles a failed background task: cancellations are expected
+    /// (aborted effects), anything else is logged and surfaced without
+    /// closing the UI.
+    fn task_failed(&mut self, error: tokio::task::JoinError) {
+        if error.is_cancelled() {
+            return;
+        }
+        crate::log::append(&format!("operation task failed: {error}"));
+        self.notice = "An operation failed unexpectedly · details in margarita.log".to_owned();
     }
 
     /// Schedules a background draft save, taking the storage revision only
@@ -2417,7 +2437,7 @@ mod tests {
 
     use super::event_needs_draw;
     use super::wheel_rows;
-    use super::{App, Draft, Route};
+    use super::{App, Completion, Draft, Route};
     use crate::draft_store;
     use crate::editor::Editor;
     use crate::service::ClientService;
@@ -4203,6 +4223,64 @@ mod tests {
         let mut release = KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE);
         release.kind = crossterm::event::KeyEventKind::Release;
         assert!(!event_needs_draw(&Event::Key(release)));
+    }
+
+    #[tokio::test]
+    async fn a_panicking_task_sets_a_notice_instead_of_exiting() {
+        let fake = FakeServer::start(FakeConfig::long(1))
+            .await
+            .expect("fake OpenCode");
+        let (_state, service, session) = connect_fake(&fake);
+        service
+            .ready_snapshot(session.server())
+            .await
+            .expect("fake server ready");
+        let mut app = App::new(None, Some(service.storage()));
+        let mut effects = JoinSet::new();
+        effects.spawn(async {
+            panic!("intentional task panic for the failure-handling test");
+            #[allow(unreachable_code)]
+            Completion::DraftSaved {
+                session: SessionKey::new(ServerId::new(), SessionId::try_new("ses_x").expect("id")),
+                result: Ok(()),
+            }
+        });
+        let failed = tokio::time::timeout(Duration::from_secs(5), effects.join_next())
+            .await
+            .expect("task settles")
+            .expect("task result");
+        let error = match failed {
+            Ok(_) => panic!("the task panicked"),
+            Err(e) => e,
+        };
+        app.task_failed(error);
+        assert!(
+            app.notice.contains("details in margarita.log"),
+            "notice: {:?}",
+            app.notice
+        );
+        // A cancelled task is expected and stays silent.
+        let mut effects = JoinSet::new();
+        let handle = effects.spawn(async move {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            Completion::DraftSaved {
+                session: session.clone(),
+                result: Ok(()),
+            }
+        });
+        let _ = handle;
+        effects.abort_all();
+        let cancelled = tokio::time::timeout(Duration::from_secs(5), effects.join_next())
+            .await
+            .expect("cancel settles")
+            .expect("cancel result");
+        let before = app.notice.clone();
+        app.task_failed(match cancelled {
+            Ok(_) => panic!("the task was aborted"),
+            Err(e) => e,
+        });
+        assert_eq!(app.notice, before, "cancellation sets no notice");
+        service.shutdown().await.expect("shut down fixture client");
     }
 
     #[tokio::test]
