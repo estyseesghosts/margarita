@@ -270,21 +270,57 @@ impl App {
         area: Rect,
         items: &[crate::completion::Item],
     ) {
+        if items.is_empty() || area.is_empty() {
+            return;
+        }
         let selected = self.completion_index.min(items.len().saturating_sub(1));
         let rows = usize::from(area.height);
-        let start = (selected + 1).saturating_sub(rows);
-        for (offset, item) in items.iter().skip(start).take(rows).enumerate() {
-            let color = if start + offset == selected {
-                crate::theme::ACCENT
-            } else {
-                crate::theme::DIM
-            };
-            let line = Line::from(vec![
-                Span::styled(format!("  {}  ", item.label), Style::default().fg(color)),
-                Span::styled(item.detail.clone(), Style::default().fg(crate::theme::DIM)),
-            ]);
-            let y = area.y + offset as u16;
+        let width = usize::from(area.width);
+        // Window over exactly `rows` (VISIBLE=5 from caller, clamped here):
+        // centred, with ↑/↓ more rows taking slots when clipped (C3-05).
+        let clipped = items.len() > rows;
+        let content_rows = if clipped {
+            rows.saturating_sub(2).max(1)
+        } else {
+            rows
+        };
+        let start = crate::ui::centred_window(selected, items.len(), content_rows);
+        let label_width = items
+            .iter()
+            .map(|i| unicode_width::UnicodeWidthStr::width(i.label.as_str()))
+            .max()
+            .unwrap_or(0)
+            .saturating_add(3)
+            .min((width * 2 / 5).max(1));
+        let mut row_index = 0usize;
+        let paint = |frame: &mut Frame<'_>, y: u16, line: Line<'static>| {
             frame.render_widget(line, Rect::new(area.x, y, area.width, 1));
+        };
+        if clipped && start > 0 {
+            let above = items.len() - (start + content_rows).min(items.len());
+            let _ = above;
+            paint(
+                frame,
+                area.y + row_index as u16,
+                Line::from(format!("  ↑ {} more", start)).fg(crate::theme::DIM),
+            );
+            row_index += 1;
+        }
+        for (offset, item) in items.iter().skip(start).take(content_rows).enumerate() {
+            let is_selected = start + offset == selected;
+            let line = completion_row(item, label_width, width, is_selected);
+            paint(frame, area.y + row_index as u16, line);
+            row_index += 1;
+        }
+        if clipped {
+            let end = (start + content_rows).min(items.len());
+            if end < items.len() {
+                paint(
+                    frame,
+                    area.y + row_index as u16,
+                    Line::from(format!("  ↓ {} more", items.len() - end)).fg(crate::theme::DIM),
+                );
+            }
         }
     }
 
@@ -1545,6 +1581,11 @@ impl App {
             seed: started as u64 ^ 0xC3_04,
             reduced_motion: self.reduced_motion,
             ascii: false,
+            label_override: Some(if child_count == 1 {
+                "Waiting for 1 background agent to finish…".to_owned()
+            } else {
+                format!("Waiting for {child_count} background agents to finish…")
+            }),
             stall: 0,
         })
     }
@@ -1617,6 +1658,7 @@ impl App {
             seed: started as u64,
             reduced_motion: self.reduced_motion,
             ascii: false,
+            label_override: None,
             stall,
         })
     }
@@ -1831,6 +1873,105 @@ fn queued_lines(queue: &Option<QueueProjection>) -> Vec<Line<'static>> {
         );
     }
     lines
+}
+
+/// One completion row via ui::list_row semantics with matched-range bold (C3-05).
+fn completion_row(
+    item: &crate::completion::Item,
+    label_width: usize,
+    width: usize,
+    selected: bool,
+) -> Line<'static> {
+    let label_style_base = if selected {
+        Style::default()
+            .fg(crate::theme::SELECTION)
+            .add_modifier(ratatui::style::Modifier::BOLD)
+    } else {
+        Style::default().fg(crate::theme::TEXT)
+    };
+    let label_spans = styled_with_match(&item.label, item.label_match.clone(), label_style_base);
+    let label_cells = label_spans
+        .iter()
+        .map(|s| unicode_width::UnicodeWidthStr::width(s.content.as_ref()))
+        .sum::<usize>();
+    let mut spans = vec![Span::styled(
+        if selected {
+            "❯ ".to_owned()
+        } else {
+            "  ".to_owned()
+        },
+        label_style_base,
+    )];
+    spans.extend(label_spans);
+    if label_cells < label_width {
+        spans.push(Span::styled(
+            " ".repeat(label_width - label_cells),
+            label_style_base,
+        ));
+    }
+    if !item.detail.is_empty() {
+        spans.push(Span::raw("   "));
+        spans.extend(styled_with_match(
+            &item.detail,
+            item.detail_match.clone(),
+            Style::default().fg(crate::theme::DIM),
+        ));
+    }
+    Line::from(clip_completion_spans(spans, width))
+}
+
+fn styled_with_match(
+    text: &str,
+    range_: Option<std::ops::Range<usize>>,
+    base: Style,
+) -> Vec<Span<'static>> {
+    let Some(range) = range_.filter(|r| r.start < r.end && r.end <= text.len()) else {
+        return vec![Span::styled(text.to_owned(), base)];
+    };
+    let mut out = Vec::new();
+    if range.start > 0 {
+        if let Some(slice) = text.get(..range.start) {
+            out.push(Span::styled(slice.to_owned(), base));
+        }
+    }
+    if let Some(slice) = text.get(range.clone()) {
+        out.push(Span::styled(
+            slice.to_owned(),
+            base.add_modifier(ratatui::style::Modifier::BOLD),
+        ));
+    }
+    if range.end < text.len() {
+        if let Some(slice) = text.get(range.end..) {
+            out.push(Span::styled(slice.to_owned(), base));
+        }
+    }
+    if out.is_empty() {
+        out.push(Span::styled(text.to_owned(), base));
+    }
+    out
+}
+
+fn clip_completion_spans(spans: Vec<Span<'static>>, width: usize) -> Vec<Span<'static>> {
+    let mut out = Vec::new();
+    let mut used = 0usize;
+    for span in spans {
+        if used >= width {
+            break;
+        }
+        let mut text = String::new();
+        for ch in span.content.chars() {
+            let w = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+            if used + w > width {
+                break;
+            }
+            used += w;
+            text.push(ch);
+        }
+        if !text.is_empty() {
+            out.push(Span::styled(text, span.style));
+        }
+    }
+    out
 }
 
 fn prompt_box(frame: &mut Frame<'_>, area: Rect, title: Option<&str>, bash: Option<bool>) -> Rect {

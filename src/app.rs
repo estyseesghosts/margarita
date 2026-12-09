@@ -1654,6 +1654,8 @@ impl App {
                     match &self.mention_error {
                         Some((query, message)) if *query == mention.path => {
                             items.push(crate::completion::Item {
+                                label_match: None,
+                                detail_match: None,
                                 label: format!("File search failed: {message}"),
                                 detail: String::new(),
                                 insert: String::new(),
@@ -1662,6 +1664,8 @@ impl App {
                             });
                         }
                         _ => items.push(crate::completion::Item {
+                            label_match: None,
+                            detail_match: None,
                             label: "Searching files…".to_owned(),
                             detail: String::new(),
                             insert: String::new(),
@@ -1870,6 +1874,7 @@ impl App {
             seed: started as u64,
             reduced_motion: self.reduced_motion,
             ascii: false,
+            label_override: None,
             stall: 0,
         })
     }

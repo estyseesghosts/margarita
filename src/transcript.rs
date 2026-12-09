@@ -2107,6 +2107,7 @@ line two"
             seed: 1,
             reduced_motion: true,
             ascii: false,
+            label_override: None,
             stall: 0,
         }));
         let mut terminal = Terminal::new(TestBackend::new(80, 6)).expect("test backend");
@@ -2150,6 +2151,7 @@ line two"
             seed: 3,
             reduced_motion: true,
             ascii: false,
+            label_override: None,
             stall: 0,
         }));
         let mut terminal = Terminal::new(TestBackend::new(80, 8)).expect("test backend");
@@ -3071,6 +3073,7 @@ line two"
                     seed: 3,
                     reduced_motion: true,
                     ascii: false,
+                    label_override: None,
                     stall: 0,
                 },
             ),
@@ -3085,6 +3088,7 @@ line two"
                     seed: 3,
                     reduced_motion: true,
                     ascii: false,
+                    label_override: None,
                     stall: 1000,
                 },
             ),
@@ -3099,6 +3103,7 @@ line two"
                     seed: 3,
                     reduced_motion: true,
                     ascii: false,
+                    label_override: None,
                     stall: 0,
                 },
             ),

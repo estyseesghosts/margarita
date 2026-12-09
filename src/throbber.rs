@@ -136,6 +136,9 @@ pub struct Facts {
     pub seed: u64,
     pub reduced_motion: bool,
     pub ascii: bool,
+    /// Explicit label override (C3-04 waiting line); when set, it replaces
+    /// the rotating verb. `…` is appended by the caller text itself if wanted.
+    pub label_override: Option<String>,
     /// Stall weight in thousandths (0..=1000): 0 while progress is fresh,
     /// rising to full as the glyph and verb fade toward ERROR.
     pub stall: u64,
@@ -224,6 +227,9 @@ fn resolve_variation<'a>(pool: &'a [&'a str], now_ms: u128, seed: u64) -> Option
 
 /// `verbAt` plus the state-pool override from `describeThrobber`.
 fn label_text(facts: &Facts, now_ms: u128, elapsed_ms: u128) -> String {
+    if let Some(label) = &facts.label_override {
+        return label.clone();
+    }
     let wording = match facts.activity {
         Some(category) => resolve_variation(category.verbs(), now_ms, facts.seed),
         None => resolve_variation(
@@ -410,6 +416,7 @@ mod tests {
             seed: 3,
             reduced_motion: false,
             ascii: false,
+            label_override: None,
             stall: 0,
         }
     }

@@ -1,0 +1,64 @@
+C3-05 captures: slash menu 5 rows, centred, ranked (starts>contains>desc, local before server, then name), matched bold, label column from all items.
+Argument hint: '/model ' paints hint in composer, no menu (slash_argument_hint, C3-01 wiring). Label_override deviation from C3-04 now resolved in throbber.rs (additive, C2 complete).
+
+CAPTURE 80x24
+00|          mornin'!|
+01|  /\_/\   margarita v0.2.2|
+02| ( o.o )  build|
+03|  > ^ <   /work|
+04||
+05||
+06||
+07||
+08||
+09||
+10||
+11||
+12||
+13||
+14||
+15|❯ /sessions        Show the session overview|
+16|  /status          Show connection and session details|
+17|  /steer           Send into the running turn|
+18|  ↓ 20 more|
+19||
+20|────────────────────────────────────────────────────────────── margarita-redo ──|
+21|❯ /s|
+22|────────────────────────────────────────────────────────────────────────────────|
+23| build · idle · $0.00|
+CAPTURE 120x35
+00|          sunrise debugger|
+01|  /\_/\   margarita v0.2.2|
+02| ( o.o )  build|
+03|  > ^ <   /work|
+04||
+05||
+06||
+07||
+08||
+09||
+10||
+11||
+12||
+13||
+14||
+15||
+16||
+17||
+18||
+19||
+20||
+21||
+22||
+23||
+24||
+25||
+26|❯ /sessions        Show the session overview|
+27|  /status          Show connection and session details|
+28|  /steer           Send into the running turn|
+29|  ↓ 20 more|
+30||
+31|────────────────────────────────────────────────────────────────────────────────────────────────────── margarita-redo ──|
+32|❯ /s|
+33|────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────|
+34| build · idle · $0.00|

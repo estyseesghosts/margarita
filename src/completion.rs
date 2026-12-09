@@ -5,14 +5,18 @@
 use client_core::LocalCommand;
 use harness_api::CommandInfo;
 
-/// How many candidates the list paints (`items.slice(0, 8)`).
-pub const VISIBLE: usize = 8;
+/// How many candidates the list paints (C3-05: exactly 5 rows).
+pub const VISIBLE: usize = 5;
 
 /// One candidate: what is shown and what accepting it writes.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Item {
     pub label: String,
     pub detail: String,
+    /// Byte range in `label` matched by the query (bold, C3-05).
+    pub label_match: Option<std::ops::Range<usize>>,
+    /// Byte range in `detail` matched by the query (bold, C3-05).
+    pub detail_match: Option<std::ops::Range<usize>>,
     pub insert: String,
     /// Byte offset of the caret after accepting (for a mention, right
     /// after the inserted token; for a slash command, after the insert).
@@ -31,29 +35,38 @@ pub fn items(text: &str, server: &[CommandInfo]) -> Vec<Item> {
     if text.contains(char::is_whitespace) {
         return Vec::new();
     }
-    let local = LocalCommand::ALL
+    let query = prefix.to_lowercase();
+    // (rank, is_server, name, detail)
+    let mut ranked: Vec<(u8, u8, String, String)> = Vec::new();
+    for command in LocalCommand::ALL {
+        let name = command.name().to_owned();
+        if let Some(rank) = match_rank(&name, command.description(), &query) {
+            ranked.push((rank, 0, name, command.description().to_owned()));
+        }
+    }
+    for command in server {
+        if LocalCommand::from_name(&command.name).is_some() {
+            continue;
+        }
+        let detail = command
+            .description
+            .clone()
+            .filter(|text| !text.is_empty())
+            .unwrap_or_else(|| "server command".to_owned());
+        if let Some(rank) = match_rank(&command.name, &detail, &query) {
+            ranked.push((rank, 1, command.name.clone(), detail));
+        }
+    }
+    ranked.sort_by(|a, b| (a.0, a.1, &a.2).cmp(&(b.0, b.1, &b.2)));
+    let items: Vec<Item> = ranked
         .into_iter()
-        .filter(|command| command.name().starts_with(prefix))
-        .map(|command| (command.name().to_owned(), command.description().to_owned()));
-    let server = server
-        .iter()
-        .filter(|command| {
-            command.name.starts_with(prefix) && LocalCommand::from_name(&command.name).is_none()
-        })
-        .map(|command| {
-            let detail = command
-                .description
-                .clone()
-                .filter(|text| !text.is_empty())
-                .unwrap_or_else(|| "server command".to_owned());
-            (command.name.clone(), detail)
-        });
-    let items: Vec<Item> = local
-        .chain(server)
-        .map(|(name, detail)| {
+        .map(|(_rank, _srv, name, detail)| {
             let insert = format!("/{name} ");
+            let label = format!("/{name}");
             Item {
-                label: format!("/{name}"),
+                label_match: find_range_ci(&label, &query, 0),
+                detail_match: find_range_ci(&detail, &query, 0),
+                label,
                 detail: plain(&detail),
                 cursor: insert.len(),
                 insert,
@@ -65,6 +78,33 @@ pub fn items(text: &str, server: &[CommandInfo]) -> Vec<Item> {
         return Vec::new();
     }
     items
+}
+
+/// Rank: 0 name starts, 1 name contains, 2 description contains.
+fn match_rank(name: &str, description: &str, query_lower: &str) -> Option<u8> {
+    if query_lower.is_empty() {
+        return Some(0);
+    }
+    let name_lower = name.to_lowercase();
+    if name_lower.starts_with(query_lower) {
+        Some(0)
+    } else if name_lower.contains(query_lower) {
+        Some(1)
+    } else if description.to_lowercase().contains(query_lower) {
+        Some(2)
+    } else {
+        None
+    }
+}
+
+fn find_range_ci(haystack: &str, query_lower: &str, skip: usize) -> Option<std::ops::Range<usize>> {
+    if query_lower.is_empty() {
+        return None;
+    }
+    let lower = haystack.to_lowercase();
+    lower
+        .find(query_lower)
+        .map(|start| (start + skip)..(start + skip + query_lower.len()))
 }
 
 /// `@` completion as Sandcat desktop offers it: while an `@reference` is
@@ -91,6 +131,8 @@ pub fn mention_items(
     let row = |name: &str, detail: &str| {
         let token = client_core::mention_token(name);
         Item {
+            label_match: None,
+            detail_match: None,
             label: plain(&token),
             detail: detail.to_owned(),
             cursor: before.len() + token.len() + spacer.len(),
@@ -145,17 +187,36 @@ mod tests {
             .into_iter()
             .map(|item| format!("{} {}", item.label, item.detail))
             .collect();
+        // C3-05 within-rank order is by name ("go-fast" < "goal").
         assert_eq!(
             labels,
             [
-                "/goal keep working until an objective is met",
-                "/go-fast server command"
+                "/go-fast server command",
+                "/goal keep working until an objective is met"
             ]
         );
         assert_eq!(items("/c", &server)[0].label, "/compact");
         assert!(items("/compact", &server).is_empty(), "already typed");
         assert!(items("/goal x", &server).is_empty(), "arguments close it");
         assert!(items("hello", &server).is_empty());
+    }
+
+    #[test]
+    fn slash_ranking_puts_starts_first_then_contains_then_description() {
+        // /sk query: "sketch" (starts) via server, "task" contains, desc-only last.
+        let server = [
+            command("task", Some("run it")),
+            command("other", Some("ask about skills")),
+            command("sketch", Some("draw")),
+        ];
+        let labels: Vec<String> = items("/sk", &server).into_iter().map(|i| i.label).collect();
+        assert_eq!(labels, ["/sketch", "/task", "/other"], "{labels:?}");
+        // label_match recorded
+        let first = items("/sk", &server)[0].clone();
+        assert_eq!(first.label_match, Some(1..3));
+        // case-insensitive
+        assert!(!items("/SK", &server).is_empty());
+        assert_eq!(VISIBLE, 5);
     }
 
     #[test]
