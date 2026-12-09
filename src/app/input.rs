@@ -44,7 +44,7 @@ impl App {
         if let Route::Search(editor) | Route::Export(editor) = &mut self.route {
             return match key.code {
                 KeyCode::Esc => {
-                    self.route = Route::Conversation;
+                    self.close_overlay();
                     Ok(())
                 }
                 KeyCode::Enter if exporting => {
@@ -53,7 +53,7 @@ impl App {
                 }
                 KeyCode::Enter => {
                     self.search = editor.text().to_owned();
-                    self.route = Route::Conversation;
+                    self.close_overlay();
                     self.find(false);
                     Ok(())
                 }
@@ -147,12 +147,13 @@ impl App {
             return Ok(());
         }
         if matches!(self.route, Route::Status) {
-            if key.code == KeyCode::Esc {
-                self.route = if self.session.is_some() {
-                    Route::Conversation
-                } else {
-                    Route::Overview
-                };
+            match key.code {
+                KeyCode::Esc => self.close_overlay(),
+                KeyCode::Up => self.status_scroll = self.status_scroll.saturating_sub(1),
+                KeyCode::Down => self.status_scroll = self.status_scroll.saturating_add(1),
+                KeyCode::PageUp => self.status_scroll = self.status_scroll.saturating_sub(10),
+                KeyCode::PageDown => self.status_scroll = self.status_scroll.saturating_add(10),
+                _ => {}
             }
             return Ok(());
         }
@@ -177,7 +178,7 @@ impl App {
         }
         if matches!(self.route, Route::Jobs) {
             match key.code {
-                KeyCode::Esc | KeyCode::F(12) => self.route = Route::Conversation,
+                KeyCode::Esc | KeyCode::F(12) => self.close_overlay(),
                 KeyCode::Enter => self.open_child(service).await?,
                 KeyCode::Char('x' | 'X') => {
                     let job = self.jobs.selected_job().cloned();
@@ -271,6 +272,7 @@ impl App {
             }
             KeyCode::Enter => self.submit(service, effects, false).await?,
             KeyCode::Char('f') if modifiers.contains(KeyModifiers::CONTROL) => {
+                self.base_for_overlay();
                 self.route = Route::Search(Editor::with_text(self.search.clone()));
             }
             KeyCode::Char('g' | 'G') if modifiers.contains(KeyModifiers::CONTROL) => {
@@ -391,6 +393,7 @@ impl App {
             }
             KeyCode::F(12) => {
                 self.refresh_jobs();
+                self.base_for_overlay();
                 self.route = Route::Jobs;
             }
             KeyCode::F(4)
@@ -405,6 +408,7 @@ impl App {
                     // The picker lists every actionable request, including a
                     // dismissed one, a child's and one owned by another
                     // directory.
+                    self.base_for_overlay();
                     self.route = Route::Requests;
                 }
             }

@@ -130,6 +130,7 @@ impl App {
                 if self.requests.pending().is_empty() {
                     self.notice_info("No request is waiting for input.");
                 } else {
+                    self.base_for_overlay();
                     self.route = Route::Requests;
                 }
                 return Ok(());
@@ -222,7 +223,10 @@ impl App {
                     }
                     LocalInvocation::Help => self.open_help(),
                     LocalInvocation::Queue => self.open_queue(),
-                    LocalInvocation::Export => self.route = Route::Export(Editor::new()),
+                    LocalInvocation::Export => {
+                        self.base_for_overlay();
+                        self.route = Route::Export(Editor::new())
+                    }
                     LocalInvocation::Status => self.open_status(service, effects)?,
                     LocalInvocation::Usage => self.open_usage(service, effects)?,
                     LocalInvocation::Agent(None) => self.open_catalog(CatalogKind::Agent)?,
@@ -950,7 +954,7 @@ impl App {
             .context("the session’s server is detached")?
             .clone();
         let destination = PathBuf::from(path);
-        self.route = Route::Conversation;
+        self.close_overlay();
         self.notice_info("Exporting transcript…");
         effects.spawn(async move {
             let text = match export::export(handle, target, destination).await {
@@ -1514,7 +1518,8 @@ impl App {
     }
 
     /// Opens Help on the bottom overlay slot over the current route.
-    pub(super) fn open_help(&mut self) {
+    /// Sets `overlay_base` from the current route if unset (C1-06).
+    pub(super) fn base_for_overlay(&mut self) {
         if self.overlay_base.is_none() {
             self.overlay_base = Some(match self.route {
                 Route::Conversation => super::OverlayBase::Conversation,
@@ -1528,6 +1533,10 @@ impl App {
                 _ => super::OverlayBase::Conversation,
             });
         }
+    }
+
+    pub(super) fn open_help(&mut self) {
+        self.base_for_overlay();
         self.help_scroll = 0;
         self.route = Route::Help;
     }
@@ -1537,6 +1546,27 @@ impl App {
         let base = self.overlay_base.take();
         if let Some(base) = base {
             self.route = base.route();
+        } else if matches!(
+            self.route,
+            Route::Help
+                | Route::Usage
+                | Route::Status
+                | Route::Catalog(_)
+                | Route::History(_)
+                | Route::Plan(_)
+                | Route::Rewind(_)
+                | Route::Review(_)
+                | Route::Queue
+                | Route::Requests
+                | Route::Question(_)
+                | Route::Permission(_)
+                | Route::Jobs
+                | Route::Search(_)
+                | Route::Export(_)
+        ) {
+            // Directly-set overlay route (tests, foreground request):
+            // closing returns to the conversation.
+            self.route = Route::Conversation;
         }
     }
 
@@ -1582,6 +1612,8 @@ impl App {
         effects: &mut JoinSet<Completion>,
     ) -> Result<()> {
         let session = self.session.clone().context("select a session first")?;
+        self.overlay_base = Some(super::OverlayBase::Conversation);
+        self.status_scroll = 0;
         self.route = Route::Status;
         let Some(snapshot) = service.snapshot(session.server()) else {
             return Ok(());

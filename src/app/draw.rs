@@ -19,9 +19,11 @@ use runtime::SessionSummary;
 use unicode_width::UnicodeWidthStr;
 
 use super::App;
+use super::PermissionScreen;
 use super::Route;
 use crate::editor::composer_lines;
 use crate::editor::ComposerLayout;
+use crate::editor::Editor;
 use crate::footer::ExecutionState;
 use crate::footer::FooterFacts;
 use crate::queues::QueueEntry;
@@ -38,7 +40,25 @@ impl App {
         if let Some(base) = self.overlay_base {
             // Paint the ordinary route first, then the bounded popup over it.
             let saved = std::mem::replace(&mut self.route, base.route());
-            if matches!(saved, Route::Help) {
+            let foreground_is_overlay = matches!(
+                saved,
+                Route::Help
+                    | Route::Usage
+                    | Route::Status
+                    | Route::Catalog(_)
+                    | Route::History(_)
+                    | Route::Plan(_)
+                    | Route::Rewind(_)
+                    | Route::Review(_)
+                    | Route::Queue
+                    | Route::Requests
+                    | Route::Question(_)
+                    | Route::Permission(_)
+                    | Route::Jobs
+                    | Route::Search(_)
+                    | Route::Export(_)
+            );
+            if foreground_is_overlay {
                 self.overlay_area = Rect::new(
                     area.x,
                     area.y + 2,
@@ -48,29 +68,27 @@ impl App {
             }
             self.render_base(frame, area);
             self.route = saved;
-            if let Route::Catalog(picker) = &self.route {
-                picker.render(frame, area);
+            if self.route_is_overlay() {
+                self.render_overlay_route(frame, area);
             }
-            if let Route::History(history) = &self.route {
-                history.render(frame, area);
-            }
-            if let Route::Plan(plan) = &self.route {
-                plan.render(frame, area);
-            }
-            if let Route::Rewind(rewind) = &self.route {
-                rewind.render(frame, area);
-            }
-            if matches!(self.route, Route::Usage) {
-                self.render_usage(frame, area);
-            }
-            if matches!(self.route, Route::Help) {
-                self.render_help_overlay(frame, area);
-            }
+            let _ = foreground_is_overlay;
             // Footer clicks must not fire through a foreground popup.
             self.footer_hits.clear();
             return;
         }
         self.render_base(frame, area);
+        if self.route_is_overlay() && self.overlay_base.is_none() {
+            // Migrated full-screen route opened without a base: paint the
+            // overlay over the (blank) base transcript area.
+            self.overlay_area = Rect::new(
+                area.x,
+                area.y + 2,
+                area.width,
+                area.height.saturating_sub(2),
+            );
+            self.render_overlay_route(frame, area);
+            self.footer_hits.clear();
+        }
     }
 
     fn render_base(&mut self, frame: &mut Frame<'_>, area: Rect) {
@@ -111,216 +129,25 @@ impl App {
             }
             return;
         }
-        let [header, body, status] = Layout::vertical([
-            Constraint::Length(1),
-            Constraint::Min(0),
-            Constraint::Length(1),
-        ])
-        .areas(area);
-        let connection = match self.snapshot.as_ref().map(|snapshot| snapshot.status) {
-            None | Some(ConnectionStatus::Connecting) => "Connecting",
-            Some(ConnectionStatus::Ready) => "Connected",
-            Some(ConnectionStatus::Offline) => "Offline",
-            Some(ConnectionStatus::Unauthorized) => "Unauthorized",
-            Some(ConnectionStatus::Incompatible) => "Incompatible server",
-            Some(ConnectionStatus::Stopped) => "Disconnected",
-        };
-        let title = match self.route {
-            Route::Overview => "Sessions",
-            Route::Conversation => self
-                .snapshot
-                .as_ref()
-                .and_then(|snapshot| {
-                    snapshot
-                        .sessions
-                        .iter()
-                        .find(|summary| Some(&summary.key) == self.session.as_ref())
-                })
-                .map_or("Conversation", |summary| &summary.title),
-            Route::Permission(_) => "Permission request",
-            Route::Requests => "Input requests",
-            Route::Review(_) => "Review changes",
-            Route::Help => "Commands",
-            Route::Queue => "Queued prompts",
-            Route::Status => "Session status",
-            Route::Usage => "Usage",
-            Route::Jobs => "Background jobs",
-            Route::Search(_) => "Find in loaded transcript",
-            Route::Export(_) => "Export transcript · Local path",
-            Route::Question(_) => "OpenCode question",
-            Route::Catalog(_) => "Session catalog",
-            Route::History(_) => "Prompt history",
-            Route::Plan(_) => "Criteria and plan",
-            Route::Rewind(_) => "Rewind",
-        };
-        frame.render_widget(
-            Line::from(vec![
-                " MARGARITA ".bold().fg(crate::theme::PERMISSION),
-                safe_text(title).into(),
-                format!("  ·  {connection}").dim(),
-            ]),
-            header,
-        );
+        let body = area;
         match &self.route {
             Route::Overview => self.render_overview(frame, body),
             Route::Conversation => self.render_session(frame, body),
             // Help paints through the bottom overlay slot (C1-05); with
             // no base route it still owns the screen via render_help_overlay.
             Route::Help => {}
-            Route::Queue => self.render_queue(frame, body),
-            Route::Review(picker) => picker.render(frame, body),
-            Route::Status => self.render_status(frame, body),
+            Route::Queue => {}     // overlay slot (C1-06)
+            Route::Review(_) => {} // overlay slot (C1-06)
+            Route::Status => {}    // overlay slot (C1-06)
             Route::Usage => {}
             Route::History(_) | Route::Plan(_) | Route::Rewind(_) => {}
-            Route::Jobs => self.jobs.render(frame, body),
-            Route::Search(editor) | Route::Export(editor) => {
-                let width = usize::from(body.width.max(1));
-                let ComposerLayout {
-                    lines,
-                    cursor_row: row,
-                    cursor_column: column,
-                } = composer_lines(editor.text(), editor.cursor(), width);
-                let offset = row.saturating_sub(usize::from(body.height.saturating_sub(1)));
-                let text = lines
-                    .into_iter()
-                    .skip(offset)
-                    .take(usize::from(body.height))
-                    .map(Line::from)
-                    .collect::<Vec<_>>();
-                frame.render_widget(Paragraph::new(text), body);
-                if !body.is_empty() {
-                    let x = body.x
-                        + u16::try_from(column)
-                            .unwrap_or(u16::MAX)
-                            .min(body.width - 1);
-                    let y = body.y + (row - offset) as u16;
-                    self.soft_cursor = Some(ratatui::layout::Position::from((x, y)));
-                }
-            }
-            Route::Question(question) => {
-                let [form, notice] =
-                    Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(body);
-                question.render(frame, form);
-                self.render_notice(frame, notice);
-            }
-            Route::Catalog(picker) => picker.render(frame, body),
-            Route::Permission(screen) => {
-                let text = permission_text(&screen.view);
-                let ComposerLayout { lines, .. } =
-                    composer_lines(&text, 0, usize::from(body.width.max(1)));
-                let choices = screen.choices.len() as u16;
-                let [text_area, choices_area] =
-                    Layout::vertical([Constraint::Min(0), Constraint::Length(choices)]).areas(body);
-                let visible: Vec<String> = lines
-                    .into_iter()
-                    .skip(screen.scroll)
-                    .take(usize::from(text_area.height))
-                    .collect();
-                frame.render_widget(Paragraph::new(visible.join("\n")), text_area);
-                let choice_lines: Vec<Line<'static>> = screen
-                    .choices
-                    .iter()
-                    .enumerate()
-                    .map(|(index, choice)| {
-                        let marker = if index == screen.selected { ">" } else { " " };
-                        Line::from(format!("{marker} {}. {}", index + 1, choice.label))
-                    })
-                    .collect();
-                frame.render_widget(Paragraph::new(choice_lines), choices_area);
-            }
-            Route::Requests => self.render_requests(frame, body),
+            Route::Jobs => {}                         // overlay slot (C1-06)
+            Route::Search(_) | Route::Export(_) => {} // overlay slot (C1-06)
+            Route::Question(_) => {}                  // overlay slot (C1-06)
+            Route::Catalog(_) => {}                   // overlay slot (C1-06)
+            Route::Permission(_) => {}                // overlay slot (C1-06)
+            Route::Requests => {}                     // overlay slot (C1-06)
         }
-        let hints = match &self.route {
-            Route::Queue if self.queue_confirm.is_some() => {
-                " Y Confirm removal   Esc Keep prompt"
-            }
-            Route::Queue => {
-                if self.queue_authority() == Some(crate::queues::QueueAuthority::Local) {
-                    " ↑/↓ Select   S Resume   X Remove prompt   Esc Back"
-                } else {
-                    " ↑/↓ Select   S Steer   X Cancel prompt   Esc Back"
-                }
-            }
-            Route::Review(_) => " ↑/↓ Select   Type a target   Enter Start review   Esc Back",
-            Route::Help => " ↑/↓ Scroll   Esc Back",
-            Route::Status => " Esc Back",
-            Route::Usage => " Esc Back",
-            Route::History(_) | Route::Plan(_) | Route::Rewind(_) => " Esc Back",
-            Route::Export(_) => " Enter Export   Esc Back   Existing files are preserved",
-            Route::Search(_) => " Enter Find   Ctrl+G Next   Ctrl+Shift+G Previous   Esc Back",
-            Route::Jobs if self.jobs.selected_job().is_some_and(crate::jobs::can_stop_child) => {
-                " ↑/↓ Select job   PgUp/PgDn Output   Enter Child   X Stop child   Esc Back"
-            }
-            Route::Jobs if self.jobs.selected_job().is_some_and(crate::jobs::can_kill_shell) => {
-                " ↑/↓ Select job   PgUp/PgDn Output   X Kill shell   Esc Back"
-            }
-            Route::Jobs => " ↑/↓ Select job   PgUp/PgDn Output   Enter Child   Esc Back",
-            Route::Catalog(_) => " ↑/↓ Select   Enter Apply   Esc Back",
-            Route::Conversation if self.changes_open && self.changes_focused => {
-                " ↑/↓ Files   PgUp/PgDn Patch   Tab Composer   Esc Close"
-            }
-            Route::Overview => " ↑/↓ Select   Enter Open   F7 New   F2 Back   Ctrl+C Quit",
-            Route::Conversation if self.requests.needs_input(self.session.as_ref()) => {
-                " /requests Input requested   F2 Sessions"
-            }
-            Route::Conversation if self.parent.is_some() => {
-                " Esc Parent   Enter Send   F2 Sessions   ? Help"
-            }
-            Route::Conversation => {
-                " Enter Send   Shift+Enter or Ctrl+J Newline   Ctrl+O Detail   F8 Expand   [/] Children   Shift+Tab Agent   Alt+E Effort   F2 Sessions   F9 Changes   F12 Jobs   Ctrl+B Background   ? Help"
-            }
-            Route::Permission(_) => " ↑/↓ Select   Enter Confirm   PgUp/PgDn Scroll   Esc Back",
-            Route::Requests => " ↑/↓ Select   Enter Review   Esc Back",
-            Route::Question(_) => " Tab Fields   F6 Submit   Ctrl+X Cancel   Esc Back",
-        };
-        frame.render_widget(Line::from(hints).fg(crate::theme::DIM), status);
-    }
-
-    /// Bounded list of every actionable request. The owner, the kind and the
-    /// owning directory are visible without opening the request, and the
-    /// reader's selection always stays on screen.
-    fn render_requests(&mut self, frame: &mut Frame<'_>, area: Rect) {
-        let block = Block::default()
-            .borders(Borders::ALL)
-            .title("Input requests");
-        let inner = block.inner(area);
-        frame.render_widget(block, area);
-        let pending = self.requests.pending();
-        if pending.is_empty() {
-            frame.render_widget(Paragraph::new("No request is waiting."), inner);
-            return;
-        }
-        let height = usize::from(inner.height.max(1));
-        let selected = self.requests.selected();
-        let start = selected.saturating_sub(height.saturating_sub(1));
-        let lines: Vec<Line<'static>> = pending
-            .iter()
-            .skip(start)
-            .take(height)
-            .enumerate()
-            .map(|(offset, request)| {
-                let index = start + offset;
-                let marker = if index == selected { "> " } else { "  " };
-                let owner = if request.child {
-                    format!("{} · child", request.session)
-                } else if let Some(directory) = &request.directory {
-                    format!("{} · {directory}", request.session)
-                } else {
-                    request.session.to_string()
-                };
-                let line = Line::from(format!(
-                    "{marker}{} · {owner} · {}",
-                    request.kind.label(),
-                    request.title
-                ));
-                if index == selected {
-                    line.fg(crate::theme::SELECTION)
-                } else {
-                    line
-                }
-            })
-            .collect();
-        frame.render_widget(Paragraph::new(lines), inner);
     }
 
     fn render_overview(&mut self, frame: &mut Frame<'_>, area: Rect) {
@@ -606,7 +433,7 @@ impl App {
 
     /// Whether the bottom overlay slot is open over the base route.
     pub(super) fn overlay_active(&self) -> bool {
-        self.overlay_base.is_some() || matches!(self.route, Route::Help)
+        self.overlay_base.is_some() || self.route_is_overlay()
     }
 
     /// Server commands for Help rows (same filter as completion).
@@ -621,20 +448,39 @@ impl App {
             .to_vec()
     }
 
-    /// Help on the bottom overlay slot (C1-05, proving content): the
-    /// transcript is painted by the base route into the layout's
-    /// transcript rect, this pane takes the bottom rows.
-    fn render_help_overlay(&mut self, frame: &mut Frame<'_>, area: Rect) {
+    /// Routes painted on the bottom overlay slot (C1-05/C1-06).
+    /// `Route::Overview` (session list) stays full-screen, out of scope.
+    fn route_is_overlay(&self) -> bool {
+        matches!(
+            self.route,
+            Route::Help
+                | Route::Usage
+                | Route::Status
+                | Route::Catalog(_)
+                | Route::History(_)
+                | Route::Plan(_)
+                | Route::Rewind(_)
+                | Route::Review(_)
+                | Route::Queue
+                | Route::Requests
+                | Route::Question(_)
+                | Route::Permission(_)
+                | Route::Jobs
+                | Route::Search(_)
+                | Route::Export(_)
+        )
+    }
+
+    /// Paints the current route as overlay content into the bottom slot:
+    /// computes the exact rect via the pure layout, then the chrome.
+    fn render_overlay_route(&mut self, frame: &mut Frame<'_>, area: Rect) {
         use super::overlay::OverlayContent as _;
-        let rows = crate::help::rows(&self.help_server_commands());
-        let content = super::overlay::HelpContent {
-            scroll: self.help_scroll,
-            rows,
+        let Some(content) = self.overlay_content(area.width) else {
+            return;
         };
         let total = super::overlay::total_height(content.body_rows(area.width)).max(6);
-        let layout_area = Rect::new(area.x, area.y, area.width, area.height);
         let areas = super::layout::conversation_layout(
-            layout_area,
+            area,
             &super::layout::ScreenFacts {
                 composer_rows: 1,
                 queued_rows: 0,
@@ -645,87 +491,367 @@ impl App {
         );
         self.overlay_area = areas.overlay;
         super::overlay::paint_overlay(frame, areas.overlay, &content);
-        // Keep the stored scroll inside what the clamped body can show.
-        let body_h = areas
-            .overlay
-            .height
-            .saturating_sub(super::overlay::OVERLAY_FIXED_ROWS);
-        let max_scroll = content
-            .rows
-            .len()
-            .saturating_sub(usize::from(body_h.max(1)));
-        self.help_scroll = self.help_scroll.min(max_scroll);
     }
 
-    /// The bounded usage popup: authoritative numbers over the still-painted
-    /// conversation. Missing history or a stale target are named, not zeroed.
-    fn render_usage(&self, frame: &mut Frame<'_>, area: Rect) {
-        if area.width < 8 || area.height < 3 {
-            return;
-        }
-        let width = area.width.min(64);
-        let height = area.height.min(12);
-        let modal = Rect::new(
-            area.x + area.width.saturating_sub(width) / 2,
-            area.y + area.height.saturating_sub(height) / 2,
-            width,
-            height,
-        );
-        frame.render_widget(ratatui::widgets::Clear, modal);
-        let title = self.session_summary().map_or_else(
-            || " Usage ".to_owned(),
-            |summary| format!(" Usage · {} ", safe_text(&summary.title)),
-        );
-        let block = Block::new()
-            .borders(Borders::ALL)
-            .title(title)
-            .border_style(crate::theme::PERMISSION);
-        let inner = block.inner(modal);
-        frame.render_widget(block, modal);
-        if inner.is_empty() {
-            return;
-        }
-        let lines = match self.usage_now() {
-            Some(usage) => {
-                let mut lines = crate::usage::lines(&usage);
-                lines.extend(crate::usage::limit_lines(self.usage_limits_now()));
-                lines
-            }
-            None => vec![
-                Line::from("Usage is not available yet."),
-                Line::from("Waiting for this session's loaded history and connection."),
-            ],
+    /// Builds the overlay content for the current route (C1-06).
+    fn overlay_content(&self, width: u16) -> Option<super::overlay::LinesContent> {
+        use super::overlay::LinesContent;
+        let make = |title: &str,
+                    subtitle: Option<String>,
+                    hints: Vec<String>,
+                    lines: Vec<Line<'static>>,
+                    scroll: usize| LinesContent {
+            title: title.to_owned(),
+            subtitle,
+            hints,
+            lines,
+            scroll,
         };
-        let content_height = inner.height.saturating_sub(1);
-        let visible = lines
-            .into_iter()
-            .take(usize::from(content_height))
-            .collect::<Vec<_>>();
-        frame.render_widget(
-            Paragraph::new(visible),
-            Rect::new(inner.x, inner.y, inner.width, content_height),
-        );
-        frame.render_widget(
-            Line::from(" Esc Close ").fg(crate::theme::DIM),
-            Rect::new(
-                inner.x,
-                inner.y + inner.height.saturating_sub(1),
-                inner.width,
-                1,
-            ),
-        );
+        match &self.route {
+            Route::Help => {
+                let rows = crate::help::rows(&self.help_server_commands());
+                let max_label = rows
+                    .iter()
+                    .map(|(label, _)| unicode_width::UnicodeWidthStr::width(label.as_str()))
+                    .max()
+                    .unwrap_or(0);
+                let lines = rows
+                    .into_iter()
+                    .map(|(label, description)| {
+                        Line::from(format!("{label:<max_label$}   {description}"))
+                    })
+                    .collect();
+                Some(make(
+                    "Help",
+                    None,
+                    vec!["↑/↓ to scroll".to_owned(), "esc to close".to_owned()],
+                    lines,
+                    self.help_scroll,
+                ))
+            }
+            Route::Usage => {
+                let lines = match self.usage_now() {
+                    Some(usage) => {
+                        let mut lines = crate::usage::lines(&usage);
+                        lines.extend(crate::usage::limit_lines(self.usage_limits_now()));
+                        lines
+                    }
+                    None => vec![
+                        Line::from("Usage is not available yet."),
+                        Line::from("Waiting for this session's loaded history and connection."),
+                    ],
+                };
+                let subtitle = self.session_summary().map(|s| safe_text(&s.title));
+                Some(make(
+                    "Usage",
+                    subtitle,
+                    vec!["esc to close".to_owned()],
+                    lines,
+                    0,
+                ))
+            }
+            Route::Status => Some(make(
+                "Status",
+                None,
+                vec!["↑/↓ to scroll".to_owned(), "esc to close".to_owned()],
+                self.status_lines(),
+                self.status_scroll,
+            )),
+            Route::Catalog(picker) => Some(picker.overlay_lines(width)),
+            Route::History(view) => Some(view.overlay_lines()),
+            Route::Plan(view) => Some(view.overlay_lines()),
+            Route::Rewind(view) => Some(view.overlay_lines()),
+            Route::Review(picker) => Some(picker.overlay_lines()),
+            Route::Queue => Some(self.queue_overlay_lines()),
+            Route::Requests => Some(self.requests_overlay_lines()),
+            Route::Question(question) => Some(question.overlay_lines()),
+            Route::Permission(screen) => {
+                Some(self.permission_overlay_lines(screen, width, self.overlay_height_hint(width)))
+            }
+            Route::Jobs => Some(self.jobs_overlay_lines()),
+            Route::Search(editor) => Some(self.editor_overlay_lines(
+                "Find in transcript",
+                editor,
+                vec![
+                    "enter to find".to_owned(),
+                    "ctrl+g to find next".to_owned(),
+                    "ctrl+shift+g to find previous".to_owned(),
+                    "esc to close".to_owned(),
+                ],
+            )),
+            Route::Export(editor) => Some(self.editor_overlay_lines(
+                "Export transcript",
+                editor,
+                vec!["enter to export".to_owned(), "esc to close".to_owned()],
+            )),
+            Route::Overview | Route::Conversation => None,
+        }
     }
 
-    fn render_status(&self, frame: &mut Frame<'_>, area: Rect) {
+    /// Queue body: entries as list rows plus its status line (C1-06).
+    fn queue_overlay_lines(&self) -> super::overlay::LinesContent {
+        use super::overlay::LinesContent;
+        let projection = self.queue_projection().map(|(_, p)| p);
+        let mut lines: Vec<Line<'static>> = Vec::new();
+        match &projection {
+            None => lines.push(Line::from("Queue unavailable for this view")),
+            Some(p) if p.entries.is_empty() => {
+                let text = if p.paused.is_some() {
+                    "No queued prompts; the queue is still paused"
+                } else {
+                    "No published pending prompts"
+                };
+                lines.push(Line::from(text));
+            }
+            Some(p) => {
+                let selected = self
+                    .queue_selection
+                    .as_ref()
+                    .and_then(|identity| p.index_of(identity));
+                let label_width = p
+                    .entries
+                    .iter()
+                    .map(|e| unicode_width::UnicodeWidthStr::width(e.state.as_str()))
+                    .max()
+                    .unwrap_or(0)
+                    .max(1);
+                for (index, entry) in p.entries.iter().enumerate() {
+                    lines.push(crate::ui::list_row(
+                        &crate::ui::Row {
+                            label: &entry.state,
+                            detail: &entry.text,
+                            selected: selected == Some(index),
+                            enabled: true,
+                        },
+                        label_width,
+                        200,
+                    ));
+                }
+            }
+        }
+        let message = if self.queue_confirm.is_some() {
+            "Cancel the selected queued prompt?"
+        } else if self.queue_pending {
+            "Waiting for the harness…"
+        } else if let Some(label) = projection.as_ref().and_then(QueueProjection::paused_label) {
+            label
+        } else {
+            self.notice.text.as_str()
+        };
+        lines.push(Line::from(safe_text(message)).fg(crate::theme::DIM));
+        let hints = if self.queue_confirm.is_some() {
+            vec![
+                "y to confirm removal".to_owned(),
+                "esc to keep prompt".to_owned(),
+            ]
+        } else {
+            vec![
+                "↑/↓ to select".to_owned(),
+                "s to steer".to_owned(),
+                "x to remove".to_owned(),
+                "esc to close".to_owned(),
+            ]
+        };
+        let scroll = self
+            .queue_selection
+            .as_ref()
+            .and_then(|identity| projection.as_ref().and_then(|p| p.index_of(identity)))
+            .unwrap_or(0);
+        LinesContent {
+            title: "Queued prompts".to_owned(),
+            subtitle: None,
+            hints,
+            lines,
+            scroll,
+        }
+    }
+
+    /// Requests body: pending rows as list rows (C1-06).
+    fn requests_overlay_lines(&self) -> super::overlay::LinesContent {
+        use super::overlay::LinesContent;
+        let pending = self.requests.pending();
+        let selected = self.requests.selected();
+        let mut lines = Vec::new();
+        if pending.is_empty() {
+            lines.push(Line::from("No request is waiting."));
+        } else {
+            for (index, request) in pending.iter().enumerate() {
+                let owner = if request.child {
+                    format!("{} · child", request.session)
+                } else if let Some(directory) = &request.directory {
+                    format!("{} · {directory}", request.session)
+                } else {
+                    request.session.to_string()
+                };
+                let label = format!("{} · {}", request.kind.label(), request.title);
+                lines.push(crate::ui::list_row(
+                    &crate::ui::Row {
+                        label: &label,
+                        detail: &owner,
+                        selected: index == selected,
+                        enabled: true,
+                    },
+                    unicode_width::UnicodeWidthStr::width(label.as_str()).max(1),
+                    200,
+                ));
+            }
+        }
+        LinesContent {
+            title: "Input requests".to_owned(),
+            subtitle: None,
+            hints: vec![
+                "↑/↓ to select".to_owned(),
+                "enter to review".to_owned(),
+                "esc to close".to_owned(),
+            ],
+            lines,
+            scroll: selected,
+        }
+    }
+
+    /// Last painted overlay height, for tiny-size scroll estimates.
+    fn overlay_height_hint(&self, _width: u16) -> u16 {
+        self.overlay_area.height
+    }
+
+    /// Permission body: today's text plus choices (slot only; C3-08 restyles).
+    fn permission_overlay_lines(
+        &self,
+        screen: &PermissionScreen,
+        width: u16,
+        height: u16,
+    ) -> super::overlay::LinesContent {
+        use super::overlay::LinesContent;
+        let text = permission_text(&screen.view);
+        let layout = composer_lines(&text, 0, usize::from(width.max(1)));
+        let text_rows = layout.lines.len();
+        let mut lines: Vec<Line<'static>> = layout.lines.into_iter().map(Line::from).collect();
+        for (index, choice) in screen.choices.iter().enumerate() {
+            let marker = if index == screen.selected { ">" } else { " " };
+            lines.push(Line::from(format!(
+                "{marker} {}. {}",
+                index + 1,
+                choice.label
+            )));
+        }
+        let visible = usize::from(
+            height
+                .saturating_sub(super::overlay::OVERLAY_FIXED_ROWS)
+                .max(1),
+        );
+        let total = lines.len();
+        let selected_row = total.saturating_sub(1).min(text_rows + screen.selected);
+        let mut scroll = screen.scroll;
+        if scroll + visible <= selected_row {
+            scroll = selected_row + 1 - visible;
+        }
+        if scroll + visible > total {
+            scroll = total.saturating_sub(visible);
+        }
+        LinesContent {
+            title: "Permission request".to_owned(),
+            subtitle: None,
+            hints: vec![
+                "↑/↓ to select".to_owned(),
+                "enter to confirm".to_owned(),
+                "pgup/pgdn to scroll".to_owned(),
+                "esc to close".to_owned(),
+            ],
+            lines,
+            scroll,
+        }
+    }
+
+    /// Jobs body: today's jobs render content (slot only; C3-07 restyles).
+    fn jobs_overlay_lines(&self) -> super::overlay::LinesContent {
+        use super::overlay::LinesContent;
+        let mut lines = vec![Line::from(self.jobs.freshness_label())];
+        for job in self.jobs.jobs() {
+            let kind = match job.kind.as_str() {
+                "shell" => "shell",
+                "subagent" => "agent",
+                _ => "task",
+            };
+            let label = job
+                .title
+                .as_deref()
+                .or(job.command.as_deref())
+                .or(job.description.as_deref())
+                .unwrap_or("Background task");
+            lines.push(Line::from(format!(
+                "{} {kind}  {}",
+                job.status,
+                safe_text(label)
+            )));
+        }
+        if lines.len() == 1 {
+            lines.push(Line::from(self.jobs.freshness_label()));
+        }
+        LinesContent {
+            title: "Background jobs".to_owned(),
+            subtitle: None,
+            hints: {
+                let job = self.jobs.selected_job();
+                if job.is_some_and(crate::jobs::can_stop_child) {
+                    vec![
+                        "↑/↓ to select job".to_owned(),
+                        "pgup/pgdn to scroll output".to_owned(),
+                        "enter to open child".to_owned(),
+                        "x to stop child".to_owned(),
+                        "esc to close".to_owned(),
+                    ]
+                } else if job.is_some_and(crate::jobs::can_kill_shell) {
+                    vec![
+                        "↑/↓ to select job".to_owned(),
+                        "pgup/pgdn to scroll output".to_owned(),
+                        "x to kill shell".to_owned(),
+                        "esc to close".to_owned(),
+                    ]
+                } else {
+                    vec![
+                        "↑/↓ to select job".to_owned(),
+                        "pgup/pgdn to scroll output".to_owned(),
+                        "enter to open child".to_owned(),
+                        "esc to close".to_owned(),
+                    ]
+                }
+            },
+            lines,
+            scroll: self.jobs.selected_index(),
+        }
+    }
+
+    /// Search/Export body: one composer line (C1-06).
+    fn editor_overlay_lines(
+        &self,
+        title: &str,
+        editor: &Editor,
+        hints: Vec<String>,
+    ) -> super::overlay::LinesContent {
+        use super::overlay::LinesContent;
+        let text = editor.text().to_owned();
+        let layout = composer_lines(&text, editor.cursor(), 76);
+        let lines: Vec<Line<'static>> = layout.lines.into_iter().map(Line::from).collect();
+        LinesContent {
+            title: title.to_owned(),
+            subtitle: None,
+            hints,
+            lines,
+            scroll: 0,
+        }
+    }
+
+    /// Status body lines (C1-06): key-value rows, MCP lines as today.
+    fn status_lines(&self) -> Vec<Line<'static>> {
         let Some(snapshot) = &self.snapshot else {
-            return;
+            return Vec::new();
         };
         let Some(summary) = snapshot
             .sessions
             .iter()
             .find(|summary| Some(&summary.key) == self.session.as_ref())
         else {
-            return;
+            return Vec::new();
         };
         let model = summary.model.as_ref().map_or_else(
             || "Unknown".to_owned(),
@@ -794,7 +920,7 @@ impl App {
                 policy.location
             ))));
         }
-        frame.render_widget(Paragraph::new(lines), area);
+        lines
     }
 
     /// The configured MCP inventory for one session's location, with each
