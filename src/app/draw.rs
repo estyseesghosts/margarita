@@ -141,9 +141,34 @@ impl App {
         match &self.route {
             Route::Overview => self.render_overview(frame, body),
             Route::Conversation => self.render_session(frame, body),
-            Route::Help => frame.render_widget(Paragraph::new(
-                "/sessions   Browse sessions\n/transcript   Toggle detail\n/diff [turn]   Review the whole session or its newest turn\n/queue   Inspect and manage pending prompts\n/steer <text>   Send into this turn\n/interrupt   Request stop\n/compact   Request compaction\n/model [ref]   Choose a model, or show/set/clear its default\n/effort [variant]   Choose this model's variant\n/agent   Choose agent\n/status   Session information\n/usage   Token and cost usage\n/rewind   Preview and stage a reversible file rewind\n/revert   Remove turns (files stay unchanged)\n/review   Start the harness's native review\n/history   Choose an earlier prompt\n/criteria [text]   Read or set local acceptance criteria\n/plan [show|propose|adopt|accept|reject|clear|steps]   Local plan\n/copy   Copy the last response\n/new   Start a new session here\n/fork   Fork this conversation\n/rename <title>   Rename this conversation\n/export   Save the transcript locally\n!<command>   Run a shell command through OpenCode\n//<text>   Send a literal slash"
-            ), body),
+            Route::Help => {
+                let server = self
+                    .snapshot
+                    .as_ref()
+                    .filter(|snapshot| snapshot.status == runtime::ConnectionStatus::Ready)
+                    .zip(self.session.as_ref())
+                    .and_then(|(snapshot, session)| snapshot.catalog_for(session))
+                    .and_then(|catalog| catalog.commands.loaded())
+                    .unwrap_or_default();
+                let rows = crate::help::rows(server);
+                self.help_scroll = self
+                    .help_scroll
+                    .min(rows.len().saturating_sub(usize::from(body.height.max(1))));
+                let width = rows
+                    .iter()
+                    .map(|(label, _)| unicode_width::UnicodeWidthStr::width(label.as_str()))
+                    .max()
+                    .unwrap_or(0);
+                let lines: Vec<Line<'static>> = rows
+                    .into_iter()
+                    .skip(self.help_scroll)
+                    .take(usize::from(body.height))
+                    .map(|(label, description)| {
+                        Line::from(format!("{label:<width$}   {description}"))
+                    })
+                    .collect();
+                frame.render_widget(Paragraph::new(lines), body);
+            }
             Route::Queue => self.render_queue(frame, body),
             Route::Review(picker) => picker.render(frame, body),
             Route::Status => self.render_status(frame, body),
@@ -152,18 +177,31 @@ impl App {
             Route::Jobs => self.jobs.render(frame, body),
             Route::Search(editor) | Route::Export(editor) => {
                 let width = usize::from(body.width.max(1));
-                let ComposerLayout { lines, cursor_row: row, cursor_column: column } = composer_lines(editor.text(), editor.cursor(), width);
+                let ComposerLayout {
+                    lines,
+                    cursor_row: row,
+                    cursor_column: column,
+                } = composer_lines(editor.text(), editor.cursor(), width);
                 let offset = row.saturating_sub(usize::from(body.height.saturating_sub(1)));
-                let text = lines.into_iter().skip(offset).take(usize::from(body.height)).map(Line::from).collect::<Vec<_>>();
+                let text = lines
+                    .into_iter()
+                    .skip(offset)
+                    .take(usize::from(body.height))
+                    .map(Line::from)
+                    .collect::<Vec<_>>();
                 frame.render_widget(Paragraph::new(text), body);
                 if !body.is_empty() {
-                    let x = body.x + u16::try_from(column).unwrap_or(u16::MAX).min(body.width - 1);
+                    let x = body.x
+                        + u16::try_from(column)
+                            .unwrap_or(u16::MAX)
+                            .min(body.width - 1);
                     let y = body.y + (row - offset) as u16;
                     self.soft_cursor = Some(ratatui::layout::Position::from((x, y)));
                 }
             }
             Route::Question(question) => {
-                let [form, notice] = Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(body);
+                let [form, notice] =
+                    Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(body);
                 question.render(frame, form);
                 self.render_notice(frame, notice);
             }
@@ -206,7 +244,8 @@ impl App {
                 }
             }
             Route::Review(_) => " ↑/↓ Select   Type a target   Enter Start review   Esc Back",
-            Route::Help | Route::Status => " Esc Back",
+            Route::Help => " ↑/↓ Scroll   Esc Back",
+            Route::Status => " Esc Back",
             Route::Usage => " Esc Back",
             Route::History(_) | Route::Plan(_) | Route::Rewind(_) => " Esc Back",
             Route::Export(_) => " Enter Export   Esc Back   Existing files are preserved",

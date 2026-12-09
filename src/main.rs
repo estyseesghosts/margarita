@@ -10,6 +10,7 @@ mod editor;
 mod export;
 mod footer;
 mod goal;
+mod help;
 mod history;
 mod jobs;
 mod local_extension;

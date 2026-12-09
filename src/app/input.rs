@@ -133,7 +133,24 @@ impl App {
             self.route = Route::Help;
             return Ok(());
         }
-        if matches!(self.route, Route::Help | Route::Status) {
+        if matches!(self.route, Route::Help) {
+            match key.code {
+                KeyCode::Esc => {
+                    self.route = if self.session.is_some() {
+                        Route::Conversation
+                    } else {
+                        Route::Overview
+                    };
+                }
+                KeyCode::Up => self.help_scroll = self.help_scroll.saturating_sub(1),
+                KeyCode::Down => self.help_scroll = self.help_scroll.saturating_add(1),
+                KeyCode::PageUp => self.help_scroll = self.help_scroll.saturating_sub(10),
+                KeyCode::PageDown => self.help_scroll = self.help_scroll.saturating_add(10),
+                _ => {}
+            }
+            return Ok(());
+        }
+        if matches!(self.route, Route::Status) {
             if key.code == KeyCode::Esc {
                 self.route = if self.session.is_some() {
                     Route::Conversation

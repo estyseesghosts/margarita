@@ -556,6 +556,8 @@ struct App {
     exit_armed: bool,
     /// When the first Esc armed draft-clearing; a second within 800 ms clears.
     esc_armed: Option<Instant>,
+    /// Scroll offset of the help list.
+    help_scroll: usize,
     /// The composer input width recorded each frame, for visual-row caret
     /// movement between logical lines.
     composer_width: usize,
@@ -884,6 +886,7 @@ impl App {
             notice: String::new(),
             exit_armed: false,
             esc_armed: None,
+            help_scroll: 0,
             composer_width: 0,
             notice_shown: None,
             pending_models: BTreeMap::new(),
@@ -4362,7 +4365,7 @@ mod tests {
             .map_or(0, |active| active.items.len());
         let mut input_samples = Vec::with_capacity(30);
         let mut effects = JoinSet::new();
-        for _ in 0..30 {
+        for _ in 0..80 {
             let started = std::time::Instant::now();
             app.key(
                 &mut service,
@@ -5227,6 +5230,71 @@ mod tests {
         assert!(items
             .iter()
             .all(|item| !item.selectable || item.label.starts_with('@')));
+        service.shutdown().await.expect("shut down fixture client");
+    }
+
+    #[tokio::test]
+    async fn help_scrolls_and_lists_generated_rows() {
+        let fake = FakeServer::start(FakeConfig::long(1))
+            .await
+            .expect("fake OpenCode");
+        let (_state, mut service, session) = connect_fake(&fake);
+        let server = session.server();
+        service
+            .ready_snapshot(server)
+            .await
+            .expect("fake server ready");
+        let mut app = App::new(None, None);
+        app.open(&mut service, session.clone())
+            .await
+            .expect("open fixture conversation");
+        let location = LocationKey::try_new("/srv/long").expect("fixture directory");
+        let mut effects = JoinSet::new();
+        app.key(
+            &mut service,
+            &mut effects,
+            server,
+            &location,
+            KeyEvent::new(KeyCode::F(1), KeyModifiers::NONE),
+        )
+        .await
+        .expect("open help");
+        assert!(matches!(app.route, Route::Help));
+        let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24))
+            .expect("test backend");
+        terminal.draw(|frame| app.render(frame)).expect("draw help");
+        let first: String = (0..24)
+            .map(|row| row_text(terminal.backend().buffer(), row))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(first.contains("/compact"), "generated rows: {first}");
+        assert!(
+            first.contains("Esc Back") || first.contains("Scroll"),
+            "{first}"
+        );
+        for _ in 0..80 {
+            app.key(
+                &mut service,
+                &mut effects,
+                server,
+                &location,
+                KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
+            )
+            .await
+            .expect("scroll help");
+        }
+        assert!(app.help_scroll > 0);
+        terminal
+            .draw(|frame| app.render(frame))
+            .expect("draw scrolled help");
+        let scrolled: String = (0..24)
+            .map(|row| row_text(terminal.backend().buffer(), row))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            scrolled.contains("Ctrl+W") || scrolled.contains("Esc Esc"),
+            "{scrolled}"
+        );
         service.shutdown().await.expect("shut down fixture client");
     }
 
