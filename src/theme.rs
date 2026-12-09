@@ -12,6 +12,7 @@ pub(crate) const DIM: Color = Color::Rgb(0x8a, 0x8a, 0x8a);
 /// Rules and the composer's border.
 pub(crate) const SUBTLE: Color = Color::Rgb(0x59, 0x59, 0x59);
 /// Text on a light selection background.
+#[allow(dead_code)] // spec role; C3 restyles consume it
 pub(crate) const INVERSE_TEXT: Color = Color::Rgb(0x00, 0x00, 0x00);
 /// Throbber glyph and verb, focus marker.
 pub(crate) const ACCENT: Color = Color::Rgb(0xe8, 0xa2, 0x5a);

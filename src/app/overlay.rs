@@ -21,7 +21,7 @@ use ratatui::Frame;
 use crate::ui;
 
 /// What an open overlay needs from its content (one route's state).
-pub(super) trait OverlayContent {
+pub(crate) trait OverlayContent {
     /// Title shown in bold `PERMISSION` on the row under the rule.
     fn title(&self) -> String;
     /// Optional dim text after the title, separated by two spaces.
@@ -55,7 +55,7 @@ fn clamped_body_rows(overlay: Rect) -> u16 {
 /// `Clear`, the `▔` rule, the title row, then the body inset by two
 /// columns, then the hints byline on the last row. Nothing paints
 /// outside `o`.
-pub(super) fn paint_overlay(frame: &mut Frame<'_>, o: Rect, content: &dyn OverlayContent) {
+pub(crate) fn paint_overlay(frame: &mut Frame<'_>, o: Rect, content: &dyn OverlayContent) {
     if o.is_empty() {
         return;
     }
@@ -133,9 +133,10 @@ pub(super) fn paint_lines(
 
 /// The Help route's content: B17's generated rows in two columns,
 /// scrolled by the route's own offset (`App::help_scroll`).
+#[allow(dead_code)] // retained for overlay unit tests; Help now uses LinesContent
 pub(super) struct HelpContent {
     pub(super) rows: Vec<(String, String)>,
-    pub(super) scroll: usize,
+    pub(crate) scroll: usize,
 }
 
 impl OverlayContent for HelpContent {
@@ -169,6 +170,42 @@ impl OverlayContent for HelpContent {
 
     fn hints(&self) -> Vec<String> {
         vec!["↑/↓ to scroll".to_owned(), "esc to close".to_owned()]
+    }
+}
+
+/// Line-list content: title/subtitle/hints plus prebuilt body lines.
+/// `scroll` is clamped in `render_body` so the last row can show.
+pub(crate) struct LinesContent {
+    pub(crate) title: String,
+    pub(crate) subtitle: Option<String>,
+    pub(crate) hints: Vec<String>,
+    pub(crate) lines: Vec<Line<'static>>,
+    pub(crate) scroll: usize,
+}
+
+impl OverlayContent for LinesContent {
+    fn title(&self) -> String {
+        self.title.clone()
+    }
+
+    fn subtitle(&self) -> Option<String> {
+        self.subtitle.clone()
+    }
+
+    fn body_rows(&self, _width: u16) -> u16 {
+        u16::try_from(self.lines.len()).unwrap_or(u16::MAX)
+    }
+
+    fn render_body(&self, frame: &mut Frame<'_>, area: Rect) {
+        let max_scroll = self
+            .lines
+            .len()
+            .saturating_sub(usize::from(area.height.max(1)));
+        paint_lines(frame, area, &self.lines, self.scroll.min(max_scroll));
+    }
+
+    fn hints(&self) -> Vec<String> {
+        self.hints.clone()
     }
 }
 

@@ -3,7 +3,7 @@ pub(crate) mod draw;
 mod input;
 mod layout;
 mod operations;
-mod overlay;
+pub(crate) mod overlay;
 mod queue;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -563,6 +563,8 @@ struct App {
     esc_armed: Option<Instant>,
     /// Scroll offset of the help list.
     help_scroll: usize,
+    /// Scroll offset of the status overlay body.
+    status_scroll: usize,
     /// The composer input width recorded each frame, for visual-row caret
     /// movement between logical lines.
     composer_width: usize,
@@ -945,6 +947,7 @@ impl App {
             exit_armed: false,
             esc_armed: None,
             help_scroll: 0,
+            status_scroll: 0,
             composer_width: 0,
             notice_shown: None,
             pending_models: BTreeMap::new(),
@@ -1040,7 +1043,7 @@ impl App {
             ),
         };
         if resolved && matches!(self.route, Route::Question(_) | Route::Permission(_)) {
-            self.route = Route::Conversation;
+            self.close_overlay();
         }
         // Present a foreground request when it first arrives, but never take
         // the reader out of a typed prompt or an open overlay.
@@ -2385,6 +2388,7 @@ impl App {
                     self.open_child(service).await?;
                 } else {
                     // A shell's output is read in the jobs view.
+                    self.base_for_overlay();
                     self.route = Route::Jobs;
                 }
             }
@@ -2590,7 +2594,7 @@ impl App {
                         .coordinator_mut()
                         .prepare_form_cancel(&displayed, form)?;
                     self.interaction_pending.insert(session.clone());
-                    self.route = Route::Conversation;
+                    self.close_overlay();
                     self.requests.close();
                     effects.spawn(async move {
                         Completion::Interaction {
@@ -2603,7 +2607,7 @@ impl App {
                         .coordinator_mut()
                         .prepare_location_form_cancel(form)?;
                     self.interaction_pending.insert(session.clone());
-                    self.route = Route::Conversation;
+                    self.close_overlay();
                     self.requests.close();
                     effects.spawn(async move {
                         Completion::Interaction {
@@ -2692,14 +2696,17 @@ impl App {
         let form = self.requests.form(key).cloned();
         let location = self.requests.location_form(key).cloned();
         if let Some(permission) = permission {
+            self.base_for_overlay();
             self.route = Route::Permission(Box::new(PermissionScreen::new(permission)));
         } else if let Some(form) = form {
+            self.base_for_overlay();
             let question = self
                 .requests
                 .take_question(key)
                 .unwrap_or_else(|| QuestionView::new(form));
             self.route = Route::Question(Box::new(question));
         } else if let Some(location) = location {
+            self.base_for_overlay();
             let question = self
                 .requests
                 .take_question(key)
@@ -2713,7 +2720,7 @@ impl App {
         match key.code {
             KeyCode::Esc | KeyCode::F(4) => {
                 self.requests.close();
-                self.route = Route::Conversation;
+                self.close_overlay();
             }
             KeyCode::Up => self.requests.move_selection(-1),
             KeyCode::Down => self.requests.move_selection(1),
@@ -2735,13 +2742,12 @@ impl App {
         key: KeyEvent,
     ) -> Result<()> {
         if key.code == KeyCode::Esc {
-            let Route::Permission(permission) =
-                std::mem::replace(&mut self.route, Route::Conversation)
-            else {
+            let Route::Permission(permission) = &self.route else {
                 return Ok(());
             };
-            self.requests
-                .dismiss_key(crate::requests::permission_key(&permission.view));
+            let key = crate::requests::permission_key(&permission.view);
+            self.close_overlay();
+            self.requests.dismiss_key(key);
             return Ok(());
         }
         if key.kind != KeyEventKind::Press || !key.modifiers.is_empty() {
@@ -2804,14 +2810,14 @@ impl App {
                 !current.stale && current.target == view.target && current.request == view.request
             })
         }) {
-            self.route = Route::Conversation;
+            self.close_overlay();
             anyhow::bail!("Permission request changed");
         }
         let prepared = service
             .coordinator_mut()
             .prepare_permission_reply(&session, &view, reply)?;
         self.interaction_pending.insert(session.clone());
-        self.route = Route::Conversation;
+        self.close_overlay();
         self.requests.close();
         effects.spawn(async move {
             Completion::Interaction {
@@ -2986,13 +2992,27 @@ mod tests {
             .draw(|frame| app.render(frame))
             .expect("draw popup");
         let buffer = terminal.backend().buffer();
+        // Pane rule row: exactly one full-width ▔ row, title directly under it.
+        let rule_row = (0..24)
+            .find(|row| row_text(buffer, *row).trim_end() == "▔".repeat(100))
+            .expect("overlay rule row");
         assert!(
-            row_text(buffer, 0).contains("hey!") || !row_text(buffer, 0).trim().is_empty(),
-            "the conversation header stays painted"
+            row_text(buffer, rule_row + 1).contains("Select model"),
+            "title row: {:?}",
+            row_text(buffer, rule_row + 1)
         );
         assert!(
-            row_text(buffer, 23).contains("connected"),
-            "the conversation footer stays painted: {:?}",
+            rule_row == 17,
+            "pane height 5+2 body rows at 100x24: rule row {rule_row}"
+        );
+        assert!(
+            row_text(buffer, 23).contains("esc to cancel"),
+            "hints byline on last row: {:?}",
+            row_text(buffer, 23)
+        );
+        assert!(
+            row_text(buffer, 23).contains("enter to apply"),
+            "hints byline on last row: {:?}",
             row_text(buffer, 23)
         );
         assert!(
@@ -3010,8 +3030,12 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         assert!(
-            tiny_text.contains("Esc"),
+            tiny_text.contains("esc to") || tiny_text.contains("↑/↓ to select"),
             "a tiny terminal keeps an escape hint: {tiny_text}"
+        );
+        assert_eq!(
+            row_text(tiny_buffer, 7).trim_end(),
+            "  ↑/↓ to select · enter"
         );
 
         let escape = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
@@ -4406,8 +4430,8 @@ mod tests {
             "usage windows are read and named: {painted}"
         );
         assert!(
-            painted.contains("connected"),
-            "the conversation footer is still visible: {painted}"
+            painted.contains("esc to close"),
+            "hints byline visible: {painted}"
         );
         let mut tiny = ratatui::Terminal::new(ratatui::backend::TestBackend::new(24, 8))
             .expect("tiny usage backend");
@@ -4421,8 +4445,12 @@ mod tests {
             "tiny usage keeps a title: {tiny_text}"
         );
         assert!(
-            tiny_text.contains("Esc"),
+            tiny_text.contains("esc to close"),
             "tiny usage keeps an escape hint: {tiny_text}"
+        );
+        assert_eq!(
+            row_text(tiny.backend().buffer(), 7).trim_end(),
+            "  esc to close"
         );
         let escape = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
         let mut effects = JoinSet::new();
