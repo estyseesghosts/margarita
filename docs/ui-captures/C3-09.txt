@@ -1,0 +1,186 @@
+C3-09 captures: Help (3 cols 24/35/rest column-major at >=80, starts at frame cells 2/26/61 body+inset; 2-col below 80), Status (ui::key_value DIM keys, MCP servers heading TEXT_STRONG bold, Diagnostics heading when present), Usage (ui::key_value, tokens Input/Output/Reasoning/Cache read/write + A5 Current turn from current_turn, unknown never 0).
+Routes in order per size: Help, Status, Usage.
+
+CAPTURE 80x24 Discriminant(2)
+00||
+01||
+02|▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔|
+03|  Help|
+04||
+05|  /compact Compact this s…/diff Show changed files           Shift+Tab / Alt+…|
+06|  /status Show connection…/export Save the transcript to a f…Alt+P or F10 Cho…|
+07|  /usage Show token and c…!<command> Run a shell command thr…F11 Choose the a…|
+08|  /rewind Browse earlier …//<text> Send a literal slash      Alt+E / Alt+Shif…|
+09|  /revert Review and reve…Keys                               F2 Switch betwee…|
+10|  /criteria Edit acceptan…Enter Send or queue the prompt     Left on an empty…|
+11|  /plan Edit the plan kep…Alt+Enter / Ctrl+Enter / F6 Send i…F7 Create an emp…|
+12|  /history Search earlier…Shift+Enter / Ctrl+J / \+Enter Ins…F4 or /requests …|
+13|  /help List commands     Up / Down within the draft Move be…F5 Interrupt the…|
+14|  /new Start a new sessionUp / Down or Ctrl+P / Ctrl+N Brows…F9 Open or close…|
+15|  /sessions Show the sess…Down past the newest prompt List r…F12 Review jobs …|
+16|  /fork Fork this session Ctrl+Up / Ctrl+Down Select a group…Shift+F12 or Ctr…|
+17|  /rename Rename this ses…Enter on an empty prompt Expand or…Ctrl+A / Ctrl+E …|
+18|  /interrupt Stop the run…Ctrl+O or F3 Toggle transcript det…Ctrl+K / Ctrl+U …|
+19|  /queue Show queued mess…F8 Toggle details for the row at t…Ctrl+W / Alt+Bac…|
+20|  /steer Send into the ru…[ / ] on an empty prompt Page thro…Alt+D / Ctrl+Del…|
+21|  /agent Switch agent     Page Up / Page Down Scroll the tra…Alt+B / Alt+F / …|
+22||
+23|  ↑/↓ to scroll · esc to close|
+CAPTURE 80x24 Discriminant(4)
+00||
+01||
+02||
+03||
+04||
+05||
+06||
+07||
+08||
+09||
+10||
+11|▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔|
+12|  Status|
+13||
+14|  Session    margarita-redo|
+15|  Directory  /work|
+16|  Activity   Idle|
+17|  Model      Unknown|
+18|  Agent      build|
+19||
+20|  MCP servers|
+21|  MCP        unavailable · this harness does not support the action|
+22||
+23|  ↑/↓ to scroll · esc to close|
+CAPTURE 80x24 Discriminant(5)
+00||
+01||
+02||
+03||
+04||
+05||
+06||
+07||
+08||
+09||
+10||
+11||
+12||
+13||
+14||
+15||
+16||
+17|▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔|
+18|  Usage  margarita-redo|
+19||
+20|  Usage is not available yet.|
+21|  Waiting for this session's loaded history and connection.|
+22||
+23|  esc to close|
+CAPTURE 120x35 Discriminant(2)
+00||
+01||
+02||
+03||
+04||
+05||
+06||
+07||
+08||
+09|▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔|
+10|  Help|
+11||
+12|  /compact Compact this s…/diff Show changed files           Shift+Tab / Alt+Shift+Tab Next or previous agent|
+13|  /status Show connection…/export Save the transcript to a f…Alt+P or F10 Choose the model|
+14|  /usage Show token and c…!<command> Run a shell command thr…F11 Choose the agent|
+15|  /rewind Browse earlier …//<text> Send a literal slash      Alt+E / Alt+Shift+E Next or previous model variant (effo…|
+16|  /revert Review and reve…Keys                               F2 Switch between the session overview and conversation|
+17|  /criteria Edit acceptan…Enter Send or queue the prompt     Left on an empty prompt Open the overview|
+18|  /plan Edit the plan kep…Alt+Enter / Ctrl+Enter / F6 Send i…F7 Create an empty session from the overview|
+19|  /history Search earlier…Shift+Enter / Ctrl+J / \+Enter Ins…F4 or /requests Review a pending permission or question|
+20|  /help List commands     Up / Down within the draft Move be…F5 Interrupt the current session|
+21|  /new Start a new sessionUp / Down or Ctrl+P / Ctrl+N Brows…F9 Open or close changes for the latest turn|
+22|  /sessions Show the sess…Down past the newest prompt List r…F12 Review jobs and shell output|
+23|  /fork Fork this session Ctrl+Up / Ctrl+Down Select a group…Shift+F12 or Ctrl+B Background tools in the current sess…|
+24|  /rename Rename this ses…Enter on an empty prompt Expand or…Ctrl+A / Ctrl+E Start / end of the current line|
+25|  /interrupt Stop the run…Ctrl+O or F3 Toggle transcript det…Ctrl+K / Ctrl+U Kill to line end / start|
+26|  /queue Show queued mess…F8 Toggle details for the row at t…Ctrl+W / Alt+Backspace / Ctrl+Backspace Delete the word …|
+27|  /steer Send into the ru…[ / ] on an empty prompt Page thro…Alt+D / Ctrl+Delete Delete the word after the caret|
+28|  /agent Switch agent     Page Up / Page Down Scroll the tra…Alt+B / Alt+F / Ctrl+Left / Ctrl+Right Move by word|
+29|  /model Switch model     Ctrl+Page Up Ask the server for an…Esc Close a panel, interrupt, or return to the parent|
+30|  /effort Switch model va…Ctrl+End Follow the live transcriptEsc Esc Clear the draft|
+31|  /transcript Toggle deta…Ctrl+F Find in the loaded transcri…? or F1 Show command help|
+32|  /copy Copy the last res…Ctrl+G / Ctrl+Shift+G Find the nex…Ctrl+C Interrupt, else clear the prompt, else twice to e…|
+33||
+34|  ↑/↓ to scroll · esc to close|
+CAPTURE 120x35 Discriminant(4)
+00||
+01||
+02||
+03||
+04||
+05||
+06||
+07||
+08||
+09||
+10||
+11||
+12||
+13||
+14||
+15||
+16||
+17||
+18||
+19||
+20||
+21||
+22|▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔|
+23|  Status|
+24||
+25|  Session    margarita-redo|
+26|  Directory  /work|
+27|  Activity   Idle|
+28|  Model      Unknown|
+29|  Agent      build|
+30||
+31|  MCP servers|
+32|  MCP        unavailable · this harness does not support the action|
+33||
+34|  ↑/↓ to scroll · esc to close|
+CAPTURE 120x35 Discriminant(5)
+00||
+01||
+02||
+03||
+04||
+05||
+06||
+07||
+08||
+09||
+10||
+11||
+12||
+13||
+14||
+15||
+16||
+17||
+18||
+19||
+20||
+21||
+22||
+23||
+24||
+25||
+26||
+27||
+28|▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔|
+29|  Usage  margarita-redo|
+30||
+31|  Usage is not available yet.|
+32|  Waiting for this session's loaded history and connection.|
+33||
+34|  esc to close|

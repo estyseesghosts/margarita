@@ -4629,7 +4629,7 @@ mod tests {
             .join("\n");
         assert!(painted.contains("Context"), "usage context: {painted}");
         assert!(
-            painted.contains("Lifetime") && painted.contains("Cost"),
+            painted.contains("Input") && painted.contains("Cost"),
             "usage totals: {painted}"
         );
         assert!(

@@ -860,17 +860,7 @@ impl App {
         match &self.route {
             Route::Help => {
                 let rows = crate::help::rows(&self.help_server_commands());
-                let max_label = rows
-                    .iter()
-                    .map(|(label, _)| unicode_width::UnicodeWidthStr::width(label.as_str()))
-                    .max()
-                    .unwrap_or(0);
-                let lines = rows
-                    .into_iter()
-                    .map(|(label, description)| {
-                        Line::from(format!("{label:<max_label$}   {description}"))
-                    })
-                    .collect();
+                let lines = help_lines(&rows, width);
                 Some(make(
                     "Help",
                     None,
@@ -1412,18 +1402,18 @@ impl App {
                 format!("{}/{}{variant}", model.provider_id, model.id)
             },
         );
-        let mut lines = vec![
-            Line::from(format!("Session    {}", safe_text(&summary.title))),
-            Line::from(format!("Directory  {}", safe_text(&summary.location))),
-            Line::from(format!("Activity   {:?}", summary.activity)),
-            Line::from(format!("Model      {}", safe_text(&model))),
-            Line::from(format!(
-                "Agent      {}",
-                safe_text(summary.agent.as_deref().unwrap_or("Unknown"))
-            )),
+        let mut rows: Vec<(String, String)> = vec![
+            ("Session".to_owned(), safe_text(&summary.title)),
+            ("Directory".to_owned(), safe_text(&summary.location)),
+            ("Activity".to_owned(), format!("{:?}", summary.activity)),
+            ("Model".to_owned(), safe_text(&model)),
+            (
+                "Agent".to_owned(),
+                safe_text(summary.agent.as_deref().unwrap_or("Unknown")),
+            ),
         ];
         if summary.archived {
-            lines.push(Line::from("Archived   yes"));
+            rows.push(("Archived".to_owned(), "yes".to_owned()));
         }
         let children = snapshot.children_of(&summary.key);
         if !children.is_empty() {
@@ -1442,15 +1432,17 @@ impl App {
             if waiting > 0 {
                 parts.push(format!("{waiting} need input"));
             }
-            lines.push(Line::from(format!("Children   {}", parts.join(", "))));
+            rows.push(("Children".to_owned(), parts.join(", ")));
         }
         if let Some(pending) = self.pending_models.get(&summary.key) {
-            lines.push(Line::from(format!(
-                "Next turn  {} (applies to your next message)",
-                safe_text(&crate::model_defaults::format_model(pending))
-            )));
+            rows.push((
+                "Next turn".to_owned(),
+                format!(
+                    "{} (applies to your next message)",
+                    safe_text(&crate::model_defaults::format_model(pending))
+                ),
+            ));
         }
-        lines.extend(self.status_mcp_lines(snapshot, &summary.key));
         if let Some(policy) = self
             .permission_policy
             .as_ref()
@@ -1458,16 +1450,48 @@ impl App {
         {
             let text = match &policy.result {
                 Ok(policy) => format!(
-                    "Approvals  {} · sandbox {}",
+                    "{} · sandbox {}",
                     approval_word(policy.approval),
                     sandbox_word(policy.sandbox)
                 ),
-                Err(reason) => format!("Approvals  unavailable · {reason}"),
+                Err(reason) => format!("unavailable · {reason}"),
             };
-            lines.push(Line::from(safe_text(&format!(
-                "{text} · {}",
-                policy.location
-            ))));
+            rows.push((
+                "Approvals".to_owned(),
+                safe_text(&format!("{text} · {}", policy.location)),
+            ));
+        }
+        let key_width = rows
+            .iter()
+            .map(|(k, _)| unicode_width::UnicodeWidthStr::width(k.as_str()))
+            .max()
+            .unwrap_or(0)
+            + 2;
+        let mut lines: Vec<Line<'static>> = rows
+            .iter()
+            .map(|(k, v)| crate::ui::key_value(k, v, key_width))
+            .collect();
+        lines.push(Line::from(""));
+        lines.push(
+            Line::from("MCP servers")
+                .fg(crate::theme::TEXT_STRONG)
+                .add_modifier(ratatui::style::Modifier::BOLD),
+        );
+        lines.extend(self.status_mcp_lines(snapshot, &summary.key));
+        if !snapshot.diagnostics.is_empty() {
+            lines.push(Line::from(""));
+            lines.push(
+                Line::from("Diagnostics")
+                    .fg(crate::theme::TEXT_STRONG)
+                    .add_modifier(ratatui::style::Modifier::BOLD),
+            );
+            for diag in snapshot.diagnostics.iter() {
+                lines.push(crate::ui::key_value(
+                    "Diagnostic",
+                    &safe_text(&format!("{} · {}", diag.text, diag.at_ms)),
+                    key_width,
+                ));
+            }
         }
         lines
     }
@@ -1479,28 +1503,27 @@ impl App {
         snapshot: &runtime::ServerSnapshot,
         session: &identity::SessionKey,
     ) -> Vec<Line<'static>> {
+        let kv = |value: &str| crate::ui::key_value("MCP", value, 11);
         if let Some(reason) = snapshot
             .capabilities
             .state(harness_api::Feature::Mcp)
             .reason()
         {
-            return vec![Line::from(format!("MCP        unavailable · {reason}"))];
+            return vec![kv(&format!("unavailable · {reason}"))];
         }
         let Some(catalog) = snapshot.catalog_for(session) else {
-            return vec![Line::from("MCP        not read for this location yet")];
+            return vec![kv("not read for this location yet")];
         };
         match &catalog.mcp_servers.status {
-            runtime::CatalogStatus::Unloaded => {
-                vec![Line::from("MCP        not read for this location yet")]
-            }
-            runtime::CatalogStatus::Loading => vec![Line::from("MCP        reading…")],
+            runtime::CatalogStatus::Unloaded => vec![kv("not read for this location yet")],
+            runtime::CatalogStatus::Loading => vec![kv("reading…")],
             runtime::CatalogStatus::Failed { message } => {
-                vec![Line::from(format!("MCP        catalog failed · {message}"))]
+                vec![kv(&format!("catalog failed · {message}"))]
             }
             runtime::CatalogStatus::Loaded => {
                 let servers = &catalog.mcp_servers.items;
                 if servers.is_empty() {
-                    return vec![Line::from("MCP        none configured")];
+                    return vec![kv("none configured")];
                 }
                 let connected = servers
                     .iter()
@@ -1516,8 +1539,8 @@ impl App {
                         )
                     })
                     .count();
-                let mut lines = vec![Line::from(format!(
-                    "MCP        {} configured · {connected} connected{}",
+                let mut lines = vec![kv(&format!(
+                    "{} configured · {connected} connected{}",
                     servers.len(),
                     if failed > 0 {
                         format!(" · {failed} failed or needs auth")
@@ -1537,11 +1560,11 @@ impl App {
                         harness_api::McpStatus::NeedsAuth { error } => ("needs auth", error),
                         _ => continue,
                     };
-                    lines.push(Line::from(format!(
-                        "           {} · {state} · {}",
-                        safe_text(&server.name),
-                        safe_text(reason)
-                    )));
+                    lines.push(crate::ui::key_value(
+                        "",
+                        &safe_text(&format!("{} · {state} · {}", server.name, reason)),
+                        11,
+                    ));
                 }
                 lines
             }
@@ -2181,6 +2204,58 @@ fn clip_completion_spans(spans: Vec<Span<'static>>, width: usize) -> Vec<Span<'s
         }
     }
     out
+}
+
+/// Help body columns (C3-09): three columns at widths 24/35/rest filling
+/// column-major from B17 rows; below 80 cols two columns (label, description).
+/// Total width here is overlay body width (frame width - 4 inset by caller via `width` param = frame width).
+fn help_lines(rows: &[(String, String)], frame_width: u16) -> Vec<Line<'static>> {
+    let body_width = usize::from(frame_width).saturating_sub(4);
+    if frame_width < 80 {
+        let label_width = rows
+            .iter()
+            .map(|(l, _)| unicode_width::UnicodeWidthStr::width(l.as_str()))
+            .max()
+            .unwrap_or(0);
+        return rows
+            .iter()
+            .map(|(label, desc)| {
+                Line::from(vec![
+                    Span::styled(
+                        format!("{label:<label_width$}   "),
+                        Style::default().fg(crate::theme::TEXT),
+                    ),
+                    Span::styled(desc.clone(), Style::default().fg(crate::theme::DIM)),
+                ])
+            })
+            .collect();
+    }
+    let cols = 3usize;
+    let col_widths = [24usize, 35usize, body_width.saturating_sub(24 + 35)];
+    let per_col = rows.len().div_ceil(cols).max(1);
+    let mut lines = Vec::new();
+    for r in 0..per_col {
+        let mut spans: Vec<Span<'static>> = Vec::new();
+        for c in 0..cols {
+            let idx = c * per_col + r;
+            let Some((label, desc)) = rows.get(idx) else {
+                continue;
+            };
+            let cell = format!("{label} {desc}");
+            let w = col_widths[c];
+            let clipped = crate::ui::truncate_end(&cell, w);
+            let pad = w.saturating_sub(unicode_width::UnicodeWidthStr::width(clipped.as_str()));
+            spans.push(Span::styled(
+                clipped,
+                Style::default().fg(crate::theme::TEXT),
+            ));
+            if c + 1 < cols {
+                spans.push(Span::raw(" ".repeat(pad)));
+            }
+        }
+        lines.push(Line::from(spans));
+    }
+    lines
 }
 
 fn prompt_box(frame: &mut Frame<'_>, area: Rect, title: Option<&str>, bash: Option<bool>) -> Rect {
@@ -3079,6 +3154,34 @@ mod tests {
             assert!(content.hints().iter().any(|h| h.contains("esc to dismiss")));
             assert!(body.iter().any(|l| l.contains("Allow this?")), "{body:?}");
         }
+    }
+
+    #[test]
+    fn help_three_columns_at_120_and_status_keys_dim() {
+        let rows: Vec<(String, String)> = (0..30)
+            .map(|i| (format!("/cmd{i}"), format!("does {i}")))
+            .collect();
+        let lines = super::help_lines(&rows, 120);
+        // Column-major: row0 = cmd0, cmd10, cmd20 starting at overlay body cells 0,24,59 (+2 inset by painter => 2,26,61).
+        let text0: String = lines[0]
+            .spans
+            .iter()
+            .map(|sp| sp.content.as_ref())
+            .collect();
+        assert!(text0.starts_with("/cmd0"), "{text0}");
+        assert!(text0.contains("/cmd10"), "{text0}");
+        assert!(text0.contains("/cmd20"), "{text0}");
+        // Positions in the painted line (body starts at frame x+2): col2 at 24, col3 at 24+35=59.
+        assert_eq!(text0.find("/cmd10"), Some(24));
+        assert_eq!(text0.find("/cmd20"), Some(24 + 35));
+        // Below 80: two columns, one row per entry.
+        let lines60 = super::help_lines(&rows, 60);
+        assert_eq!(lines60.len(), 30);
+        // Status keys DIM via ui::key_value (checked in ui tests + usage popup paint).
+        assert_eq!(
+            crate::ui::key_value("Session", "x", 9).spans[0].style.fg,
+            Some(crate::theme::DIM)
+        );
     }
 
     fn screen_row(buffer: &ratatui::buffer::Buffer, row: u16) -> String {

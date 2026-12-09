@@ -11,83 +11,101 @@ use ratatui::text::Line;
 /// Formats one usage snapshot as the bounded popup's lines.
 #[must_use]
 pub fn lines(usage: &UsageSnapshot) -> Vec<Line<'static>> {
+    // C3-09: key_value rows (key DIM, value TEXT), key column = longest key + 2.
+    // Tokens live here (footer dropped them, C3-02). A5 current_turn included;
+    // unknown is written "unknown", never 0.
+    let kv = |key: &str, value: String| crate::ui::key_value(key, &value, 13);
     let mut lines = Vec::new();
-    lines.push(Line::from(match &usage.context {
-        Context::Unknown => "Context    not measured".to_owned(),
-        Context::AwaitingStep => "Context    awaiting a step after compaction".to_owned(),
-        Context::Measured {
-            tokens,
-            limit: Some(limit),
-            percent: Some(percent),
-            model,
-        } => {
-            let model = model
-                .as_ref()
-                .map(|model| format!(" · {}/{}", model.provider, model.model))
-                .unwrap_or_default();
-            format!(
-                "Context    {} / {} tokens ({percent:.0}%){model}",
-                number(*tokens),
-                number(*limit as f64)
-            )
-        }
-        Context::Measured {
-            tokens,
-            limit: _,
-            percent: _,
-            model,
-        } => {
-            let model = model
-                .as_ref()
-                .map(|model| format!(" · {}/{}", model.provider, model.model))
-                .unwrap_or_default();
-            format!(
-                "Context    {} tokens · limit unknown{model}",
-                number(*tokens)
-            )
-        }
-    }));
+    lines.push(kv(
+        "Context",
+        match &usage.context {
+            Context::Unknown => "not measured".to_owned(),
+            Context::AwaitingStep => "awaiting a step after compaction".to_owned(),
+            Context::Measured {
+                tokens,
+                limit: Some(limit),
+                percent: Some(percent),
+                model,
+            } => {
+                let model = model
+                    .as_ref()
+                    .map(|m| format!(" · {}/{}", m.provider, m.model))
+                    .unwrap_or_default();
+                format!(
+                    "{} / {} tokens ({percent:.0}%){model}",
+                    number(*tokens),
+                    number(*limit as f64)
+                )
+            }
+            Context::Measured { tokens, model, .. } => {
+                let model = model
+                    .as_ref()
+                    .map(|m| format!(" · {}/{}", m.provider, m.model))
+                    .unwrap_or_default();
+                format!("{} tokens · limit unknown{model}", number(*tokens))
+            }
+        },
+    ));
     let lifetime = &usage.lifetime;
-    lines.push(Line::from(format!(
-        "Lifetime   in {} · out {} · reasoning {}",
-        number(lifetime.input),
-        number(lifetime.output),
-        number(lifetime.reasoning)
-    )));
-    lines.push(Line::from(format!(
-        "           cache read {} · write {}",
-        number(lifetime.cache_read),
-        number(lifetime.cache_write)
-    )));
-    lines.push(Line::from(if usage.cost.is_finite() && usage.cost > 0.0 {
-        format!("Cost       ${:.4}", usage.cost)
-    } else {
-        "Cost       not reported".to_owned()
-    }));
-    lines.push(Line::from(match &usage.messages.latest_step {
-        Some(step) => format!("Latest     {} tokens", number(step.tokens)),
-        None => "Latest     no step with usage loaded".to_owned(),
-    }));
+    lines.push(kv("Input", number(lifetime.input)));
+    lines.push(kv("Output", number(lifetime.output)));
+    lines.push(kv("Reasoning", number(lifetime.reasoning)));
+    lines.push(kv("Cache read", number(lifetime.cache_read)));
+    lines.push(kv("Cache write", number(lifetime.cache_write)));
+    lines.push(kv(
+        "Cost",
+        if usage.cost.is_finite() && usage.cost > 0.0 {
+            format!("${:.4}", usage.cost)
+        } else if usage.cost == 0.0 {
+            "not reported".to_owned()
+        } else {
+            "unknown".to_owned()
+        },
+    ));
+    lines.push(kv(
+        "Latest step",
+        match &usage.messages.latest_step {
+            Some(step) => format!("{} tokens", number(step.tokens)),
+            None => "no step with usage loaded".to_owned(),
+        },
+    ));
+    match usage.messages.current_turn {
+        Some(turn) => {
+            lines.push(kv(
+                "Current turn",
+                format!(
+                    "{} output · {} reasoning · {} steps",
+                    number(turn.output_tokens),
+                    number(turn.reasoning_tokens),
+                    turn.steps
+                ),
+            ));
+        }
+        None => lines.push(kv("Current turn", "unknown".to_owned())),
+    }
     if let Some(tokens) = usage.messages.since_compaction {
-        lines.push(Line::from(format!(
-            "Compact    {} tokens since the last compaction",
-            number(tokens)
-        )));
+        lines.push(kv("Since compaction", format!("{} tokens", number(tokens))));
     }
     let activity = &usage.messages.activity;
-    lines.push(Line::from(format!(
-        "Activity   {} turns · {} tool calls · {} failed",
-        activity.completed_turns, activity.tool_calls, activity.failed
-    )));
-    lines.push(Line::from(format!(
-        "History    {}{}",
-        if usage.loaded_only {
-            "loaded history only"
-        } else {
-            "complete"
-        },
-        if usage.stale { " · may be stale" } else { "" }
-    )));
+    lines.push(kv(
+        "Activity",
+        format!(
+            "{} turns · {} tool calls · {} failed",
+            activity.completed_turns, activity.tool_calls, activity.failed
+        ),
+    ));
+    lines.push(kv(
+        "History",
+        format!(
+            "{}{}",
+            if usage.loaded_only {
+                "loaded history only"
+            } else {
+                "complete"
+            },
+            if usage.stale { " · may be stale" } else { "" }
+        ),
+    ));
     lines
 }
 
@@ -99,23 +117,23 @@ pub fn lines(usage: &UsageSnapshot) -> Vec<Line<'static>> {
 pub fn limit_lines(
     limits: Option<&Result<Vec<harness_api::UsageLimit>, String>>,
 ) -> Vec<Line<'static>> {
+    let kv = |key: &str, value: &str| crate::ui::key_value(key, value, 13);
     let Some(result) = limits else {
-        return vec![Line::from("Limits     reading usage windows…")];
+        return vec![kv("Limits", "reading usage windows…")];
     };
     let limits = match result {
-        Ok(limits) if limits.is_empty() => {
-            return vec![Line::from("Limits     no usage windows reported")];
-        }
+        Ok(limits) if limits.is_empty() => return vec![kv("Limits", "no usage windows reported")],
         Ok(limits) => limits,
-        Err(reason) => {
-            return vec![Line::from(format!("Limits     unavailable · {reason}"))];
-        }
+        Err(reason) => return vec![kv("Limits", &format!("unavailable · {reason}"))],
     };
-    let mut lines = vec![Line::from(format!(
-        "Limits     {} usage window{}",
-        limits.len(),
-        if limits.len() == 1 { "" } else { "s" }
-    ))];
+    let mut lines = vec![kv(
+        "Limits",
+        &format!(
+            "{} usage window{}",
+            limits.len(),
+            if limits.len() == 1 { "" } else { "s" }
+        ),
+    )];
     for limit in limits {
         let window = match limit.window_minutes {
             Some(minutes) => window_label(minutes),
@@ -125,10 +143,10 @@ pub fn limit_lines(
             Some(epoch) => reset_label(epoch),
             None => "reset unknown".to_owned(),
         };
-        lines.push(Line::from(format!(
-            "           {window} · {}% used · {reset}",
-            limit.used_percent
-        )));
+        lines.push(kv(
+            "",
+            &format!("{window} · {}% used · {reset}", limit.used_percent),
+        ));
     }
     lines
 }
@@ -221,11 +239,34 @@ mod tests {
     #[test]
     fn every_reported_figure_is_shown_and_partial_history_is_named() {
         let text = collapsed();
-        assert_eq!(text[0], "Context    12,345 / 200,000 tokens (6%)");
-        assert_eq!(text[1], "Lifetime   in 1,234,567 · out 8,901 · reasoning 0");
-        assert_eq!(text[3], "Cost       $1.2345");
-        assert_eq!(text[4], "Latest     no step with usage loaded");
-        assert!(text[6].contains("loaded history only · may be stale"));
+        // C3-09 key_value rows: key padded to 13, DIM key / TEXT value (paint-checked in draw tests).
+        assert_eq!(text[0], "Context      12,345 / 200,000 tokens (6%)");
+        assert!(
+            text.iter()
+                .any(|l| l.contains("Input") && l.contains("1,234,567")),
+            "{text:?}"
+        );
+        assert!(
+            text.iter()
+                .any(|l| l.contains("Output") && l.contains("8,901")),
+            "{text:?}"
+        );
+        assert!(
+            text.iter()
+                .any(|l| l.contains("Cost") && l.contains("$1.2345")),
+            "{text:?}"
+        );
+        assert!(text.iter().any(|l| l.contains("Latest step")), "{text:?}");
+        assert!(
+            text.iter()
+                .any(|l| l.contains("Current turn") && l.contains("unknown")),
+            "{text:?}"
+        );
+        assert!(
+            text.iter()
+                .any(|l| l.contains("loaded history only · may be stale")),
+            "{text:?}"
+        );
     }
 
     #[test]
@@ -242,9 +283,28 @@ mod tests {
             .iter()
             .map(ToString::to_string)
             .collect::<Vec<_>>();
-        assert_eq!(text[0], "Context    not measured");
-        assert_eq!(text[3], "Cost       not reported");
-        assert_eq!(text[6], "History    complete");
+        assert_eq!(text[0], "Context      not measured");
+        assert!(
+            text.iter()
+                .any(|l| l.contains("Cost") && l.contains("not reported")),
+            "{text:?}"
+        );
+        assert!(
+            text.iter()
+                .any(|l| l.contains("Current turn") && l.contains("unknown")),
+            "never 0: {text:?}"
+        );
+        assert!(
+            !text
+                .iter()
+                .any(|l| l.contains("Current turn") && l.contains(" 0 ")),
+            "{text:?}"
+        );
+        assert!(
+            text.iter()
+                .any(|l| l.trim_start().starts_with("History") && l.contains("complete")),
+            "{text:?}"
+        );
     }
 
     #[test]
@@ -265,25 +325,31 @@ mod tests {
             .iter()
             .map(ToString::to_string)
             .collect::<Vec<_>>();
-        assert_eq!(text[0], "Limits     2 usage windows");
-        assert_eq!(text[1], "           5-hour · 42% used · reset unknown");
-        assert_eq!(text[2], "           window unknown · 7% used · reset due");
+        assert_eq!(text[0], "Limits       2 usage windows");
+        assert!(
+            text[1].contains("5-hour · 42% used · reset unknown"),
+            "{text:?}"
+        );
+        assert!(
+            text[2].contains("window unknown · 7% used · reset due"),
+            "{text:?}"
+        );
         let empty = super::limit_lines(Some(&Ok(Vec::new())))
             .iter()
             .map(ToString::to_string)
             .collect::<Vec<_>>();
-        assert_eq!(empty, ["Limits     no usage windows reported"]);
+        assert_eq!(empty, ["Limits       no usage windows reported"]);
         let failed = super::limit_lines(Some(&Err("offline".to_owned())))
             .iter()
             .map(ToString::to_string)
             .collect::<Vec<_>>();
-        assert_eq!(failed, ["Limits     unavailable · offline"]);
+        assert_eq!(failed, ["Limits       unavailable · offline"]);
         assert_eq!(
             super::limit_lines(None)
                 .iter()
                 .map(ToString::to_string)
                 .collect::<Vec<_>>(),
-            ["Limits     reading usage windows…"]
+            ["Limits       reading usage windows…"]
         );
     }
 
@@ -309,7 +375,7 @@ mod tests {
             .iter()
             .map(ToString::to_string)
             .collect::<Vec<_>>();
-        assert_eq!(text[0], "Context    42 tokens · limit unknown");
-        assert!(text.iter().any(|line| line.contains("99 tokens since")));
+        assert_eq!(text[0], "Context      42 tokens · limit unknown");
+        assert!(text.iter().any(|line| line.contains("99 tokens")));
     }
 }
