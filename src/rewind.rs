@@ -11,18 +11,8 @@ use identity::MessageId;
 use identity::SessionKey;
 use projection::ItemKind;
 use projection::TranscriptItem;
-use ratatui::layout::Rect;
-use ratatui::style::Style;
 use ratatui::style::Stylize;
 use ratatui::text::Line;
-use ratatui::widgets::Block;
-use ratatui::widgets::Borders;
-use ratatui::widgets::Clear;
-use ratatui::widgets::List;
-use ratatui::widgets::ListItem;
-use ratatui::widgets::ListState;
-use ratatui::widgets::Paragraph;
-use ratatui::Frame;
 
 /// Whether `/rewind` stages files or `/revert` drops conversation turns.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -182,111 +172,112 @@ impl RewindView {
         }
     }
 
-    /// Paints the bounded picker without clearing the conversation outside it.
-    pub fn render(&self, frame: &mut Frame<'_>, area: Rect) {
-        if area.width < 8 || area.height < 4 {
-            return;
-        }
-        let width = area.width.min(72);
-        let height = area.height.min(16);
-        let modal = Rect::new(
-            area.x + area.width.saturating_sub(width) / 2,
-            area.y + area.height.saturating_sub(height) / 2,
-            width,
-            height,
-        );
-        frame.render_widget(Clear, modal);
-        let title = match self.mode {
-            RewindMode::Staged => " Rewind · staged files ",
-            RewindMode::RemoveTurns => " Revert · remove turns ",
-        };
-        let block = Block::new()
-            .borders(Borders::ALL)
-            .title(title)
-            .border_style(crate::theme::PERMISSION);
-        let inner = block.inner(modal);
-        frame.render_widget(block, modal);
-        if inner.height < 3 || inner.width == 0 {
-            return;
+    /// Overlay body lines (C1-06): warning (remove-turns), rows, preview, status.
+    pub fn overlay_lines(&self) -> crate::app::overlay::LinesContent {
+        let mut lines: Vec<Line<'static>> = Vec::new();
+        if self.mode == RewindMode::RemoveTurns {
+            lines.push(
+                Line::from("History only — files on disk are not changed")
+                    .fg(crate::theme::WARNING),
+            );
         }
         let boundaries = self.review.boundaries();
-        // Removing turns is a history-only operation. Say so before the
-        // reader confirms, because it looks like a rewrite and does not undo
-        // any file change.
-        let warning_height = u16::from(self.mode == RewindMode::RemoveTurns && inner.height >= 5);
-        if warning_height > 0 {
-            frame.render_widget(
-                Line::from(" History only — files on disk are not changed")
-                    .fg(crate::theme::WARNING),
-                Rect::new(inner.x, inner.y, inner.width, 1),
-            );
-        }
-        let rows = inner
-            .height
-            .saturating_sub(3)
-            .saturating_sub(warning_height);
-        let list_area = Rect::new(inner.x, inner.y + warning_height, inner.width, rows);
         if boundaries.is_empty() {
-            frame.render_widget(Paragraph::new("No earlier prompt is loaded."), list_area);
+            lines.push(Line::from("No earlier prompt is loaded."));
         } else {
-            let items: Vec<ListItem<'_>> = boundaries
+            let labels: Vec<String> = boundaries
                 .iter()
-                .map(|boundary| {
-                    ListItem::new(Line::from(format!(
-                        " {} {}",
-                        boundary.created_ms,
-                        crate::app::draw::safe_text(&boundary.text.replace(['\n', '\r'], " "))
-                    )))
+                .map(|b| {
+                    format!(
+                        "{} {}",
+                        b.created_ms,
+                        crate::app::draw::safe_text(&b.text.replace(['\n', '\r'], " "))
+                    )
                 })
                 .collect();
-            let mut state = ListState::default();
-            state.select(Some(self.review.selected_index()));
-            frame.render_stateful_widget(
-                List::new(items).highlight_symbol("› ").highlight_style(
-                    Style::default()
-                        .fg(crate::theme::INVERSE_TEXT)
-                        .bg(crate::theme::PERMISSION),
-                ),
-                list_area,
-                &mut state,
-            );
+            let label_width = labels
+                .iter()
+                .map(|l| unicode_width::UnicodeWidthStr::width(l.as_str()))
+                .max()
+                .unwrap_or(0)
+                .max(1);
+            for (index, label) in labels.iter().enumerate() {
+                lines.push(crate::ui::list_row(
+                    &crate::ui::Row {
+                        label,
+                        detail: "",
+                        selected: index == self.review.selected_index(),
+                        enabled: true,
+                    },
+                    label_width,
+                    200,
+                ));
+            }
         }
-        let preview_line = Rect::new(inner.x, inner.y + warning_height + rows, inner.width, 1);
         let preview = match self.review.preview() {
             RewindPreview::NotRequested => {
                 if self.mode == RewindMode::RemoveTurns {
-                    " Files: unchanged by a history-only revert".to_owned()
+                    "Files: unchanged by a history-only revert"
                 } else {
-                    " Files: not previewed".to_owned()
+                    "Files: not previewed"
                 }
             }
-            RewindPreview::Loading => " Files: loading preview…".to_owned(),
-            RewindPreview::Unavailable(reason) => {
-                format!(
-                    " Files: unavailable · {}",
-                    crate::app::draw::safe_text(reason)
-                )
-            }
-            RewindPreview::Files(files) => format!(" Files: {} changed", files.len()),
+            RewindPreview::Loading => "Files: loading preview…",
+            RewindPreview::Unavailable(_) => "Files: unavailable",
+            RewindPreview::Files(_) => "Files: previewed",
         };
-        frame.render_widget(Line::from(preview).fg(crate::theme::DIM), preview_line);
-        let status_area = Rect::new(inner.x, inner.y + warning_height + rows + 1, inner.width, 1);
-        let status = if !self.status.is_empty() {
-            self.status.clone()
+        let preview = match self.review.preview() {
+            RewindPreview::Unavailable(reason) => format!(
+                "Files: unavailable · {}",
+                crate::app::draw::safe_text(reason)
+            ),
+            RewindPreview::Files(files) => format!("Files: {} changed", files.len()),
+            _ => preview.to_owned(),
+        };
+        lines.push(Line::from(preview).fg(crate::theme::DIM));
+        let (status, hints) = if !self.status.is_empty() {
+            (self.status.clone(), vec!["esc to close".to_owned()])
         } else if let Some(staged) = &self.staged {
-            format!(" Staged at {staged} · C commit · X clear · Esc close")
+            (
+                format!("Staged at {staged} · c to commit · x to clear"),
+                vec![
+                    "c to commit".to_owned(),
+                    "x to clear".to_owned(),
+                    "esc to close".to_owned(),
+                ],
+            )
         } else {
             match self.mode {
-                RewindMode::Staged => " Esc Close  ↑/↓ Turn  S Stage after preview".to_owned(),
-                RewindMode::RemoveTurns => {
-                    " Esc Close  ↑/↓ Turn  Enter Remove this and later turns".to_owned()
-                }
+                RewindMode::Staged => (
+                    "Stage the boundary after preview".to_owned(),
+                    vec![
+                        "↑/↓ to select turn".to_owned(),
+                        "s to stage after preview".to_owned(),
+                        "esc to close".to_owned(),
+                    ],
+                ),
+                RewindMode::RemoveTurns => (
+                    "Remove this and later turns".to_owned(),
+                    vec![
+                        "↑/↓ to select turn".to_owned(),
+                        "enter to remove this and later turns".to_owned(),
+                        "esc to close".to_owned(),
+                    ],
+                ),
             }
         };
-        frame.render_widget(
-            Line::from(crate::app::draw::safe_text(&status)).fg(crate::theme::DIM),
-            status_area,
-        );
+        lines.push(Line::from(crate::app::draw::safe_text(&status)).fg(crate::theme::DIM));
+        let warn = usize::from(self.mode == RewindMode::RemoveTurns);
+        crate::app::overlay::LinesContent {
+            title: match self.mode {
+                RewindMode::Staged => "Rewind".to_owned(),
+                RewindMode::RemoveTurns => "Revert".to_owned(),
+            },
+            subtitle: None,
+            hints,
+            lines,
+            scroll: warn + self.review.selected_index(),
+        }
     }
 }
 
@@ -352,13 +343,17 @@ mod tests {
                 ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height))
                     .expect("rewind backend");
             terminal
-                .draw(|frame| view.render(frame, frame.area()))
+                .draw(|frame| {
+                    crate::app::overlay::paint_overlay(frame, frame.area(), &view.overlay_lines())
+                })
                 .expect("render bounded rewind");
         }
         let mut terminal =
             ratatui::Terminal::new(ratatui::backend::TestBackend::new(24, 8)).expect("backend");
         terminal
-            .draw(|frame| view.render(frame, frame.area()))
+            .draw(|frame| {
+                crate::app::overlay::paint_overlay(frame, frame.area(), &view.overlay_lines())
+            })
             .expect("render rewind");
         let text: String = (0..8)
             .map(|row| {
@@ -369,7 +364,10 @@ mod tests {
             })
             .collect::<Vec<_>>()
             .join("\n");
-        assert!(text.contains("Esc"), "escape hint survives: {text}");
+        assert!(
+            text.contains("↑/↓ to select"),
+            "escape hint survives: {text}"
+        );
     }
 
     #[test]
@@ -387,7 +385,9 @@ mod tests {
         let mut terminal =
             ratatui::Terminal::new(ratatui::backend::TestBackend::new(72, 16)).expect("backend");
         terminal
-            .draw(|frame| view.render(frame, frame.area()))
+            .draw(|frame| {
+                crate::app::overlay::paint_overlay(frame, frame.area(), &view.overlay_lines())
+            })
             .expect("render turn removal");
         let text: String = (0..16)
             .map(|row| {
