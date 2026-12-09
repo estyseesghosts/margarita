@@ -1,0 +1,35 @@
+C2-09 captures: running shells — tool-call shell tail (last 5 lines, status row, ctrl+b hint after 2 s) and shell entry ('!' SHELL, command on SHELL_BG, '⎿' status). 80x24:
+shells-80x24
+00||
+01|   Running 1 shell command…|
+02|    └ $ cargo test|
+03|      out 8|
+04|      out 9|
+05|      out 10|
+06|      out 11|
+07|      out 12|
+08|      +12 lines · 3s|
+09|      (ctrl+b to run in background)|
+10||
+11|! cargo build|
+12|  ⎿  done|
+13|    build ok|
+14|  ⎿  output truncated by the server; full text not shown|
+
+120x35:
+shells-120x35
+00||
+01|   Running 1 shell command…|
+02|    └ $ cargo test|
+03|      out 8|
+04|      out 9|
+05|      out 10|
+06|      out 11|
+07|      out 12|
+08|      +12 lines · 3s|
+09|      (ctrl+b to run in background)|
+10||
+11|! cargo build|
+12|  ⎿  done|
+13|    build ok|
+14|  ⎿  output truncated by the server; full text not shown|

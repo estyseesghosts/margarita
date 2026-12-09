@@ -54,6 +54,77 @@ pub(super) struct Context<'a> {
     pub background_hint: bool,
     /// Whether running dots must not blink (reduced motion).
     pub reduced_motion: bool,
+    /// First-seen Running instants per child id (C2-09 tails).
+    pub running_seen: &'a std::collections::HashMap<TranscriptItemId, std::time::Instant>,
+    /// Retained size for this row's shell entry, when known.
+    pub shell_size: Option<u64>,
+}
+
+/// Formats a retained shell size: B below 1 KB, then KB/MB with one decimal.
+#[must_use]
+pub(super) fn format_size(bytes: u64) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1024 * 1024 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    }
+}
+
+/// Elapsed label for a running shell tail, from its first-seen instant.
+fn elapsed_label(seen: Option<std::time::Instant>) -> String {
+    crate::throbber::format_elapsed(seen.map_or(0, |at| at.elapsed().as_millis()))
+}
+
+/// Live tail rows for a running tool-call shell seen for at least 2 s:
+/// last five non-empty body lines, a status row, and the background hint.
+fn shell_tail_lines(lines: &mut Vec<LayoutLine>, child: &ToolChild, context: &Context<'_>) {
+    if projection::classify(&child.name) != ToolCategory::Shell {
+        return;
+    }
+    let seen = context.running_seen.get(&child.id).copied();
+    let Some(seen) = seen else { return };
+    if seen.elapsed() < std::time::Duration::from_secs(2) {
+        return;
+    }
+    let dim = Style::default().fg(theme::DIM);
+    let body = super::sanitize(&child.body);
+    let filled: Vec<&str> = body
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .collect();
+    let elapsed = elapsed_label(Some(seen));
+    if filled.is_empty() {
+        push(
+            lines,
+            super::clip(&format!("      Running… {elapsed}"), context.width),
+            dim,
+            None,
+        );
+    } else {
+        for line in filled.iter().rev().take(5).rev() {
+            push(
+                lines,
+                super::clip(&format!("      {line}"), context.width),
+                dim,
+                None,
+            );
+        }
+        let count = filled.len();
+        let status = if child.truncated {
+            format!("      ~{count} lines · {elapsed}")
+        } else {
+            format!("      +{count} lines · {elapsed}")
+        };
+        push(lines, super::clip(&status, context.width), dim, None);
+    }
+    push(
+        lines,
+        super::clip("      (ctrl+b to run in background)", context.width),
+        dim,
+        None,
+    );
 }
 
 /// Splits a core tool label into (name, arguments, counts).
@@ -352,14 +423,7 @@ fn group_block(lines: &mut Vec<LayoutLine>, children: &[&ToolChild], context: &C
                 Style::default().fg(theme::DIM),
                 None,
             );
-            if context.background_hint && projection::classify(&live.name) == ToolCategory::Shell {
-                push(
-                    lines,
-                    super::clip("      └ Shift+F12 to move to background", context.width),
-                    Style::default().fg(theme::DIM),
-                    None,
-                );
-            }
+            shell_tail_lines(lines, live, context);
         }
         return;
     }
@@ -472,6 +536,9 @@ fn tool_block(lines: &mut Vec<LayoutLine>, child: &ToolChild, context: &Context<
         title_spans(child, context.width, context.reduced_motion, ""),
         Some(Hit::Tool(child.id.clone())),
     );
+    if child.status == ItemStatus::Running {
+        shell_tail_lines(lines, child, context);
+    }
     let open = context.mode == Mode::Detailed
         || context.tools.contains(&child.id)
         || child.status == ItemStatus::Failed;
@@ -886,7 +953,8 @@ pub(super) fn shell(
     push_spans(
         &mut lines,
         vec![
-            Span::styled("! ", Style::default().fg(theme::SHELL).bg(theme::SHELL_BG)),
+            Span::styled("!", Style::default().fg(theme::SHELL)),
+            Span::raw(" "),
             Span::styled(
                 super::clip(
                     &super::sanitize(&row.heading),
@@ -894,6 +962,7 @@ pub(super) fn shell(
                 ),
                 Style::default().fg(theme::TEXT).bg(theme::SHELL_BG),
             ),
+            Span::styled(" ", Style::default().bg(theme::SHELL_BG)),
         ],
         Some(row_hit.clone()),
     );
@@ -903,9 +972,12 @@ pub(super) fn shell(
     };
     let exit = exit_code.map_or_else(String::new, |code| format!(" (exit {code})"));
     let failed = exit_code.is_some_and(|code| code != 0) || row.status == ItemStatus::Failed;
+    let size_text = context
+        .shell_size
+        .map_or_else(String::new, |size| format!(" · {}", format_size(size)));
     push(
         &mut lines,
-        super::clip(&format!("  └ {status}{exit}"), context.width),
+        super::clip(&format!("  ⎿  {status}{exit}{size_text}"), context.width),
         Style::default().fg(if failed { theme::ERROR } else { theme::DIM }),
         Some(row_hit),
     );
@@ -962,7 +1034,7 @@ pub(super) fn shell(
         push(
             &mut lines,
             super::clip(
-                "  └ output truncated by the server; full text not shown",
+                "  ⎿  output truncated by the server; full text not shown",
                 context.width,
             ),
             Style::default().fg(theme::WARNING),
@@ -972,7 +1044,7 @@ pub(super) fn shell(
     if context.background_hint && row.status == ItemStatus::Running {
         push(
             &mut lines,
-            super::clip("      └ Shift+F12 to move to background", context.width),
+            super::clip("      (ctrl+b to run in background)", context.width),
             dim,
             None,
         );

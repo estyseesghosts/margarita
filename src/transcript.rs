@@ -87,8 +87,8 @@ enum Hit {
 const LAYOUT_CACHE_ROWS: usize = 128;
 const MAX_CACHED_ROW_BYTES: usize = 16_384;
 /// A hint about a long-running shell is meaningless before it has had time to
-/// run. This mirrors the reference client's ten-second threshold.
-const BACKGROUND_HINT_AFTER: Duration = Duration::from_secs(10);
+/// run; the reference threshold is two seconds (C2-09).
+const BACKGROUND_HINT_AFTER: Duration = Duration::from_secs(2);
 /// Reference compact budget caps a nested-child page at ten calls.
 const CHILD_PAGE_SIZE: usize = 10;
 /// Reference accent pair used by the throbber's per-grapheme shimmer.
@@ -172,6 +172,10 @@ pub struct TranscriptView {
     /// Start of the current live shell call. Marginalia about backgrounding is
     /// meaningless before the call has had time to run (TS uses ten seconds).
     running_since: Option<(PresentationId, Instant)>,
+    /// First-seen Running time per tool child (C2-09 shell tails).
+    running_seen: HashMap<TranscriptItemId, Instant>,
+    /// Retained shell sizes by shell id, for the shell entry status line.
+    shell_sizes: HashMap<String, u64>,
     /// Selected nested-child page per activity box, keyed by presentation
     /// identity so a stale selection cannot follow a group into another row.
     child_pages: BTreeMap<PresentationId, usize>,
@@ -211,6 +215,8 @@ impl TranscriptView {
             expanded_groups: BTreeSet::new(),
             expanded_tools: BTreeSet::new(),
             running_since: None,
+            running_seen: HashMap::new(),
+            shell_sizes: HashMap::new(),
             child_pages: BTreeMap::new(),
             activity: None,
             reduced_motion: std::env::var_os("MARGARITA_REDUCED_MOTION").is_some(),
@@ -241,7 +247,11 @@ impl TranscriptView {
         }
         self.detailed = detailed;
         self.older_available = active.is_some_and(|conversation| conversation.older_available);
+        for view in shell_outputs {
+            self.shell_sizes.insert(view.shell_id.clone(), view.size);
+        }
         let plan = self.state.apply(active, detailed, shell_outputs);
+        self.prune_running_seen();
         self.items = active.map_or_else(TranscriptRows::new, |conversation| {
             conversation.items.clone()
         });
@@ -615,6 +625,34 @@ impl TranscriptView {
         self.running_since
             .as_ref()
             .is_some_and(|(_, started)| started.elapsed() >= BACKGROUND_HINT_AFTER)
+    }
+
+    /// Records first-seen Running times for tool children and drops entries
+    /// that are no longer running or no longer present.
+    fn prune_running_seen(&mut self) {
+        let mut live: std::collections::HashSet<TranscriptItemId> =
+            std::collections::HashSet::new();
+        for item in self.items.iter() {
+            for child in &item.children {
+                if child.status == ItemStatus::Running {
+                    live.insert(child.id.clone());
+                }
+            }
+            if item.status == ItemStatus::Running {
+                live.insert(item.id.clone());
+            }
+        }
+        self.running_seen.retain(|id, _| live.contains(id));
+        for id in live {
+            self.running_seen.entry(id).or_insert_with(Instant::now);
+        }
+    }
+
+    /// Elapsed since a child was first seen Running, if tracked.
+    #[must_use]
+    #[allow(dead_code)]
+    pub fn running_elapsed(&self, id: &TranscriptItemId) -> Option<Duration> {
+        self.running_seen.get(id).map(|seen| seen.elapsed())
     }
 
     /// Tracks the currently live shell by presentation identity so the hint
@@ -1018,7 +1056,13 @@ impl TranscriptView {
         if self.detailed && item.is_some_and(|item| is_noisy_detailed_row(item.kind)) {
             return Arc::from([]);
         }
+        let shell_size = (row.kind == PresentationKind::Shell)
+            .then(|| self.source_item(row))
+            .flatten()
+            .and_then(|item| item.shell_id.clone())
+            .and_then(|id| self.shell_sizes.get(&id).copied());
         let context = blocks::Context {
+            shell_size,
             width: usize::from(width.max(1)),
             mode: if self.detailed {
                 blocks::Mode::Detailed
@@ -1029,6 +1073,7 @@ impl TranscriptView {
             tools: &self.expanded_tools,
             background_hint: self.background_hint(),
             reduced_motion: self.reduced_motion,
+            running_seen: &self.running_seen,
         };
         // Local disclosures and live hints change the layout without changing
         // the row's content revision, so those layouts are never cached.
@@ -1036,7 +1081,11 @@ impl TranscriptView {
             .first_source()
             .is_some_and(|source| self.state.is_expanded(source))
             && !blocks::locally_expanded(row, &context)
-            && row.status != ItemStatus::Running;
+            && row.status != ItemStatus::Running
+            && !row.children.iter().any(|child| {
+                child.status == ItemStatus::Running
+                    && projection::classify(&child.name) == ToolCategory::Shell
+            });
         let child_page = self.child_pages.get(&row.id).copied().unwrap_or(0);
         let mut cache = self.layout_cache.borrow_mut();
         if cacheable {
@@ -1923,8 +1972,8 @@ line two"
         let text = rendered(&view.row_lines(0, 80));
         assert!(
             text.contains(
-                "! cargo test
-  └ done
+                "! cargo test 
+  ⎿  done
     line 01"
             ),
             "{text}"
@@ -2483,7 +2532,14 @@ line two"
         view.running_since = Some((
             view.state.ids()[0].clone(),
             Instant::now()
-                .checked_sub(Duration::from_secs(11))
+                .checked_sub(Duration::from_secs(1))
+                .expect("earlier"),
+        ));
+        assert!(!view.background_hint(), "before the 2 s threshold");
+        view.running_since = Some((
+            view.state.ids()[0].clone(),
+            Instant::now()
+                .checked_sub(Duration::from_secs(3))
                 .expect("earlier"),
         ));
         assert!(view.background_hint());
@@ -2875,6 +2931,43 @@ line two"
                 println!("{row:02}|{text}| bg:{bg}");
             }
         }
+        // C2-09 running shell tail (aged past 2 s) and a shell entry.
+        {
+            let mut shell_child = child("sh1", "Shell cargo test", ItemStatus::Running);
+            shell_child.name = "bash".to_owned();
+            shell_child.body = (1..=12)
+                .map(|i| format!("out {i}"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let conv = conversation_items(
+                key.clone(),
+                vec![
+                    group_item("g9", vec![shell_child]),
+                    shell_item("se1", "cargo build", "build ok", ItemStatus::Completed),
+                ],
+            );
+            for (w, h) in [(80u16, 24u16), (120, 35)] {
+                let mut v = TranscriptView::new();
+                v.apply(Some(&conv), false, &[]);
+                v.running_seen.insert(
+                    TranscriptItemId::from_encoded("sh1"),
+                    Instant::now() - Duration::from_secs(3),
+                );
+                let mut term = Terminal::new(TestBackend::new(w, h)).expect("shell terminal");
+                term.draw(|f| v.render(f, f.area())).expect("draw");
+                let buf = term.backend().buffer();
+                println!("shells-{w}x{h}");
+                for row in 0..h {
+                    let text: String = (0..w)
+                        .filter_map(|col| buf.cell((col, row)))
+                        .map(|cell| cell.symbol().to_owned())
+                        .collect::<String>()
+                        .trim_end()
+                        .to_owned();
+                    println!("{row:02}|{text}|");
+                }
+            }
+        }
         // C2-08 pill: scrolled up with nothing new, then with 2 new messages.
         {
             let key2 = session("ses_a");
@@ -3209,6 +3302,70 @@ line two"
                 println!("cut|{text}|");
             }
         }
+    }
+
+    #[test]
+    fn running_shell_child_shows_tail_status_and_hint_after_two_seconds() {
+        let key = session("ses_a");
+        let mut shell_child = child("sh1", "Shell cargo test", ItemStatus::Running);
+        shell_child.name = "bash".to_owned();
+        shell_child.body = (1..=12)
+            .map(|i| format!("out {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let full = conversation_items(key.clone(), vec![group_item("g", vec![shell_child])]);
+        let mut view = TranscriptView::new();
+        view.apply(Some(&full), false, &[]);
+        // Freshly seen: only the command line.
+        let fresh = rendered(&view.row_lines(0, 80));
+        assert!(fresh.contains("└ $ cargo test"), "{fresh}");
+        assert!(!fresh.contains("out 12"), "before 2 s no tail: {fresh}");
+        // Backdate the observed start past the threshold.
+        let started = Instant::now() - Duration::from_secs(3);
+        view.running_seen
+            .insert(TranscriptItemId::from_encoded("sh1"), started);
+        let aged = rendered(&view.row_lines(0, 80));
+        assert!(aged.contains("      out 8"), "{aged}");
+        assert!(aged.contains("      out 12"), "{aged}");
+        assert!(!aged.contains("      out 7"), "only the last five: {aged}");
+        assert!(aged.contains("+12 lines ·"), "{aged}");
+        assert!(aged.contains("(ctrl+b to run in background)"), "{aged}");
+    }
+
+    #[test]
+    fn running_shell_child_with_empty_body_shows_running_elapsed() {
+        let key = session("ses_a");
+        let mut shell_child = child("sh1", "Shell cargo test", ItemStatus::Running);
+        shell_child.name = "bash".to_owned();
+        let full = conversation_items(key, vec![group_item("g", vec![shell_child])]);
+        let mut view = TranscriptView::new();
+        view.apply(Some(&full), false, &[]);
+        view.running_seen.insert(
+            TranscriptItemId::from_encoded("sh1"),
+            Instant::now() - Duration::from_secs(3),
+        );
+        let text = rendered(&view.row_lines(0, 80));
+        assert!(text.contains("Running…"), "{text}");
+        assert!(text.contains("(ctrl+b to run in background)"), "{text}");
+    }
+
+    #[test]
+    fn shell_entry_title_carries_shell_colours_and_size_formats() {
+        assert_eq!(super::blocks::format_size(512), "512 B");
+        assert_eq!(super::blocks::format_size(2048), "2.0 KB");
+        assert_eq!(super::blocks::format_size(2 * 1024 * 1024), "2.0 MB");
+        let key = session("ses_a");
+        let mut view = TranscriptView::new();
+        let shell = shell_item("shell", "cargo test", "done output", ItemStatus::Completed);
+        let full = conversation_items(key, vec![shell]);
+        view.shell_sizes.insert("sh-x".to_owned(), 2048);
+        view.apply(Some(&full), false, &[]);
+        let lines = view.row_lines(0, 80);
+        let title = &lines[1];
+        assert_eq!(title.spans[0].content, "!");
+        assert_eq!(title.spans[0].style.fg, Some(crate::theme::SHELL));
+        assert_eq!(title.spans[2].style.fg, Some(crate::theme::TEXT));
+        assert_eq!(title.spans[2].style.bg, Some(crate::theme::SHELL_BG));
     }
 
     #[test]
