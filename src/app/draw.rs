@@ -2236,13 +2236,12 @@ fn help_lines(rows: &[(String, String)], frame_width: u16) -> Vec<Line<'static>>
     let mut lines = Vec::new();
     for r in 0..per_col {
         let mut spans: Vec<Span<'static>> = Vec::new();
-        for c in 0..cols {
+        for (c, &w) in col_widths.iter().enumerate() {
             let idx = c * per_col + r;
             let Some((label, desc)) = rows.get(idx) else {
                 continue;
             };
             let cell = format!("{label} {desc}");
-            let w = col_widths[c];
             let clipped = crate::ui::truncate_end(&cell, w);
             let pad = w.saturating_sub(unicode_width::UnicodeWidthStr::width(clipped.as_str()));
             spans.push(Span::styled(
