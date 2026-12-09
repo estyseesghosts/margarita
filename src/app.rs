@@ -4503,6 +4503,140 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn readline_keys_edit_and_move_by_word() {
+        let fake = FakeServer::start(FakeConfig::long(1))
+            .await
+            .expect("fake OpenCode");
+        let (_state, mut service, session) = connect_fake(&fake);
+        let server = session.server();
+        service
+            .ready_snapshot(server)
+            .await
+            .expect("fake server ready");
+        let mut app = App::new(None, None);
+        app.open(&mut service, session.clone())
+            .await
+            .expect("open fixture conversation");
+        let location = LocationKey::try_new("/srv/long").expect("fixture directory");
+        let mut effects = JoinSet::new();
+        let press = |code: KeyCode, modifiers: KeyModifiers| KeyEvent::new(code, modifiers);
+        let text = |app: &App| {
+            app.drafts
+                .get(&session)
+                .expect("draft")
+                .editor
+                .text()
+                .to_owned()
+        };
+        app.edit(&mut service, |editor| {
+            editor.set_text("hello brave world".to_owned());
+            true
+        });
+        // Ctrl+A / Ctrl+E move within the line.
+        app.key(
+            &mut service,
+            &mut effects,
+            server,
+            &location,
+            press(KeyCode::Char('a'), KeyModifiers::CONTROL),
+        )
+        .await
+        .expect("ctrl+a");
+        assert_eq!(app.drafts.get(&session).expect("draft").editor.cursor(), 0);
+        app.key(
+            &mut service,
+            &mut effects,
+            server,
+            &location,
+            press(KeyCode::Char('e'), KeyModifiers::CONTROL),
+        )
+        .await
+        .expect("ctrl+e");
+        assert_eq!(app.drafts.get(&session).expect("draft").editor.cursor(), 17);
+        // Ctrl+W deletes the last word.
+        app.key(
+            &mut service,
+            &mut effects,
+            server,
+            &location,
+            press(KeyCode::Char('w'), KeyModifiers::CONTROL),
+        )
+        .await
+        .expect("ctrl+w");
+        assert_eq!(text(&app), "hello brave ");
+        // Alt+B moves by word; Alt+D deletes forward.
+        app.key(
+            &mut service,
+            &mut effects,
+            server,
+            &location,
+            press(KeyCode::Char('b'), KeyModifiers::ALT),
+        )
+        .await
+        .expect("alt+b");
+        app.key(
+            &mut service,
+            &mut effects,
+            server,
+            &location,
+            press(KeyCode::Char('d'), KeyModifiers::ALT),
+        )
+        .await
+        .expect("alt+d");
+        assert_eq!(text(&app), "hello  ", "Alt+D deletes the word at the caret");
+        // Ctrl+K kills to line end, Ctrl+U kills to line start.
+        app.edit(&mut service, |editor| {
+            editor.set_text("abc def".to_owned());
+            true
+        });
+        app.key(
+            &mut service,
+            &mut effects,
+            server,
+            &location,
+            press(KeyCode::Char('k'), KeyModifiers::CONTROL),
+        )
+        .await
+        .expect("ctrl+k");
+        assert_eq!(text(&app), "abc def", "caret at end: nothing to kill");
+        app.key(
+            &mut service,
+            &mut effects,
+            server,
+            &location,
+            press(KeyCode::Char('a'), KeyModifiers::CONTROL),
+        )
+        .await
+        .expect("ctrl+a again");
+        app.key(
+            &mut service,
+            &mut effects,
+            server,
+            &location,
+            press(KeyCode::Char('u'), KeyModifiers::CONTROL),
+        )
+        .await
+        .expect("ctrl+u");
+        assert_eq!(text(&app), "abc def", "caret at start: nothing to kill");
+        // Ctrl+Left must not fall through to the overview on an empty draft.
+        app.edit(&mut service, |editor| {
+            editor.set_text(String::new());
+            true
+        });
+        app.key(
+            &mut service,
+            &mut effects,
+            server,
+            &location,
+            press(KeyCode::Left, KeyModifiers::CONTROL),
+        )
+        .await
+        .expect("ctrl+left");
+        assert!(matches!(app.route, Route::Conversation));
+        service.shutdown().await.expect("shut down fixture client");
+    }
+
+    #[tokio::test]
     async fn typing_does_not_wait_for_storage() {
         let fake = FakeServer::start(FakeConfig::long(1))
             .await

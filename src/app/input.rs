@@ -395,6 +395,44 @@ impl App {
             KeyCode::End if modifiers.contains(KeyModifiers::CONTROL) => {
                 self.transcript.jump_to_tail()
             }
+            KeyCode::Char('a') if modifiers == KeyModifiers::CONTROL => {
+                self.move_cursor(Editor::home);
+            }
+            KeyCode::Char('e') if modifiers == KeyModifiers::CONTROL => {
+                self.move_cursor(Editor::end);
+            }
+            KeyCode::Char('k') if modifiers == KeyModifiers::CONTROL => {
+                self.edit(service, Editor::kill_to_line_end);
+            }
+            KeyCode::Char('u') if modifiers == KeyModifiers::CONTROL => {
+                self.edit(service, Editor::kill_to_line_start);
+            }
+            KeyCode::Char('w') if modifiers == KeyModifiers::CONTROL => {
+                self.edit(service, Editor::delete_word_before);
+            }
+            KeyCode::Backspace
+                if modifiers.contains(KeyModifiers::ALT) || modifiers == KeyModifiers::CONTROL =>
+            {
+                self.edit(service, Editor::delete_word_before);
+            }
+            KeyCode::Char('d') if modifiers.contains(KeyModifiers::ALT) => {
+                self.edit(service, Editor::delete_word_after);
+            }
+            KeyCode::Delete if modifiers == KeyModifiers::CONTROL => {
+                self.edit(service, Editor::delete_word_after);
+            }
+            KeyCode::Char('b') if modifiers.contains(KeyModifiers::ALT) => {
+                self.move_cursor(Editor::move_word_left);
+            }
+            KeyCode::Char('f') if modifiers.contains(KeyModifiers::ALT) => {
+                self.move_cursor(Editor::move_word_right);
+            }
+            KeyCode::Left if modifiers.contains(KeyModifiers::CONTROL) => {
+                self.move_cursor(Editor::move_word_left);
+            }
+            KeyCode::Right if modifiers.contains(KeyModifiers::CONTROL) => {
+                self.move_cursor(Editor::move_word_right);
+            }
             KeyCode::Left => self.move_cursor(Editor::move_left),
             KeyCode::Right => self.move_cursor(Editor::move_right),
             KeyCode::Home => self.move_cursor(Editor::home),

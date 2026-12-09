@@ -130,6 +130,108 @@ impl Editor {
         moved
     }
 
+    /// Deletes from the caret to the end of its logical line (like Ctrl+K).
+    pub fn kill_to_line_end(&mut self) -> bool {
+        let line_end = self.text[self.cursor..]
+            .find('\n')
+            .map_or(self.text.len(), |newline| self.cursor + newline);
+        if line_end == self.cursor {
+            return false;
+        }
+        self.text.replace_range(self.cursor..line_end, "");
+        self.cursor = boundary_at_or_before(&self.text, self.cursor);
+        true
+    }
+
+    /// Deletes from the start of the caret's logical line to the caret.
+    pub fn kill_to_line_start(&mut self) -> bool {
+        let line_start = self.text[..self.cursor]
+            .rfind('\n')
+            .map_or(0, |newline| newline + 1);
+        if line_start == self.cursor {
+            return false;
+        }
+        self.text.replace_range(line_start..self.cursor, "");
+        self.cursor = line_start;
+        true
+    }
+
+    /// Byte offset of the previous word boundary (UAX #29 word segments,
+    /// skipping whitespace segments backwards).
+    fn word_left(&self) -> usize {
+        let before = &self.text[..self.cursor];
+        let segments: Vec<(usize, &str)> = before.split_word_bound_indices().collect();
+        let is_word = |segment: &str| {
+            !segment.trim().is_empty()
+                && segment.chars().all(|ch| ch.is_alphanumeric() || ch == '_')
+        };
+        let mut end = segments.len();
+        while end > 0 && !is_word(segments[end - 1].1) {
+            end -= 1;
+        }
+        while end > 0 && is_word(segments[end - 1].1) {
+            end -= 1;
+        }
+        segments.get(end).map_or(0, |(index, _)| *index)
+    }
+
+    /// Byte offset of the next word boundary (UAX #29 word segments,
+    /// skipping whitespace segments forwards).
+    fn word_right(&self) -> usize {
+        let after = &self.text[self.cursor..];
+        let is_word = |segment: &str| {
+            !segment.trim().is_empty()
+                && segment.chars().all(|ch| ch.is_alphanumeric() || ch == '_')
+        };
+        let mut seen_word = false;
+        for (offset, segment) in after.split_word_bound_indices() {
+            if is_word(segment) {
+                seen_word = true;
+            } else if seen_word {
+                return self.cursor + offset;
+            }
+        }
+        self.text.len()
+    }
+
+    /// Deletes the word before the caret (like Ctrl+W).
+    pub fn delete_word_before(&mut self) -> bool {
+        let start = self.word_left();
+        if start == self.cursor {
+            return false;
+        }
+        self.text.replace_range(start..self.cursor, "");
+        self.cursor = start;
+        true
+    }
+
+    /// Deletes the word after the caret (like Alt+D).
+    pub fn delete_word_after(&mut self) -> bool {
+        let end = self.word_right();
+        if end == self.cursor {
+            return false;
+        }
+        self.text.replace_range(self.cursor..end, "");
+        self.cursor = boundary_at_or_before(&self.text, self.cursor);
+        true
+    }
+
+    /// Moves the caret to the start of the previous word.
+    pub fn move_word_left(&mut self) -> bool {
+        let target = self.word_left();
+        let moved = target != self.cursor;
+        self.cursor = target;
+        moved
+    }
+
+    /// Moves the caret to the end of the next word.
+    pub fn move_word_right(&mut self) -> bool {
+        let target = self.word_right();
+        let moved = target != self.cursor;
+        self.cursor = target;
+        moved
+    }
+
     /// Snaps `at` to the nearest grapheme boundary at or before it.
     #[allow(dead_code)] // completion acceptance (B16) sets the caret here
     pub fn set_cursor(&mut self, at: usize) {
@@ -324,6 +426,38 @@ mod tests {
         assert_eq!(editor.cursor(), "界界界".len());
         assert!(editor.move_vertical(false, 6));
         assert_eq!(editor.cursor(), 0);
+    }
+
+    #[test]
+    fn word_motion_and_kills_follow_word_boundaries() {
+        let mut editor = Editor::with_text("hello brave new world".to_owned());
+        assert!(editor.move_word_left());
+        assert_eq!(editor.cursor(), "hello brave new ".len());
+        assert!(editor.move_word_left());
+        assert_eq!(editor.cursor(), "hello brave ".len());
+        assert!(editor.delete_word_after());
+        assert_eq!(
+            editor.text(),
+            "hello brave  world",
+            "Alt+D removes the word, keeping surrounding spaces"
+        );
+        assert!(editor.move_word_right());
+        assert_eq!(editor.cursor(), editor.text().len());
+        assert!(!editor.move_word_right());
+
+        let mut editor = Editor::with_text("one\ntwo three".to_owned());
+        assert!(editor.kill_to_line_start());
+        assert_eq!(editor.text(), "one\n");
+        assert!(editor.move_word_left());
+        assert_eq!(editor.cursor(), 0);
+        assert!(!editor.delete_word_before());
+        assert_eq!(editor.text(), "one\n");
+
+        let mut editor = Editor::with_text("keep this".to_owned());
+        editor.set_cursor(4);
+        assert!(editor.kill_to_line_end());
+        assert_eq!(editor.text(), "keep");
+        assert!(!editor.kill_to_line_end());
     }
 
     #[test]

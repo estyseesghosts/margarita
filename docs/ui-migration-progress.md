@@ -261,6 +261,7 @@ on Linux with Rust 1.98.1. One commit per task; see each commit message.
 | B8 | Done — one long-lived arboard::Clipboard in OnceLock<Mutex<>>, SSH sessions (no DISPLAY/WAYLAND_DISPLAY on Linux) go straight to OSC 52, tmux passthrough wrapping, wayland-data-control feature enabled and dependency_boundary passes; tests tmux_wrapping_doubles_escapes_and_wraps_the_sequence, an_ssh_session_without_a_display_skips_the_desktop_clipboard. Manual X11/Wayland/SSH copy checks pending owner verification. |
 | B9 | Done (code/tests) — DISAMBIGUATE_ESCAPE_CODES pushed when supported and popped in TerminalGuard Drop; Ctrl+J and backslash+Enter newline fallbacks; hint updated; BUILD tmux note; test ctrl_j_and_backslash_enter_insert_newlines. Physical terminal matrix pending owner verification (see verification doc). |
 | B10 | Done — composer_lines/ComposerLayout moved to editor.rs (pub(crate)), composer_width recorded per frame, Editor::move_vertical + set_cursor added, plain Up/Down move within the draft before history/jobs fall-through; tests editor move_vertical (wrapped, explicit, CJK, ends) and up_moves_within_the_draft_before_recalling_history. |
+| B11 | Done — Editor word/kill methods via split_word_bound_indices; Ctrl+A/E/K/U/W, Alt+Backspace, Ctrl+Backspace, Alt+D, Ctrl+Delete, Alt+B/F, Ctrl+Left/Right bound before the plain-char arm (verified unused); tests word_motion_and_kills_follow_word_boundaries, readline_keys_edit_and_move_by_word; BUILD key table updated. |
 
 ## Rewrite cleanup after the plan tasks
 

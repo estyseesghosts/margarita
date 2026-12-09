@@ -97,6 +97,11 @@ why the event loop ended — never prompt or draft text.
 | Alt+Enter, Ctrl+Enter or F6 | Send into the running turn; F6 also submits a focused question |
 | Shift+Enter or Ctrl+J | Insert a newline (where Shift+Enter is indistinguishable, use Ctrl+J or a trailing `\` + Enter) |
 | Up / Down or Ctrl+P / Ctrl+N | Browse prompt history |
+| Ctrl+A / Ctrl+E | Start / end of the current line |
+| Ctrl+K / Ctrl+U | Kill to line end / start |
+| Ctrl+W, Alt+Backspace or Ctrl+Backspace | Delete the word before the caret |
+| Alt+D or Ctrl+Delete | Delete the word after the caret |
+| Alt+B / Alt+F or Ctrl+Left / Ctrl+Right | Move by word |
 | Down past the newest prompt | List running shells and subagents |
 | Enter / X in that list | Open the selected item / kill the shell or stop the subagent |
 | Ctrl+Up / Ctrl+Down | Select a group, tool call or shell in the transcript |
