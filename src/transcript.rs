@@ -112,6 +112,18 @@ fn blend_accent(weight: u64) -> Color {
     }
 }
 
+/// Stable prefix of a streaming assistant message, reused across deltas
+/// so per-delta work stays flat as the message grows.
+#[derive(Debug)]
+struct StreamPrefix {
+    id: PresentationId,
+    width: u16,
+    detailed: bool,
+    prefix_len: usize,
+    prefix_hash: u64,
+    lines: Arc<[LayoutLine]>,
+}
+
 #[derive(Debug)]
 struct CachedLayout {
     id: PresentationId,
@@ -163,6 +175,7 @@ pub struct TranscriptView {
     /// row. It is never a notice and never reserves composer space.
     activity: Option<crate::throbber::Facts>,
     layout_cache: RefCell<VecDeque<CachedLayout>>,
+    stream_prefix: RefCell<Option<StreamPrefix>>,
 }
 
 impl Default for TranscriptView {
@@ -196,6 +209,7 @@ impl TranscriptView {
             child_pages: BTreeMap::new(),
             activity: None,
             layout_cache: RefCell::new(VecDeque::new()),
+            stream_prefix: RefCell::new(None),
         }
     }
 
@@ -229,6 +243,7 @@ impl TranscriptView {
         self.session = active.map(|conversation| conversation.key.clone());
 
         if old_session != self.session {
+            *self.stream_prefix.get_mut() = None;
             self.child_pages.clear();
             self.layout_cache.get_mut().clear();
             self.anchor = None;
@@ -263,6 +278,7 @@ impl TranscriptView {
         self.older_available = false;
         self.line_hits.clear();
         self.child_pages.clear();
+        *self.stream_prefix.get_mut() = None;
         self.layout_cache.get_mut().clear();
     }
 
@@ -1039,6 +1055,54 @@ impl TranscriptView {
         lines
     }
 
+    /// Finds the stable split point: just after the last blank-line
+    /// separator outside fenced code blocks, backing off when the line
+    /// after the split is indented (a list continuation). Returns None
+    /// when no candidate reaches `min_bytes`.
+    fn stream_split(source: &str, min_bytes: usize) -> Option<usize> {
+        let mut candidates: Vec<usize> = Vec::new();
+        let mut in_fence = false;
+        let mut previous_blank_end: Option<usize> = None;
+        let mut offset = 0usize;
+        for line in source.split_inclusive('\n') {
+            let trimmed = line.trim_start();
+            if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+                in_fence = !in_fence;
+            }
+            let is_blank = line.trim().is_empty();
+            if is_blank && !in_fence {
+                previous_blank_end = Some(offset + line.len());
+            }
+            offset += line.len();
+            if !is_blank {
+                if let Some(split) = previous_blank_end.take() {
+                    candidates.push(split);
+                }
+            }
+        }
+        candidates.reverse();
+        for split in candidates {
+            if split < min_bytes {
+                continue;
+            }
+            let after = &source[split..];
+            let next_line = after.lines().next().unwrap_or("");
+            if next_line.starts_with(|ch: char| ch.is_whitespace()) {
+                continue;
+            }
+            return Some(split);
+        }
+        None
+    }
+
+    fn stream_hash(bytes: &[u8]) -> u64 {
+        use std::hash::Hash;
+        use std::hash::Hasher;
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        bytes.hash(&mut hasher);
+        hasher.finish()
+    }
+
     /// Prose and notices: one blank row, then the reference marker gutter
     /// (`❯ ` for the user, `● ` for the assistant).
     fn content_lines(
@@ -1059,26 +1123,79 @@ impl TranscriptView {
                 } else {
                     &item.body
                 });
-                let prose = if item.kind == ItemKind::AssistantText {
-                    markdown::render(&source, width_cells)
+                // A long streaming assistant reply re-renders only its
+                // tail: the stable prefix (up to the last blank-line
+                // separator outside fences) is cached by content hash.
+                if item.kind == ItemKind::AssistantText {
+                    if let Some(split) = Self::stream_split(&source, 2048) {
+                        let prefix_hash = Self::stream_hash(&source.as_bytes()[..split]);
+                        let cached_lines: Option<Arc<[LayoutLine]>> = {
+                            let cache = self.stream_prefix.borrow();
+                            cache
+                                .as_ref()
+                                .filter(|entry| {
+                                    entry.id == row.id
+                                        && entry.width == width_cells as u16
+                                        && entry.detailed == self.detailed
+                                        && entry.prefix_len == split
+                                        && entry.prefix_hash == prefix_hash
+                                })
+                                .map(|entry| Arc::clone(&entry.lines))
+                        };
+                        let prefix_lines: Arc<[LayoutLine]> = match cached_lines {
+                            Some(lines) => lines,
+                            None => {
+                                let prefix = markdown::render(&source[..split], width_cells);
+                                let wrapped = wrap_text(
+                                    &prefix.text,
+                                    &prefix.styles,
+                                    width_cells,
+                                    Some("● "),
+                                );
+                                let wrapped = Arc::from(wrapped);
+                                *self.stream_prefix.borrow_mut() = Some(StreamPrefix {
+                                    id: row.id.clone(),
+                                    width: width_cells as u16,
+                                    detailed: self.detailed,
+                                    prefix_len: split,
+                                    prefix_hash,
+                                    lines: Arc::clone(&wrapped),
+                                });
+                                wrapped
+                            }
+                        };
+                        lines.extend(prefix_lines.iter().cloned());
+                        let tail = markdown::render(&source[split..], width_cells);
+                        let mut tail_lines =
+                            wrap_text(&tail.text, &tail.styles, width_cells, Some("  "));
+                        for line in &mut tail_lines {
+                            line.start += split;
+                        }
+                        lines.extend(tail_lines);
+                        source.len()
+                    } else {
+                        let prose = markdown::render(&source, width_cells);
+                        lines.extend(wrap_text(
+                            &prose.text,
+                            &prose.styles,
+                            width_cells,
+                            Some("● "),
+                        ));
+                        prose.text.len()
+                    }
                 } else {
-                    markdown::Markdown {
+                    let prose = markdown::Markdown {
                         text: source,
                         styles: Vec::new(),
-                    }
-                };
-                let marker = if item.kind == ItemKind::AssistantText {
-                    "● "
-                } else {
-                    "❯ "
-                };
-                lines.extend(wrap_text(
-                    &prose.text,
-                    &prose.styles,
-                    width_cells,
-                    Some(marker),
-                ));
-                prose.text.len()
+                    };
+                    lines.extend(wrap_text(
+                        &prose.text,
+                        &prose.styles,
+                        width_cells,
+                        Some("❯ "),
+                    ));
+                    prose.text.len()
+                }
             }
             Some(item) if item.kind == ItemKind::Reasoning => {
                 // `strings.transcript.reasoning`: the heading, then the
@@ -1384,7 +1501,7 @@ fn wrap_text(
         {
             words.next();
         }
-        let wraps_word = marker == Some("● ")
+        let wraps_word = (marker == Some("● ") || marker == Some("  "))
             && words.peek().is_some_and(|(start, word)| {
                 *start == offset && !word.starts_with(char::is_whitespace) && {
                     let cells = word.width();
@@ -2274,6 +2391,99 @@ line two"
             "losing a row must never jump the reader to the tail"
         );
         assert!(view.anchor.is_some());
+    }
+
+    #[test]
+    fn streaming_increments_match_rendering_the_whole_message_at_once() {
+        let key = session("ses_stream");
+        let mut view = TranscriptView::new();
+        let body: String = (0..300)
+            .map(|paragraph| format!("Paragraph {paragraph} has several ordinary words in it."))
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        assert!(body.len() > 2048, "fixture exercises the prefix cache");
+        #[allow(unused_assignments)]
+        let mut incremental: Option<Arc<[LayoutLine]>> = None;
+        let mut step = 0usize;
+        while step < body.len() {
+            let partial = &body[..step.min(body.len())];
+            let mut streamed = item("stream", partial);
+            // The fixture helper fixes content_rev at 1; a real stream
+            // bumps it per delta, which is what invalidates the cache.
+            Arc::get_mut(&mut streamed).expect("fresh item").content_rev = step as u64 + 1;
+            let full = conversation_items(key.clone(), vec![streamed]);
+            view.apply(Some(&full), false, &[]);
+            let _ = view.row_lines(0, 80);
+            step += 100;
+        }
+        let mut streamed_item = item("stream", &body);
+        Arc::get_mut(&mut streamed_item)
+            .expect("fresh item")
+            .content_rev = u64::MAX;
+        let full = conversation_items(key.clone(), vec![streamed_item]);
+        view.apply(Some(&full), false, &[]);
+        incremental = Some(view.row_lines(0, 80));
+        let mut fresh = TranscriptView::new();
+        let full = conversation(key, &[("stream", &body)]);
+        fresh.apply(Some(&full), false, &[]);
+        let once = fresh.row_lines(0, 80);
+        let rendered = |lines: &Arc<[LayoutLine]>| {
+            lines
+                .iter()
+                .map(|line| {
+                    line.spans
+                        .iter()
+                        .map(|span| span.content.as_ref())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+        };
+        let streamed = rendered(&incremental.expect("streamed lines"));
+        let whole = rendered(&once);
+        for (index, (left, right)) in streamed.iter().zip(whole.iter()).enumerate() {
+            assert_eq!(left, right, "line {index} differs");
+        }
+        assert_eq!(streamed.len(), whole.len(), "same line count");
+    }
+
+    #[test]
+    fn a_fence_is_never_cut_by_the_stream_split() {
+        let mut body = "intro\n\n".repeat(300);
+        body.push_str("```rust\nfn main() {}\n\nmore code\n```\n\nafter\n");
+        let split = TranscriptView::stream_split(&body, 2048).expect("a split exists");
+        let before = &body[..split];
+        // The fence opener is in the tail or the closer balances the prefix:
+        // the prefix must not end inside the fence.
+        let fences = before.matches("```").count();
+        assert_eq!(fences % 2, 0, "split at {split} cuts inside a fence");
+    }
+
+    #[test]
+    #[ignore = "manual performance measurement on this machine"]
+    fn measure_streaming_delta_time_stays_flat() {
+        let key = session("ses_stream");
+        let mut view = TranscriptView::new();
+        let body: String = (0..600)
+            .map(|paragraph| format!("Paragraph {paragraph} has several ordinary words in it."))
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        let mut samples = Vec::new();
+        let mut step = 0usize;
+        while step <= body.len() {
+            let partial = &body[..step.min(body.len())];
+            let full = conversation(key.clone(), &[("stream", partial)]);
+            view.apply(Some(&full), false, &[]);
+            let started = Instant::now();
+            let _ = view.row_lines(0, 80);
+            samples.push(started.elapsed());
+            step += 100;
+        }
+        let first = samples.first().copied().unwrap_or_default();
+        let last = samples.last().copied().unwrap_or_default();
+        println!(
+            "margarita streaming delta: first={first:?} last={last:?} samples={}",
+            samples.len()
+        );
     }
 
     #[test]
