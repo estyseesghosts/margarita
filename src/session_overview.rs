@@ -20,7 +20,6 @@ use identity::ProjectId;
 use identity::ServerId;
 use identity::SessionKey;
 use ratatui::layout::Rect;
-use ratatui::style::Color;
 use ratatui::style::Modifier;
 use ratatui::style::Style;
 use ratatui::text::Line;
@@ -385,7 +384,7 @@ impl SessionOverviewView {
         }
         if items.len() == 4 {
             items.push(ListItem::new(
-                Line::from(" No sessions available").style(Style::default().fg(Color::DarkGray)),
+                Line::from(" No sessions available").style(Style::default().fg(crate::theme::DIM)),
             ));
         }
         let item_count = items.len();
@@ -426,9 +425,9 @@ impl SessionOverviewView {
             spans.push(Span::styled(
                 text,
                 Style::default().fg(if self.filter == filter {
-                    Color::LightMagenta
+                    crate::theme::PERMISSION
                 } else {
-                    Color::DarkGray
+                    crate::theme::DIM
                 }),
             ));
             spans.push(Span::raw(if width < 60 { " " } else { "  " }));
@@ -547,8 +546,8 @@ impl SessionOverviewView {
         }
         let marker = if selected { "  ❯ " } else { "    " };
         items.push(ListItem::new(Line::from(vec![
-            Span::styled(marker, Style::default().fg(Color::LightMagenta)),
-            Span::styled(text, Style::default().fg(Color::DarkGray)),
+            Span::styled(marker, Style::default().fg(crate::theme::PERMISSION)),
+            Span::styled(text, Style::default().fg(crate::theme::DIM)),
         ])));
     }
 }
@@ -614,13 +613,13 @@ fn project_item(group: &ProjectGroup, width: u16) -> ListItem<'static> {
         hash = (hash ^ u32::from(byte)).wrapping_mul(16_777_619);
     }
     let colors = [
-        Color::Rgb(60, 104, 181),
-        Color::Rgb(56, 119, 166),
-        Color::Rgb(58, 91, 173),
-        Color::Rgb(66, 130, 170),
+        crate::theme::GOAL,
+        crate::theme::GOAL,
+        crate::theme::GOAL,
+        crate::theme::GOAL,
     ];
     let badge = Style::default()
-        .fg(Color::White)
+        .fg(crate::theme::TEXT_STRONG)
         .bg(colors[(hash as usize) % colors.len()])
         .add_modifier(Modifier::BOLD);
     let name = truncate_cells(&group.name, usize::from(width.saturating_sub(4)));
@@ -629,13 +628,13 @@ fn project_item(group: &ProjectGroup, width: u16) -> ListItem<'static> {
     if group.locality == ServerLocality::Remote {
         spans.push(Span::styled(
             "  remote",
-            Style::default().fg(Color::LightMagenta),
+            Style::default().fg(crate::theme::PERMISSION),
         ));
     }
     if group.freshness != OverviewFreshness::Live {
         spans.push(Span::styled(
             "  offline",
-            Style::default().fg(Color::DarkGray),
+            Style::default().fg(crate::theme::DIM),
         ));
     }
     if usize::from(width) > used + 4 {
@@ -644,7 +643,7 @@ fn project_item(group: &ProjectGroup, width: u16) -> ListItem<'static> {
                 "  {}",
                 truncate_cells(&group.location, usize::from(width).saturating_sub(used + 2))
             ),
-            Style::default().fg(Color::DarkGray),
+            Style::default().fg(crate::theme::DIM),
         ));
     }
     ListItem::new(Line::from(spans))
@@ -652,18 +651,18 @@ fn project_item(group: &ProjectGroup, width: u16) -> ListItem<'static> {
 
 fn session_item(row: &SessionRow, width: u16, selected: bool) -> ListItem<'static> {
     let (state, dot_color) = if row.needs_input {
-        ("needs input", Color::Yellow)
+        ("needs input", crate::theme::WARNING)
     } else if row.has_pending_input {
-        ("input pending", Color::DarkGray)
+        ("input pending", crate::theme::DIM)
     } else if row.working {
-        ("working", Color::Green)
+        ("working", crate::theme::BACKGROUND_WORK)
     } else if row.freshness != OverviewFreshness::Live {
-        ("offline", Color::DarkGray)
+        ("offline", crate::theme::DIM)
     } else {
         match row.last_execution {
-            Some(ExecutionResult::Failed) => ("failed", Color::Red),
-            Some(ExecutionResult::Interrupted) => ("interrupted", Color::DarkGray),
-            _ => ("idle", Color::DarkGray),
+            Some(ExecutionResult::Failed) => ("failed", crate::theme::ERROR),
+            Some(ExecutionResult::Interrupted) => ("interrupted", crate::theme::DIM),
+            _ => ("idle", crate::theme::DIM),
         }
     };
     let marker = if selected { "  ❯ " } else { "    " };
@@ -681,7 +680,7 @@ fn session_item(row: &SessionRow, width: u16, selected: bool) -> ListItem<'stati
     let title = truncate_cells(&row.title, title_width);
     let padding = title_width.saturating_sub(UnicodeWidthStr::width(title.as_str()));
     let mut spans = vec![
-        Span::styled(marker, Style::default().fg(Color::LightMagenta)),
+        Span::styled(marker, Style::default().fg(crate::theme::PERMISSION)),
         Span::styled("● ", Style::default().fg(dot_color)),
         Span::raw(title),
     ];
@@ -691,9 +690,9 @@ fn session_item(row: &SessionRow, width: u16, selected: bool) -> ListItem<'stati
         spans.push(Span::styled(
             truncate_cells(&value, status_width),
             Style::default().fg(if row.needs_input {
-                Color::Yellow
+                crate::theme::WARNING
             } else {
-                Color::DarkGray
+                crate::theme::DIM
             }),
         ));
     }

@@ -11,7 +11,6 @@ use pulldown_cmark::Parser;
 use pulldown_cmark::Tag;
 
 use pulldown_cmark::TagEnd;
-use ratatui::style::Color;
 use ratatui::style::Modifier;
 use ratatui::style::Style;
 use unicode_width::UnicodeWidthChar;
@@ -56,7 +55,7 @@ fn inline_style(tag: &Tag<'_>) -> Option<Style> {
         Tag::Emphasis | Tag::BlockQuote(_) => Style::new().add_modifier(Modifier::ITALIC),
         Tag::Strikethrough => Style::new().add_modifier(Modifier::CROSSED_OUT),
         Tag::Link { .. } => Style::new()
-            .fg(Color::Rgb(90, 169, 230))
+            .fg(crate::theme::SELECTION)
             .add_modifier(Modifier::UNDERLINED),
         Tag::CodeBlock(_) => code_style(),
         _ => return None,
@@ -65,7 +64,7 @@ fn inline_style(tag: &Tag<'_>) -> Option<Style> {
 }
 
 fn code_style() -> Style {
-    Style::new().fg(Color::Rgb(255, 211, 168))
+    Style::new().fg(crate::theme::CODE)
 }
 
 pub(super) fn render(source: &str, width: usize) -> Markdown {
@@ -171,7 +170,7 @@ pub(super) fn render(source: &str, width: usize) -> Markdown {
             Event::HardBreak => output.text.push('\n'),
             Event::Rule => {
                 output.break_with(2);
-                output.append("───", Style::new().fg(Color::DarkGray));
+                output.append("───", Style::new().fg(crate::theme::DIM));
                 output.break_with(2);
             }
             _ => {}

@@ -132,7 +132,7 @@ impl App {
         };
         frame.render_widget(
             Line::from(vec![
-                " MARGARITA ".bold().fg(Color::LightCyan),
+                " MARGARITA ".bold().fg(crate::theme::PERMISSION),
                 safe_text(title).into(),
                 format!("  ·  {connection}").dim(),
             ]),
@@ -275,7 +275,7 @@ impl App {
             Route::Requests => " ↑/↓ Select   Enter Review   Esc Back",
             Route::Question(_) => " Tab Fields   F6 Submit   Ctrl+X Cancel   Esc Back",
         };
-        frame.render_widget(Line::from(hints).fg(Color::DarkGray), status);
+        frame.render_widget(Line::from(hints).fg(crate::theme::DIM), status);
     }
 
     /// Bounded list of every actionable request. The owner, the kind and the
@@ -316,7 +316,7 @@ impl App {
                     request.title
                 ));
                 if index == selected {
-                    line.fg(Color::Yellow)
+                    line.fg(crate::theme::SELECTION)
                 } else {
                     line
                 }
@@ -369,7 +369,7 @@ impl App {
             Line::from("❯").fg(if self.overview_focused {
                 Color::Reset
             } else {
-                MUTED
+                crate::theme::DIM
             }),
             inner,
         );
@@ -390,7 +390,7 @@ impl App {
                 } else {
                     format!("New session in {directory}")
                 })
-                .fg(MUTED),
+                .fg(crate::theme::DIM),
                 input,
             );
         } else {
@@ -510,18 +510,18 @@ impl App {
         self.footer_hits.clear();
         for (index, segment) in segments.iter().enumerate() {
             if index > 0 {
-                parts.push(Span::raw(" · ").fg(MUTED));
+                parts.push(Span::raw(" · ").fg(crate::theme::DIM));
                 column += 3;
             }
             let width = u16::try_from(segment.text.width()).unwrap_or(u16::MAX);
             let style = match segment.role {
-                crate::footer::SegmentRole::Agent => Style::default().fg(Color::Rgb(88, 174, 227)),
+                crate::footer::SegmentRole::Agent => Style::default().fg(crate::theme::AGENT),
                 crate::footer::SegmentRole::Queue | crate::footer::SegmentRole::State
                     if state == ExecutionState::NeedsInput =>
                 {
-                    Style::default().fg(ACCENT)
+                    Style::default().fg(crate::theme::WARNING)
                 }
-                _ => Style::default().fg(MUTED),
+                _ => Style::default().fg(crate::theme::DIM),
             };
             if let Some(action) = segment.action {
                 self.footer_hits
@@ -628,7 +628,7 @@ impl App {
         let block = Block::new()
             .borders(Borders::ALL)
             .title(title)
-            .border_style(Color::LightCyan);
+            .border_style(crate::theme::PERMISSION);
         let inner = block.inner(modal);
         frame.render_widget(block, modal);
         if inner.is_empty() {
@@ -655,7 +655,7 @@ impl App {
             Rect::new(inner.x, inner.y, inner.width, content_height),
         );
         frame.render_widget(
-            Line::from(" Esc Close ").fg(Color::DarkGray),
+            Line::from(" Esc Close ").fg(crate::theme::DIM),
             Rect::new(
                 inner.x,
                 inner.y + inner.height.saturating_sub(1),
@@ -931,7 +931,7 @@ impl App {
             } else {
                 "/queue to inspect queued messages"
             };
-            frame.render_widget(Line::from(placeholder).fg(MUTED), input);
+            frame.render_widget(Line::from(placeholder).fg(crate::theme::DIM), input);
         } else {
             let visible = lines
                 .into_iter()
@@ -1084,7 +1084,7 @@ impl App {
         if matches!(self.route, Route::Conversation) {
             if let Some(badge) = self.goal_badge() {
                 frame.render_widget(
-                    Line::from(badge).fg(crate::theme::DIM).right_aligned(),
+                    Line::from(badge).fg(crate::theme::GOAL).right_aligned(),
                     inset,
                 );
             }
@@ -1119,9 +1119,6 @@ fn running_activity(items: &projection::TranscriptRows) -> Option<crate::throbbe
     None
 }
 
-const MUTED: Color = Color::Rgb(135, 135, 135);
-const ACCENT: Color = Color::Rgb(235, 180, 198);
-
 /// Reference `queued-preview.tsx`: at most this many queued prompts show.
 const QUEUED_SHOWN: usize = 3;
 
@@ -1141,15 +1138,18 @@ fn queued_lines(queue: &Option<QueueProjection>) -> Vec<Line<'static>> {
         let text = safe_text(&entry.text.replace(['\n', '\r'], " "));
         let (marker, fg) =
             if entry.state.starts_with("failed") || entry.state.starts_with("unknown") {
-                (" ! ", MUTED)
+                (" ! ", crate::theme::DIM)
             } else if entry.state == "steering" {
-                (" ⤷ ", MUTED)
+                (" ⤷ ", crate::theme::DIM)
             } else {
-                (" ❯ ", Color::White)
+                (" ❯ ", crate::theme::USER_FG)
             };
         lines.push(
-            Line::from(vec![Span::from(marker).fg(MUTED), Span::from(text).fg(fg)])
-                .bg(Color::DarkGray),
+            Line::from(vec![
+                Span::from(marker).fg(crate::theme::DIM),
+                Span::from(text).fg(fg),
+            ])
+            .bg(crate::theme::PILL_BG),
         );
         if hinted == Some(index) {
             let hint = if queue.paused.is_some() {
@@ -1157,7 +1157,7 @@ fn queued_lines(queue: &Option<QueueProjection>) -> Vec<Line<'static>> {
             } else {
                 "  └ Queued · F6 to steer now"
             };
-            lines.push(Line::from(hint).fg(MUTED));
+            lines.push(Line::from(hint).fg(crate::theme::DIM));
         }
     }
     let overflow = entries.len() - shown;
@@ -1171,7 +1171,9 @@ fn queued_lines(queue: &Option<QueueProjection>) -> Vec<Line<'static>> {
         } else {
             ""
         };
-        lines.push(Line::from(format!("  └ … and {overflow} more queued{next}")).fg(MUTED));
+        lines.push(
+            Line::from(format!("  └ … and {overflow} more queued{next}")).fg(crate::theme::DIM),
+        );
     }
     lines
 }
@@ -1179,7 +1181,7 @@ fn queued_lines(queue: &Option<QueueProjection>) -> Vec<Line<'static>> {
 fn prompt_box(frame: &mut Frame<'_>, area: Rect) -> Rect {
     let border = Block::new()
         .borders(Borders::TOP | Borders::BOTTOM)
-        .border_style(Color::Rgb(89, 89, 89));
+        .border_style(crate::theme::SUBTLE);
     let inner = border.inner(area);
     frame.render_widget(border, area);
     inner

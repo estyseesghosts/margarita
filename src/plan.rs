@@ -6,7 +6,6 @@
 use client_core::GoalPlan;
 use client_core::TaskStatus;
 use ratatui::layout::Rect;
-use ratatui::style::Color;
 use ratatui::style::Stylize;
 use ratatui::text::Line;
 use ratatui::widgets::Block;
@@ -63,7 +62,7 @@ impl PlanView {
         let block = Block::new()
             .borders(Borders::ALL)
             .title(format!(" Plan · {} ", self.title))
-            .border_style(Color::LightCyan);
+            .border_style(crate::theme::PERMISSION);
         let inner = block.inner(modal);
         frame.render_widget(block, modal);
         if inner.is_empty() {
@@ -72,7 +71,7 @@ impl PlanView {
         let mut lines = lines(&self.state);
         lines.push(
             Line::from(" Esc Close   This device only · /criteria and /plan edit it")
-                .fg(Color::DarkGray),
+                .fg(crate::theme::DIM),
         );
         let lines = lines
             .into_iter()
@@ -97,7 +96,7 @@ pub fn lines(state: &PlanState) -> Vec<Line<'static>> {
             let mut lines = Vec::new();
             lines.push(Line::from("Criteria"));
             if plan.criteria.is_empty() {
-                lines.push(Line::from("  none yet").fg(Color::DarkGray));
+                lines.push(Line::from("  none yet").fg(crate::theme::DIM));
             } else {
                 for (index, criterion) in plan.criteria.iter().enumerate() {
                     lines.push(Line::from(format!("  {}. {criterion}", index + 1)));
@@ -105,7 +104,7 @@ pub fn lines(state: &PlanState) -> Vec<Line<'static>> {
             }
             lines.push(Line::from("Plan"));
             if plan.tasks.is_empty() {
-                lines.push(Line::from("  none yet").fg(Color::DarkGray));
+                lines.push(Line::from("  none yet").fg(crate::theme::DIM));
             } else {
                 for task in &plan.tasks {
                     let mark = match task.status {

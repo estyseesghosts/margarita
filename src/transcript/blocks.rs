@@ -364,7 +364,7 @@ fn tool_body(lines: &mut Vec<LayoutLine>, child: &ToolChild, context: &Context<'
                 "  └ output truncated by the server; the full text is not available here",
                 context.width,
             ),
-            Style::default().fg(theme::WARN),
+            Style::default().fg(theme::WARNING),
             None,
         );
     }
@@ -452,15 +452,15 @@ fn diff_body(
     let inner = context.width.saturating_sub(2);
     for line in diff.lines.iter().take(budget) {
         let text = super::sanitize(&line.text);
-        let (fg, bg) = match line.kind {
-            DiffLineKind::Add => (theme::SUCCESS, theme::ADDED_BG),
-            DiffLineKind::Remove => (theme::ERROR, theme::REMOVED_BG),
-            DiffLineKind::Header => (theme::ACCENT, ratatui::style::Color::Reset),
+        let (fg, _bg) = match line.kind {
+            DiffLineKind::Add => (theme::DIFF_ADDED_MARK, theme::DIFF_ADDED_BG),
+            DiffLineKind::Remove => (theme::DIFF_REMOVED_MARK, theme::DIFF_REMOVED_BG),
+            DiffLineKind::Header => (theme::PERMISSION, ratatui::style::Color::Reset),
             DiffLineKind::Context => (theme::DIM, ratatui::style::Color::Reset),
         };
         let mut spans = vec![Span::raw("  ")];
         if user_expanded && matches!(line.kind, DiffLineKind::Add | DiffLineKind::Remove) {
-            let style = Style::default().fg(theme::TEXT).bg(bg);
+            let style = crate::diff_view::style(line.kind);
             spans.extend(crate::diff_view::padded_spans(&text, style, inner));
         } else {
             spans.push(Span::styled(
@@ -507,16 +507,18 @@ pub(super) fn shell(
 ) -> Vec<LayoutLine> {
     let mut lines = Vec::new();
     blank(&mut lines);
-    push(
+    push_spans(
         &mut lines,
-        format!(
-            "! {}",
-            super::clip(
-                &super::sanitize(&row.heading),
-                context.width.saturating_sub(3).max(8)
-            )
-        ),
-        Style::default().fg(theme::TEXT),
+        vec![
+            Span::styled("! ", Style::default().fg(theme::SHELL).bg(theme::SHELL_BG)),
+            Span::styled(
+                super::clip(
+                    &super::sanitize(&row.heading),
+                    context.width.saturating_sub(3).max(8),
+                ),
+                Style::default().fg(theme::TEXT).bg(theme::SHELL_BG),
+            ),
+        ],
         Some(row_hit.clone()),
     );
     let status = match row.status {
@@ -587,7 +589,7 @@ pub(super) fn shell(
                 "  └ output truncated by the server; full text not shown",
                 context.width,
             ),
-            Style::default().fg(theme::WARN),
+            Style::default().fg(theme::WARNING),
             None,
         );
     }

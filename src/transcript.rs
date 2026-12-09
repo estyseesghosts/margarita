@@ -94,7 +94,7 @@ const CHILD_PAGE_SIZE: usize = 10;
 /// Reference accent pair used by the throbber's per-grapheme shimmer.
 const ACCENT: Color = crate::theme::ACCENT;
 /// `accentLight` in the reference theme: the shine's peak.
-const ACCENT_LIGHT: Color = Color::Rgb(0xff, 0xd3, 0xa8);
+const ACCENT_LIGHT: Color = crate::theme::ACCENT_LIGHT;
 
 fn blend_accent(weight: u64) -> Color {
     fn channel(from: u8, to: u8, weight: u64) -> u8 {
@@ -102,12 +102,17 @@ fn blend_accent(weight: u64) -> Color {
         let value = (i32::from(from) * 1000 + (i32::from(to) - i32::from(from)) * bounded) / 1000;
         value.clamp(0, 255) as u8
     }
-    match (ACCENT, ACCENT_LIGHT) {
-        (Color::Rgb(from_r, from_g, from_b), Color::Rgb(to_r, to_g, to_b)) => Color::Rgb(
-            channel(from_r, to_r, weight),
-            channel(from_g, to_g, weight),
-            channel(from_b, to_b, weight),
-        ),
+    match (
+        crate::theme::components(ACCENT),
+        crate::theme::components(ACCENT_LIGHT),
+    ) {
+        (Some((from_r, from_g, from_b)), Some((to_r, to_g, to_b))) => {
+            crate::theme::from_components(
+                channel(from_r, to_r, weight),
+                channel(from_g, to_g, weight),
+                channel(from_b, to_b, weight),
+            )
+        }
         _ => ACCENT,
     }
 }
@@ -700,7 +705,11 @@ impl TranscriptView {
         );
         frame.render_widget(ratatui::widgets::Clear, pill);
         frame.render_widget(
-            Line::from(text).style(Style::default().fg(crate::theme::ACCENT)),
+            Line::from(text).style(
+                Style::default()
+                    .fg(crate::theme::PILL_FG)
+                    .bg(crate::theme::PILL_BG),
+            ),
             pill,
         );
         self.pill = Some(pill);
@@ -778,7 +787,7 @@ impl TranscriptView {
                 let glyph_color = if resolved.animated {
                     blend_accent(resolved.shimmer.first().copied().unwrap_or(0))
                 } else {
-                    Color::DarkGray
+                    crate::theme::DIM
                 };
                 spans.push(Span::styled(
                     resolved.glyph.to_owned(),
@@ -790,7 +799,7 @@ impl TranscriptView {
                         let color = if resolved.animated {
                             blend_accent(resolved.shimmer.get(index).copied().unwrap_or(0))
                         } else {
-                            Color::DarkGray
+                            crate::theme::DIM
                         };
                         spans.push(Span::styled(
                             grapheme.to_owned(),
@@ -804,7 +813,7 @@ impl TranscriptView {
                     }
                     spans.push(Span::styled(
                         resolved.meta,
-                        Style::default().fg(Color::DarkGray),
+                        Style::default().fg(crate::theme::DIM),
                     ));
                 }
                 frame.render_widget(Line::from(spans), Rect::new(area.x, y, area.width, 1));
@@ -1286,7 +1295,7 @@ impl TranscriptView {
             if let Some(item) = self.source_item(row) {
                 if item.kind == ItemKind::UserText {
                     return Style::default()
-                        .fg(crate::theme::USER)
+                        .fg(crate::theme::USER_FG)
                         .bg(crate::theme::USER_BG);
                 }
             }
@@ -1295,21 +1304,21 @@ impl TranscriptView {
 
         match row.kind {
             PresentationKind::Content => Style::default().fg(crate::theme::TEXT),
-            PresentationKind::Routine => Style::default().fg(Color::DarkGray),
-            PresentationKind::Change => Style::default().fg(Color::Green),
+            PresentationKind::Routine => Style::default().fg(crate::theme::DIM),
+            PresentationKind::Change => Style::default().fg(crate::theme::DIFF_ADDED_MARK),
             PresentationKind::Activity => match row.status {
-                projection::ItemStatus::Failed => Style::default().fg(Color::Red),
+                projection::ItemStatus::Failed => Style::default().fg(crate::theme::ERROR),
                 projection::ItemStatus::Running => Style::default()
-                    .fg(Color::Cyan)
+                    .fg(crate::theme::BACKGROUND_WORK)
                     .add_modifier(Modifier::BOLD),
-                _ => Style::default().fg(Color::Yellow),
+                _ => Style::default().fg(crate::theme::WARNING),
             },
             PresentationKind::Shell => match row.status {
                 ItemStatus::Running => Style::default()
-                    .fg(Color::Cyan)
+                    .fg(crate::theme::BACKGROUND_WORK)
                     .add_modifier(Modifier::BOLD),
-                ItemStatus::Failed => Style::default().fg(Color::Red),
-                _ => Style::default().fg(Color::Blue),
+                ItemStatus::Failed => Style::default().fg(crate::theme::ERROR),
+                _ => Style::default().fg(crate::theme::SELECTION),
             },
         }
     }
@@ -1587,7 +1596,6 @@ mod tests {
     use projection::TranscriptItem;
     use projection::TranscriptItemId;
     use ratatui::backend::TestBackend;
-    use ratatui::style::Color;
     use ratatui::Terminal;
     use runtime::ActiveConversation;
 
@@ -1896,7 +1904,7 @@ line two"
             .find(|row| row.item.as_ref().is_some_and(|id| id.as_str() == "last"))
             .expect("user row");
         let style = view.row_style(row);
-        assert_eq!(style.fg, Some(crate::theme::USER));
+        assert_eq!(style.fg, Some(crate::theme::USER_FG));
         assert_eq!(style.bg, Some(crate::theme::USER_BG));
     }
 
@@ -2590,11 +2598,11 @@ line two"
     fn inline_diff_uses_full_width_add_remove_backgrounds() {
         assert_eq!(
             crate::diff_view::style(DiffLineKind::Add).bg,
-            Some(Color::Rgb(0, 84, 0))
+            Some(crate::theme::DIFF_ADDED_BG)
         );
         assert_eq!(
             crate::diff_view::style(DiffLineKind::Remove).bg,
-            Some(Color::Rgb(92, 20, 20))
+            Some(crate::theme::DIFF_REMOVED_BG)
         );
         assert_eq!(crate::diff_view::style(DiffLineKind::Context).bg, None);
     }

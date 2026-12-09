@@ -5,7 +5,6 @@
 //! background always reaches exactly the allocated row rectangle.
 
 use projection::DiffLineKind;
-use ratatui::style::Color;
 use ratatui::style::Style;
 use ratatui::text::Span;
 use unicode_width::UnicodeWidthChar;
@@ -15,10 +14,14 @@ use unicode_width::UnicodeWidthStr;
 #[must_use]
 pub(crate) fn style(kind: DiffLineKind) -> Style {
     match kind {
-        DiffLineKind::Add => Style::default().fg(Color::White).bg(Color::Rgb(0, 84, 0)),
-        DiffLineKind::Remove => Style::default().fg(Color::White).bg(Color::Rgb(92, 20, 20)),
-        DiffLineKind::Header => Style::default().fg(Color::Cyan),
-        DiffLineKind::Context => Style::default().fg(Color::Gray),
+        DiffLineKind::Add => Style::default()
+            .fg(crate::theme::TEXT_STRONG)
+            .bg(crate::theme::DIFF_ADDED_BG),
+        DiffLineKind::Remove => Style::default()
+            .fg(crate::theme::TEXT_STRONG)
+            .bg(crate::theme::DIFF_REMOVED_BG),
+        DiffLineKind::Header => Style::default().fg(crate::theme::PERMISSION),
+        DiffLineKind::Context => Style::default().fg(crate::theme::DIM),
     }
 }
 

@@ -12,7 +12,6 @@ use identity::SessionKey;
 use projection::ItemKind;
 use projection::TranscriptItem;
 use ratatui::layout::Rect;
-use ratatui::style::Color;
 use ratatui::style::Style;
 use ratatui::style::Stylize;
 use ratatui::text::Line;
@@ -204,7 +203,7 @@ impl RewindView {
         let block = Block::new()
             .borders(Borders::ALL)
             .title(title)
-            .border_style(Color::LightCyan);
+            .border_style(crate::theme::PERMISSION);
         let inner = block.inner(modal);
         frame.render_widget(block, modal);
         if inner.height < 3 || inner.width == 0 {
@@ -217,7 +216,8 @@ impl RewindView {
         let warning_height = u16::from(self.mode == RewindMode::RemoveTurns && inner.height >= 5);
         if warning_height > 0 {
             frame.render_widget(
-                Line::from(" History only — files on disk are not changed").fg(Color::Yellow),
+                Line::from(" History only — files on disk are not changed")
+                    .fg(crate::theme::WARNING),
                 Rect::new(inner.x, inner.y, inner.width, 1),
             );
         }
@@ -242,9 +242,11 @@ impl RewindView {
             let mut state = ListState::default();
             state.select(Some(self.review.selected_index()));
             frame.render_stateful_widget(
-                List::new(items)
-                    .highlight_symbol("› ")
-                    .highlight_style(Style::default().fg(Color::Black).bg(Color::LightCyan)),
+                List::new(items).highlight_symbol("› ").highlight_style(
+                    Style::default()
+                        .fg(crate::theme::INVERSE_TEXT)
+                        .bg(crate::theme::PERMISSION),
+                ),
                 list_area,
                 &mut state,
             );
@@ -267,7 +269,7 @@ impl RewindView {
             }
             RewindPreview::Files(files) => format!(" Files: {} changed", files.len()),
         };
-        frame.render_widget(Line::from(preview).fg(Color::DarkGray), preview_line);
+        frame.render_widget(Line::from(preview).fg(crate::theme::DIM), preview_line);
         let status_area = Rect::new(inner.x, inner.y + warning_height + rows + 1, inner.width, 1);
         let status = if !self.status.is_empty() {
             self.status.clone()
@@ -282,7 +284,7 @@ impl RewindView {
             }
         };
         frame.render_widget(
-            Line::from(crate::app::draw::safe_text(&status)).fg(Color::DarkGray),
+            Line::from(crate::app::draw::safe_text(&status)).fg(crate::theme::DIM),
             status_area,
         );
     }

@@ -11,7 +11,6 @@ use ratatui::layout::Constraint;
 use ratatui::layout::Direction;
 use ratatui::layout::Layout;
 use ratatui::layout::Rect;
-use ratatui::style::Color;
 use ratatui::style::Modifier;
 use ratatui::style::Style;
 use ratatui::text::Line;
@@ -159,7 +158,7 @@ impl ChangesPanel {
 
         if let Some(message) = self.status_text() {
             frame.render_widget(
-                Paragraph::new(message).style(Style::default().fg(Color::DarkGray)),
+                Paragraph::new(message).style(Style::default().fg(crate::theme::DIM)),
                 inner,
             );
             return;
@@ -226,7 +225,7 @@ impl ChangesPanel {
         let Some(file) = self.files.get(self.review.selected()) else {
             frame.render_widget(
                 Paragraph::new("Select a changed file.")
-                    .style(Style::default().fg(Color::DarkGray)),
+                    .style(Style::default().fg(crate::theme::DIM)),
                 area,
             );
             return;
@@ -236,13 +235,13 @@ impl ChangesPanel {
         if file.more && area.height > 0 {
             visible.push(Line::from(Span::styled(
                 "Additional patch content omitted by server",
-                Style::default().fg(Color::Yellow),
+                Style::default().fg(crate::theme::WARNING),
             )));
         }
         if file.patch.is_empty() {
             visible.push(Line::from(Span::styled(
                 "No patch text reported.",
-                Style::default().fg(Color::DarkGray),
+                Style::default().fg(crate::theme::DIM),
             )));
         }
         visible.extend(
@@ -280,10 +279,10 @@ impl ChangesPanel {
 
 fn file_list_item(file: &FileDiff) -> ListItem<'static> {
     let status = match file.status {
-        FileStatus::Added => ("+", Color::Green),
-        FileStatus::Deleted => ("−", Color::Red),
-        FileStatus::Modified => ("~", Color::Yellow),
-        FileStatus::Unknown => ("?", Color::DarkGray),
+        FileStatus::Added => ("+", crate::theme::DIFF_ADDED_MARK),
+        FileStatus::Deleted => ("−", crate::theme::DIFF_REMOVED_MARK),
+        FileStatus::Modified => ("~", crate::theme::WARNING),
+        FileStatus::Unknown => ("?", crate::theme::DIM),
     };
     let path = sanitize(&file.file);
     let counts = format!("+{} −{}", file.additions, file.deletions);
@@ -291,7 +290,10 @@ fn file_list_item(file: &FileDiff) -> ListItem<'static> {
         Span::styled(status.0, Style::default().fg(status.1)),
         Span::raw(" "),
         Span::raw(path),
-        Span::styled(format!("  {counts}"), Style::default().fg(Color::DarkGray)),
+        Span::styled(
+            format!("  {counts}"),
+            Style::default().fg(crate::theme::DIM),
+        ),
     ]))
 }
 

@@ -11,7 +11,6 @@ use harness_api::NativeReviewTarget;
 use ratatui::layout::Constraint;
 use ratatui::layout::Layout;
 use ratatui::layout::Rect;
-use ratatui::style::Color;
 use ratatui::style::Style;
 use ratatui::widgets::Block;
 use ratatui::widgets::Borders;
@@ -196,7 +195,7 @@ impl ReviewPicker {
             .collect();
         let mut state = ListState::default().with_selected(Some(self.selected));
         let list = List::new(items)
-            .highlight_style(Style::default().fg(Color::LightCyan))
+            .highlight_style(Style::default().fg(crate::theme::PERMISSION))
             .highlight_symbol("");
         frame.render_stateful_widget(list, rows, &mut state);
         let selected = self.selected();
@@ -207,7 +206,7 @@ impl ReviewPicker {
                 format!("{}: {}", selected.argument_label(), self.argument.text())
             };
             frame.render_widget(
-                Paragraph::new(text).style(Style::default().fg(Color::DarkGray)),
+                Paragraph::new(text).style(Style::default().fg(crate::theme::DIM)),
                 argument,
             );
         }

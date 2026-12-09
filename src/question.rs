@@ -22,7 +22,6 @@ use ratatui::layout::Constraint;
 use ratatui::layout::Direction;
 use ratatui::layout::Layout;
 use ratatui::layout::Rect;
-use ratatui::style::Color;
 use ratatui::style::Modifier;
 use ratatui::style::Style;
 use ratatui::text::Line;
@@ -429,7 +428,7 @@ impl QuestionView {
         let block = Block::default()
             .borders(Borders::ALL)
             .title(title)
-            .border_style(Style::default().fg(Color::Cyan));
+            .border_style(Style::default().fg(crate::theme::PERMISSION));
         let inner = block.inner(area);
         frame.render_widget(block, area);
         if inner.width == 0 || inner.height == 0 {
@@ -446,10 +445,10 @@ impl QuestionView {
             let selected = self.selected_field == Some(index);
             let heading_style = if selected {
                 Style::default()
-                    .fg(Color::Yellow)
+                    .fg(crate::theme::SELECTION)
                     .add_modifier(Modifier::BOLD)
             } else {
-                Style::default().fg(Color::Cyan)
+                Style::default().fg(crate::theme::PERMISSION)
             };
             let marker = if selected { "> " } else { "  " };
             let label = field.title.as_deref().unwrap_or(&field.key);
@@ -462,7 +461,7 @@ impl QuestionView {
             if let Some(description) = field.description.as_deref() {
                 lines.push(Line::from(Span::styled(
                     format!("    {description}"),
-                    Style::default().fg(Color::DarkGray),
+                    Style::default().fg(crate::theme::DIM),
                 )));
             }
             self.render_field_value(field, selected, &mut lines);
@@ -476,7 +475,7 @@ impl QuestionView {
         frame.render_widget(
             Paragraph::new(Line::from(Span::styled(
                 "Tab/↑↓ field · ←→ option · Space toggle · Ctrl+Enter/F6 answer · Ctrl+X cancel · Esc back",
-                Style::default().fg(Color::DarkGray),
+                Style::default().fg(crate::theme::DIM),
             ))),
             chunks[1],
         );
@@ -574,9 +573,9 @@ impl QuestionView {
         lines: &mut Vec<Line<'static>>,
     ) {
         let value_style = if selected {
-            Style::default().fg(Color::White)
+            Style::default().fg(crate::theme::TEXT_STRONG)
         } else {
-            Style::default().fg(Color::Gray)
+            Style::default().fg(crate::theme::DIM)
         };
         match field.kind.as_str() {
             "string" if field.options.is_empty() => {
@@ -585,7 +584,10 @@ impl QuestionView {
                     if selected {
                         let cursor = input.cursor();
                         spans.push(Span::styled(input.text()[..cursor].to_owned(), value_style));
-                        spans.push(Span::styled("|", Style::default().fg(Color::Yellow)));
+                        spans.push(Span::styled(
+                            "|",
+                            Style::default().fg(crate::theme::WARNING),
+                        ));
                         spans.push(Span::styled(input.text()[cursor..].to_owned(), value_style));
                     } else {
                         spans.push(Span::styled(input.text().to_owned(), value_style));
@@ -599,7 +601,10 @@ impl QuestionView {
                     if selected {
                         let cursor = input.cursor();
                         spans.push(Span::styled(input.text()[..cursor].to_owned(), value_style));
-                        spans.push(Span::styled("|", Style::default().fg(Color::Yellow)));
+                        spans.push(Span::styled(
+                            "|",
+                            Style::default().fg(crate::theme::WARNING),
+                        ));
                         spans.push(Span::styled(input.text()[cursor..].to_owned(), value_style));
                     } else {
                         spans.push(Span::styled(input.text().to_owned(), value_style));
@@ -620,7 +625,7 @@ impl QuestionView {
                 if field.options.is_empty() {
                     lines.push(Line::from(Span::styled(
                         "    No options were supplied",
-                        Style::default().fg(Color::DarkGray),
+                        Style::default().fg(crate::theme::DIM),
                     )));
                 }
                 for (index, option) in field.options.iter().enumerate() {
@@ -652,14 +657,14 @@ impl QuestionView {
                     if let Some(description) = option.description.as_deref() {
                         lines.push(Line::from(Span::styled(
                             format!("        {description}"),
-                            Style::default().fg(Color::DarkGray),
+                            Style::default().fg(crate::theme::DIM),
                         )));
                     }
                 }
             }
             _ => lines.push(Line::from(Span::styled(
                 format!("    Unsupported field type: {}", field.kind),
-                Style::default().fg(Color::Red),
+                Style::default().fg(crate::theme::ERROR),
             ))),
         }
     }

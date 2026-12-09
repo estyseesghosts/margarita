@@ -11,7 +11,6 @@ use harness_api::ModelRef;
 use identity::LocationKey;
 use identity::SessionKey;
 use ratatui::layout::Rect;
-use ratatui::style::Color;
 use ratatui::style::Style;
 use ratatui::style::Stylize;
 use ratatui::text::Line;
@@ -551,7 +550,7 @@ impl CatalogPicker {
         let block = Block::new()
             .borders(Borders::ALL)
             .title(title)
-            .border_style(Color::LightCyan);
+            .border_style(crate::theme::PERMISSION);
         let inner = block.inner(modal);
         frame.render_widget(block, modal);
         if inner.is_empty() {
@@ -569,7 +568,7 @@ impl CatalogPicker {
                     } else {
                         ""
                     },
-                    Style::default().fg(Color::DarkGray),
+                    Style::default().fg(crate::theme::DIM),
                 ),
             ]),
             query_area,
@@ -600,7 +599,7 @@ impl CatalogPicker {
                             entry.label.clone().into(),
                             Span::styled(
                                 format!("  {}", entry.detail),
-                                Style::default().fg(Color::DarkGray),
+                                Style::default().fg(crate::theme::DIM),
                             ),
                         ]))
                     })
@@ -608,9 +607,11 @@ impl CatalogPicker {
                 let mut state = ListState::default();
                 state.select(shown.iter().position(|index| *index == self.selected));
                 frame.render_stateful_widget(
-                    List::new(items)
-                        .highlight_symbol("› ")
-                        .highlight_style(Style::default().fg(Color::Black).bg(Color::LightCyan)),
+                    List::new(items).highlight_symbol("› ").highlight_style(
+                        Style::default()
+                            .fg(crate::theme::INVERSE_TEXT)
+                            .bg(crate::theme::PERMISSION),
+                    ),
                     list_area,
                     &mut state,
                 );
@@ -623,7 +624,7 @@ impl CatalogPicker {
                 }
                 CatalogKind::Agent => " Esc Cancel  ↑/↓ Move  Type Filter  Enter Select ",
             })
-            .fg(Color::DarkGray),
+            .fg(crate::theme::DIM),
             footer_area,
         );
     }

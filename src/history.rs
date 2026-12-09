@@ -2,7 +2,6 @@
 
 use client_core::PromptHistory;
 use ratatui::layout::Rect;
-use ratatui::style::Color;
 use ratatui::style::Style;
 use ratatui::style::Stylize;
 use ratatui::text::Line;
@@ -159,7 +158,7 @@ impl HistoryView {
         let block = Block::new()
             .borders(Borders::ALL)
             .title(format!(" History · {} ", self.title))
-            .border_style(Color::LightCyan);
+            .border_style(crate::theme::PERMISSION);
         let inner = block.inner(modal);
         frame.render_widget(block, modal);
         if inner.height < 3 || inner.width == 0 {
@@ -175,7 +174,7 @@ impl HistoryView {
                     } else {
                         ""
                     },
-                    Style::default().fg(Color::DarkGray),
+                    Style::default().fg(crate::theme::DIM),
                 ),
             ]),
             Rect::new(inner.x, inner.y, inner.width, 1),
@@ -200,15 +199,17 @@ impl HistoryView {
             let mut state = ListState::default();
             state.select(shown.iter().position(|index| *index == self.selected));
             frame.render_stateful_widget(
-                List::new(items)
-                    .highlight_symbol("› ")
-                    .highlight_style(Style::default().fg(Color::Black).bg(Color::LightCyan)),
+                List::new(items).highlight_symbol("› ").highlight_style(
+                    Style::default()
+                        .fg(crate::theme::INVERSE_TEXT)
+                        .bg(crate::theme::PERMISSION),
+                ),
                 list_area,
                 &mut state,
             );
         }
         frame.render_widget(
-            Line::from(" Esc Close  ↑/↓ Move  Type Filter  Enter Use ").fg(Color::DarkGray),
+            Line::from(" Esc Close  ↑/↓ Move  Type Filter  Enter Use ").fg(crate::theme::DIM),
             Rect::new(
                 inner.x,
                 inner.y + inner.height.saturating_sub(1),

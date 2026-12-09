@@ -5,7 +5,6 @@ use ratatui::layout::Constraint;
 use ratatui::layout::Direction;
 use ratatui::layout::Layout;
 use ratatui::layout::Rect;
-use ratatui::style::Color;
 use ratatui::style::Modifier;
 use ratatui::style::Style;
 use ratatui::text::Line;
@@ -268,15 +267,15 @@ impl JobsView {
                     Style::default().fg(crate::theme::ACCENT),
                 ),
                 Span::styled("● ", job_status_style(&job.status)),
-                Span::styled(format!("{kind:<7}"), Style::default().fg(Color::DarkGray)),
+                Span::styled(format!("{kind:<7}"), Style::default().fg(crate::theme::DIM)),
                 Span::styled(label, label_style),
                 Span::raw(" ".repeat(gap + 3)),
-                Span::styled(status, Style::default().fg(Color::DarkGray)),
+                Span::styled(status, Style::default().fg(crate::theme::DIM)),
             ]));
         }
         lines.push(Line::from(Span::styled(
             " ↑↓ select · Enter open · x kill · Esc",
-            Style::default().fg(Color::DarkGray),
+            Style::default().fg(crate::theme::DIM),
         )));
         frame.render_widget(Paragraph::new(lines), area);
     }
@@ -309,9 +308,9 @@ impl JobsView {
 
     fn freshness_style(&self) -> Style {
         match self.freshness {
-            Freshness::Stale | Freshness::Unavailable => Style::default().fg(Color::Yellow),
-            Freshness::Unsupported => Style::default().fg(Color::DarkGray),
-            Freshness::Confirmed => Style::default().fg(Color::Cyan),
+            Freshness::Stale | Freshness::Unavailable => Style::default().fg(crate::theme::WARNING),
+            Freshness::Unsupported => Style::default().fg(crate::theme::DIM),
+            Freshness::Confirmed => Style::default().fg(crate::theme::BACKGROUND_WORK),
         }
     }
 
@@ -358,7 +357,7 @@ impl JobsView {
             ]),
             Line::from(Span::styled(
                 sanitize(&details),
-                Style::default().fg(Color::DarkGray),
+                Style::default().fg(crate::theme::DIM),
             )),
         ];
         frame.render_widget(
@@ -372,7 +371,7 @@ impl JobsView {
                     "Job {} · no shell output for this task",
                     sanitize(&job_id)
                 ))
-                .style(Style::default().fg(Color::DarkGray)),
+                .style(Style::default().fg(crate::theme::DIM)),
                 regions[1],
             );
             return;
@@ -385,7 +384,7 @@ impl JobsView {
         let Some(output) = output else {
             frame.render_widget(
                 Paragraph::new("No live shell tail in this snapshot")
-                    .style(Style::default().fg(Color::DarkGray)),
+                    .style(Style::default().fg(crate::theme::DIM)),
                 regions[1],
             );
             return;
@@ -404,7 +403,7 @@ impl JobsView {
         if output.truncated {
             text.push(Line::from(Span::styled(
                 "Earlier retained shell output was truncated",
-                Style::default().fg(Color::Yellow),
+                Style::default().fg(crate::theme::WARNING),
             )));
         }
         if visible.is_empty() {
@@ -415,7 +414,7 @@ impl JobsView {
             };
             text.push(Line::from(Span::styled(
                 empty,
-                Style::default().fg(Color::DarkGray),
+                Style::default().fg(crate::theme::DIM),
             )));
         } else {
             text.extend(visible);
@@ -456,7 +455,7 @@ fn job_list_item(job: &JobInfo) -> ListItem<'static> {
             format!("{} ", status_glyph(&job.status)),
             job_status_style(&job.status),
         ),
-        Span::styled(format!("{kind}  "), Style::default().fg(Color::DarkGray)),
+        Span::styled(format!("{kind}  "), Style::default().fg(crate::theme::DIM)),
         Span::raw(sanitize(label)),
     ]))
 }
@@ -516,11 +515,11 @@ fn status_glyph(status: &str) -> &'static str {
 
 fn job_status_style(status: &str) -> Style {
     match status {
-        "running" => Style::default().fg(Color::Cyan),
-        "completed" => Style::default().fg(Color::Green),
-        "error" => Style::default().fg(Color::Red),
-        "cancelled" => Style::default().fg(Color::DarkGray),
-        _ => Style::default().fg(Color::Yellow),
+        "running" => Style::default().fg(crate::theme::BACKGROUND_WORK),
+        "completed" => Style::default().fg(crate::theme::SUCCESS),
+        "error" => Style::default().fg(crate::theme::ERROR),
+        "cancelled" => Style::default().fg(crate::theme::DIM),
+        _ => Style::default().fg(crate::theme::WARNING),
     }
 }
 

@@ -18,7 +18,6 @@ use identity::SessionKey;
 use ratatui::layout::Constraint;
 use ratatui::layout::Layout;
 use ratatui::layout::Rect;
-use ratatui::style::Color;
 use ratatui::style::Style;
 use ratatui::widgets::List;
 use ratatui::widgets::ListItem;
@@ -474,7 +473,7 @@ impl App {
                 let mut state = ListState::default().with_selected(selected);
                 let list = List::new(rows)
                     .highlight_symbol("› ")
-                    .highlight_style(Style::new().fg(Color::LightCyan));
+                    .highlight_style(Style::new().fg(crate::theme::PERMISSION));
                 frame.render_stateful_widget(list, entries, &mut state);
             }
         }
