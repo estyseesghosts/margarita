@@ -220,7 +220,7 @@ impl App {
                         self.overview.select_session(&session);
                         self.route = Route::Overview;
                     }
-                    LocalInvocation::Help => self.route = Route::Help,
+                    LocalInvocation::Help => self.open_help(),
                     LocalInvocation::Queue => self.open_queue(),
                     LocalInvocation::Export => self.route = Route::Export(Editor::new()),
                     LocalInvocation::Status => self.open_status(service, effects)?,
@@ -1511,6 +1511,25 @@ impl App {
         self.overlay_base = Some(super::OverlayBase::Conversation);
         self.route = Route::Catalog(Box::new(picker));
         Ok(())
+    }
+
+    /// Opens Help on the bottom overlay slot over the current route.
+    pub(super) fn open_help(&mut self) {
+        if self.overlay_base.is_none() {
+            self.overlay_base = Some(match self.route {
+                Route::Conversation => super::OverlayBase::Conversation,
+                Route::Overview => {
+                    if self.fresh {
+                        super::OverlayBase::Blank
+                    } else {
+                        super::OverlayBase::Overview
+                    }
+                }
+                _ => super::OverlayBase::Conversation,
+            });
+        }
+        self.help_scroll = 0;
+        self.route = Route::Help;
     }
 
     /// Restores the route a bounded popup was opened over.

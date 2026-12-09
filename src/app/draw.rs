@@ -34,9 +34,18 @@ impl App {
             self.counters.renders = self.counters.renders.saturating_add(1);
         }
         let area = frame.area();
+        self.overlay_area = Rect::default();
         if let Some(base) = self.overlay_base {
             // Paint the ordinary route first, then the bounded popup over it.
             let saved = std::mem::replace(&mut self.route, base.route());
+            if matches!(saved, Route::Help) {
+                self.overlay_area = Rect::new(
+                    area.x,
+                    area.y + 2,
+                    area.width,
+                    area.height.saturating_sub(2),
+                );
+            }
             self.render_base(frame, area);
             self.route = saved;
             if let Route::Catalog(picker) = &self.route {
@@ -54,6 +63,9 @@ impl App {
             if matches!(self.route, Route::Usage) {
                 self.render_usage(frame, area);
             }
+            if matches!(self.route, Route::Help) {
+                self.render_help_overlay(frame, area);
+            }
             // Footer clicks must not fire through a foreground popup.
             self.footer_hits.clear();
             return;
@@ -62,6 +74,12 @@ impl App {
     }
 
     fn render_base(&mut self, frame: &mut Frame<'_>, area: Rect) {
+        if self.overlay_area.height > 0 && matches!(self.route, Route::Conversation) {
+            // Overlay open: transcript takes the top via the pure layout,
+            // the overlay pane takes the bottom; no composer/footer.
+            self.render_conversation(frame, area);
+            return;
+        }
         if matches!(self.route, Route::Overview | Route::Conversation) {
             // The ↓ panel takes the footer's place while it is open.
             let panel = self
@@ -79,12 +97,17 @@ impl App {
             } else {
                 self.render_session(frame, body);
             }
-            match panel {
-                Some(selected) => {
-                    self.footer_hits.clear();
-                    self.jobs.render_panel(frame, footer, selected);
+            if self.overlay_active() && (self.overlay_area.height > 0) {
+                // Help overlay: base route paints no footer row.
+                self.footer_hits.clear();
+            } else {
+                match panel {
+                    Some(selected) => {
+                        self.footer_hits.clear();
+                        self.jobs.render_panel(frame, footer, selected);
+                    }
+                    None => self.render_footer(frame, footer),
                 }
-                None => self.render_footer(frame, footer),
             }
             return;
         }
@@ -141,34 +164,9 @@ impl App {
         match &self.route {
             Route::Overview => self.render_overview(frame, body),
             Route::Conversation => self.render_session(frame, body),
-            Route::Help => {
-                let server = self
-                    .snapshot
-                    .as_ref()
-                    .filter(|snapshot| snapshot.status == runtime::ConnectionStatus::Ready)
-                    .zip(self.session.as_ref())
-                    .and_then(|(snapshot, session)| snapshot.catalog_for(session))
-                    .and_then(|catalog| catalog.commands.loaded())
-                    .unwrap_or_default();
-                let rows = crate::help::rows(server);
-                self.help_scroll = self
-                    .help_scroll
-                    .min(rows.len().saturating_sub(usize::from(body.height.max(1))));
-                let width = rows
-                    .iter()
-                    .map(|(label, _)| unicode_width::UnicodeWidthStr::width(label.as_str()))
-                    .max()
-                    .unwrap_or(0);
-                let lines: Vec<Line<'static>> = rows
-                    .into_iter()
-                    .skip(self.help_scroll)
-                    .take(usize::from(body.height))
-                    .map(|(label, description)| {
-                        Line::from(format!("{label:<width$}   {description}"))
-                    })
-                    .collect();
-                frame.render_widget(Paragraph::new(lines), body);
-            }
+            // Help paints through the bottom overlay slot (C1-05); with
+            // no base route it still owns the screen via render_help_overlay.
+            Route::Help => {}
             Route::Queue => self.render_queue(frame, body),
             Route::Review(picker) => picker.render(frame, body),
             Route::Status => self.render_status(frame, body),
@@ -606,6 +604,59 @@ impl App {
         )
     }
 
+    /// Whether the bottom overlay slot is open over the base route.
+    pub(super) fn overlay_active(&self) -> bool {
+        self.overlay_base.is_some() || matches!(self.route, Route::Help)
+    }
+
+    /// Server commands for Help rows (same filter as completion).
+    fn help_server_commands(&self) -> Vec<harness_api::CommandInfo> {
+        self.snapshot
+            .as_ref()
+            .filter(|snapshot| snapshot.status == runtime::ConnectionStatus::Ready)
+            .zip(self.session.as_ref())
+            .and_then(|(snapshot, session)| snapshot.catalog_for(session))
+            .and_then(|catalog| catalog.commands.loaded())
+            .unwrap_or_default()
+            .to_vec()
+    }
+
+    /// Help on the bottom overlay slot (C1-05, proving content): the
+    /// transcript is painted by the base route into the layout's
+    /// transcript rect, this pane takes the bottom rows.
+    fn render_help_overlay(&mut self, frame: &mut Frame<'_>, area: Rect) {
+        use super::overlay::OverlayContent as _;
+        let rows = crate::help::rows(&self.help_server_commands());
+        let content = super::overlay::HelpContent {
+            scroll: self.help_scroll,
+            rows,
+        };
+        let total = super::overlay::total_height(content.body_rows(area.width)).max(6);
+        let layout_area = Rect::new(area.x, area.y, area.width, area.height);
+        let areas = super::layout::conversation_layout(
+            layout_area,
+            &super::layout::ScreenFacts {
+                composer_rows: 1,
+                queued_rows: 0,
+                notice_row: false,
+                agent_rows: 0,
+                overlay_rows: Some(total),
+            },
+        );
+        self.overlay_area = areas.overlay;
+        super::overlay::paint_overlay(frame, areas.overlay, &content);
+        // Keep the stored scroll inside what the clamped body can show.
+        let body_h = areas
+            .overlay
+            .height
+            .saturating_sub(super::overlay::OVERLAY_FIXED_ROWS);
+        let max_scroll = content
+            .rows
+            .len()
+            .saturating_sub(usize::from(body_h.max(1)));
+        self.help_scroll = self.help_scroll.min(max_scroll);
+    }
+
     /// The bounded usage popup: authoritative numbers over the still-painted
     /// conversation. Missing history or a stale target are named, not zeroed.
     fn render_usage(&self, frame: &mut Frame<'_>, area: Rect) {
@@ -875,7 +926,9 @@ impl App {
                 queued_rows: queued_lines.len().min(u16::MAX as usize) as u16,
                 notice_row: area.height >= 8 || has_notice,
                 agent_rows: 0,
-                overlay_rows: None,
+                // C1-05: when an overlay is open the base route only
+                // paints the transcript into the shrunken rect.
+                overlay_rows: (self.overlay_area.height > 0).then_some(self.overlay_area.height),
             },
         );
         let document = areas.transcript;
@@ -902,6 +955,13 @@ impl App {
         self.transcript_area = transcript;
         self.transcript.set_activity(activity);
         self.transcript.render(frame, transcript);
+        if self.overlay_area.height > 0 {
+            // The overlay owns the bottom rows: repaint the transcript
+            // above it (already done via the shrunken rect) and paint
+            // the pane below. Composer/footer stay hidden.
+            self.render_notice(frame, notice);
+            return;
+        }
         self.render_notice(frame, notice);
         if queued_count > 0 && !queued_area.is_empty() {
             frame.render_widget(Paragraph::new(queued_lines), queued_area);

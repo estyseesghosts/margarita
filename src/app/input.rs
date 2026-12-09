@@ -130,17 +130,13 @@ impl App {
             return self.rewind_key(service, effects, key).await;
         }
         if key.code == KeyCode::F(1) {
-            self.route = Route::Help;
+            self.open_help();
             return Ok(());
         }
         if matches!(self.route, Route::Help) {
             match key.code {
                 KeyCode::Esc => {
-                    self.route = if self.session.is_some() {
-                        Route::Conversation
-                    } else {
-                        Route::Overview
-                    };
+                    self.close_overlay();
                 }
                 KeyCode::Up => self.help_scroll = self.help_scroll.saturating_sub(1),
                 KeyCode::Down => self.help_scroll = self.help_scroll.saturating_add(1),
@@ -385,7 +381,7 @@ impl App {
             KeyCode::F(10) => self.open_catalog(CatalogKind::Model)?,
             KeyCode::F(11) => self.open_catalog(CatalogKind::Agent)?,
             KeyCode::Char('?') if modifiers.is_empty() && self.draft_is_empty() => {
-                self.route = Route::Help;
+                self.open_help();
             }
             KeyCode::Char('b') if modifiers == KeyModifiers::CONTROL => {
                 self.background_tools(service, effects)?;

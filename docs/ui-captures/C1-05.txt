@@ -1,0 +1,67 @@
+C1-05 captures: bottom overlay slot (src/app/overlay.rs), Help as proving content.
+Paint: Clear rect, PERMISSION ▔ rule row, title row, blank, body inset 2 cols, blank, hints last row.
+Transcript paints into layout transcript rect above; composer/footer hidden under overlay.
+
+80x24
+00|▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔|
+01|  Help|
+02||
+03|  /cmd0    does thing 0|
+04|  /cmd1    does thing 1|
+05|  /cmd2    does thing 2|
+06|  /cmd3    does thing 3|
+07|  /cmd4    does thing 4|
+08|  /cmd5    does thing 5|
+09|  /cmd6    does thing 6|
+10|  /cmd7    does thing 7|
+11|  /cmd8    does thing 8|
+12|  /cmd9    does thing 9|
+13|  /cmd10   does thing 10|
+14|  /cmd11   does thing 11|
+15|  /cmd12   does thing 12|
+16|  /cmd13   does thing 13|
+17|  /cmd14   does thing 14|
+18|  /cmd15   does thing 15|
+19|  /cmd16   does thing 16|
+20|  /cmd17   does thing 17|
+21|  /cmd18   does thing 18|
+22||
+23|  ↑/↓ to scroll · esc to close|
+
+120x35
+00|▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔|
+01|  Help|
+02||
+03|  /cmd0    does thing 0|
+04|  /cmd1    does thing 1|
+05|  /cmd2    does thing 2|
+06|  /cmd3    does thing 3|
+07|  /cmd4    does thing 4|
+08|  /cmd5    does thing 5|
+09|  /cmd6    does thing 6|
+10|  /cmd7    does thing 7|
+11|  /cmd8    does thing 8|
+12|  /cmd9    does thing 9|
+13|  /cmd10   does thing 10|
+14|  /cmd11   does thing 11|
+15|  /cmd12   does thing 12|
+16|  /cmd13   does thing 13|
+17|  /cmd14   does thing 14|
+18|  /cmd15   does thing 15|
+19|  /cmd16   does thing 16|
+20|  /cmd17   does thing 17|
+21|  /cmd18   does thing 18|
+22|  /cmd19   does thing 19|
+23|  /cmd20   does thing 20|
+24|  /cmd21   does thing 21|
+25|  /cmd22   does thing 22|
+26|  /cmd23   does thing 23|
+27|  /cmd24   does thing 24|
+28|  /cmd25   does thing 25|
+29|  /cmd26   does thing 26|
+30|  /cmd27   does thing 27|
+31|  /cmd28   does thing 28|
+32|  /cmd29   does thing 29|
+33||
+34|  ↑/↓ to scroll · esc to close|
+

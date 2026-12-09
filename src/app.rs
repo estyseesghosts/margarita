@@ -3,6 +3,7 @@ pub(crate) mod draw;
 mod input;
 mod layout;
 mod operations;
+mod overlay;
 mod queue;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -505,6 +506,9 @@ struct App {
     parent: Option<ParentConversation>,
     restoring_parent: Option<ParentConversation>,
     transcript_area: Rect,
+    /// The bottom overlay rect painted this frame (C1-05), or zero-sized
+    /// when no overlay is open. Mouse routing tests against it.
+    overlay_area: Rect,
     /// Painted footer segments and the actions bound to them, rebuilt each
     /// frame after width degradation so a click only hits what is visible.
     footer_hits: Vec<(Rect, crate::footer::FooterAction)>,
@@ -922,6 +926,7 @@ impl App {
             parent: None,
             restoring_parent: None,
             transcript_area: Rect::default(),
+            overlay_area: Rect::default(),
             footer_hits: Vec::new(),
             detailed: false,
             search: String::new(),
@@ -1327,12 +1332,49 @@ impl App {
         effects: &mut JoinSet<Completion>,
         mouse: crossterm::event::MouseEvent,
     ) {
-        // A bounded popup owns the foreground: no background clicks, drags or
-        // wheels may move the conversation or fire footer actions behind it.
-        if self.overlay_base.is_some() {
+        // C1-05 rect routing: while an overlay is open its rect owns the
+        // pointer. Wheel over the transcript rect still scrolls it;
+        // clicks/drags inside the overlay (and transcript clicks while
+        // the overlay owns the base) never reach the conversation.
+        let at = ratatui::layout::Position::new(mouse.column, mouse.row);
+        let in_overlay = self.overlay_active()
+            && !self.overlay_area.is_empty()
+            && self.overlay_area.contains(at);
+        if in_overlay {
+            // C1-05: no row clicks yet (C3 adds them). Wheel inside the
+            // overlay scrolls Help, the proving content.
+            if let Some(rows) = wheel_rows(mouse.kind) {
+                if matches!(self.route, Route::Help) {
+                    if rows > 0 {
+                        self.help_scroll = self.help_scroll.saturating_add(rows as usize);
+                    } else {
+                        self.help_scroll = self
+                            .help_scroll
+                            .saturating_sub(rows.unsigned_abs() as usize);
+                    }
+                }
+            }
             return;
         }
-        let at = ratatui::layout::Position::new(mouse.column, mouse.row);
+        if self.overlay_active() {
+            // Outside the overlay: wheel over the transcript scrolls it;
+            // clicks and drags on the transcript are ignored.
+            if let Some(rows) = wheel_rows(mouse.kind) {
+                let in_transcript =
+                    !self.transcript_area.is_empty() && self.transcript_area.contains(at);
+                if in_transcript && !self.changes_focused {
+                    self.transcript.scroll(
+                        rows,
+                        self.transcript_area.width,
+                        self.transcript_area.height,
+                    );
+                    if let Err(error) = self.maybe_load_older(service, effects) {
+                        self.notice_error(error.to_string());
+                    }
+                }
+            }
+            return;
+        }
         match mouse.kind {
             MouseEventKind::Down(MouseButton::Left) => {
                 self.selection = Some(crate::selection::Selection::begin(at));
@@ -5341,18 +5383,48 @@ mod tests {
         .await
         .expect("open help");
         assert!(matches!(app.route, Route::Help));
+        assert_eq!(app.overlay_base, Some(super::OverlayBase::Conversation));
         let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24))
             .expect("test backend");
         terminal.draw(|frame| app.render(frame)).expect("draw help");
+        let buffer = terminal.backend().buffer();
+        // C1-05 overlay geometry at 80x24: pane clamped to 22 rows
+        // (height-2), rule at row 2, title row 3, hints on last row 23.
+        assert_eq!(row_text(buffer, 2).trim_end(), "▔".repeat(80));
+        assert_eq!(
+            buffer.cell((0, 2)).expect("rule cell").fg,
+            crate::theme::PERMISSION
+        );
+        assert!(
+            row_text(buffer, 3).contains("Help"),
+            "{}",
+            row_text(buffer, 3)
+        );
+        assert!(
+            row_text(buffer, 5).contains("/compact"),
+            "{}",
+            row_text(buffer, 5)
+        );
+        assert_eq!(
+            row_text(buffer, 23).trim_end(),
+            "  ↑/↓ to scroll · esc to close"
+        );
+        assert!(
+            app.overlay_area.y == 2 && app.overlay_area.height == 22,
+            "{:?}",
+            app.overlay_area
+        );
+        assert!(
+            app.transcript_area.height <= 3,
+            "transcript keeps only its clamped rows above the pane: {:?}",
+            app.transcript_area
+        );
         let first: String = (0..24)
-            .map(|row| row_text(terminal.backend().buffer(), row))
+            .map(|row| row_text(buffer, row))
             .collect::<Vec<_>>()
             .join("\n");
         assert!(first.contains("/compact"), "generated rows: {first}");
-        assert!(
-            first.contains("Esc Back") || first.contains("Scroll"),
-            "{first}"
-        );
+        assert!(first.contains("esc to close"), "{first}");
         for _ in 0..80 {
             app.key(
                 &mut service,
@@ -5377,6 +5449,40 @@ mod tests {
             "{scrolled}"
         );
         service.shutdown().await.expect("shut down fixture client");
+    }
+
+    #[test]
+    fn help_overlay_at_40x12_paints_rule_title_hints_and_nothing_below() {
+        let mut app = App::new(
+            Some(SessionKey::new(
+                ServerId::new(),
+                SessionId::try_new("ses_help").expect("session"),
+            )),
+            None,
+        );
+        app.route = Route::Conversation;
+        app.open_help();
+        let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(40, 12))
+            .expect("test backend");
+        terminal.draw(|frame| app.render(frame)).expect("draw help");
+        let buffer = terminal.backend().buffer();
+        // Pane clamped to height-2 = 10 rows: rule row 2, title 3, hints 11.
+        assert_eq!(row_text(buffer, 2).trim_end(), "▔".repeat(40));
+        assert!(
+            row_text(buffer, 3).contains("Help"),
+            "{}",
+            row_text(buffer, 3)
+        );
+        assert!(
+            row_text(buffer, 11).contains("esc to close"),
+            "{}",
+            row_text(buffer, 11)
+        );
+        // Transcript's last painted line sits directly above the rule:
+        // row 1 is transcript content (welcome), never overlay chrome.
+        assert!(!row_text(buffer, 1).contains("Help"));
+        // Nothing paints below the hint row (it is the last screen row).
+        assert_eq!(buffer.area.height, 12);
     }
 
     #[tokio::test]
