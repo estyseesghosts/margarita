@@ -211,7 +211,7 @@ impl App {
                 " Esc Parent   Enter Send   F2 Sessions   F1 Help"
             }
             Route::Conversation => {
-                " Enter Send   Shift+Enter Newline   Ctrl+O Detail   F8 Expand   [/] Children   Shift+Tab Agent   Alt+E Effort   F2 Sessions   F9 Changes   F12 Jobs   F1 Help"
+                " Enter Send   Shift+Enter or Ctrl+J Newline   Ctrl+O Detail   F8 Expand   [/] Children   Shift+Tab Agent   Alt+E Effort   F2 Sessions   F9 Changes   F12 Jobs   F1 Help"
             }
             Route::Permission(_) if self.permission_fits => " Y Allow once   N Deny   Esc Back",
             Route::Permission(_) => " Enlarge terminal to review this request   Esc Back",

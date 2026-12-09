@@ -343,17 +343,38 @@ async fn run_terminal(
         crate::log::append(&format!("panic at {location}: {info}"));
         previous_hook(info);
     }));
-    let guard = TerminalGuard;
     crossterm::execute!(io::stdout(), EnableBracketedPaste, EnableMouseCapture)?;
+    // Ask supporting terminals to disambiguate Shift+Enter from Enter.
+    // Windows reports modifiers via the console API and supports_query
+    // returns false there, so nothing changes on Windows.
+    let enhanced = matches!(
+        crossterm::terminal::supports_keyboard_enhancement(),
+        Ok(true)
+    );
+    if enhanced {
+        crossterm::execute!(
+            io::stdout(),
+            crossterm::event::PushKeyboardEnhancementFlags(
+                crossterm::event::KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES,
+            )
+        )?;
+    }
+    let guard = TerminalGuard { enhanced };
     let result = app::run(&mut terminal, service, server, location, launch, storage).await;
     drop(guard);
     result
 }
 
-struct TerminalGuard;
+struct TerminalGuard {
+    enhanced: bool,
+}
 
 impl Drop for TerminalGuard {
     fn drop(&mut self) {
+        if self.enhanced {
+            let _ =
+                crossterm::execute!(io::stdout(), crossterm::event::PopKeyboardEnhancementFlags);
+        }
         let _ = crossterm::execute!(io::stdout(), DisableMouseCapture, DisableBracketedPaste);
         let _ = ratatui::try_restore();
     }

@@ -215,7 +215,16 @@ builds/tests are verified (2026-12-09, Rust 1.98.1); the physical Linux
 terminal rows, including Shift+Enter support, are recorded in the B9 matrix
 and remain pending owner verification.
 
-### Accepted limitations (2026-12-04)
+#### B9 keyboard matrix (pending owner verification)
+
+Recorded 2026-12-09 as code + unit tests only; no physical terminal was
+hand-verified by the implementer. Owner to confirm in GNOME Terminal,
+Konsole, kitty, WezTerm, Alacritty, tmux and Windows Terminal: Shift+Enter
+adds a line where the terminal supports kitty enhancement; Ctrl+J and
+trailing-backslash + Enter always add a line. The physical-terminal waiver
+above stays until that hand pass is recorded.
+
+## Accepted limitations (2026-12-04)
 
 - **Linux builds and tests are no longer waived.** Verified 2026-12-09 on
   Fedora with Rust 1.98.1 (see above). The physical-terminal matrix on Linux

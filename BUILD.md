@@ -95,7 +95,7 @@ why the event loop ended — never prompt or draft text.
 | --- | --- |
 | Enter | Send or queue the prompt |
 | Alt+Enter, Ctrl+Enter or F6 | Send into the running turn; F6 also submits a focused question |
-| Shift+Enter | Insert a newline |
+| Shift+Enter or Ctrl+J | Insert a newline (where Shift+Enter is indistinguishable, use Ctrl+J or a trailing `\` + Enter) |
 | Up / Down or Ctrl+P / Ctrl+N | Browse prompt history |
 | Down past the newest prompt | List running shells and subagents |
 | Enter / X in that list | Open the selected item / kill the shell or stop the subagent |
@@ -136,6 +136,9 @@ why the event loop ended — never prompt or draft text.
 
 A model or variant change applies when you send the next message. On the
 overview, the agent, model and effort keys choose what a new session starts with.
+
+Inside tmux, Shift+Enter needs `set -s extended-keys on` (and
+`extended-keys-format csi-u` on tmux ≥ 3.5); otherwise use Ctrl+J.
 
 ## Mouse
 

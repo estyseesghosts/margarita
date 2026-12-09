@@ -223,6 +223,11 @@ impl App {
             KeyCode::Enter if modifiers.contains(KeyModifiers::SHIFT) => {
                 self.edit(service, |editor| editor.insert("\n"));
             }
+            // Ctrl+J is the LF key most terminals send distinctly on every
+            // platform, including where Shift+Enter is indistinguishable.
+            KeyCode::Char('j') if modifiers == KeyModifiers::CONTROL => {
+                self.edit(service, |editor| editor.insert("\n"));
+            }
             // An empty prompt gives Enter and Space to the selected item.
             KeyCode::Enter | KeyCode::Char(' ')
                 if modifiers.is_empty()
@@ -234,6 +239,14 @@ impl App {
                 self.steer(service, effects).await?;
             }
             KeyCode::F(6) => self.steer(service, effects).await?,
+            // A backslash right before plain Enter turns into a newline:
+            // the fallback that works in every terminal.
+            KeyCode::Enter if modifiers.is_empty() && self.draft_ends_with_backslash() => {
+                self.edit(service, |editor| {
+                    editor.backspace();
+                    editor.insert("\n")
+                });
+            }
             KeyCode::Enter => self.submit(service, effects, false).await?,
             KeyCode::Char('f') if modifiers.contains(KeyModifiers::CONTROL) => {
                 self.route = Route::Search(Editor::with_text(self.search.clone()));

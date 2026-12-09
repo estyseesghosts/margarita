@@ -259,6 +259,7 @@ on Linux with Rust 1.98.1. One commit per task; see each commit message.
 | B6 | Done — begin_open does local work + select_session sync, spawns subscribe/storage reads as Completion::Opened handled in complete_opened (recovery unchanged, late completions for a superseded session dropped); Opening session… notice via opening flag; open() kept as driving wrapper for tests; test opening_a_then_b_quickly_ignores_the_late_completion. |
 | B7 | Done — row_style uses source_index via source_item instead of reverse-scanning all loaded items; tests row_style_uses_the_index_for_a_user_row (5,000 items) and ignored measure_paint_with_many_loaded_items (69.6us release paint). |
 | B8 | Done — one long-lived arboard::Clipboard in OnceLock<Mutex<>>, SSH sessions (no DISPLAY/WAYLAND_DISPLAY on Linux) go straight to OSC 52, tmux passthrough wrapping, wayland-data-control feature enabled and dependency_boundary passes; tests tmux_wrapping_doubles_escapes_and_wraps_the_sequence, an_ssh_session_without_a_display_skips_the_desktop_clipboard. Manual X11/Wayland/SSH copy checks pending owner verification. |
+| B9 | Done (code/tests) — DISAMBIGUATE_ESCAPE_CODES pushed when supported and popped in TerminalGuard Drop; Ctrl+J and backslash+Enter newline fallbacks; hint updated; BUILD tmux note; test ctrl_j_and_backslash_enter_insert_newlines. Physical terminal matrix pending owner verification (see verification doc). |
 
 ## Rewrite cleanup after the plan tasks
 

@@ -1465,6 +1465,17 @@ impl App {
         self.submit(service, effects, true).await
     }
 
+    fn draft_ends_with_backslash(&self) -> bool {
+        self.session
+            .as_ref()
+            .and_then(|session| self.drafts.get(session))
+            .is_some_and(|draft| {
+                let text = draft.editor.text();
+                let cursor = draft.editor.cursor();
+                cursor > 0 && text[..cursor].ends_with('\\')
+            })
+    }
+
     fn draft_is_empty(&self) -> bool {
         self.session
             .as_ref()
@@ -5571,6 +5582,66 @@ mod tests {
             assert_eq!(state.compact_requests, 1);
             assert!(state.admitted_prompts.is_empty());
         }
+        service.shutdown().await.expect("shut down fixture client");
+    }
+
+    #[tokio::test]
+    async fn ctrl_j_and_backslash_enter_insert_newlines() {
+        let fake = FakeServer::start(FakeConfig::long(1))
+            .await
+            .expect("fake OpenCode");
+        let (_state, mut service, session) = connect_fake(&fake);
+        let server = session.server();
+        service
+            .ready_snapshot(server)
+            .await
+            .expect("fake server ready");
+        let mut app = App::new(None, None);
+        app.open(&mut service, session.clone())
+            .await
+            .expect("open fixture conversation");
+        let location = LocationKey::try_new("/srv/long").expect("fixture directory");
+        let mut effects = JoinSet::new();
+        app.edit(&mut service, |editor| {
+            editor.set_text("line one".to_owned());
+            true
+        });
+        app.key(
+            &mut service,
+            &mut effects,
+            server,
+            &location,
+            KeyEvent::new(KeyCode::Char('j'), KeyModifiers::CONTROL),
+        )
+        .await
+        .expect("Ctrl+J");
+        assert_eq!(
+            app.drafts.get(&session).expect("draft").editor.text(),
+            "line one\n"
+        );
+        app.edit(&mut service, |editor| {
+            editor.set_text("ends with slash\\".to_owned());
+            true
+        });
+        app.key(
+            &mut service,
+            &mut effects,
+            server,
+            &location,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        )
+        .await
+        .expect("backslash Enter");
+        assert_eq!(
+            app.drafts.get(&session).expect("draft").editor.text(),
+            "ends with slash\n",
+            "the backslash is replaced by a newline, nothing submitted"
+        );
+        assert!(effects.is_empty(), "no prompt was submitted");
+        assert!(
+            fake.state().lock().await.admitted_prompts.is_empty(),
+            "nothing reached the server"
+        );
         service.shutdown().await.expect("shut down fixture client");
     }
 
