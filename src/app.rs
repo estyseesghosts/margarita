@@ -841,6 +841,21 @@ fn draw(terminal: &mut DefaultTerminal, app: &mut App) -> Result<()> {
             if let Some(selection) = &app.selection {
                 selection.highlight(frame.buffer_mut());
             }
+            // C1-02: downsample once per frame on the buffer (256-colour
+            // terminals and tmux without Tc/RGB, or NO_COLOR). Symbols are
+            // untouched, so the last_frame read-back for copy still works.
+            if crate::theme::color_mode() != crate::theme::ColorMode::Rgb {
+                let area = frame.buffer_mut().area;
+                for y in area.top()..area.bottom() {
+                    for x in area.left()..area.right() {
+                        if let Some(cell) = frame.buffer_mut().cell_mut((x, y)) {
+                            cell.fg = crate::theme::downsample(cell.fg);
+                            cell.bg = crate::theme::downsample(cell.bg);
+                            cell.underline_color = crate::theme::downsample(cell.underline_color);
+                        }
+                    }
+                }
+            }
         })
         .map(|frame| frame.buffer.clone());
     crossterm::execute!(std::io::stdout(), EndSynchronizedUpdate)?;

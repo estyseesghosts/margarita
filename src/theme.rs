@@ -74,3 +74,191 @@ pub(crate) const fn components(color: Color) -> Option<(u8, u8, u8)> {
 pub(crate) const fn from_components(r: u8, g: u8, b: u8) -> Color {
     Color::Rgb(r, g, b)
 }
+
+/// How much colour the terminal can show, decided once at startup.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ColorMode {
+    /// Truecolour (RGB) output.
+    Rgb,
+    /// xterm-256 output; RGB roles are downsampled once per frame.
+    Indexed256,
+    /// No colours (`NO_COLOR`); every colour maps to `Color::Reset`.
+    Reset,
+}
+
+static COLOR_MODE: std::sync::OnceLock<ColorMode> = std::sync::OnceLock::new();
+
+/// The colour mode decided from the process environment, exactly once.
+#[must_use]
+pub(crate) fn color_mode() -> ColorMode {
+    *COLOR_MODE.get_or_init(|| {
+        let env: std::collections::HashMap<String, String> = std::env::vars().collect();
+        detect_color_mode(&env)
+    })
+}
+
+/// Pure environment decision, so the matrix is testable without mutating
+/// the process environment.
+///
+/// Rules, in order: non-empty `NO_COLOR` wins (no colours). Inside tmux
+/// (`TMUX` set) the mode is 256 unless `MARGARITA_TRUECOLOR=1`. Otherwise
+/// truecolour when `COLORTERM` is `truecolor`/`24bit`, `WT_SESSION` is set,
+/// or `TERM_PROGRAM` is WezTerm/iTerm.app/vscode; anything else is 256.
+#[must_use]
+pub(crate) fn detect_color_mode(env: &std::collections::HashMap<String, String>) -> ColorMode {
+    let nonempty = |key: &str| env.get(key).is_some_and(|value| !value.is_empty());
+    if nonempty("NO_COLOR") {
+        return ColorMode::Reset;
+    }
+    let truecolor_hint = matches!(
+        env.get("COLORTERM").map(String::as_str),
+        Some("truecolor" | "24bit")
+    ) || env.contains_key("WT_SESSION")
+        || matches!(
+            env.get("TERM_PROGRAM").map(String::as_str),
+            Some("WezTerm" | "iTerm.app" | "vscode")
+        );
+    if env.contains_key("TMUX") && env.get("MARGARITA_TRUECOLOR").map(String::as_str) != Some("1") {
+        return ColorMode::Indexed256;
+    }
+    if truecolor_hint {
+        ColorMode::Rgb
+    } else {
+        ColorMode::Indexed256
+    }
+}
+
+/// Maps one colour for the active mode: RGB roles stay as they are in
+/// truecolour, become the nearest xterm-256 index in 256 mode (cube vs
+/// grey ramp by squared distance), and become `Color::Reset` under
+/// `NO_COLOR`. Non-RGB colours (including `Color::Reset`) are untouched
+/// except in `Reset` mode, where every colour becomes `Color::Reset`
+/// (modifiers are kept by the caller, on the cell).
+#[must_use]
+pub(crate) fn downsample(color: Color) -> Color {
+    match color_mode() {
+        ColorMode::Rgb => color,
+        ColorMode::Reset => Color::Reset,
+        ColorMode::Indexed256 => nearest_256(color),
+    }
+}
+
+/// The nearest xterm-256 index for an RGB colour; other colours pass
+/// through unchanged (so the spec's known values hold in tests regardless
+/// of the process environment).
+#[must_use]
+pub(crate) fn nearest_256(color: Color) -> Color {
+    let Color::Rgb(r, g, b) = color else {
+        return color;
+    };
+    const LEVELS: [u8; 6] = [0, 95, 135, 175, 215, 255];
+    let mut best_index = 16u8;
+    let mut best_distance = u32::MAX;
+    let sq = |x: u8, y: u8, z: u8| -> u32 {
+        let dr = i32::from(r) - i32::from(x);
+        let dg = i32::from(g) - i32::from(y);
+        let db = i32::from(b) - i32::from(z);
+        (dr * dr + dg * dg + db * db) as u32
+    };
+    for ri in 0..6u8 {
+        for gi in 0..6u8 {
+            for bi in 0..6u8 {
+                let d = sq(
+                    LEVELS[usize::from(ri)],
+                    LEVELS[usize::from(gi)],
+                    LEVELS[usize::from(bi)],
+                );
+                if d < best_distance {
+                    best_distance = d;
+                    best_index = 16 + ri * 36 + gi * 6 + bi;
+                }
+            }
+        }
+    }
+    for step in 0..24u8 {
+        let level = 8 + 10 * step;
+        let d = sq(level, level, level);
+        if d < best_distance {
+            best_distance = d;
+            best_index = 232 + step;
+        }
+    }
+    Color::Indexed(best_index)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use super::detect_color_mode;
+    use super::nearest_256;
+    use super::Color;
+    use super::ColorMode;
+
+    fn env(pairs: &[(&str, &str)]) -> HashMap<String, String> {
+        pairs
+            .iter()
+            .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+            .collect()
+    }
+
+    #[test]
+    fn known_colours_map_to_their_xterm_indices() {
+        assert_eq!(nearest_256(Color::Rgb(0, 0, 0)), Color::Indexed(16));
+        assert_eq!(nearest_256(Color::Rgb(255, 255, 255)), Color::Indexed(231));
+        assert_eq!(nearest_256(Color::Rgb(128, 128, 128)), Color::Indexed(244));
+        assert_eq!(nearest_256(Color::Reset), Color::Reset);
+        assert_eq!(nearest_256(Color::Indexed(59)), Color::Indexed(59));
+    }
+
+    #[test]
+    fn environment_matrix_follows_the_spec() {
+        // NO_COLOR (non-empty) beats every other hint.
+        assert_eq!(
+            detect_color_mode(&env(&[("NO_COLOR", "1"), ("COLORTERM", "truecolor")])),
+            ColorMode::Reset
+        );
+        assert_eq!(
+            detect_color_mode(&env(&[("NO_COLOR", "")])),
+            ColorMode::Indexed256
+        );
+        // Truecolour hints.
+        for pairs in [
+            vec![("COLORTERM", "truecolor")],
+            vec![("COLORTERM", "24bit")],
+            vec![("TERM_PROGRAM", "WezTerm")],
+            vec![("TERM_PROGRAM", "iTerm.app")],
+            vec![("TERM_PROGRAM", "vscode")],
+        ] {
+            assert_eq!(detect_color_mode(&env(&pairs)), ColorMode::Rgb, "{pairs:?}");
+        }
+        // WT_SESSION present (even empty) is a hint.
+        let mut wt = HashMap::new();
+        wt.insert("WT_SESSION".to_owned(), String::new());
+        assert_eq!(detect_color_mode(&wt), ColorMode::Rgb);
+        // No hints -> 256.
+        assert_eq!(detect_color_mode(&env(&[])), ColorMode::Indexed256);
+        assert_eq!(
+            detect_color_mode(&env(&[("COLORTERM", "yes")])),
+            ColorMode::Indexed256
+        );
+        // tmux clamps to 256 unless MARGARITA_TRUECOLOR=1.
+        assert_eq!(
+            detect_color_mode(&env(&[("TMUX", "/tmp/tmux"), ("COLORTERM", "truecolor")])),
+            ColorMode::Indexed256
+        );
+        assert_eq!(
+            detect_color_mode(&env(&[
+                ("TMUX", "/tmp/tmux"),
+                ("COLORTERM", "truecolor"),
+                ("MARGARITA_TRUECOLOR", "1")
+            ])),
+            ColorMode::Rgb
+        );
+        assert_eq!(
+            detect_color_mode(&env(&[("TMUX", "/tmp/tmux"), ("MARGARITA_TRUECOLOR", "1")])),
+            ColorMode::Indexed256,
+            "the opt-in alone is not a truecolour hint"
+        );
+    }
+}

@@ -1,0 +1,45 @@
+C1-02 captures: colour-mode downsampling only. No layout/text/glyph change;
+the 80x24 and 120x35 text dumps are unchanged from C1-01.
+Colour behaviour is covered by theme unit tests (env matrix +
+#000000->16, #ffffff->231, #808080->244) and the once-per-frame
+buffer pass in app::draw.
+
+80x24
+00|          hey!|
+01|  /\_/\   connecting…       ← overview|
+02| ( o.o )  /work/margarita   alt+p model|
+03|  > ^ <   margarita v0.2.2  ctrl+o full transcript · f1 binds|
+04||
+05||
+06||
+07||
+08||
+09||
+10||
+11||
+12||
+13||
+14||
+15||
+16||
+17||
+18||
+19||
+20|────────────────────────────────────────────────────────────────────────────────|
+21|❯ ← overview|
+22|────────────────────────────────────────────────────────────────────────────────|
+23| connecting · stale · cost —|
+100x30
+
+120x36
+00|          hey!|
+01|  /\_/\   connecting…       ← overview|
+02| ( o.o )  /work/margarita   alt+p model|
+03|  > ^ <   margarita v0.2.2  ctrl+o full transcript · f1 binds|
+04||
+05||
+06||
+07||
+08||
+09||
+10||
