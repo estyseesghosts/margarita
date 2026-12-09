@@ -174,6 +174,7 @@ fn dot_color(status: ItemStatus, reduced_motion: bool) -> ratatui::style::Color 
 enum Node<'a> {
     Tool(&'a ToolChild),
     Group(Vec<&'a ToolChild>),
+    Agents(Vec<&'a ToolChild>),
 }
 
 /// Lays out a routine burst (or a single activity call) as reference nodes.
@@ -184,6 +185,7 @@ pub(super) fn routine(row: &PresentationRow, context: &Context<'_>) -> Vec<Layou
         match node {
             Node::Tool(child) => tool_block(&mut lines, child, context),
             Node::Group(children) => group_block(&mut lines, &children, context),
+            Node::Agents(children) => agents_block(&mut lines, &children, context),
         }
     }
     lines
@@ -208,7 +210,24 @@ fn fold(children: &[ToolChild], mode: Mode) -> Vec<Node<'_>> {
     }
     let mut segment: Vec<&ToolChild> = Vec::new();
     let mut segment_edit = false;
-    for child in children {
+    let mut index = 0usize;
+    while index < children.len() {
+        let child = &children[index];
+        if is_delegate(child) {
+            let start = index;
+            while index < children.len() && is_delegate(&children[index]) {
+                index += 1;
+            }
+            let run = &children[start..index];
+            emit_segment(&mut nodes, &mut segment, segment_edit);
+            if run.len() == 1 {
+                nodes.push(Node::Tool(&run[0]));
+            } else {
+                nodes.push(Node::Agents(run.iter().collect()));
+            }
+            continue;
+        }
+        index += 1;
         if !is_foldable(child) {
             emit_segment(&mut nodes, &mut segment, segment_edit);
             nodes.push(Node::Tool(child));
@@ -396,6 +415,107 @@ fn push_spans(lines: &mut Vec<LayoutLine>, spans: Vec<Span<'static>>, hit: Optio
     lines.push(LayoutLine { spans, start, hit });
 }
 
+fn is_delegate(child: &ToolChild) -> bool {
+    projection::classify(&child.name) == ToolCategory::Delegate
+        || child.name.eq_ignore_ascii_case("delegate")
+}
+
+/// Inline agent tree for consecutive Compact delegate launches (C2-10).
+fn agents_block(lines: &mut Vec<LayoutLine>, children: &[&ToolChild], context: &Context<'_>) {
+    let Some(first) = children.first() else {
+        return;
+    };
+    blank(lines);
+    let expanded = context.groups.contains(&first.id);
+    let any_running = children
+        .iter()
+        .any(|child| child.status == ItemStatus::Running);
+    let failed = children
+        .iter()
+        .filter(|child| child.status == ItemStatus::Failed)
+        .count();
+    let dot = if failed > 0 {
+        theme::ERROR
+    } else if any_running {
+        dot_color(ItemStatus::Running, context.reduced_motion)
+    } else {
+        theme::SUCCESS
+    };
+    let mut label = if any_running {
+        format!("Running {} agents…", children.len())
+    } else {
+        format!("{} agents finished", children.len())
+    };
+    if failed > 0 {
+        label.push_str(&format!(" · {failed} failed"));
+    }
+    let bold = Style::default()
+        .fg(theme::TEXT_STRONG)
+        .add_modifier(Modifier::BOLD);
+    push_spans(
+        lines,
+        vec![
+            Span::styled("● ", Style::default().fg(dot)),
+            Span::styled(super::clip(&label, context.width.saturating_sub(2)), bold),
+        ],
+        Some(Hit::Group(first.id.clone())),
+    );
+    if expanded {
+        for child in children {
+            push_spans(
+                lines,
+                title_spans(child, context.width, context.reduced_motion, "   "),
+                Some(Hit::Tool(child.id.clone())),
+            );
+            if child.status == ItemStatus::Completed && is_delegate(child) {
+                push(
+                    lines,
+                    super::clip("     ⎿  Done", context.width),
+                    Style::default().fg(theme::DIM),
+                    None,
+                );
+            }
+        }
+        return;
+    }
+    let total = children.len();
+    for (index, child) in children.iter().enumerate() {
+        let branch = if index + 1 == total {
+            "└─ "
+        } else {
+            "├─ "
+        };
+        let label = super::sanitize(child.label.lines().next().unwrap_or_default());
+        let (_, subject, _) = split_label(&label);
+        let subject = subject.unwrap_or(&label);
+        let status = status_label(child.status);
+        let status_style = if child.status == ItemStatus::Failed {
+            Style::default().fg(theme::ERROR)
+        } else {
+            Style::default().fg(theme::DIM)
+        };
+        let prefix = format!("     {branch}");
+        let used = unicode_width::UnicodeWidthStr::width(prefix.as_str());
+        let fitted = crate::ui::truncate_end(
+            subject,
+            context
+                .width
+                .saturating_sub(used + 3 + unicode_width::UnicodeWidthStr::width(status))
+                .max(1),
+        );
+        push_spans(
+            lines,
+            vec![
+                Span::styled(prefix, Style::default().fg(theme::DIM)),
+                Span::styled(fitted, Style::default().fg(theme::TEXT)),
+                Span::styled("   ", Style::default().fg(theme::DIM)),
+                Span::styled(status.to_owned(), status_style),
+            ],
+            None,
+        );
+    }
+}
+
 fn group_block(lines: &mut Vec<LayoutLine>, children: &[&ToolChild], context: &Context<'_>) {
     let Some(first) = children.first() else {
         return;
@@ -538,6 +658,14 @@ fn tool_block(lines: &mut Vec<LayoutLine>, child: &ToolChild, context: &Context<
     );
     if child.status == ItemStatus::Running {
         shell_tail_lines(lines, child, context);
+    }
+    if child.status == ItemStatus::Completed && is_delegate(child) {
+        push(
+            lines,
+            super::clip("  ⎿  Done", context.width),
+            Style::default().fg(theme::DIM),
+            None,
+        );
     }
     let open = context.mode == Mode::Detailed
         || context.tools.contains(&child.id)

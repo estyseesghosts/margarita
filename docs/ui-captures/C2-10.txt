@@ -1,0 +1,29 @@
+C2-10 captures: subagent groups (Node::Agents, Compact only) — header coloured by group, tree rows with subject + status, Hit::Group expansion into tool rows; single completed delegate keeps its row plus '⎿  Done'. 80x24:
+agents-80x24
+00||
+01|● Running 3 agents… · 1 failed|
+02|     ├─ reviewer   running|
+03|     ├─ tester   done|
+04|     └─ fixer   failed|
+05||
+06||
+
+Expanded:
+agents-expanded-80
+|
+● Running 3 agents… · 1 failed|
+   ● Delegate(reviewer)|
+   ● Delegate(tester)|
+     ⎿  Done|
+   ● Delegate(fixer)|
+agents-120x35
+
+120x35:
+agents-120x35
+00||
+01|● Running 3 agents… · 1 failed|
+02|     ├─ reviewer   running|
+03|     ├─ tester   done|
+04|     └─ fixer   failed|
+05||
+06||

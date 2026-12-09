@@ -2931,6 +2931,50 @@ line two"
                 println!("{row:02}|{text}| bg:{bg}");
             }
         }
+        // C2-10 subagent groups: 3 agents with a failure, and expansion.
+        {
+            let d = |id: &str, who: &str, status: ItemStatus| {
+                let mut c = child(id, &format!("Delegate {who}"), status);
+                c.name = "delegate".to_owned();
+                c
+            };
+            let conv = conversation_items(
+                key.clone(),
+                vec![group_item(
+                    "ag",
+                    vec![
+                        d("a1", "reviewer", ItemStatus::Running),
+                        d("a2", "tester", ItemStatus::Completed),
+                        d("a3", "fixer", ItemStatus::Failed),
+                    ],
+                )],
+            );
+            for (w, h) in [(80u16, 24u16), (120, 35)] {
+                let mut v = TranscriptView::new();
+                v.apply(Some(&conv), false, &[]);
+                let mut term = Terminal::new(TestBackend::new(w, h)).expect("agents terminal");
+                term.draw(|f| v.render(f, f.area())).expect("draw");
+                let buf = term.backend().buffer();
+                println!("agents-{w}x{h}");
+                for row in 0..h {
+                    let text: String = (0..w)
+                        .filter_map(|col| buf.cell((col, row)))
+                        .map(|cell| cell.symbol().to_owned())
+                        .collect::<String>()
+                        .trim_end()
+                        .to_owned();
+                    println!("{row:02}|{text}|");
+                }
+                // Expansion paints individual tool rows under the header.
+                v.expanded_groups
+                    .insert(TranscriptItemId::from_encoded("a1"));
+                let text = rendered(&v.row_lines(0, w));
+                println!("agents-expanded-{w}");
+                for line in text.lines().take(8) {
+                    println!("{line}|");
+                }
+            }
+        }
         // C2-09 running shell tail (aged past 2 s) and a shell entry.
         {
             let mut shell_child = child("sh1", "Shell cargo test", ItemStatus::Running);
@@ -3366,6 +3410,95 @@ line two"
         assert_eq!(title.spans[0].style.fg, Some(crate::theme::SHELL));
         assert_eq!(title.spans[2].style.fg, Some(crate::theme::TEXT));
         assert_eq!(title.spans[2].style.bg, Some(crate::theme::SHELL_BG));
+    }
+
+    fn delegate(id: &str, label: &str, status: ItemStatus) -> ToolChild {
+        let mut c = child(id, label, status);
+        c.name = "delegate".to_owned();
+        c
+    }
+
+    #[test]
+    fn three_agents_render_header_tree_and_failure_count() {
+        let key = session("ses_a");
+        let full = conversation_items(
+            key,
+            vec![group_item(
+                "g",
+                vec![
+                    delegate("a1", "Delegate reviewer", ItemStatus::Running),
+                    delegate("a2", "Delegate tester", ItemStatus::Completed),
+                    delegate("a3", "Delegate fixer", ItemStatus::Failed),
+                ],
+            )],
+        );
+        let mut view = TranscriptView::new();
+        view.apply(Some(&full), false, &[]);
+        let text = rendered(&view.row_lines(0, 80));
+        assert!(text.contains("● Running 3 agents…"), "{text}");
+        assert!(text.contains("├─ reviewer"), "{text}");
+        assert!(text.contains("├─ tester"), "{text}");
+        assert!(text.contains("└─ fixer"), "{text}");
+        assert!(text.contains("failed"), "{text}");
+    }
+
+    #[test]
+    fn finished_agents_header_counts_failures() {
+        let key = session("ses_a");
+        let full = conversation_items(
+            key,
+            vec![group_item(
+                "g",
+                vec![
+                    delegate("a1", "Delegate reviewer", ItemStatus::Completed),
+                    delegate("a2", "Delegate tester", ItemStatus::Failed),
+                    delegate("a3", "Delegate fixer", ItemStatus::Completed),
+                ],
+            )],
+        );
+        let mut view = TranscriptView::new();
+        view.apply(Some(&full), false, &[]);
+        let text = rendered(&view.row_lines(0, 80));
+        assert!(text.contains("3 agents finished · 1 failed"), "{text}");
+    }
+
+    #[test]
+    fn single_delegate_stays_a_tool_row_with_done_line() {
+        let key = session("ses_a");
+        let full = conversation_items(
+            key,
+            vec![group_item(
+                "g",
+                vec![delegate("a1", "Delegate reviewer", ItemStatus::Completed)],
+            )],
+        );
+        let mut view = TranscriptView::new();
+        view.apply(Some(&full), false, &[]);
+        let text = rendered(&view.row_lines(0, 80));
+        assert!(text.contains("● Delegate(reviewer)"), "{text}");
+        assert!(text.contains("  ⎿  Done"), "{text}");
+    }
+
+    #[test]
+    fn agents_expand_on_toggle_into_tool_rows() {
+        let key = session("ses_a");
+        let full = conversation_items(
+            key,
+            vec![group_item(
+                "g",
+                vec![
+                    delegate("a1", "Delegate reviewer", ItemStatus::Completed),
+                    delegate("a2", "Delegate tester", ItemStatus::Completed),
+                ],
+            )],
+        );
+        let mut view = TranscriptView::new();
+        view.apply(Some(&full), false, &[]);
+        view.expanded_groups
+            .insert(TranscriptItemId::from_encoded("a1"));
+        let text = rendered(&view.row_lines(0, 80));
+        assert!(text.contains("● Delegate(reviewer)"), "{text}");
+        assert!(text.contains("● Delegate(tester)"), "{text}");
     }
 
     #[test]
