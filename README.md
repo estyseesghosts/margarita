@@ -52,6 +52,7 @@ Known gaps:
 | [Parity matrix](docs/opencode-parity.md) | Feature-by-feature OpenCode coverage |
 | [Controller map](docs/controller-responsibilities.md) | State ownership, captured targets and dependency boundary |
 | [Migration plan](docs/marg-rs-ui-migration-plan.md) | Task plan for the UI rewrite |
+| [Implementation package](docs/margarita-implementation-package/) | Workstreams A, B and C (including C1 UI foundations) |
 | [Progress record](docs/ui-migration-progress.md) | Work done against the plan |
 | [Interface reference](docs/claudecode.md) | Terminal interface behaviour |
 | [Core and utility reference](docs/coreutil.md) | Core and utility notes |
