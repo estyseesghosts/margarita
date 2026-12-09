@@ -88,7 +88,7 @@ enum Route {
     Plan(Box<crate::plan::PlanView>),
     Rewind(Box<crate::rewind::RewindView>),
     Review(Box<crate::review::ReviewPicker>),
-    Permission(Box<PermissionView>),
+    Permission(Box<PermissionScreen>),
 }
 
 /// The route a temporary bounded popup was opened over. Closing the popup
@@ -210,6 +210,63 @@ enum Completion {
         session: SessionKey,
         result: Result<Vec<harness_api::UsageLimit>, String>,
     },
+}
+
+/// One reply a permission request accepts, as a selectable row.
+#[derive(Clone, Debug)]
+pub(crate) struct PermissionChoice {
+    pub(crate) reply: PermissionReply,
+    pub(crate) label: String,
+    pub(crate) key: char,
+}
+
+/// Builds the choices a request accepts, in Once/Always/Reject order.
+fn permission_choices(request: &harness_api::PermissionRequest) -> Vec<PermissionChoice> {
+    let mut choices = Vec::new();
+    for reply in [
+        PermissionReply::Once,
+        PermissionReply::Always,
+        PermissionReply::Reject,
+    ] {
+        if !request.decisions.contains(&reply) {
+            continue;
+        }
+        let (label, key) = match reply {
+            PermissionReply::Once => ("Yes".to_owned(), 'y'),
+            PermissionReply::Always => {
+                let mut label = "Yes, and don't ask again".to_owned();
+                if !request.save.is_empty() {
+                    label.push_str(" for: ");
+                    label.push_str(&request.save.join(", "));
+                }
+                (label, 'a')
+            }
+            PermissionReply::Reject => ("No".to_owned(), 'n'),
+        };
+        choices.push(PermissionChoice { reply, label, key });
+    }
+    choices
+}
+
+/// The permission route's view state: the request, its choices, the
+/// selected choice and the body scroll offset.
+pub(crate) struct PermissionScreen {
+    pub(crate) view: PermissionView,
+    pub(crate) choices: Vec<PermissionChoice>,
+    pub(crate) selected: usize,
+    pub(crate) scroll: usize,
+}
+
+impl PermissionScreen {
+    fn new(view: PermissionView) -> Self {
+        let choices = permission_choices(&view.request);
+        Self {
+            view,
+            choices,
+            selected: 0,
+            scroll: 0,
+        }
+    }
 }
 
 /// One location's last-read permission policy, for the status overlay.
@@ -441,7 +498,6 @@ struct App {
     #[cfg(test)]
     counters: RuntimeCounters,
     storage: Option<storage_redb::StorageHandle>,
-    permission_fits: bool,
     /// Pending permission and form presentation owned by the request inbox.
     requests: crate::requests::RequestInbox,
     transcript: TranscriptView,
@@ -802,7 +858,6 @@ impl App {
             #[cfg(test)]
             counters: RuntimeCounters::default(),
             storage,
-            permission_fits: false,
             requests: crate::requests::RequestInbox::default(),
             transcript: TranscriptView::new(),
             parent: None,
@@ -2433,7 +2488,7 @@ impl App {
         let form = self.requests.form(key).cloned();
         let location = self.requests.location_form(key).cloned();
         if let Some(permission) = permission {
-            self.route = Route::Permission(Box::new(permission));
+            self.route = Route::Permission(Box::new(PermissionScreen::new(permission)));
         } else if let Some(form) = form {
             let question = self
                 .requests
@@ -2482,32 +2537,67 @@ impl App {
                 return Ok(());
             };
             self.requests
-                .dismiss_key(crate::requests::permission_key(&permission));
+                .dismiss_key(crate::requests::permission_key(&permission.view));
             return Ok(());
         }
-        let Route::Permission(permission) = &self.route else {
+        if key.kind != KeyEventKind::Press || !key.modifiers.is_empty() {
             return Ok(());
-        };
+        }
         let Some(session) = self.session.clone() else {
             return Ok(());
         };
-        if self.interaction_pending.contains(&session)
-            || !self.permission_fits
-            || key.kind != KeyEventKind::Press
-            || !key.modifiers.is_empty()
-        {
+        if self.interaction_pending.contains(&session) {
             return Ok(());
         }
-        let reply = match key.code {
-            KeyCode::Char('y') => PermissionReply::Once,
-            KeyCode::Char('n') => PermissionReply::Reject,
-            _ => return Ok(()),
+        let Route::Permission(permission) = &mut self.route else {
+            return Ok(());
         };
+        let page = 10usize;
+        match key.code {
+            KeyCode::Up => {
+                permission.selected = permission.selected.saturating_sub(1);
+                return Ok(());
+            }
+            KeyCode::Down => {
+                if !permission.choices.is_empty() {
+                    permission.selected =
+                        (permission.selected + 1).min(permission.choices.len() - 1);
+                }
+                return Ok(());
+            }
+            KeyCode::PageUp => {
+                permission.scroll = permission.scroll.saturating_sub(page);
+                return Ok(());
+            }
+            KeyCode::PageDown => {
+                permission.scroll = permission.scroll.saturating_add(page);
+                return Ok(());
+            }
+            _ => {}
+        }
+        let reply = match key.code {
+            KeyCode::Enter => permission
+                .choices
+                .get(permission.selected)
+                .map(|choice| choice.reply),
+            KeyCode::Char(ch) if ('1'..='3').contains(&ch) => permission
+                .choices
+                .get((ch as u32 - u32::from('1')) as usize)
+                .map(|choice| choice.reply),
+            KeyCode::Char(ch) => permission
+                .choices
+                .iter()
+                .find(|choice| choice.key == ch)
+                .map(|choice| choice.reply),
+            _ => None,
+        };
+        let Some(reply) = reply else {
+            return Ok(());
+        };
+        let view = permission.view.clone();
         if !self.snapshot.as_ref().is_some_and(|snapshot| {
             snapshot.permissions.iter().any(|current| {
-                !current.stale
-                    && current.target == permission.target
-                    && current.request == permission.request
+                !current.stale && current.target == view.target && current.request == view.request
             })
         }) {
             self.route = Route::Conversation;
@@ -2515,7 +2605,7 @@ impl App {
         }
         let prepared = service
             .coordinator_mut()
-            .prepare_permission_reply(&session, permission, reply)?;
+            .prepare_permission_reply(&session, &view, reply)?;
         self.interaction_pending.insert(session.clone());
         self.route = Route::Conversation;
         self.requests.close();
@@ -2546,6 +2636,8 @@ mod tests {
 
     use super::event_needs_draw;
     use super::wheel_rows;
+    use harness_api::PermissionReply;
+
     use super::{App, Completion, Draft, Route};
     use crate::draft_store;
     use crate::editor::Editor;
@@ -2779,7 +2871,6 @@ mod tests {
             matches!(app.route, Route::Permission(_)),
             "the request needs deliberate focus"
         );
-        app.permission_fits = true;
         app.key(
             &mut service,
             &mut effects,
@@ -3852,7 +3943,6 @@ mod tests {
         )
         .await
         .expect("focus the first permission");
-        app.permission_fits = true;
         app.key(
             &mut service,
             &mut effects,
@@ -3886,7 +3976,6 @@ mod tests {
         )
         .await
         .expect("focus the second permission");
-        app.permission_fits = true;
         app.key(
             &mut service,
             &mut effects,
@@ -4831,6 +4920,140 @@ mod tests {
             app.complete(&mut service, done.expect("background effect"))
                 .await;
         }
+        service.shutdown().await.expect("shut down fixture client");
+    }
+
+    #[test]
+    fn permission_choices_follow_the_requests_decisions() {
+        let mut request = harness_api::PermissionRequest {
+            id: identity::PermissionId::try_new("perm_x").expect("permission id"),
+            session_id: SessionId::try_new("ses_a").expect("session id"),
+            action: "Run".to_owned(),
+            resources: Vec::new(),
+            save: vec!["cargo test".to_owned()],
+            message: None,
+            decisions: vec![
+                PermissionReply::Once,
+                PermissionReply::Always,
+                PermissionReply::Reject,
+            ],
+        };
+        let choices = super::permission_choices(&request);
+        assert_eq!(choices.len(), 3);
+        assert_eq!(choices[0].label, "Yes");
+        assert_eq!(choices[1].key, 'a');
+        assert!(
+            choices[1]
+                .label
+                .contains("Yes, and don't ask again for: cargo test"),
+            "{}",
+            choices[1].label
+        );
+        assert_eq!(choices[2].label, "No");
+
+        request.decisions = vec![PermissionReply::Once, PermissionReply::Reject];
+        request.save = Vec::new();
+        let choices = super::permission_choices(&request);
+        assert_eq!(choices.len(), 2, "the shape in requests.rs tests");
+        assert!(choices.iter().all(|choice| choice.key != 'a'));
+    }
+
+    #[tokio::test]
+    async fn a_long_permission_can_be_answered_at_tiny_sizes() {
+        let fake = FakeServer::start(FakeConfig::acceptance(1_700_000_000_000))
+            .await
+            .expect("fake OpenCode");
+        let (_state, mut service, session) = connect_fake(&fake);
+        let server = session.server();
+        let location =
+            LocationKey::try_new("/home/terezi/workdir/acceptance").expect("fixture directory");
+        let mut updates = service.subscribe();
+        service
+            .ready_snapshot(server)
+            .await
+            .expect("fake server ready");
+        let child = SessionKey::new(
+            server,
+            SessionId::try_new("ses_child_running").expect("child session"),
+        );
+        let mut app = App::new(None, None);
+        app.open(&mut service, child)
+            .await
+            .expect("open the child conversation");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                app.refresh(&mut service, server).await;
+                if app.permission().is_some() {
+                    break;
+                }
+                updates.recv().await.expect("permission update");
+            }
+        })
+        .await
+        .expect("the child permission publishes");
+        let mut effects = JoinSet::new();
+        app.key(
+            &mut service,
+            &mut effects,
+            server,
+            &location,
+            KeyEvent::new(KeyCode::F(4), KeyModifiers::NONE),
+        )
+        .await
+        .expect("focus the permission");
+        // Force the screen's request body long, then answer at 40x12: the
+        // old fits-gate refused every key; choices stay answerable.
+        // The screen is keyed to the snapshot request; keep the screen's
+        // view in sync with the (long) snapshot request it mirrors.
+        let long_action: String = (0..200)
+            .map(|index| format!("line {index}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        if let Some(snapshot) = &mut app.snapshot {
+            let snapshot = std::sync::Arc::make_mut(snapshot);
+            for permission in Arc::make_mut(&mut snapshot.permissions).iter_mut() {
+                permission.request.action = long_action.clone();
+            }
+        }
+        if let Route::Permission(screen) = &mut app.route {
+            screen.view.request.action = long_action;
+        }
+        app.key(
+            &mut service,
+            &mut effects,
+            server,
+            &location,
+            KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE),
+        )
+        .await
+        .expect("scroll the body");
+        let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(40, 12))
+            .expect("tiny backend");
+        terminal.draw(|frame| app.render(frame)).expect("draw tiny");
+        let painted: String = (0..12)
+            .map(|row| row_text(terminal.backend().buffer(), row))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(painted.contains("1. Yes"), "choices visible: {painted}");
+        app.key(
+            &mut service,
+            &mut effects,
+            server,
+            &location,
+            KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE),
+        )
+        .await
+        .expect("refuse at tiny size");
+        assert!(matches!(app.route, Route::Conversation));
+        let done = tokio::time::timeout(Duration::from_secs(5), effects.join_next())
+            .await
+            .expect("reply settles")
+            .expect("reply effect");
+        app.complete(&mut service, done.expect("reply task")).await;
+        assert_eq!(
+            fake.state().lock().await.permission_replies,
+            vec![("perm_1".to_owned(), "reject".to_owned())]
+        );
         service.shutdown().await.expect("shut down fixture client");
     }
 

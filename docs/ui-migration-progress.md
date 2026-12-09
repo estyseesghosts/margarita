@@ -265,6 +265,7 @@ on Linux with Rust 1.98.1. One commit per task; see each commit message.
 | B12 | Done — Space removed from the empty-draft toggle arm (Enter alone toggles); character insertion already clears transcript focus; BUILD hint updated; tests space_is_never_swallowed_by_a_focused_group beside the unchanged keyboard_focus_selects_and_discloses_groups. |
 | B13 | Done — esc_armed (800 ms) after busy/parent cases: first Esc arms with Esc again to clear the draft notice, second clears via edit(); any other key disarms (key() + disarm_exit); completion-menu Esc still consumed first; tests double_esc_clears_the_draft_within_the_window and the unchanged escape_closes_search... busy test. |
 | B14 | Done (code/tests) — ? on empty draft opens Help, /requests alias before classification (like /review), Ctrl+B backgrounds like Shift+F12; F-keys kept; hints show non-F-key forms first; BUILD documents tmux double-Ctrl+B. Test question_help_requests_alias_and_ctrl_b_bindings. Manual terminal matrix pending owner verification. |
+| B15 | Done — PermissionScreen with PermissionChoice rows built from request.decisions (Once/Always with save patterns/Reject only); arrows/Enter/letters/1-3/PgUp/PgDn/Esc keys; scrolling body with always-visible choices; permission_fits gate removed; stale check kept; tests permission_choices_follow_the_requests_decisions, a_long_permission_can_be_answered_at_tiny_sizes; refusing/f4/pending-draft tests pass unchanged. |
 
 ## Rewrite cleanup after the plan tasks
 

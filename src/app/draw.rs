@@ -168,11 +168,29 @@ impl App {
                 self.render_notice(frame, notice);
             }
             Route::Catalog(picker) => picker.render(frame, body),
-            Route::Permission(permission) => {
-                let text = permission_text(permission);
-                let ComposerLayout { lines, .. } = composer_lines(&text, 0, usize::from(body.width.max(1)));
-                self.permission_fits = body.width >= 2 && lines.len() <= usize::from(body.height);
-                frame.render_widget(Paragraph::new(lines.join("\n")), body);
+            Route::Permission(screen) => {
+                let text = permission_text(&screen.view);
+                let ComposerLayout { lines, .. } =
+                    composer_lines(&text, 0, usize::from(body.width.max(1)));
+                let choices = screen.choices.len() as u16;
+                let [text_area, choices_area] =
+                    Layout::vertical([Constraint::Min(0), Constraint::Length(choices)]).areas(body);
+                let visible: Vec<String> = lines
+                    .into_iter()
+                    .skip(screen.scroll)
+                    .take(usize::from(text_area.height))
+                    .collect();
+                frame.render_widget(Paragraph::new(visible.join("\n")), text_area);
+                let choice_lines: Vec<Line<'static>> = screen
+                    .choices
+                    .iter()
+                    .enumerate()
+                    .map(|(index, choice)| {
+                        let marker = if index == screen.selected { ">" } else { " " };
+                        Line::from(format!("{marker} {}. {}", index + 1, choice.label))
+                    })
+                    .collect();
+                frame.render_widget(Paragraph::new(choice_lines), choices_area);
             }
             Route::Requests => self.render_requests(frame, body),
         }
@@ -214,8 +232,7 @@ impl App {
             Route::Conversation => {
                 " Enter Send   Shift+Enter or Ctrl+J Newline   Ctrl+O Detail   F8 Expand   [/] Children   Shift+Tab Agent   Alt+E Effort   F2 Sessions   F9 Changes   F12 Jobs   Ctrl+B Background   ? Help"
             }
-            Route::Permission(_) if self.permission_fits => " Y Allow once   N Deny   Esc Back",
-            Route::Permission(_) => " Enlarge terminal to review this request   Esc Back",
+            Route::Permission(_) => " ↑/↓ Select   Enter Confirm   PgUp/PgDn Scroll   Esc Back",
             Route::Requests => " ↑/↓ Select   Enter Review   Esc Back",
             Route::Question(_) => " Tab Fields   F6 Submit   Ctrl+X Cancel   Esc Back",
         };
