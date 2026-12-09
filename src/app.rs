@@ -494,6 +494,9 @@ struct App {
     soft_cursor: Option<ratatui::layout::Position>,
     /// The first idle Ctrl+C arms exit; only a second press quits.
     exit_armed: bool,
+    /// The composer input width recorded each frame, for visual-row caret
+    /// movement between logical lines.
+    composer_width: usize,
 }
 
 /// Whether a terminal event can change what is painted. Pointer motion
@@ -819,6 +822,7 @@ impl App {
             loading_older: false,
             notice: String::new(),
             exit_armed: false,
+            composer_width: 0,
             notice_shown: None,
             pending_models: BTreeMap::new(),
             greetings: BTreeMap::new(),
@@ -4443,6 +4447,58 @@ mod tests {
         }
         assert_eq!(app.session.as_ref(), Some(&other));
         assert!(!app.opening, "no open remains in flight after completions");
+        service.shutdown().await.expect("shut down fixture client");
+    }
+
+    #[tokio::test]
+    async fn up_moves_within_the_draft_before_recalling_history() {
+        let fake = FakeServer::start(FakeConfig::long(1))
+            .await
+            .expect("fake OpenCode");
+        let (_state, mut service, session) = connect_fake(&fake);
+        let server = session.server();
+        service
+            .ready_snapshot(server)
+            .await
+            .expect("fake server ready");
+        let mut app = App::new(None, None);
+        app.open(&mut service, session.clone())
+            .await
+            .expect("open fixture conversation");
+        app.composer_width = 80;
+        app.edit(&mut service, |editor| {
+            editor.set_text("first\nsecond\nthird".to_owned());
+            true
+        });
+        let location = LocationKey::try_new("/srv/long").expect("fixture directory");
+        let mut effects = JoinSet::new();
+        let draft = |app: &App| app.drafts.get(&session).expect("draft").editor.clone();
+        let up = KeyEvent::new(KeyCode::Up, KeyModifiers::NONE);
+        app.key(&mut service, &mut effects, server, &location, up)
+            .await
+            .expect("up once");
+        assert_eq!(draft(&app).text(), "first\nsecond\nthird");
+        assert_eq!(draft(&app).cursor(), 11, "column 5 kept on the second line");
+        app.key(&mut service, &mut effects, server, &location, up)
+            .await
+            .expect("up twice");
+        assert_eq!(draft(&app).cursor(), "first".len());
+        // Third Up is at the first row: falls through to history (the
+        // fixture has no user prompts loaded, so the text stays).
+        app.key(&mut service, &mut effects, server, &location, up)
+            .await
+            .expect("up at first row");
+        assert_eq!(draft(&app).text(), "first\nsecond\nthird");
+        // Up on an empty composer still recalls (no crash, text stays empty
+        // when nothing is queued or in history).
+        app.edit(&mut service, |editor| {
+            editor.set_text(String::new());
+            true
+        });
+        app.key(&mut service, &mut effects, server, &location, up)
+            .await
+            .expect("up on empty");
+        assert_eq!(draft(&app).text(), "");
         service.shutdown().await.expect("shut down fixture client");
     }
 

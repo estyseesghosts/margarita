@@ -1,6 +1,7 @@
 //! Unicode-aware editing primitives for Margarita's persistent composer.
 
 use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
 
 /// A multiline prompt with a cursor stored at a UTF-8 byte boundary.
 ///
@@ -128,6 +129,117 @@ impl Editor {
         self.cursor = line_end;
         moved
     }
+
+    /// Snaps `at` to the nearest grapheme boundary at or before it.
+    #[allow(dead_code)] // completion acceptance (B16) sets the caret here
+    pub fn set_cursor(&mut self, at: usize) {
+        self.cursor = boundary_at_or_before(&self.text, at.min(self.text.len()));
+    }
+
+    /// Moves the caret one visual row up or down at `width`, keeping its
+    /// column where the target row allows. Returns false at the first (up)
+    /// or last (down) row, without moving.
+    pub fn move_vertical(&mut self, down: bool, width: usize) -> bool {
+        let width = width.max(1);
+        let layout = composer_lines(&self.text, self.cursor, width);
+        let target_row = match (down, layout.cursor_row.checked_add(1)) {
+            (true, Some(row)) => Some(row),
+            (false, _) => layout.cursor_row.checked_sub(1),
+            (true, None) => None,
+        };
+        let Some(target_row) = target_row.filter(|row| *row < layout.lines.len()) else {
+            return false;
+        };
+        let column = layout.cursor_column;
+        let mut row = 0usize;
+        let mut columns = 0usize;
+        let mut row_start = 0usize;
+        let mut found: Option<usize> = None;
+        for (offset, grapheme) in self.text.grapheme_indices(true) {
+            if grapheme == "\n" {
+                if row == target_row {
+                    found = Some(offset);
+                    break;
+                }
+                row += 1;
+                row_start = offset + 1;
+                columns = 0;
+                continue;
+            }
+            let printable = if grapheme == "\t" { "    " } else { grapheme };
+            let cells = printable.width();
+            if columns > 0 && columns + cells > width {
+                if row == target_row {
+                    found = Some(offset);
+                    break;
+                }
+                row += 1;
+                row_start = offset;
+                columns = 0;
+            }
+            if row == target_row && columns >= column {
+                found = Some(offset);
+                break;
+            }
+            columns += cells;
+        }
+        let target = found.unwrap_or_else(|| {
+            if target_row == layout.lines.len() - 1 {
+                self.text.len()
+            } else {
+                row_start
+            }
+        });
+        self.cursor = boundary_at_or_before(&self.text, target);
+        true
+    }
+}
+
+/// The composer's wrapped rows and the cursor's cell position within them.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct ComposerLayout {
+    pub(crate) lines: Vec<String>,
+    pub(crate) cursor_row: usize,
+    pub(crate) cursor_column: usize,
+}
+
+/// Wraps `text` at `width` display cells and locates `cursor`.
+pub(crate) fn composer_lines(text: &str, cursor: usize, width: usize) -> ComposerLayout {
+    let width = width.max(1);
+    let mut lines = vec![String::new()];
+    let mut columns = 0;
+    let mut cursor_position = (0, 0);
+    for (offset, grapheme) in text.grapheme_indices(true) {
+        if grapheme == "\n" {
+            if offset == cursor {
+                cursor_position = (lines.len() - 1, columns);
+            }
+            lines.push(String::new());
+            columns = 0;
+            continue;
+        }
+        let printable = if grapheme == "\t" { "    " } else { grapheme };
+        let cells = printable.width();
+        if columns > 0 && columns + cells > width {
+            lines.push(String::new());
+            columns = 0;
+        }
+        if offset == cursor {
+            cursor_position = (lines.len() - 1, columns);
+        }
+        if let Some(line) = lines.last_mut() {
+            line.push_str(printable);
+        }
+        columns += cells;
+    }
+    if cursor == text.len() {
+        cursor_position = (lines.len() - 1, columns);
+    }
+    ComposerLayout {
+        lines,
+        cursor_row: cursor_position.0,
+        cursor_column: cursor_position.1,
+    }
 }
 
 fn previous_boundary(text: &str, cursor: usize) -> Option<usize> {
@@ -165,6 +277,54 @@ fn boundary_at_or_after(text: &str, offset: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::Editor;
+
+    #[test]
+    fn move_vertical_walks_wrapped_and_explicit_rows() {
+        // Explicit lines at a wide width.
+        let mut editor = Editor::with_text("one\ntwo\nthree".to_owned());
+        assert!(editor.move_vertical(false, 80));
+        assert_eq!(
+            editor.cursor(),
+            "one\ntwo".len(),
+            "column clamps to the shorter line"
+        );
+        assert!(editor.move_vertical(false, 80));
+        assert_eq!(editor.cursor(), "one".len());
+        assert!(!editor.move_vertical(false, 80), "first row: no move");
+
+        // Wrapped line: 10 chars at width 4 -> rows of 4, 4, 2.
+        let mut editor = Editor::with_text("0123456789".to_owned());
+        assert_eq!(editor.cursor(), 10);
+        assert!(editor.move_vertical(false, 4));
+        // Caret was at column 2 of the last row; one row up keeps column 2.
+        assert_eq!(editor.cursor(), 6);
+        assert!(editor.move_vertical(false, 4));
+        assert_eq!(editor.cursor(), 2, "column 2 of the first row");
+        assert!(!editor.move_vertical(false, 4));
+
+        // Down from the first row, and caret at end of text.
+        let mut editor = Editor::with_text("ab\ncd".to_owned());
+        editor.set_cursor(0);
+        assert!(editor.move_vertical(true, 80));
+        assert_eq!(editor.cursor(), 3);
+        assert!(!editor.move_vertical(true, 80), "last row: no move");
+
+        // Single-line draft never moves vertically.
+        let mut editor = Editor::with_text("only line".to_owned());
+        assert!(!editor.move_vertical(false, 80));
+        assert!(!editor.move_vertical(true, 80));
+    }
+
+    #[test]
+    fn move_vertical_handles_wide_cjk_and_keeps_the_column() {
+        // Each CJK char is 2 cells; width 6 fits three per row.
+        let mut editor = Editor::with_text("界界界界界界".to_owned());
+        assert_eq!(editor.cursor(), "界界界界界界".len());
+        assert!(editor.move_vertical(false, 6));
+        assert_eq!(editor.cursor(), "界界界".len());
+        assert!(editor.move_vertical(false, 6));
+        assert_eq!(editor.cursor(), 0);
+    }
 
     #[test]
     fn inserts_and_moves_by_grapheme() {

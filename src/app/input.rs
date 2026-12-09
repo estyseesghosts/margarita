@@ -294,6 +294,21 @@ impl App {
                 let backwards = modifiers.contains(KeyModifiers::SHIFT);
                 self.cycle_effort(service, if backwards { -1 } else { 1 })?;
             }
+            // Plain Up/Down first move within a multi-line draft; only at
+            // the first/last visual row do they walk history.
+            KeyCode::Up | KeyCode::Down
+                if modifiers.is_empty()
+                    && !self.draft_is_empty()
+                    && self
+                        .session
+                        .as_ref()
+                        .and_then(|session| self.drafts.get_mut(session))
+                        .is_some_and(|draft| {
+                            draft.editor.move_vertical(
+                                key.code == KeyCode::Down,
+                                self.composer_width.max(1),
+                            )
+                        }) => {}
             // Reference keymap: Ctrl+Up/Down select transcript items; plain
             // Up/Down and Ctrl+P/N walk prompt history.
             KeyCode::Up | KeyCode::Down if modifiers.contains(KeyModifiers::CONTROL) => {

@@ -16,11 +16,12 @@ use runtime::ConnectionStatus;
 use runtime::PermissionView;
 use runtime::SessionActivity;
 use runtime::SessionSummary;
-use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
 use super::App;
 use super::Route;
+use crate::editor::composer_lines;
+use crate::editor::ComposerLayout;
 use crate::footer::ExecutionState;
 use crate::footer::FooterFacts;
 use crate::queues::QueueEntry;
@@ -863,6 +864,7 @@ impl App {
         if input.is_empty() {
             return;
         }
+        self.composer_width = usize::from(input.width);
         let offset = cursor_row.saturating_sub(usize::from(input.height.saturating_sub(1)));
         if draft_text.is_empty() {
             let placeholder = if queued_count == 0 {
@@ -1168,50 +1170,6 @@ pub(crate) fn safe_text(text: &str) -> String {
             }
         })
         .collect()
-}
-
-/// The composer's wrapped rows and the cursor's cell position within them.
-struct ComposerLayout {
-    lines: Vec<String>,
-    cursor_row: usize,
-    cursor_column: usize,
-}
-
-fn composer_lines(text: &str, cursor: usize, width: usize) -> ComposerLayout {
-    let mut lines = vec![String::new()];
-    let mut columns = 0;
-    let mut cursor_position = (0, 0);
-    for (offset, grapheme) in text.grapheme_indices(true) {
-        if grapheme == "\n" {
-            if offset == cursor {
-                cursor_position = (lines.len() - 1, columns);
-            }
-            lines.push(String::new());
-            columns = 0;
-            continue;
-        }
-        let printable = if grapheme == "\t" { "    " } else { grapheme };
-        let cells = printable.width();
-        if columns > 0 && columns + cells > width {
-            lines.push(String::new());
-            columns = 0;
-        }
-        if offset == cursor {
-            cursor_position = (lines.len() - 1, columns);
-        }
-        if let Some(line) = lines.last_mut() {
-            line.push_str(printable);
-        }
-        columns += cells;
-    }
-    if cursor == text.len() {
-        cursor_position = (lines.len() - 1, columns);
-    }
-    ComposerLayout {
-        lines,
-        cursor_row: cursor_position.0,
-        cursor_column: cursor_position.1,
-    }
 }
 
 #[cfg(test)]
