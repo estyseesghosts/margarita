@@ -254,7 +254,7 @@ impl JobsView {
             let status = status_label(&job.status);
             // " ▸ ● shell  label   running"
             let room = width.saturating_sub(3 + 2 + 7 + 3 + status.len() + 1);
-            let label = truncate(&label, room);
+            let label = crate::ui::truncate_end(&label, room);
             let gap = room.saturating_sub(unicode_width::UnicodeWidthStr::width(label.as_str()));
             let label_style = if focused {
                 Style::default().fg(crate::theme::ACCENT)
@@ -521,22 +521,6 @@ fn job_status_style(status: &str) -> Style {
         "cancelled" => Style::default().fg(crate::theme::DIM),
         _ => Style::default().fg(crate::theme::WARNING),
     }
-}
-
-fn truncate(text: &str, width: usize) -> String {
-    let mut out = String::new();
-    let mut used = 0;
-    for character in text.chars() {
-        let cell = unicode_width::UnicodeWidthChar::width(character).unwrap_or(0);
-        if used + cell > width {
-            out.pop();
-            out.push('…');
-            return out;
-        }
-        used += cell;
-        out.push(character);
-    }
-    out
 }
 
 fn bounded_tail(text: &str) -> String {

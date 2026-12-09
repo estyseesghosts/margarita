@@ -140,7 +140,7 @@ const SEPARATOR: &str = " · ";
 pub fn footer_segments(facts: &FooterFacts<'_>, width: u16) -> Vec<FooterSegment> {
     let mut candidates = Vec::new();
     if let Some(agent) = facts.agent {
-        let name = truncate(agent, width);
+        let name = crate::ui::truncate_end(agent, usize::from(width));
         if !name.is_empty() {
             candidates.push(Candidate {
                 segment: FooterSegment {
@@ -169,7 +169,7 @@ pub fn footer_segments(facts: &FooterFacts<'_>, width: u16) -> Vec<FooterSegment
         };
         candidates.push(Candidate {
             segment: FooterSegment {
-                text: truncate(&text, width),
+                text: crate::ui::truncate_end(&text, usize::from(width)),
                 role: SegmentRole::Model,
                 action: Some(FooterAction::ModelPicker),
             },
@@ -183,7 +183,7 @@ pub fn footer_segments(facts: &FooterFacts<'_>, width: u16) -> Vec<FooterSegment
     }
     candidates.push(Candidate {
         segment: FooterSegment {
-            text: truncate(&state, width),
+            text: crate::ui::truncate_end(&state, usize::from(width)),
             role: SegmentRole::State,
             action: Some(FooterAction::Status),
         },
@@ -276,23 +276,6 @@ pub fn footer_text(segments: &[FooterSegment]) -> String {
         .map(|segment| segment.text.as_str())
         .collect::<Vec<_>>()
         .join(SEPARATOR)
-}
-
-fn truncate(text: &str, width: u16) -> String {
-    let limit = usize::from(width);
-    if text.width() <= limit {
-        return text.to_owned();
-    }
-    let mut out = String::new();
-    for character in text.chars() {
-        let next = out.width() + UnicodeWidthStr::width(character.to_string().as_str());
-        if next > limit.saturating_sub(1) {
-            break;
-        }
-        out.push(character);
-    }
-    out.push('…');
-    out
 }
 
 fn compact(value: f64) -> String {

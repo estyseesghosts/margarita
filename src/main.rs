@@ -32,6 +32,7 @@ mod test_support;
 mod theme;
 mod throbber;
 mod transcript;
+mod ui;
 mod usage;
 mod welcome;
 
