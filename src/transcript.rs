@@ -1166,11 +1166,7 @@ impl TranscriptView {
 
     fn row_style(&self, row: &PresentationRow) -> Style {
         if row.kind == PresentationKind::Content {
-            if let Some(item) = row
-                .item
-                .as_ref()
-                .and_then(|id| self.items.iter().rev().find(|item| &item.id == id))
-            {
+            if let Some(item) = self.source_item(row) {
                 if item.kind == ItemKind::UserText {
                     return Style::default()
                         .fg(crate::theme::USER)
@@ -1751,6 +1747,60 @@ line two"
         assert!(!view.toggle_at(0));
         assert!(view.toggle_at(1));
         assert!(rendered(&view.row_lines(0, 40)).contains("▸ Read a.rs · done"));
+    }
+
+    #[test]
+    fn row_style_uses_the_index_for_a_user_row() {
+        let key = session("ses_a");
+        let mut view = TranscriptView::new();
+        let mut items: Vec<_> = (0..5_000)
+            .map(|index| item(&format!("a{index}"), "assistant text"))
+            .collect();
+        let mut user = item("last", "a user prompt");
+        std::sync::Arc::get_mut(&mut user).expect("fresh item").kind = ItemKind::UserText;
+        items.push(user);
+        let full = conversation_items(key, items);
+        view.apply(Some(&full), false, &[]);
+        // Paint once so the index is populated before the first row_style,
+        // as the render path guarantees.
+        let mut terminal = Terminal::new(TestBackend::new(120, 36)).expect("terminal");
+        terminal
+            .draw(|frame| {
+                view.render(frame, ratatui::layout::Rect::new(0, 0, 120, 36));
+            })
+            .expect("draw");
+        let count = view.state.ids().len();
+        let row = (0..count)
+            .filter_map(|index| view.state.row(index))
+            .find(|row| row.item.as_ref().is_some_and(|id| id.as_str() == "last"))
+            .expect("user row");
+        let style = view.row_style(row);
+        assert_eq!(style.fg, Some(crate::theme::USER));
+        assert_eq!(style.bg, Some(crate::theme::USER_BG));
+    }
+
+    #[test]
+    #[ignore = "manual performance measurement on this machine"]
+    fn measure_paint_with_many_loaded_items() {
+        let key = session("ses_a");
+        let mut view = TranscriptView::new();
+        let items: Vec<_> = (0..5_000)
+            .map(|index| item(&format!("a{index}"), "assistant text"))
+            .collect();
+        let full = conversation_items(key, items);
+        view.apply(Some(&full), false, &[]);
+        let mut terminal = Terminal::new(TestBackend::new(120, 36)).expect("terminal");
+        terminal
+            .draw(|frame| view.render(frame, ratatui::layout::Rect::new(0, 0, 120, 36)))
+            .expect("warmup");
+        let started = Instant::now();
+        terminal
+            .draw(|frame| view.render(frame, ratatui::layout::Rect::new(0, 0, 120, 36)))
+            .expect("draw");
+        println!(
+            "margarita paint with 5000 loaded items (120x36): {:?}",
+            started.elapsed()
+        );
     }
 
     #[test]
