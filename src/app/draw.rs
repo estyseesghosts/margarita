@@ -1113,60 +1113,150 @@ impl App {
         }
     }
 
-    /// Jobs body: today's jobs render content (slot only; C3-07 restyles).
+    /// Background-work overlay body (C3-07): list or detail pane.
     fn jobs_overlay_lines(&self) -> super::overlay::LinesContent {
         use super::overlay::LinesContent;
-        let mut lines = vec![Line::from(self.jobs.freshness_label())];
-        for job in self.jobs.jobs() {
-            let kind = match job.kind.as_str() {
-                "shell" => "shell",
-                "subagent" => "agent",
-                _ => "task",
-            };
-            let label = job
-                .title
-                .as_deref()
-                .or(job.command.as_deref())
-                .or(job.description.as_deref())
-                .unwrap_or("Background task");
-            lines.push(Line::from(format!(
-                "{} {kind}  {}",
-                job.status,
-                safe_text(label)
-            )));
+        let running = self.jobs.running().len();
+        let subtitle = format!("{running} running");
+        let hints = vec![
+            "↑/↓ to select".to_owned(),
+            "enter to open".to_owned(),
+            "x to stop".to_owned(),
+            "esc to close".to_owned(),
+        ];
+        if self.jobs.detail_open() {
+            if let Some(job) = self.jobs.selected_job() {
+                let mut lines: Vec<Line<'static>> = Vec::new();
+                let (glyph, style) = crate::jobs::status_glyph_and_style(&job.status);
+                let title = safe_text(&self.jobs.title_of(job));
+                lines.push(Line::from(vec![
+                    Span::styled(format!("{glyph} "), style),
+                    Span::styled(title, Style::default().fg(crate::theme::TEXT_STRONG)),
+                ]));
+                let detail_text = if job.kind == "shell" {
+                    match &job.command {
+                        Some(command) => format!("Command: {}", safe_text(command)),
+                        None => safe_text(&crate::jobs::job_title(job)),
+                    }
+                } else {
+                    safe_text(
+                        job.description
+                            .as_deref()
+                            .unwrap_or(&crate::jobs::job_title(job)),
+                    )
+                };
+                lines.push(Line::from(detail_text).fg(crate::theme::DIM));
+                lines.push(Line::from(""));
+                if job.kind == "shell" {
+                    // Exactly 12 rows: last 10 lines padded with blanks, offset by output_offset.
+                    let tail = job
+                        .shell_id
+                        .as_deref()
+                        .and_then(|id| self.jobs.shell_tail(id))
+                        .map_or("", |o| o.tail.as_str());
+                    let all = crate::jobs::shell_tail_lines(tail, usize::MAX);
+                    let offset = self.jobs.output_offset();
+                    let end = all.len().saturating_sub(offset);
+                    let start = end.saturating_sub(10);
+                    let mut shown: Vec<String> = all
+                        .get(start..end)
+                        .map_or_else(Vec::new, <[String]>::to_vec);
+                    while shown.len() < 10 {
+                        shown.push(String::new());
+                    }
+                    // pad top with blanks to exactly 12 rows incl. separators? spec: block of exactly 12 rows (pad blanks)
+                    let mut block: Vec<Line<'static>> = shown.into_iter().map(Line::from).collect();
+                    while block.len() < 12 {
+                        block.push(Line::from(""));
+                    }
+                    lines.extend(block.into_iter().take(12));
+                } else {
+                    // Agent summary: elapsed/tokens from child summary when known.
+                    let mut parts = vec![format!(
+                        "Status: {}",
+                        crate::jobs::status_label(&job.status)
+                    )];
+                    if let (Some(snap), Some(child_id)) = (&self.snapshot, &job.child_session_id) {
+                        if let Ok(cid) = identity::SessionId::try_new(child_id.clone()) {
+                            let key = identity::SessionKey::new(snap.server, cid);
+                            if let Some(summary) = snap.sessions.iter().find(|s| s.key == key) {
+                                if let Some(elapsed) =
+                                    crate::jobs::elapsed_label(summary.busy_ms, snap.server_now_ms)
+                                {
+                                    parts.push(elapsed);
+                                }
+                                if summary.tokens.output > 0.0 {
+                                    parts.push(format!(
+                                        "↓ {} tokens",
+                                        crate::throbber::compact_tokens(
+                                            summary.tokens.output as u64
+                                        )
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    lines.push(Line::from(parts.join(" · ")).fg(crate::theme::DIM));
+                }
+                return LinesContent {
+                    title: "Background work".to_owned(),
+                    subtitle: Some(subtitle),
+                    hints: vec![
+                        "↑/↓ to select".to_owned(),
+                        "enter to open".to_owned(),
+                        "x to stop".to_owned(),
+                        "pgup/pgdn to scroll".to_owned(),
+                        "esc to close".to_owned(),
+                    ],
+                    lines,
+                    scroll: 0,
+                };
+            }
         }
-        if lines.len() == 1 {
+        // List mode.
+        let ordered = crate::jobs::ordered_jobs(self.jobs.jobs());
+        let mut lines: Vec<Line<'static>> = Vec::new();
+        if ordered.is_empty() {
             lines.push(Line::from(self.jobs.freshness_label()));
         }
+        let label_width = ordered
+            .iter()
+            .map(|job| {
+                2 + unicode_width::UnicodeWidthStr::width(crate::jobs::job_title(job).as_str())
+            })
+            .max()
+            .unwrap_or(1);
+        let selected_id = self.jobs.selected_job().map(|j| j.id.clone());
+        for (index, job) in ordered.iter().enumerate() {
+            let (glyph, style) = crate::jobs::status_glyph_and_style(&job.status);
+            let selected = selected_id.as_deref() == Some(job.id.as_str());
+            let label = format!("{glyph} {}", safe_text(&crate::jobs::job_title(job)));
+            let detail = format!(
+                "{} · {}",
+                crate::jobs::kind_word(&job.kind),
+                crate::jobs::status_label(&job.status)
+            );
+            let mut line = crate::ui::list_row(
+                &crate::ui::Row {
+                    label: &label,
+                    detail: &detail,
+                    selected,
+                    enabled: true,
+                },
+                label_width,
+                200,
+            );
+            // Glyph colour: first glyph span after ❯/spaces prefix.
+            if let Some(span) = line.spans.iter_mut().find(|sp| sp.content.contains(glyph)) {
+                span.style = style;
+            }
+            let _ = index;
+            lines.push(line);
+        }
         LinesContent {
-            title: "Background jobs".to_owned(),
-            subtitle: None,
-            hints: {
-                let job = self.jobs.selected_job();
-                if job.is_some_and(crate::jobs::can_stop_child) {
-                    vec![
-                        "↑/↓ to select job".to_owned(),
-                        "pgup/pgdn to scroll output".to_owned(),
-                        "enter to open child".to_owned(),
-                        "x to stop child".to_owned(),
-                        "esc to close".to_owned(),
-                    ]
-                } else if job.is_some_and(crate::jobs::can_kill_shell) {
-                    vec![
-                        "↑/↓ to select job".to_owned(),
-                        "pgup/pgdn to scroll output".to_owned(),
-                        "x to kill shell".to_owned(),
-                        "esc to close".to_owned(),
-                    ]
-                } else {
-                    vec![
-                        "↑/↓ to select job".to_owned(),
-                        "pgup/pgdn to scroll output".to_owned(),
-                        "enter to open child".to_owned(),
-                        "esc to close".to_owned(),
-                    ]
-                }
-            },
+            title: "Background work".to_owned(),
+            subtitle: Some(format!("{subtitle} · {}", self.jobs.freshness_label())),
+            hints,
             lines,
             scroll: self.jobs.selected_index(),
         }

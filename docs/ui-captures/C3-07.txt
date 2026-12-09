@@ -1,0 +1,64 @@
+C3-07 captures: Background work overlay, subtitle 'N running · freshness', glyph table ▶/✓/✗/• with theme colours, shells>agents>others running-first.
+Detail: Enter opens (child jobs open child), shells show Command + last 10 lines in 12-row padded box, PgUp/PgDn scrolls, Esc back then close; hints byline.
+
+CAPTURE 80x24
+00||
+01||
+02||
+03||
+04||
+05||
+06||
+07||
+08||
+09||
+10||
+11||
+12||
+13||
+14||
+15||
+16||
+17|▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔|
+18|  Background work  2 running · 2 background jobs|
+19||
+20|  ❯ ▶ Subagent task   agent · running|
+21|    ▶ Subagent task   agent · running|
+22||
+23|  ↑/↓ to select · enter to open · x to stop · esc to close|
+CAPTURE 120x35
+00||
+01||
+02||
+03||
+04||
+05||
+06||
+07||
+08||
+09||
+10||
+11||
+12||
+13||
+14||
+15||
+16||
+17||
+18||
+19||
+20||
+21||
+22||
+23||
+24||
+25||
+26||
+27||
+28|▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔|
+29|  Background work  2 running · 2 background jobs|
+30||
+31|  ❯ ▶ Subagent task   agent · running|
+32|    ▶ Subagent task   agent · running|
+33||
+34|  ↑/↓ to select · enter to open · x to stop · esc to close|

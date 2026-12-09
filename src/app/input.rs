@@ -178,8 +178,29 @@ impl App {
         }
         if matches!(self.route, Route::Jobs) {
             match key.code {
+                KeyCode::Esc if self.jobs.detail_open() => self.jobs.set_detail_open(false),
                 KeyCode::Esc | KeyCode::F(12) => self.close_overlay(),
-                KeyCode::Enter => self.open_child(service).await?,
+                KeyCode::Enter if !self.jobs.detail_open() => {
+                    // Enter opens detail; for a child job detail's Enter opens the child.
+                    if self
+                        .jobs
+                        .selected_job()
+                        .is_some_and(|j| j.kind == "subagent" && j.child_session_id.is_some())
+                    {
+                        self.open_child(service).await?;
+                    } else {
+                        self.jobs.set_detail_open(true);
+                    }
+                }
+                KeyCode::Enter => {
+                    if self
+                        .jobs
+                        .selected_job()
+                        .is_some_and(|j| j.kind == "subagent" && j.child_session_id.is_some())
+                    {
+                        self.open_child(service).await?;
+                    }
+                }
                 KeyCode::Char('x' | 'X') => {
                     let job = self.jobs.selected_job().cloned();
                     let result = match &job {

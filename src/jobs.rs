@@ -1,7 +1,6 @@
 //! Session-scoped task list and bounded shell-tail view.
 
 use identity::SessionKey;
-use ratatui::style::Style;
 use runtime::JobInfo;
 use runtime::JobsState;
 use runtime::ShellOutputView;
@@ -53,6 +52,8 @@ pub struct JobsView {
     selected: usize,
     selected_id: Option<String>,
     shell_outputs: Vec<ShellOutputView>,
+    /// Detail mode open for the selected job (C3-07).
+    detail_open: bool,
     output_offset: usize,
     output_height: usize,
 }
@@ -94,6 +95,9 @@ impl JobsView {
         };
         self.total_jobs = records.len();
         self.jobs = records.iter().take(MAX_JOBS).cloned().collect();
+        // C3-07 ordering is the stored order: shells, agents, others; running first.
+        self.jobs
+            .sort_by_key(|job| (kind_rank(&job.kind), job.status != "running"));
 
         self.selected = prior_id
             .as_ref()
@@ -171,6 +175,32 @@ impl JobsView {
         self.selected
     }
 
+    /// Whether the detail pane is open (C3-07).
+    pub(crate) fn detail_open(&self) -> bool {
+        self.detail_open
+    }
+
+    /// Opens/closes the detail pane (C3-07 keys).
+    pub(crate) fn set_detail_open(&mut self, open: bool) {
+        self.detail_open = open;
+        self.output_offset = 0;
+    }
+
+    /// Shell output tail for one shell id.
+    pub(crate) fn shell_tail(&self, shell_id: &str) -> Option<&ShellOutputView> {
+        self.shell_outputs.iter().find(|o| o.shell_id == shell_id)
+    }
+
+    /// Output scroll offset (PgUp/PgDn in detail).
+    pub(crate) fn output_offset(&self) -> usize {
+        self.output_offset
+    }
+
+    /// Title for one job id.
+    pub(crate) fn title_of(&self, job: &JobInfo) -> String {
+        job_title(job)
+    }
+
     pub(super) fn selected_job(&self) -> Option<&JobInfo> {
         self.jobs.get(self.selected)
     }
@@ -234,8 +264,63 @@ impl JobsView {
     }
 }
 
-#[allow(dead_code)] // C3-07 background overlay reuses this
-fn job_title(job: &JobInfo) -> String {
+/// Status glyph + colour table (C3-07, spec §11.3).
+#[must_use]
+pub(crate) fn status_glyph_and_style(status: &str) -> (&'static str, ratatui::style::Style) {
+    use ratatui::style::Style;
+    match status {
+        "running" => ("▶", Style::default().fg(crate::theme::BACKGROUND_WORK)),
+        "completed" => ("✓", Style::default().fg(crate::theme::SUCCESS)),
+        "error" => ("✗", Style::default().fg(crate::theme::ERROR)),
+        "cancelled" => ("✗", Style::default().fg(crate::theme::WARNING)),
+        _ => ("•", Style::default().fg(crate::theme::DIM)),
+    }
+}
+
+fn kind_rank(kind: &str) -> u8 {
+    match kind {
+        "shell" => 0,
+        "subagent" => 1,
+        _ => 2,
+    }
+}
+
+/// Ordered jobs for the overlay list: shells, agents, others; running first.
+#[must_use]
+pub(crate) fn ordered_jobs(jobs: &[JobInfo]) -> Vec<&JobInfo> {
+    let mut ordered: Vec<&JobInfo> = jobs.iter().collect();
+    ordered.sort_by(|a, b| {
+        (kind_rank(&a.kind), a.status != "running", a.id.as_str()).cmp(&(
+            kind_rank(&b.kind),
+            b.status != "running",
+            b.id.as_str(),
+        ))
+    });
+    ordered
+}
+
+/// Display kind word for the overlay detail column.
+#[must_use]
+pub(crate) fn kind_word(kind: &str) -> &'static str {
+    match kind {
+        "shell" => "shell",
+        "subagent" => "agent",
+        _ => "task",
+    }
+}
+
+/// Last `count` lines of a shell tail (sanitized), newest last.
+#[must_use]
+pub(crate) fn shell_tail_lines(tail: &str, count: usize) -> Vec<String> {
+    let lines: Vec<String> = tail
+        .lines()
+        .map(|line| sanitize(&line.replace('\t', " ")))
+        .collect();
+    let first = lines.len().saturating_sub(count);
+    lines[first..].to_vec()
+}
+
+pub(crate) fn job_title(job: &JobInfo) -> String {
     match job.kind.as_str() {
         "shell" => job
             .title
@@ -254,25 +339,13 @@ fn job_title(job: &JobInfo) -> String {
     }
 }
 
-#[allow(dead_code)] // C3-07 background overlay reuses this
-fn status_label(status: &str) -> &'static str {
+pub(crate) fn status_label(status: &str) -> &'static str {
     match status {
         "running" => "running",
         "completed" => "completed",
         "error" => "failed",
         "cancelled" => "cancelled",
         _ => "unknown",
-    }
-}
-
-#[allow(dead_code)] // C3-07 background overlay reuses this
-fn job_status_style(status: &str) -> Style {
-    match status {
-        "running" => Style::default().fg(crate::theme::BACKGROUND_WORK),
-        "completed" => Style::default().fg(crate::theme::SUCCESS),
-        "error" => Style::default().fg(crate::theme::ERROR),
-        "cancelled" => Style::default().fg(crate::theme::DIM),
-        _ => Style::default().fg(crate::theme::WARNING),
     }
 }
 
@@ -288,7 +361,6 @@ fn bounded_tail(text: &str) -> String {
     lines[first..].join("\n")
 }
 
-#[allow(dead_code)] // C3-07 background overlay reuses this
 fn sanitize(text: &str) -> String {
     let mut safe = String::with_capacity(text.len());
     for character in text.chars() {
@@ -308,7 +380,6 @@ fn sanitize(text: &str) -> String {
     safe
 }
 
-#[allow(dead_code)] // C3-07 background overlay reuses this
 fn is_bidi_control(character: char) -> bool {
     matches!(
         character,
@@ -424,6 +495,59 @@ mod tests {
 
         assert_eq!(view.selected_job_id(), Some("job-2"));
         assert_eq!(view.selected, 0);
+    }
+
+    #[test]
+    fn status_glyph_table_matches_spec() {
+        use ratatui::style::Style;
+        assert_eq!(
+            super::status_glyph_and_style("running"),
+            ("▶", Style::default().fg(crate::theme::BACKGROUND_WORK))
+        );
+        assert_eq!(
+            super::status_glyph_and_style("completed"),
+            ("✓", Style::default().fg(crate::theme::SUCCESS))
+        );
+        assert_eq!(
+            super::status_glyph_and_style("error"),
+            ("✗", Style::default().fg(crate::theme::ERROR))
+        );
+        assert_eq!(
+            super::status_glyph_and_style("cancelled"),
+            ("✗", Style::default().fg(crate::theme::WARNING))
+        );
+        assert_eq!(
+            super::status_glyph_and_style("weird"),
+            ("•", Style::default().fg(crate::theme::DIM))
+        );
+        // ordering: shells first, running first within kind
+        let mut agent_done = job("a-done");
+        agent_done.kind = "subagent".to_owned();
+        agent_done.status = "completed".to_owned();
+        let mut shell_done = job("s-done");
+        shell_done.status = "completed".to_owned();
+        let jobs = vec![agent_done, job("a-run"), shell_done, job("s-run")];
+        let mut jobs2 = jobs.clone();
+        jobs2[1].kind = "subagent".to_owned();
+        jobs2[3].kind = "shell".to_owned();
+        let ordered: Vec<&str> = super::ordered_jobs(&jobs2)
+            .iter()
+            .map(|j| j.id.as_str())
+            .collect();
+        assert_eq!(
+            ordered,
+            ["s-run", "s-done", "a-run", "a-done"],
+            "{ordered:?}"
+        );
+        // shell tail last lines
+        let tail = (0..20)
+            .map(|i| format!("line{i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let shown = super::shell_tail_lines(&tail, 10);
+        assert_eq!(shown.len(), 10);
+        assert_eq!(shown[0], "line10");
+        assert_eq!(shown[9], "line19");
     }
 
     #[test]
