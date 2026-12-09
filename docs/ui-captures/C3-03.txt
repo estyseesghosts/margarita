@@ -1,0 +1,64 @@
+C3-03 captures: notice row left notice (DIM info / ERROR error), goal badge right in GOAL when active else DIM; notice truncates before badge.
+Viewing notice suppressed only when agent list visible (C3-04).
+
+CAPTURE 80x24
+00|          good morning!|
+01|  /\_/\   build             ← overview|
+02| ( o.o )  /work             alt+p model|
+03|  > ^ <   margarita v0.2.2  ctrl+o full transcript · f1 binds|
+04||
+05||
+06||
+07||
+08||
+09||
+10||
+11||
+12||
+13||
+14||
+15||
+16||
+17||
+18||
+19||
+20|────────────────────────────────────────────────────────────── margarita-redo ──|
+21|❯ /model|
+22|────────────────────────────────────────────────────────────────────────────────|
+23| build · idle · $0.00|
+CAPTURE 120x35
+00|          up and at it?|
+01|  /\_/\   build             ← overview|
+02| ( o.o )  /work             alt+p model|
+03|  > ^ <   margarita v0.2.2  ctrl+o full transcript · f1 binds|
+04||
+05||
+06||
+07||
+08||
+09||
+10||
+11||
+12||
+13||
+14||
+15||
+16||
+17||
+18||
+19||
+20||
+21||
+22||
+23||
+24||
+25||
+26||
+27||
+28||
+29||
+30||
+31|────────────────────────────────────────────────────────────────────────────────────────────────────── margarita-redo ──|
+32|❯ /model|
+33|────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────|
+34| build · idle · $0.00|

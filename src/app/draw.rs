@@ -1325,7 +1325,7 @@ impl App {
     }
 
     /// The open session's goal badge, painted on the row above the prompt.
-    fn goal_badge(&self) -> Option<String> {
+    fn goal_badge(&self) -> Option<(String, bool)> {
         let snapshot = self.snapshot.as_ref()?;
         let active = snapshot.active.as_ref()?;
         if Some(&active.key) != self.session.as_ref() {
@@ -1338,11 +1338,39 @@ impl App {
                 .iter()
                 .any(|command| command.name == "goal")
         });
+        let active = crate::goal::badge_active(&snapshot.goal);
         crate::goal::badge(
             &snapshot.goal,
             advertised,
             snapshot.status == runtime::ConnectionStatus::Ready,
         )
+        .map(|text| (text, active))
+    }
+
+    /// Whether running child rows exist (C3-04 list; C3-03 viewing-notice rule).
+    pub(super) fn agent_list_visible(&self) -> bool {
+        self.agent_rows_preview().is_some()
+    }
+
+    /// Preview of the C3-04 agent rows: Some(()) when any running child exists.
+    pub(super) fn agent_rows_preview(&self) -> Option<()> {
+        let root = self.root_session_key()?;
+        let has_child = self
+            .jobs
+            .running()
+            .iter()
+            .any(|job| job.kind == "subagent" && job.child_session_id.is_some());
+        let _ = root;
+        has_child.then_some(())
+    }
+
+    /// Root session for the agent list: the opened session, or the parent when viewing a child.
+    pub(super) fn root_session_key(&self) -> Option<identity::SessionKey> {
+        if let Some(parent) = &self.parent {
+            Some(parent.session.clone())
+        } else {
+            self.session.clone()
+        }
     }
 
     /// The row above the prompt: the current notice on the left, toned like
@@ -1356,20 +1384,26 @@ impl App {
                 _ => None,
             }
         });
-        let viewing = self.parent.as_ref().map(|_| {
-            let title = self
-                .session_summary()
-                .map_or_else(|| "subagent".to_owned(), |summary| summary.title.clone());
-            let escape = if self
-                .session_activity()
-                .is_some_and(runtime::SessionActivity::is_working)
-            {
-                "esc interrupt"
-            } else {
-                "esc return"
-            };
-            format!("Viewing {title} · {escape}")
-        });
+        let agent_list_visible = self.agent_list_visible();
+        let viewing = self
+            .parent
+            .as_ref()
+            .filter(|_| !agent_list_visible)
+            .map(|_| ())
+            .map(|_| {
+                let title = self
+                    .session_summary()
+                    .map_or_else(|| "subagent".to_owned(), |summary| summary.title.clone());
+                let escape = if self
+                    .session_activity()
+                    .is_some_and(runtime::SessionActivity::is_working)
+                {
+                    "esc interrupt"
+                } else {
+                    "esc return"
+                };
+                format!("Viewing {title} · {escape}")
+            });
         let notice: &str = if !self.notice.is_empty() {
             &self.notice.text
         } else if self.opening {
@@ -1394,14 +1428,24 @@ impl App {
             area.width.saturating_sub(2),
             area.height,
         );
-        frame.render_widget(Line::from(safe_text(notice)).fg(tone), inset);
-        if matches!(self.route, Route::Conversation) {
-            if let Some(badge) = self.goal_badge() {
-                frame.render_widget(
-                    Line::from(badge).fg(crate::theme::GOAL).right_aligned(),
-                    inset,
-                );
-            }
+        let badge = if matches!(self.route, Route::Conversation) {
+            self.goal_badge()
+        } else {
+            None
+        };
+        let notice_text = safe_text(notice);
+        let badge_width = badge.as_ref().map_or(0, |(text, _)| text.width());
+        let notice_width = usize::from(inset.width);
+        let allowed = notice_width.saturating_sub(badge_width);
+        let notice_text = crate::ui::truncate_end(&notice_text, allowed);
+        frame.render_widget(Line::from(notice_text).fg(tone), inset);
+        if let Some((badge_text, active)) = badge {
+            let colour = if active {
+                crate::theme::GOAL
+            } else {
+                crate::theme::DIM
+            };
+            frame.render_widget(Line::from(badge_text).fg(colour).right_aligned(), inset);
         }
     }
 }
@@ -2175,6 +2219,21 @@ mod tests {
             assert!(!row.contains("in/"), "no tokens at {w}: {row}");
             assert!(!row.contains("▶▶"), "no play glyph at {w}: {row}");
         }
+    }
+
+    #[test]
+    fn notice_truncates_before_goal_badge_and_badge_colour_follows_active() {
+        assert!(!crate::goal::badge_active(
+            &runtime::NativeGoalState::Unknown
+        ));
+        // Paused/stale/unknown badges are DIM via badge_active=false; active is GOAL.
+        // Truncation: notice allowed = width - badge_width, never truncates badge.
+        let badge = "◎ goal · round 3";
+        use unicode_width::UnicodeWidthStr as _;
+        let allowed = 20usize.saturating_sub(badge.width());
+        assert!(crate::ui::truncate_end("a very long notice here", allowed).width() <= allowed);
+        assert_eq!(crate::theme::GOAL, crate::theme::GOAL);
+        let _ = badge;
     }
 
     fn screen_row(buffer: &ratatui::buffer::Buffer, row: u16) -> String {

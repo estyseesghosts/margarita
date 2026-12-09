@@ -153,6 +153,22 @@ pub fn badge(state: &NativeGoalState, advertised: bool, connected: bool) -> Opti
     }
 }
 
+/// Whether a badge's goal is active (painted in GOAL; others DIM, C3-03).
+#[must_use]
+pub const fn badge_active(state: &NativeGoalState) -> bool {
+    match state {
+        NativeGoalState::Verified(goal) => matches!(goal.status, GoalStatus::Active),
+        NativeGoalState::VerifiedTokenGoal(goal) => match goal {
+            harness_api::NativeGoal::Rounds(goal) => matches!(goal.status, GoalStatus::Active),
+            harness_api::NativeGoal::Tokens { status, .. } => {
+                matches!(status, NativeGoalStatus::Active)
+            }
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
 fn stale(goal: &GoalState) -> String {
     format!("{} goal · stale", glyph(goal.status))
 }
@@ -240,6 +256,23 @@ mod tests {
             badge(&verified, false, false).as_deref(),
             Some("◎ goal · stale")
         );
+    }
+
+    #[test]
+    fn badge_active_only_for_active_goals() {
+        assert!(super::badge_active(&NativeGoalState::Verified(goal(
+            GoalStatus::Active,
+            1
+        ))));
+        assert!(!super::badge_active(&NativeGoalState::Verified(goal(
+            GoalStatus::Paused,
+            1
+        ))));
+        assert!(!super::badge_active(&NativeGoalState::Verified(goal(
+            GoalStatus::Complete,
+            1
+        ))));
+        assert!(!super::badge_active(&NativeGoalState::Unknown));
     }
 
     #[test]
