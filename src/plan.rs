@@ -5,14 +5,8 @@
 
 use client_core::GoalPlan;
 use client_core::TaskStatus;
-use ratatui::layout::Rect;
 use ratatui::style::Stylize;
 use ratatui::text::Line;
-use ratatui::widgets::Block;
-use ratatui::widgets::Borders;
-use ratatui::widgets::Clear;
-use ratatui::widgets::Paragraph;
-use ratatui::Frame;
 
 /// What the window knows about one session's saved document.
 #[derive(Clone, Debug)]
@@ -45,39 +39,15 @@ impl PlanView {
         self.state = state;
     }
 
-    /// Paints a centered, bounded document without covering the conversation.
-    pub fn render(&self, frame: &mut Frame<'_>, area: Rect) {
-        if area.width < 8 || area.height < 4 {
-            return;
+    /// Overlay body lines (C1-06).
+    pub fn overlay_lines(&self) -> crate::app::overlay::LinesContent {
+        crate::app::overlay::LinesContent {
+            title: "Criteria and plan".to_owned(),
+            subtitle: Some(self.title.clone()),
+            hints: vec!["esc to close".to_owned()],
+            lines: lines(&self.state),
+            scroll: 0,
         }
-        let width = area.width.min(72);
-        let height = area.height.min(18);
-        let modal = Rect::new(
-            area.x + area.width.saturating_sub(width) / 2,
-            area.y + area.height.saturating_sub(height) / 2,
-            width,
-            height,
-        );
-        frame.render_widget(Clear, modal);
-        let block = Block::new()
-            .borders(Borders::ALL)
-            .title(format!(" Plan · {} ", self.title))
-            .border_style(crate::theme::PERMISSION);
-        let inner = block.inner(modal);
-        frame.render_widget(block, modal);
-        if inner.is_empty() {
-            return;
-        }
-        let mut lines = lines(&self.state);
-        lines.push(
-            Line::from(" Esc Close   This device only · /criteria and /plan edit it")
-                .fg(crate::theme::DIM),
-        );
-        let lines = lines
-            .into_iter()
-            .take(usize::from(inner.height))
-            .collect::<Vec<_>>();
-        frame.render_widget(Paragraph::new(lines), inner);
     }
 }
 
@@ -158,13 +128,17 @@ mod tests {
                 ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height))
                     .expect("plan backend");
             terminal
-                .draw(|frame| view.render(frame, frame.area()))
+                .draw(|frame| {
+                    crate::app::overlay::paint_overlay(frame, frame.area(), &view.overlay_lines())
+                })
                 .expect("render bounded plan");
         }
         let mut terminal =
             ratatui::Terminal::new(ratatui::backend::TestBackend::new(24, 8)).expect("backend");
         terminal
-            .draw(|frame| view.render(frame, frame.area()))
+            .draw(|frame| {
+                crate::app::overlay::paint_overlay(frame, frame.area(), &view.overlay_lines())
+            })
             .expect("render plan");
         let text: String = (0..8)
             .map(|row| {
@@ -175,7 +149,7 @@ mod tests {
             })
             .collect::<Vec<_>>()
             .join("\n");
-        assert!(text.contains("Esc"), "escape hint survives: {text}");
+        assert!(text.contains("esc to"), "escape hint survives: {text}");
     }
 
     #[test]
