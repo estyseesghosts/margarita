@@ -300,6 +300,8 @@ impl Editor {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct ComposerLayout {
     pub(crate) lines: Vec<String>,
+    /// Byte offset in the draft where each wrapped row starts (C3-01).
+    pub(crate) row_starts: Vec<usize>,
     pub(crate) cursor_row: usize,
     pub(crate) cursor_column: usize,
 }
@@ -308,6 +310,7 @@ pub(crate) struct ComposerLayout {
 pub(crate) fn composer_lines(text: &str, cursor: usize, width: usize) -> ComposerLayout {
     let width = width.max(1);
     let mut lines = vec![String::new()];
+    let mut row_starts = vec![0usize];
     let mut columns = 0;
     let mut cursor_position = (0, 0);
     for (offset, grapheme) in text.grapheme_indices(true) {
@@ -316,6 +319,7 @@ pub(crate) fn composer_lines(text: &str, cursor: usize, width: usize) -> Compose
                 cursor_position = (lines.len() - 1, columns);
             }
             lines.push(String::new());
+            row_starts.push(offset + 1);
             columns = 0;
             continue;
         }
@@ -323,6 +327,7 @@ pub(crate) fn composer_lines(text: &str, cursor: usize, width: usize) -> Compose
         let cells = printable.width();
         if columns > 0 && columns + cells > width {
             lines.push(String::new());
+            row_starts.push(offset);
             columns = 0;
         }
         if offset == cursor {
@@ -338,6 +343,7 @@ pub(crate) fn composer_lines(text: &str, cursor: usize, width: usize) -> Compose
     }
     ComposerLayout {
         lines,
+        row_starts,
         cursor_row: cursor_position.0,
         cursor_column: cursor_position.1,
     }
@@ -377,7 +383,16 @@ fn boundary_at_or_after(text: &str, offset: usize) -> usize {
 
 #[cfg(test)]
 mod tests {
+    use super::composer_lines;
     use super::Editor;
+
+    #[test]
+    fn row_starts_track_wrapped_rows() {
+        let layout = composer_lines("ab\ncd\nef", 0, 80);
+        assert_eq!(layout.row_starts, [0, 3, 6]);
+        let wrapped = composer_lines("0123456789", 0, 4);
+        assert_eq!(wrapped.row_starts, [0, 4, 8]);
+    }
 
     #[test]
     fn move_vertical_walks_wrapped_and_explicit_rows() {

@@ -3,13 +3,10 @@
 use ratatui::layout::Constraint;
 use ratatui::layout::Layout;
 use ratatui::layout::Rect;
-use ratatui::style::Color;
 use ratatui::style::Style;
 use ratatui::style::Stylize;
 use ratatui::text::Line;
 use ratatui::text::Span;
-use ratatui::widgets::Block;
-use ratatui::widgets::Borders;
 use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 use runtime::ConnectionStatus;
@@ -155,6 +152,7 @@ impl App {
         let width = area.width.saturating_sub(2).max(1);
         let ComposerLayout {
             lines,
+            row_starts: _,
             cursor_row: row,
             cursor_column: column,
         } = composer_lines(
@@ -182,7 +180,7 @@ impl App {
             self.overview.render(frame, list, !self.overview_focused);
         }
         self.render_notice(frame, notice);
-        let inner = prompt_box(frame, composer);
+        let inner = prompt_box(frame, composer, None, None);
         let location = self
             .overview_project
             .as_ref()
@@ -190,14 +188,24 @@ impl App {
                 location.as_str()
             });
         let directory = directory_name(location);
-        frame.render_widget(
-            Line::from("❯").fg(if self.overview_focused {
-                Color::Reset
-            } else {
-                crate::theme::DIM
-            }),
-            inner,
-        );
+        let overview_marker = if self.overview_editor.text().starts_with('!') {
+            Span::styled("!", Style::default().fg(crate::theme::SHELL))
+        } else if self.overview_focused {
+            Span::styled(
+                "❯",
+                Style::default()
+                    .fg(crate::theme::TEXT)
+                    .add_modifier(ratatui::style::Modifier::BOLD),
+            )
+        } else {
+            Span::styled(
+                "❯",
+                Style::default()
+                    .fg(crate::theme::DIM)
+                    .add_modifier(ratatui::style::Modifier::BOLD),
+            )
+        };
+        frame.render_widget(Line::from(overview_marker), inner);
         let input = Rect::new(
             inner.x.saturating_add(2),
             inner.y,
@@ -270,6 +278,29 @@ impl App {
             .sessions
             .iter()
             .find(|summary| Some(&summary.key) == self.session.as_ref())
+    }
+
+    /// Local command names plus the open session's server command names.
+    pub(super) fn known_slash_commands(&self) -> Vec<String> {
+        let mut names: Vec<String> = client_core::LocalCommand::ALL
+            .iter()
+            .map(|c| c.name().to_owned())
+            .collect();
+        if let Some(server) = self
+            .snapshot
+            .as_ref()
+            .filter(|s| s.status == runtime::ConnectionStatus::Ready)
+            .zip(self.session.as_ref())
+            .and_then(|(s, session)| s.catalog_for(session))
+            .and_then(|c| c.commands.loaded())
+        {
+            for command in server {
+                if !names.contains(&command.name) {
+                    names.push(command.name.clone());
+                }
+            }
+        }
+        names
     }
 
     fn render_footer(&mut self, frame: &mut Frame<'_>, area: Rect) {
@@ -1030,6 +1061,7 @@ impl App {
         let width = usize::from(area.width.saturating_sub(2).max(1));
         let ComposerLayout {
             lines,
+            row_starts,
             cursor_row,
             cursor_column: cursor_col,
         } = composer_lines(draft_text, cursor, width);
@@ -1097,11 +1129,34 @@ impl App {
             self.render_completion(frame, completion_area, &completions);
         }
 
-        let inner = prompt_box(frame, composer);
+        let bash_mode = draft_text.starts_with('!');
+        let title = self.session_summary().map(|summary| summary.title.clone());
+        let inner = prompt_box(frame, composer, title.as_deref(), Some(bash_mode));
         if inner.is_empty() {
             return;
         }
-        frame.render_widget(Line::from("❯").bold(), inner);
+        let turn_running = matches!(
+            self.session_activity(),
+            Some(SessionActivity::Busy | SessionActivity::Retry { .. })
+        );
+        let indicator = if bash_mode {
+            Span::styled("!", Style::default().fg(crate::theme::SHELL))
+        } else if turn_running {
+            Span::styled(
+                "❯",
+                Style::default()
+                    .fg(crate::theme::DIM)
+                    .add_modifier(ratatui::style::Modifier::BOLD),
+            )
+        } else {
+            Span::styled(
+                "❯",
+                Style::default()
+                    .fg(crate::theme::TEXT)
+                    .add_modifier(ratatui::style::Modifier::BOLD),
+            )
+        };
+        frame.render_widget(Line::from(indicator), inner);
         let input = Rect::new(
             inner.x.saturating_add(2),
             inner.y,
@@ -1114,20 +1169,38 @@ impl App {
         self.composer_width = usize::from(input.width);
         let offset = cursor_row.saturating_sub(usize::from(input.height.saturating_sub(1)));
         if draft_text.is_empty() {
-            let placeholder = if queued_count == 0 {
-                "← overview"
-            } else {
-                "/queue to inspect queued messages"
-            };
-            frame.render_widget(Line::from(placeholder).fg(crate::theme::DIM), input);
+            if queued_count > 0 {
+                frame.render_widget(
+                    Line::from("press ↑ to edit queued messages").fg(crate::theme::DIM),
+                    input,
+                );
+            }
         } else {
-            let visible = lines
+            let highlight_ranges =
+                composer_highlight_ranges(draft_text, &self.known_slash_commands());
+            let mut visible = Vec::new();
+            for (row_index, line) in lines
                 .into_iter()
+                .enumerate()
                 .skip(offset)
                 .take(usize::from(input.height))
-                .map(Line::from)
-                .collect::<Vec<_>>();
+            {
+                let start = row_starts.get(row_index).copied().unwrap_or(0);
+                visible.push(highlighted_line(&line, start, &highlight_ranges));
+            }
             frame.render_widget(Paragraph::new(visible), input);
+            // C3-05 argument hint: draft exactly "/name " for a local command.
+            if let Some(hint) = slash_argument_hint(draft_text) {
+                frame.render_widget(
+                    Line::from(hint).fg(crate::theme::DIM),
+                    Rect::new(
+                        input.x + cursor_col as u16,
+                        input.y + (cursor_row - offset) as u16,
+                        input.width.saturating_sub(cursor_col as u16),
+                        1,
+                    ),
+                );
+            }
         }
         if !self.changes_focused {
             let x = input.x + (cursor_col as u16).min(input.width - 1);
@@ -1366,13 +1439,119 @@ fn queued_lines(queue: &Option<QueueProjection>) -> Vec<Line<'static>> {
     lines
 }
 
-fn prompt_box(frame: &mut Frame<'_>, area: Rect) -> Rect {
-    let border = Block::new()
-        .borders(Borders::TOP | Borders::BOTTOM)
-        .border_style(crate::theme::SUBTLE);
-    let inner = border.inner(area);
-    frame.render_widget(border, area);
+fn prompt_box(frame: &mut Frame<'_>, area: Rect, title: Option<&str>, bash: Option<bool>) -> Rect {
+    if area.is_empty() {
+        return Rect::default();
+    }
+    let rule_color = if bash == Some(true) {
+        crate::theme::SHELL
+    } else {
+        crate::theme::SUBTLE
+    };
+    // Top rule, with the session title cut into its right end (C3-01).
+    frame.render_widget(
+        crate::ui::rule(area.width, '─', rule_color),
+        Rect::new(area.x, area.y, area.width, 1),
+    );
+    if let Some(title) = title {
+        if area.width >= 30 {
+            let text = format!(
+                " {} ",
+                crate::ui::truncate_end(&safe_text(title), usize::from(area.width / 2))
+            );
+            let title_cells = u32::try_from(text.width()).unwrap_or(u32::MAX) as u16;
+            let x = area.x + area.width.saturating_sub(2).saturating_sub(title_cells);
+            let rect = Rect::new(x, area.y, title_cells, 1);
+            frame.render_widget(
+                Line::from(Span::styled(text, Style::default().fg(crate::theme::DIM))),
+                rect,
+            );
+        }
+    }
+    let inner = Rect::new(
+        area.x,
+        area.y + 1,
+        area.width,
+        area.height.saturating_sub(2),
+    );
+    if area.height >= 2 {
+        frame.render_widget(
+            crate::ui::rule(area.width, '─', rule_color),
+            Rect::new(area.x, area.y + area.height - 1, area.width, 1),
+        );
+    }
     inner
+}
+
+/// Argument hint for a draft that is exactly `/name ` (C3-05).
+fn slash_argument_hint(text: &str) -> Option<&'static str> {
+    let name = text.strip_prefix('/')?;
+    let name = name.strip_suffix(' ')?;
+    if name.contains(char::is_whitespace) {
+        return None;
+    }
+    client_core::LocalCommand::from_name(name).and_then(|c| c.arguments().hint())
+}
+
+/// Byte ranges in `text` painted SELECTION: a leading known `/name` and
+/// every recognised `@token` (C3-01).
+fn composer_highlight_ranges(text: &str, known: &[String]) -> Vec<(usize, usize)> {
+    let mut ranges = Vec::new();
+    if text.starts_with('/') {
+        let end = text.find(char::is_whitespace).unwrap_or(text.len());
+        let name = &text[1..end];
+        if !name.is_empty() && known.iter().any(|n| n == name) {
+            ranges.push((0, end));
+        }
+    }
+    for mention in client_core::file_reference::find_file_mentions(text) {
+        ranges.push((mention.start, mention.end));
+    }
+    ranges.sort();
+    ranges
+}
+
+/// One wrapped composer row split into TEXT/SELECTION spans at `row_start`.
+fn highlighted_line(row: &str, row_start: usize, ranges: &[(usize, usize)]) -> Line<'static> {
+    let row_end = row_start + row.len();
+    let mut spans = Vec::new();
+    let mut cursor = row_start;
+    for (start, end) in ranges {
+        let start = (*start).clamp(row_start, row_end);
+        let end = (*end).clamp(row_start, row_end);
+        if end <= start {
+            continue;
+        }
+        if start > cursor {
+            if let Some(slice) = row.get(cursor - row_start..start - row_start) {
+                spans.push(Span::styled(
+                    slice.to_owned(),
+                    Style::default().fg(crate::theme::TEXT),
+                ));
+            }
+        }
+        if let Some(slice) = row.get(start - row_start..end - row_start) {
+            spans.push(Span::styled(
+                slice.to_owned(),
+                Style::default().fg(crate::theme::SELECTION),
+            ));
+        }
+        cursor = end;
+    }
+    if cursor < row_end {
+        if let Some(slice) = row.get(cursor - row_start..) {
+            spans.push(Span::styled(
+                slice.to_owned(),
+                Style::default().fg(crate::theme::TEXT),
+            ));
+        }
+    } else if spans.is_empty() {
+        spans.push(Span::styled(
+            row.to_owned(),
+            Style::default().fg(crate::theme::TEXT),
+        ));
+    }
+    Line::from(spans)
 }
 
 fn directory_name(directory: &str) -> String {
@@ -1457,6 +1636,8 @@ mod tests {
     use crate::throbber::Activity;
     use harness_api::InboxUser;
     use ratatui::text::Line;
+    use runtime::SessionActivity;
+    use runtime::SessionSummary;
 
     fn tool_item(name: &str, status: ItemStatus) -> Arc<TranscriptItem> {
         let key = SessionKey::new(
@@ -1608,9 +1789,11 @@ mod tests {
         let text = "a界e\u{301}b";
         let ComposerLayout {
             lines,
+            row_starts,
             cursor_row: row,
             cursor_column: column,
         } = composer_lines(text, text.len(), 3);
+        assert_eq!(row_starts, [0, "a界".len()]);
         assert_eq!(lines, ["a界", "e\u{301}b"]);
         assert_eq!((row, column), (1, 2));
     }
@@ -1636,7 +1819,11 @@ mod tests {
         assert!(screen_row(buffer, 2).contains(r"C:\work\margarita"));
         assert!(screen_row(buffer, 3).contains("ctrl+o full transcript"));
         assert!(screen_row(buffer, 40).starts_with('─'));
-        assert!(screen_row(buffer, 41).starts_with("❯ ← overview"));
+        assert_eq!(
+            screen_row(buffer, 41).trim_end(),
+            "❯",
+            "empty draft paints nothing (C3-01)"
+        );
         assert!(screen_row(buffer, 42).starts_with('─'));
     }
 
@@ -1744,6 +1931,181 @@ mod tests {
         assert!(
             !narrow_footer.contains("cost"),
             "money is dropped at 40 columns: {narrow_footer:?}"
+        );
+    }
+
+    fn summary_for(key: &SessionKey, title: &str) -> SessionSummary {
+        SessionSummary {
+            revert: None,
+            key: key.clone(),
+            title: title.to_owned(),
+            project_id: identity::ProjectId::try_new("project").expect("project"),
+            location: "/work".to_owned(),
+            parent: None,
+            updated_ms: 1,
+            agent: Some("build".to_owned()),
+            model: None,
+            cost: 0.0,
+            tokens: harness_api::Usage::default(),
+            outcome: None,
+            viewed: false,
+            idle_ms: None,
+            activity: SessionActivity::Idle,
+            last_execution: None,
+            status_observed_ms: 0,
+            busy: false,
+            busy_ms: None,
+            archived: false,
+            binding: identity::BindingRevision::INITIAL,
+        }
+    }
+
+    fn snapshot_with(summary: SessionSummary) -> std::sync::Arc<runtime::ServerSnapshot> {
+        std::sync::Arc::new(runtime::ServerSnapshot {
+            server: summary.key.server(),
+            epoch: identity::ConnectionEpoch::INITIAL,
+            status: runtime::ConnectionStatus::Ready,
+            version: None,
+            server_now_ms: 0,
+            sessions: Arc::from(vec![summary]),
+            resources: Arc::from(Vec::new()),
+            models: Arc::from(Vec::new()),
+            agents: Arc::from(Vec::new()),
+            commands: Arc::from(Vec::new()),
+            mcp_servers: Arc::from(Vec::new()),
+            location_catalogs: Arc::from(Vec::new()),
+            capabilities: runtime::Capabilities::default(),
+            inbox: Arc::from(Vec::new()),
+            compaction: None,
+            goal: Default::default(),
+            revert_phase: None,
+            jobs: Default::default(),
+            queue: None,
+            turn_work: None,
+            active: None,
+            permissions: Arc::from(Vec::new()),
+            forms: Arc::from(Vec::new()),
+            location_forms: Arc::from(Vec::new()),
+            shell_outputs: Arc::from(Vec::new()),
+            last_error: None,
+            transcript_revision: 0,
+            sessions_revision: 0,
+            resources_revision: 0,
+            interactions_revision: 0,
+            inbox_revision: 0,
+            catalog_revision: 0,
+            child_activity: Default::default(),
+            diagnostics: Arc::from(Vec::new()),
+            shell_output_revision: 0,
+            connection_revision: 0,
+            publication_revision: 0,
+        })
+    }
+
+    fn composer_app(text: &str) -> (App, SessionKey) {
+        let session = SessionKey::new(
+            ServerId::new(),
+            SessionId::try_new("ses_composer").expect("session"),
+        );
+        let mut app = App::new(None, None);
+        app.route = Route::Conversation;
+        app.session = Some(session.clone());
+        app.snapshot = Some(snapshot_with(summary_for(&session, "margarita-redo")));
+        app.drafts.insert(
+            session.clone(),
+            Draft {
+                editor: Editor::with_text(text.to_owned()),
+                ..Draft::default()
+            },
+        );
+        (app, session)
+    }
+
+    #[test]
+    fn composer_title_sits_on_top_rule_and_indicator_is_bold() {
+        let (mut app, _session) = composer_app("");
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).expect("backend");
+        terminal.draw(|f| app.render(f)).expect("draw");
+        let b = terminal.backend().buffer();
+        // layout at 80x24: notice(>=8) -> transcript 16, notice row 16, composer 17..19, footer 23? use search
+        let top_rule = (0..24)
+            .find(|y| screen_row(b, *y).trim_start().starts_with('─'))
+            .expect("top rule row");
+        assert!(
+            screen_row(b, top_rule).ends_with(" margarita-redo ──"),
+            "{}",
+            screen_row(b, top_rule)
+        );
+        let cell = b.cell((0, top_rule + 1)).expect("indicator");
+        assert_eq!(cell.symbol(), "❯");
+        assert!(cell.modifier.contains(ratatui::style::Modifier::BOLD));
+        assert_eq!(cell.fg, crate::theme::TEXT);
+        assert!(super::composer_highlight_ranges("/model x", &["model".to_owned()]) == [(0, 6)]);
+        assert!(super::composer_highlight_ranges("/nope x", &["model".to_owned()]).is_empty());
+        assert_eq!(
+            super::slash_argument_hint("/model "),
+            Some("[provider/model#variant]")
+        );
+        assert_eq!(super::slash_argument_hint("/compact "), None);
+    }
+
+    #[test]
+    fn composer_bash_rules_and_indicator_use_shell_colour() {
+        let (mut app, _session) = composer_app("!ls");
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).expect("backend");
+        terminal.draw(|f| app.render(f)).expect("draw");
+        let b = terminal.backend().buffer();
+        let top_rule = (0..24)
+            .find(|y| screen_row(b, *y).trim_start().starts_with('─'))
+            .expect("top rule row");
+        assert_eq!(b.cell((0, top_rule)).expect("rule").fg, crate::theme::SHELL);
+        assert_eq!(b.cell((0, top_rule + 1)).expect("indicator").symbol(), "!");
+        assert_eq!(
+            b.cell((0, top_rule + 1)).expect("indicator").fg,
+            crate::theme::SHELL
+        );
+    }
+
+    #[test]
+    fn composer_ten_line_draft_shows_seven_rows_at_80x24() {
+        let text = (0..10)
+            .map(|i| format!("line{i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let (mut app, _session) = composer_app(&text);
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).expect("backend");
+        terminal.draw(|f| app.render(f)).expect("draw");
+        let b = terminal.backend().buffer();
+        // composer draft cap = max(3, 12-5)=7 rows; top rule then 7 draft rows
+        let top_rule = (0..24)
+            .find(|y| screen_row(b, *y).trim_start().starts_with('─'))
+            .expect("top rule row");
+        let mut shown = 0usize;
+        for y in top_rule + 1..top_rule + 8 {
+            if screen_row(b, y).contains("line") {
+                shown += 1;
+            }
+        }
+        assert_eq!(
+            shown,
+            7,
+            "rows: {:?}",
+            (0..24).map(|y| screen_row(b, y)).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn composer_highlights_known_slash_command() {
+        let (mut app, _session) = composer_app("/model");
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).expect("backend");
+        terminal.draw(|f| app.render(f)).expect("draw");
+        let b = terminal.backend().buffer();
+        let top_rule = (0..24)
+            .find(|y| screen_row(b, *y).trim_start().starts_with('─'))
+            .expect("top rule row");
+        assert_eq!(
+            b.cell((2, top_rule + 1)).expect("slash").fg,
+            crate::theme::SELECTION
         );
     }
 

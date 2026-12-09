@@ -1,0 +1,64 @@
+C3-01 captures: composer between two rules, session title on top rule, ❯ indicator, highlights.
+Paint: ui::rule SUBTLE (SHELL in bash mode), title DIM right-aligned ending 2 cells before edge, indicator TEXT bold (DIM while running), known /name and @tokens in SELECTION.
+
+CAPTURE 80x24
+00|          sunrise debugger|
+01|  /\_/\   build             ← overview|
+02| ( o.o )  /work             alt+p model|
+03|  > ^ <   margarita v0.2.2  ctrl+o full transcript · f1 binds|
+04||
+05||
+06||
+07||
+08||
+09||
+10||
+11||
+12||
+13||
+14||
+15||
+16||
+17||
+18||
+19||
+20|────────────────────────────────────────────────────────────── margarita-redo ──|
+21|❯ /model|
+22|────────────────────────────────────────────────────────────────────────────────|
+23| build · idle · $0.00|
+CAPTURE 120x35
+00|          up and at it?|
+01|  /\_/\   build             ← overview|
+02| ( o.o )  /work             alt+p model|
+03|  > ^ <   margarita v0.2.2  ctrl+o full transcript · f1 binds|
+04||
+05||
+06||
+07||
+08||
+09||
+10||
+11||
+12||
+13||
+14||
+15||
+16||
+17||
+18||
+19||
+20||
+21||
+22||
+23||
+24||
+25||
+26||
+27||
+28||
+29||
+30||
+31|────────────────────────────────────────────────────────────────────────────────────────────────────── margarita-redo ──|
+32|❯ /model|
+33|────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────|
+34| build · idle · $0.00|
