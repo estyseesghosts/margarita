@@ -1,0 +1,15 @@
+C2-07 captures: live-turn line — orbit throbber kept ('◜ ◝ ◞ ◟', 150ms), capitalised verb, tokens from usage.current_turn (unknown = nothing, never 0), stall fade to ERROR, done line in DIM (src/throbber.rs; src/transcript.rs blend; src/app.rs/draw.rs facts).
+Fresh glyph uses the accent shimmer; stalled (stall=1000) is ERROR Rgb(255,107,107); done line is '◌' + label in DIM.
+
+live-live-80x24
+03|◜ Executing… (42s · ↓ 63.6k tokens)| glyph_fg=Some(Rgb(232, 162, 90))
+live-live-120x35
+03|◜ Executing… (42s · ↓ 63.6k tokens)| glyph_fg=Some(Rgb(232, 162, 90))
+live-stalled-80x24
+03|◜ Executing… (42s · ↓ 63.6k tokens)| glyph_fg=Some(Rgb(255, 107, 107))
+live-stalled-120x35
+03|◜ Executing… (42s · ↓ 63.6k tokens)| glyph_fg=Some(Rgb(255, 107, 107))
+live-done-80x24
+03|◌Done in 42s · 2:40 PM| glyph_fg=Some(Rgb(138, 138, 138))
+live-done-120x35
+03|◌Done in 42s · 2:40 PM| glyph_fg=Some(Rgb(138, 138, 138))

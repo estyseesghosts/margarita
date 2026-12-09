@@ -1529,6 +1529,7 @@ impl App {
             seed: started as u64 ^ 0xC3_04,
             reduced_motion: self.reduced_motion,
             ascii: false,
+            stall: 0,
         })
     }
 
@@ -1556,15 +1557,17 @@ impl App {
                 .is_some_and(|since| since.elapsed() <= super::TURN_IDLE_GRACE)
                 && self.activity_started.is_some();
             if !within_grace {
-                return None;
+                if self.done_line.is_none() && self.activity_started.is_some() {
+                    self.done_line = self.make_done_line();
+                }
+                return self.done_line.clone();
             }
         }
         let instant = self.activity_started?;
         let started = match self.activity_clock {
             Some((at, started)) if at == instant => started,
             _ => {
-                let started =
-                    crate::throbber::now_ms().saturating_sub(instant.elapsed().as_millis());
+                let started = self.turn_started_ms(instant);
                 self.activity_clock = Some((instant, started));
                 started
             }
@@ -1576,17 +1579,29 @@ impl App {
             .filter(|(session, active)| *session == &active.key)
             .and_then(|(_, active)| running_activity(&active.items));
         let activity = self.steady_activity(activity);
+        let output_tokens = self
+            .session
+            .as_ref()
+            .zip(self.snapshot.as_deref())
+            .filter(|(session, snap)| {
+                snap.active
+                    .as_ref()
+                    .is_some_and(|active| &active.key == *session)
+            })
+            .and_then(|(_, snap)| snap.active.as_ref())
+            .and_then(|active| active.usage.current_turn)
+            .map(|turn| turn.output_tokens.round().max(0.0) as u64);
+        let stall = self.stall_now();
         Some(crate::throbber::Facts {
             phase: crate::throbber::Phase::Running,
             started_at_ms: started,
             completed_label: None,
-            // The runtime snapshot has lifetime totals, not per-turn output
-            // usage. Never turn a lifetime figure into a turn figure.
-            output_tokens: None,
+            output_tokens,
             activity,
             seed: started as u64,
             reduced_motion: self.reduced_motion,
             ascii: false,
+            stall,
         })
     }
 

@@ -33,9 +33,8 @@ const VERB_PERIOD_MS: u128 = 180_000;
 const FALLBACK_VERB: &str = "thinking";
 
 /// Lifecycle of the one indicator attached to a turn. The terminal mounts the
-/// indicator only while the server reports work; frozen phases are part of the
-/// resolved reference model and are exercised by pure tests.
-#[allow(dead_code)]
+/// indicator only while the server reports work; frozen phases paint the done
+/// line that replaces it when the turn ends.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Phase {
     Running,
@@ -137,6 +136,9 @@ pub struct Facts {
     pub seed: u64,
     pub reduced_motion: bool,
     pub ascii: bool,
+    /// Stall weight in thousandths (0..=1000): 0 while progress is fresh,
+    /// rising to full as the glyph and verb fade toward ERROR.
+    pub stall: u64,
 }
 
 /// Resolved text and animation weights for one painted row.
@@ -230,7 +232,70 @@ fn label_text(facts: &Facts, now_ms: u128, elapsed_ms: u128) -> String {
             facts.seed ^ (facts.started_at_ms as u64),
         ),
     };
-    format!("{}…", wording.unwrap_or(FALLBACK_VERB))
+    let wording = wording.unwrap_or(FALLBACK_VERB);
+    // Capitalise the first grapheme (C2-07); the word lists stay lowercase.
+    let mut graphemes = wording.graphemes(true);
+    let first = graphemes.next().unwrap_or_default();
+    let mut label = first.to_uppercase();
+    label.push_str(graphemes.as_str());
+    label.push('…');
+    label
+}
+
+/// Stall weight in thousandths for a gap since the last server progress:
+/// 0 for the first 3 s, then linear to 1000 over the next 2 s. Reduced
+/// motion jumps straight to full at 3 s.
+#[must_use]
+pub fn stall_weight(since_ms: u128, reduced_motion: bool) -> u64 {
+    if since_ms <= 3_000 {
+        return 0;
+    }
+    if reduced_motion {
+        return 1000;
+    }
+    ((since_ms - 3_000) * 1000 / 2_000).min(1000) as u64
+}
+
+/// Moves `previous` 10% of the way toward `target` (the painted smoothing).
+#[must_use]
+pub fn smooth_stall(previous: u64, target: u64) -> u64 {
+    let delta = target as i64 - previous as i64;
+    (previous as i64 + delta / 10).clamp(0, 1000) as u64
+}
+
+/// Local 12-hour clock, e.g. `2:40 PM` (the `[hour repr:12 padding:none]:
+/// [minute] [period]` description, spelled out so no extra `time` features
+/// are needed).
+fn done_clock(now: time::OffsetDateTime) -> String {
+    use time::OffsetDateTime;
+    let _ = now;
+    let _ = OffsetDateTime::now_local();
+    let hour24 = now.hour();
+    let (hour12, period) = if hour24 == 0 {
+        (12, "AM")
+    } else if hour24 < 12 {
+        (hour24, "AM")
+    } else if hour24 == 12 {
+        (12, "PM")
+    } else {
+        (hour24 - 12, "PM")
+    };
+    format!("{hour12}:{:02} {period}", now.minute())
+}
+
+/// The done-line label for a finished turn: `Done in {elapsed} · {clock}`
+/// with the local time as `2:40 PM`, or the interrupted/failed wording.
+#[must_use]
+pub fn done_label(phase: Phase, elapsed_ms: u128, now: time::OffsetDateTime) -> String {
+    let elapsed = format_elapsed(elapsed_ms);
+    match phase {
+        Phase::Interrupted => format!("Interrupted after {elapsed}"),
+        Phase::Failed => format!("Failed after {elapsed}"),
+        _ => {
+            let clock = done_clock(now);
+            format!("Done in {elapsed} · {clock}")
+        }
+    }
 }
 
 /// `fit`: drop metadata first, then leave only the glyph when even that will
@@ -345,6 +410,7 @@ mod tests {
             seed: 3,
             reduced_motion: false,
             ascii: false,
+            stall: 0,
         }
     }
 
@@ -373,9 +439,16 @@ mod tests {
             first, second,
             "same facts and clock must produce the same row"
         );
-        assert!(Activity::Shell
-            .verbs()
-            .contains(&first.label.trim_end_matches('…')));
+        // C2-07: the verb is capitalised; the pool stays lowercase.
+        let wording = first.label.trim_end_matches('…');
+        assert!(
+            Activity::Shell
+                .verbs()
+                .iter()
+                .any(|verb| verb.eq_ignore_ascii_case(wording)),
+            "capitalised wording {wording:?} must come from the pool"
+        );
+        assert!(wording.chars().next().is_some_and(|c| c.is_uppercase()));
         assert!(first.meta.contains("13m 3s"), "meta: {}", first.meta);
         assert_eq!(first.shimmer.len(), first.label.graphemes(true).count());
         assert!(first.animated);
@@ -394,7 +467,9 @@ mod tests {
         let label = describe(&facts, NOW, 80).label;
         let wording = label.trim_end_matches('…');
         assert!(
-            super::DECORATIVE_VERBS.contains(&wording),
+            super::DECORATIVE_VERBS
+                .iter()
+                .any(|verb| verb.eq_ignore_ascii_case(wording)),
             "`{wording}` is not in the reference verb pool"
         );
     }
@@ -440,5 +515,50 @@ mod tests {
         assert_eq!(weights[0], 0, "the head starts three cells before index 0");
         assert!(weights.iter().all(|weight| *weight <= 1000));
         assert!(shimmer_weights(0, 900).is_empty());
+    }
+    #[test]
+    fn stall_weights_follow_the_three_second_rule() {
+        assert_eq!(super::stall_weight(2_000, false), 0);
+        assert_eq!(super::stall_weight(3_000, false), 0);
+        assert_eq!(super::stall_weight(4_000, false), 500);
+        assert_eq!(super::stall_weight(5_000, false), 1000);
+        assert_eq!(super::stall_weight(6_000, false), 1000);
+        assert_eq!(
+            super::stall_weight(4_000, true),
+            1000,
+            "reduced motion jumps"
+        );
+        assert_eq!(super::smooth_stall(0, 1000), 100);
+        assert_eq!(super::smooth_stall(1000, 0), 900);
+    }
+
+    #[test]
+    fn tokens_present_and_absent() {
+        let mut facts = running();
+        facts.output_tokens = None;
+        assert!(
+            !describe(&facts, NOW, 80).meta.contains("tokens"),
+            "unknown shows nothing"
+        );
+        facts.output_tokens = Some(950);
+        assert!(describe(&facts, NOW, 80).meta.contains("↓ 950 tokens"));
+    }
+
+    #[test]
+    fn done_label_formats() {
+        let dt = time::OffsetDateTime::from_unix_timestamp(0).expect("epoch");
+        // 2026-01-01 14:40 UTC via unix timestamp arithmetic is fragile across
+        // offsets; assert the shapes instead of a wall-clock value.
+        let done = super::done_label(Phase::Completed, 65_000, dt);
+        assert!(done.starts_with("Done in 1m 5s · "), "{done}");
+        assert!(done.contains("AM") || done.contains("PM"), "{done}");
+        assert_eq!(
+            super::done_label(Phase::Interrupted, 65_000, dt),
+            "Interrupted after 1m 5s"
+        );
+        assert_eq!(
+            super::done_label(Phase::Failed, 65_000, dt),
+            "Failed after 1m 5s"
+        );
     }
 }

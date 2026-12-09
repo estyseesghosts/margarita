@@ -482,6 +482,14 @@ struct App {
         tokio::sync::watch::Receiver<Arc<runtime::SessionViewSnapshot>>,
     )>,
     activity_started: Option<Instant>,
+    /// Last server progress (changed snapshot or usage change); drives the stall fade.
+    last_progress: Option<Instant>,
+    /// Last painted stall weight, smoothed 10% per frame toward the target.
+    painted_stall: u64,
+    /// `(server_now_ms, local Instant)` captured on every refresh, for busy_ms elapsed.
+    server_clock: Option<(i64, Instant)>,
+    /// Done-line facts kept after the turn ends until the next prompt/session.
+    done_line: Option<crate::throbber::Facts>,
     reduced_motion: bool,
     drafts: BTreeMap<SessionKey, Draft>,
     /// Model or variant choices that apply with the session's next message,
@@ -927,6 +935,10 @@ impl App {
             snapshot: None,
             detail: None,
             activity_started: None,
+            last_progress: None,
+            painted_stall: 0,
+            server_clock: None,
+            done_line: None,
             reduced_motion: std::env::var_os("MARGARITA_REDUCED_MOTION").is_some(),
             drafts: BTreeMap::new(),
             submitted: BTreeMap::new(),
@@ -1080,6 +1092,21 @@ impl App {
         // The server reports a brief idle between agent steps. Only a gap
         // longer than the grace period starts a new turn; otherwise the
         // throbber keeps its start time, seed and wording.
+        if let Some(snap) = self.snapshot.as_deref() {
+            self.server_clock = Some((snap.server_now_ms, Instant::now()));
+        }
+        let usage_changed = self
+            .session
+            .as_ref()
+            .zip(self.snapshot.as_deref())
+            .is_some_and(|(session, snap)| {
+                snap.active.as_ref().is_some_and(|active| {
+                    &active.key == session && active.usage.current_turn.is_some()
+                })
+            });
+        if changed || usage_changed {
+            self.last_progress = Some(Instant::now());
+        }
         if matches!(
             self.session_activity(),
             Some(SessionActivity::Busy | SessionActivity::Retry { .. })
@@ -1091,10 +1118,23 @@ impl App {
             {
                 self.activity_started = None;
                 self.held_activity = None;
+                self.done_line = None;
+            }
+            if self.activity_started.is_none() {
+                self.last_progress = Some(Instant::now());
+                self.done_line = None;
             }
             self.activity_started.get_or_insert_with(Instant::now);
         } else {
             self.idle_since.get_or_insert_with(Instant::now);
+            if self
+                .idle_since
+                .is_some_and(|since| since.elapsed() > TURN_IDLE_GRACE)
+                && self.activity_started.is_some()
+                && self.done_line.is_none()
+            {
+                self.done_line = self.make_done_line();
+            }
         }
         if matches!(self.route, Route::Jobs) {
             self.refresh_jobs();
@@ -1796,6 +1836,61 @@ impl App {
             .map(|summary| &summary.activity)
     }
 
+    /// Done-line facts for the just-finished turn (C2-07); None without a start.
+    fn make_done_line(&self) -> Option<crate::throbber::Facts> {
+        let instant = self.activity_started?;
+        let started = self.turn_started_ms(instant);
+        let elapsed = crate::throbber::now_ms().saturating_sub(started);
+        let last = self
+            .session_summary()
+            .and_then(|summary| summary.last_execution);
+        let (phase, _label_phase) = match last {
+            Some(runtime::ExecutionResult::Interrupted) => {
+                (crate::throbber::Phase::Interrupted, ())
+            }
+            Some(runtime::ExecutionResult::Failed) => (crate::throbber::Phase::Failed, ()),
+            _ => (crate::throbber::Phase::Completed, ()),
+        };
+        let now = time::OffsetDateTime::now_local().unwrap_or(time::OffsetDateTime::UNIX_EPOCH);
+        Some(crate::throbber::Facts {
+            phase,
+            started_at_ms: started,
+            completed_label: Some(crate::throbber::done_label(phase, elapsed, now)),
+            output_tokens: None,
+            activity: None,
+            seed: started as u64,
+            reduced_motion: self.reduced_motion,
+            ascii: false,
+            stall: 0,
+        })
+    }
+
+    /// Turn start in local epoch ms: from the server's busy_ms when reported
+    /// (converted through the refresh server clock), else the local instant.
+    fn turn_started_ms(&self, instant: Instant) -> u128 {
+        let busy_ms = self
+            .session_summary()
+            .and_then(|summary| summary.busy_ms)
+            .filter(|value| value.is_finite() && *value >= 0.0);
+        if let (Some(busy), Some((server_now, at))) = (busy_ms, self.server_clock) {
+            let server_estimate = server_now as f64 + at.elapsed().as_millis() as f64;
+            let started_server = server_estimate - busy;
+            let local_now = crate::throbber::now_ms() as f64;
+            let elapsed_since_start = (server_estimate - started_server).max(0.0);
+            return (local_now - elapsed_since_start).max(0.0) as u128;
+        }
+        crate::throbber::now_ms().saturating_sub(instant.elapsed().as_millis())
+    }
+
+    /// Current stall target and smoothed painted value (C2-07).
+    fn stall_now(&mut self) -> u64 {
+        let target = self.last_progress.map_or(0, |since| {
+            crate::throbber::stall_weight(since.elapsed().as_millis(), self.reduced_motion)
+        });
+        self.painted_stall = crate::throbber::smooth_stall(self.painted_stall, target);
+        self.painted_stall
+    }
+
     fn activity_redraw(&self) -> Option<Duration> {
         if !matches!(self.route, Route::Conversation)
             || (self.changes_open && self.transcript_area.is_empty())
@@ -1860,6 +1955,7 @@ impl App {
         }
         if self.session.as_ref() != Some(&session) {
             self.activity_started = None;
+            self.done_line = None;
         }
         if !self.drafts.contains_key(&session) {
             self.drafts.insert(session.clone(), Draft::default());
@@ -5798,10 +5894,15 @@ mod tests {
             "the row keeps waking during the grace period"
         );
         app.idle_since = Some(Instant::now() - Duration::from_secs(4));
-        assert!(
-            app.activity_facts().is_none(),
-            "a 4 s idle gap removes the throbber row"
-        );
+        // C2-07: after the grace period the live row is replaced by the
+        // done line in the same slot, so the row persists (now Completed).
+        let done = app
+            .activity_facts()
+            .expect("done line replaces the live row");
+        assert_eq!(done.phase, crate::throbber::Phase::Completed);
+        assert!(done
+            .completed_label
+            .is_some_and(|label| label.starts_with("Done in")));
         service.shutdown().await.expect("shut down fixture client");
     }
 

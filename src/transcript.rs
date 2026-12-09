@@ -96,25 +96,24 @@ const ACCENT: Color = crate::theme::ACCENT;
 /// `accentLight` in the reference theme: the shine's peak.
 const ACCENT_LIGHT: Color = crate::theme::ACCENT_LIGHT;
 
-fn blend_accent(weight: u64) -> Color {
+fn blend(from: Color, to: Color, weight: u64) -> Color {
     fn channel(from: u8, to: u8, weight: u64) -> u8 {
         let bounded = weight.min(1000) as i32;
         let value = (i32::from(from) * 1000 + (i32::from(to) - i32::from(from)) * bounded) / 1000;
         value.clamp(0, 255) as u8
     }
-    match (
-        crate::theme::components(ACCENT),
-        crate::theme::components(ACCENT_LIGHT),
-    ) {
-        (Some((from_r, from_g, from_b)), Some((to_r, to_g, to_b))) => {
-            crate::theme::from_components(
-                channel(from_r, to_r, weight),
-                channel(from_g, to_g, weight),
-                channel(from_b, to_b, weight),
-            )
-        }
-        _ => ACCENT,
+    match (crate::theme::components(from), crate::theme::components(to)) {
+        (Some((fr, fg, fb)), Some((tr, tg, tb))) => crate::theme::from_components(
+            channel(fr, tr, weight),
+            channel(fg, tg, weight),
+            channel(fb, tb, weight),
+        ),
+        _ => from,
     }
+}
+
+fn blend_accent(weight: u64) -> Color {
+    blend(ACCENT, ACCENT_LIGHT, weight)
 }
 
 /// Stable prefix of a streaming assistant message, reused across deltas
@@ -787,7 +786,11 @@ impl TranscriptView {
                 // The reference paints a static row dim and an animated row
                 // with the accent shimmer. Both keep the same glyph and text.
                 let glyph_color = if resolved.animated {
-                    blend_accent(resolved.shimmer.first().copied().unwrap_or(0))
+                    blend(
+                        blend_accent(resolved.shimmer.first().copied().unwrap_or(0)),
+                        crate::theme::ERROR,
+                        facts.stall,
+                    )
                 } else {
                     crate::theme::DIM
                 };
@@ -799,7 +802,11 @@ impl TranscriptView {
                     spans.push(Span::raw(" "));
                     for (index, grapheme) in resolved.label.graphemes(true).enumerate() {
                         let color = if resolved.animated {
-                            blend_accent(resolved.shimmer.get(index).copied().unwrap_or(0))
+                            blend(
+                                blend_accent(resolved.shimmer.get(index).copied().unwrap_or(0)),
+                                crate::theme::ERROR,
+                                facts.stall,
+                            )
                         } else {
                             crate::theme::DIM
                         };
@@ -2031,6 +2038,7 @@ line two"
             seed: 1,
             reduced_motion: true,
             ascii: false,
+            stall: 0,
         }));
         let mut terminal = Terminal::new(TestBackend::new(80, 6)).expect("test backend");
         terminal
@@ -2073,6 +2081,7 @@ line two"
             seed: 3,
             reduced_motion: true,
             ascii: false,
+            stall: 0,
         }));
         let mut terminal = Terminal::new(TestBackend::new(80, 8)).expect("test backend");
         terminal
@@ -2750,6 +2759,77 @@ line two"
                     })
                     .collect();
                 println!("{row:02}|{text}| bg:{bg}");
+            }
+        }
+        // C2-07 live-turn line: running with tokens/stall, and the done line.
+        for (label, facts) in [
+            (
+                "live",
+                crate::throbber::Facts {
+                    phase: crate::throbber::Phase::Running,
+                    started_at_ms: crate::throbber::now_ms().saturating_sub(42_000),
+                    completed_label: None,
+                    output_tokens: Some(63_600),
+                    activity: Some(crate::throbber::Activity::Shell),
+                    seed: 3,
+                    reduced_motion: true,
+                    ascii: false,
+                    stall: 0,
+                },
+            ),
+            (
+                "stalled",
+                crate::throbber::Facts {
+                    phase: crate::throbber::Phase::Running,
+                    started_at_ms: crate::throbber::now_ms().saturating_sub(42_000),
+                    completed_label: None,
+                    output_tokens: Some(63_600),
+                    activity: Some(crate::throbber::Activity::Shell),
+                    seed: 3,
+                    reduced_motion: true,
+                    ascii: false,
+                    stall: 1000,
+                },
+            ),
+            (
+                "done",
+                crate::throbber::Facts {
+                    phase: crate::throbber::Phase::Completed,
+                    started_at_ms: crate::throbber::now_ms().saturating_sub(42_000),
+                    completed_label: Some("Done in 42s · 2:40 PM".to_owned()),
+                    output_tokens: None,
+                    activity: None,
+                    seed: 3,
+                    reduced_motion: true,
+                    ascii: false,
+                    stall: 0,
+                },
+            ),
+        ] {
+            for (w, h) in [(80u16, 24u16), (120, 35)] {
+                let conv = conversation_items(key.clone(), vec![item("a0", "latest output")]);
+                let mut v = TranscriptView::new();
+                v.apply(Some(&conv), false, &[]);
+                v.set_activity(Some(facts.clone()));
+                let mut term = Terminal::new(TestBackend::new(w, h)).expect("live terminal");
+                term.draw(|f| v.render(f, f.area())).expect("draw");
+                let buf = term.backend().buffer();
+                println!("live-{label}-{w}x{h}");
+                for row in 0..h {
+                    let text: String = (0..w)
+                        .filter_map(|col| buf.cell((col, row)))
+                        .map(|cell| cell.symbol().to_owned())
+                        .collect::<String>()
+                        .trim_end()
+                        .to_owned();
+                    if text.contains('◜') || text.contains('◌') || text.contains("Done in") {
+                        let glyph_fg = (0..w)
+                            .filter_map(|col| buf.cell((col, row)))
+                            .next()
+                            .map(|cell| cell.fg);
+                        println!("{row:02}|{text}| glyph_fg={glyph_fg:?}");
+                    }
+                }
             }
         }
         // C2-06 two-hunk diff, numbered and wrapped, at 40/80/120.
