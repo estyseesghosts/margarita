@@ -25,7 +25,7 @@ use super::LayoutLine;
 use crate::theme;
 
 /// Preview row budgets from `previewBudgets` in the reference domain.
-const COMPACT_OUTPUT_ROWS: usize = 12;
+const COMPACT_OUTPUT_ROWS: usize = 3;
 const DETAILED_OUTPUT_ROWS: usize = 48;
 const COMPACT_SHELL_ROWS: usize = 20;
 const DETAILED_SHELL_ROWS: usize = 60;
@@ -426,7 +426,15 @@ fn tool_body(lines: &mut Vec<LayoutLine>, child: &ToolChild, context: &Context<'
     let body = super::sanitize(&child.body);
     if child.status == ItemStatus::Failed {
         if !body.trim().is_empty() {
-            preview(lines, &body, output_rows, true, theme::ERROR, context.width);
+            preview(
+                lines,
+                &body,
+                output_rows,
+                true,
+                theme::ERROR,
+                context.width,
+                context.mode,
+            );
         }
     } else if let Some(diff) = child
         .diff
@@ -435,13 +443,21 @@ fn tool_body(lines: &mut Vec<LayoutLine>, child: &ToolChild, context: &Context<'
     {
         diff_body(lines, child, diff, context);
     } else if open && !body.trim().is_empty() {
-        preview(lines, &body, output_rows, false, theme::DIM, context.width);
+        preview(
+            lines,
+            &body,
+            output_rows,
+            false,
+            theme::DIM,
+            context.width,
+            context.mode,
+        );
     }
     if child.truncated {
         push(
             lines,
             super::clip(
-                "  └ output truncated by the server; the full text is not available here",
+                "  ⎿  output truncated by the server; the full text is not available here",
                 context.width,
             ),
             Style::default().fg(theme::WARNING),
@@ -450,8 +466,9 @@ fn tool_body(lines: &mut Vec<LayoutLine>, child: &ToolChild, context: &Context<'
     }
 }
 
-/// `  └ first` then four-space continuation rows, with the reference
-/// overflow note. A failure keeps its tail, where the error usually is.
+/// `  ⎿  first` then five-space continuation rows. Compact previews three
+/// lines (four when exactly one would be hidden, with no note); failures keep
+/// the tail with the note above the shown lines.
 fn preview(
     lines: &mut Vec<LayoutLine>,
     text: &str,
@@ -459,17 +476,35 @@ fn preview(
     tail: bool,
     color: ratatui::style::Color,
     width: usize,
+    mode: Mode,
 ) {
     let all: Vec<&str> = text.trim_end().lines().collect();
     let hidden = all.len().saturating_sub(budget);
+    let show = if hidden == 1 { budget + 1 } else { budget };
+    let shown_hidden = all.len().saturating_sub(show);
     let shown = if tail {
-        &all[hidden..]
+        &all[shown_hidden..]
     } else {
-        &all[..all.len() - hidden]
+        &all[..all.len() - shown_hidden]
     };
     let style = Style::default().fg(color);
+    let note = if tail {
+        (shown_hidden > 0).then(|| format!("     … +{shown_hidden} earlier lines"))
+    } else if shown_hidden > 1 {
+        Some(match mode {
+            Mode::Compact => format!("     … +{shown_hidden} lines (ctrl+o to expand)"),
+            Mode::Detailed => format!("     … +{shown_hidden} lines"),
+        })
+    } else {
+        None
+    };
+    if tail {
+        if let Some(note) = &note {
+            push(lines, super::clip(note, width), style, None);
+        }
+    }
     for (index, line) in shown.iter().enumerate() {
-        let gutter = if index == 0 { "  └ " } else { "    " };
+        let gutter = if index == 0 { "  ⎿  " } else { "     " };
         push(
             lines,
             super::clip(&format!("{gutter}{line}"), width),
@@ -477,14 +512,12 @@ fn preview(
             None,
         );
     }
-    if hidden > 0 {
-        let note = if tail {
-            format!("    … {hidden} earlier rows hidden · inspect for the full error")
-        } else {
-            format!("    … {hidden} more rows · inspect to read the rest")
-        };
-        push(lines, super::clip(&note, width), style, None);
+    if !tail {
+        if let Some(note) = &note {
+            push(lines, super::clip(note, width), style, None);
+        }
     }
+    let _ = hidden;
 }
 
 fn noun(count: usize) -> &'static str {
@@ -495,11 +528,7 @@ fn noun(count: usize) -> &'static str {
     }
 }
 
-fn plural_lines(count: usize) -> String {
-    format!("{count} {}", if count == 1 { "line" } else { "lines" })
-}
-
-/// `└ Added N lines, removed M lines`, then the clamped diff. A clamped
+/// `⎿  Added N lines, removed M lines`, then the clamped diff. A clamped
 /// preview colours the text only; an opened diff paints full-width
 /// add/remove backgrounds like the reference `<diff>` element.
 fn diff_body(
@@ -508,19 +537,45 @@ fn diff_body(
     diff: &DiffPreview,
     context: &Context<'_>,
 ) {
-    push(
-        lines,
-        super::clip(
-            &format!(
-                "  └ Added {}, removed {}",
-                plural_lines(diff.additions),
-                plural_lines(diff.deletions)
+    {
+        let bold = Style::default().fg(theme::DIM).add_modifier(Modifier::BOLD);
+        let dim = Style::default().fg(theme::DIM);
+        // "  ⎿  Added N lines, removed M lines" with the numbers bold.
+        let spans = vec![
+            Span::styled("  ⎿  Added ", dim),
+            Span::styled(diff.additions.to_string(), bold),
+            Span::styled(
+                if diff.additions == 1 {
+                    " line, removed ".to_owned()
+                } else {
+                    " lines, removed ".to_owned()
+                },
+                dim,
             ),
-            context.width,
-        ),
-        Style::default().fg(theme::DIM),
-        None,
-    );
+            Span::styled(diff.deletions.to_string(), bold),
+            Span::styled(
+                if diff.deletions == 1 {
+                    " line".to_owned()
+                } else {
+                    " lines".to_owned()
+                },
+                dim,
+            ),
+        ];
+        let used: usize = spans
+            .iter()
+            .map(|span| unicode_width::UnicodeWidthStr::width(span.content.as_ref()))
+            .sum();
+        let _ = used;
+        push_spans(
+            lines,
+            spans
+                .into_iter()
+                .map(|span| Span::styled(super::clip(&span.content, context.width), span.style))
+                .collect(),
+            None,
+        );
+    }
     let user_expanded = context.tools.contains(&child.id);
     let budget = if user_expanded {
         EXPANDED_ROWS
@@ -695,6 +750,7 @@ mod tests {
     use crate::theme;
 
     use super::fold;
+    use super::preview;
     use super::split_label;
     use super::summarize;
     use super::title_spans;
@@ -809,5 +865,66 @@ mod tests {
             .map(|span| unicode_width::UnicodeWidthStr::width(span.content.as_ref()))
             .sum();
         assert!(width <= 40, "title fits: {width}");
+    }
+    fn preview_lines(text: &str, budget: usize, tail: bool, mode: Mode) -> Vec<String> {
+        let mut lines = Vec::new();
+        preview(&mut lines, text, budget, tail, theme::DIM, 80, mode);
+        lines
+            .iter()
+            .map(|line| {
+                line.spans
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn compact_preview_shows_three_lines_then_the_note() {
+        let body = (1..=8)
+            .map(|i| format!("row {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let got = preview_lines(&body, 3, false, Mode::Compact);
+        assert_eq!(got[0], "  ⎿  row 1");
+        assert_eq!(got[1], "     row 2");
+        assert_eq!(got[2], "     row 3");
+        assert_eq!(got[3], "     … +5 lines (ctrl+o to expand)");
+        assert_eq!(got.len(), 4);
+    }
+
+    #[test]
+    fn compact_preview_with_one_hidden_line_shows_four_and_no_note() {
+        let body = (1..=4)
+            .map(|i| format!("row {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let got = preview_lines(&body, 3, false, Mode::Compact);
+        assert_eq!(got.len(), 4);
+        assert!(got.iter().all(|line| !line.contains("… +")), "{got:?}");
+        assert_eq!(got[3], "     row 4");
+    }
+
+    #[test]
+    fn detailed_preview_note_omits_the_expand_hint() {
+        let body = (1..=8)
+            .map(|i| format!("row {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let got = preview_lines(&body, 3, false, Mode::Detailed);
+        assert_eq!(got.last().expect("note"), "     … +5 lines");
+    }
+
+    #[test]
+    fn failure_preview_keeps_the_tail_with_the_note_above() {
+        let body = (1..=8)
+            .map(|i| format!("row {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let got = preview_lines(&body, 3, true, Mode::Compact);
+        assert_eq!(got[0], "     … +5 earlier lines");
+        assert_eq!(got[1], "  ⎿  row 6");
+        assert_eq!(got[3], "     row 8");
     }
 }

@@ -1,0 +1,41 @@
+C2-04 captures: tool results behind '  ⎿  ' gutter, Compact 3-line preview (+1 line when exactly one hidden), failure tail with note above, diff summary with bold counts, interrupted marker in Compact (src/transcript/blocks.rs preview; src/transcript.rs notice branch). Detailed dump at 80x24:
+
+results-80x24
+00||
+01|  ⎿  Interrupted|
+02||
+03|● Read(a.rs)|
+04|  ⎿  out 1|
+05|     out 2|
+06|     out 3|
+07|     out 4|
+08|     out 5|
+09|     out 6|
+10|     out 7|
+11|     out 8|
+12||
+13||
+14||
+15||
+16||
+17||
+18||
+19||
+20||
+21||
+22||
+23||
+results-120x35
+120x35 (first rows):
+results-120x35
+00||
+01|  ⎿  Interrupted|
+02||
+03|● Read(a.rs)|
+04|  ⎿  out 1|
+05|     out 2|
+06|     out 3|
+07|     out 4|
+08|     out 5|
+09|     out 6|
+10|     out 7|

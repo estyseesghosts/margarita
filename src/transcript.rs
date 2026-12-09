@@ -1247,6 +1247,8 @@ impl TranscriptView {
                 heading.len() + body.len()
             }
             // The reference notice node: two-space indent, toned by status.
+            // Marker rows (interrupted turns) keep the result gutter in both
+            // modes now that A7 publishes them in Compact too.
             _ => {
                 let source = item.map_or(row.heading.as_str(), |item| {
                     if item.body.is_empty() {
@@ -1260,7 +1262,12 @@ impl TranscriptView {
                 } else {
                     crate::theme::DIM
                 };
-                let text = format!("  {}", sanitize(source));
+                let is_marker = item.is_some_and(|item| item.kind == ItemKind::Marker);
+                let text = if is_marker {
+                    format!("  ⎿  {}", sanitize(source))
+                } else {
+                    format!("  {}", sanitize(source))
+                };
                 lines.extend(wrap_text(
                     &text,
                     &[(0..text.len(), Style::default().fg(tone))],
@@ -1821,7 +1828,7 @@ mod tests {
             "   Read 2 files",
             "",
             "● Update(a.rs)",
-            "  └ Added 20 lines, removed 0 lines",
+            "  ⎿  Added 20 lines, removed 0 lines",
         ];
         for (line, want) in text.lines().zip(expected) {
             assert_eq!(line.trim_end(), want, "{text}");
@@ -1835,7 +1842,7 @@ mod tests {
         assert!(
             text.contains(
                 "● Shell(make)
-  └ error: no target"
+  ⎿  error: no target"
             ),
             "{text}"
         );
@@ -1862,8 +1869,8 @@ line two"
         assert!(
             text.contains(
                 "● Read(a.rs)
-  └ line one
-    line two"
+  ⎿  line one
+     line two"
             ),
             "{text}"
         );
@@ -2742,6 +2749,47 @@ line two"
                 println!("{row:02}|{text}| bg:{bg}");
             }
         }
+        // C2-04 result previews: 3-line compact budget, gutter and marker.
+        let mk = |id: &str, label: &str, status: ItemStatus, n: usize| {
+            let mut c = child(id, label, status);
+            c.body = (1..=n)
+                .map(|i| format!("out {i}"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            c
+        };
+        let mut marker_item = item("m0", "");
+        {
+            let m = Arc::get_mut(&mut marker_item).expect("fresh item");
+            m.kind = ItemKind::Marker;
+            m.heading = "Interrupted".to_owned();
+            m.status = ItemStatus::Marker;
+            m.marker = Some(projection::MarkerKind::Interrupted);
+        }
+        let results = conversation_items(
+            key.clone(),
+            vec![
+                group_item("r1", vec![mk("x1", "Read a.rs", ItemStatus::Completed, 8)]),
+                marker_item,
+            ],
+        );
+        for (w, h) in [(80u16, 24u16), (120, 35)] {
+            let mut v = TranscriptView::new();
+            v.apply(Some(&results), true, &[]);
+            let mut term = Terminal::new(TestBackend::new(w, h)).expect("results terminal");
+            term.draw(|f| v.render(f, f.area())).expect("draw");
+            let buf = term.backend().buffer();
+            println!("results-{w}x{h}");
+            for row in 0..h {
+                let text: String = (0..w)
+                    .filter_map(|col| buf.cell((col, row)))
+                    .map(|cell| cell.symbol().to_owned())
+                    .collect::<String>()
+                    .trim_end()
+                    .to_owned();
+                println!("{row:02}|{text}|");
+            }
+        }
         // C2-03 tool rows at 80x24 and 120x35, completed/failed/running.
         let show = |id: &str, label: &str, status: ItemStatus, body: &str| {
             let mut c = child(id, label, status);
@@ -2833,5 +2881,29 @@ line two"
             Some(crate::theme::DIFF_REMOVED_BG)
         );
         assert_eq!(crate::diff_view::style(DiffLineKind::Context).bg, None);
+    }
+    #[test]
+    fn interrupted_marker_paints_with_result_gutter_in_compact() {
+        let key = session("ses_a");
+        let mut marker = item("m0", "");
+        {
+            let m = Arc::get_mut(&mut marker).expect("fresh item");
+            m.kind = ItemKind::Marker;
+            m.heading = "Interrupted".to_owned();
+            m.status = ItemStatus::Marker;
+            m.marker = Some(projection::MarkerKind::Interrupted);
+        }
+        let full = conversation_items(key, vec![item("a0", "working"), marker]);
+        let mut view = TranscriptView::new();
+        view.apply(Some(&full), false, &[]);
+        let mut found = false;
+        for row in 0..view.state.ids().len() {
+            let text = rendered(&view.row_lines(row, 80));
+            if text.contains("Interrupted") {
+                assert!(text.contains("  ⎿  Interrupted"), "{text}");
+                found = true;
+            }
+        }
+        assert!(found, "the marker row reaches Compact");
     }
 }

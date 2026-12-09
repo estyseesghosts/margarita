@@ -41,7 +41,7 @@
         ] }
       ],
       "expected": {
-        "compact": ["Read 1 file", "● Update(a.rs)", "└ Added 2 lines, removed 1 line"],
+        "compact": ["Read 1 file", "● Update(a.rs)", "⎿  Added 2 lines, removed 1 line"],
         "detailed": ["-old", "+new"],
         "absent": [],
         "max_rows": 60
@@ -153,10 +153,10 @@
       "defect": "A finished turn could keep the orbital marker",
       "items": [
         { "kind": "AssistantText", "heading": "", "body": "working" },
-        { "kind": "Marker", "heading": "Interrupted", "body": "" }
+        { "kind": "Marker", "heading": "Interrupted", "body": "", "marker": "Interrupted" }
       ],
       "expected": {
-        "compact": [],
+        "compact": ["Interrupted"],
         "detailed": ["Interrupted"],
         "absent": ["Running"],
         "max_rows": 20

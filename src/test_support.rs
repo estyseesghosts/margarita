@@ -246,7 +246,11 @@ fn build_item(spec: &Value, session: &SessionKey, position: usize) -> Transcript
             .as_i64()
             .and_then(|value| i32::try_from(value).ok()),
         shell_end: None,
-        marker: None,
+        marker: match text(spec, "marker").as_str() {
+            "Interrupted" => Some(projection::MarkerKind::Interrupted),
+            "Cancelled" => Some(projection::MarkerKind::Cancelled),
+            _ => None,
+        },
     };
     if spec["location"].is_string() || spec["server"].is_string() {
         item.heading.push_str(" · ");
