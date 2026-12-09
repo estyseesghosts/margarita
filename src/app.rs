@@ -1,6 +1,7 @@
 mod compaction;
 pub(crate) mod draw;
 mod input;
+mod layout;
 mod operations;
 mod queue;
 

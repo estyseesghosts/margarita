@@ -856,30 +856,32 @@ impl App {
             cursor_row,
             cursor_column: cursor_col,
         } = composer_lines(draft_text, cursor, width);
-        let rows = lines.len().min(usize::from((area.height / 4).max(1))) as u16;
         let has_notice = self.has_notice() || self.goal_badge().is_some();
         let queued = self.queued_projection();
         let queued_lines = queued_lines(&queued);
         let queued_count = queued.as_ref().map_or(0, QueueProjection::pending_count);
-        let queued_rows = if area.height > 6 {
-            (queued_lines.len() as u16).min(area.height / 4)
-        } else {
-            0
-        };
         let completions = self.completion_items();
         let completion_rows = completions.len().min(crate::completion::VISIBLE) as u16;
-        let notice_rows = if area.height >= 8 {
-            1
-        } else {
-            u16::from(has_notice)
-        };
-        let [document, notice, queued_area, composer] = Layout::vertical([
-            Constraint::Min(0),
-            Constraint::Length(notice_rows),
-            Constraint::Length(queued_rows),
-            Constraint::Length(rows.saturating_add(2)),
-        ])
-        .areas(area);
+        // C1-04: one pure layout. `render_base` owns the footer row below
+        // `area`, so the layout sees the full conversation height (area
+        // plus that footer row); its footer rect is painted by
+        // `render_base`, everything else is painted here. The B18 notice
+        // rule is evaluated on the body height, exactly as before.
+        let layout_area = Rect::new(area.x, area.y, area.width, area.height.saturating_add(1));
+        let areas = super::layout::conversation_layout(
+            layout_area,
+            &super::layout::ScreenFacts {
+                composer_rows: lines.len().min(u16::MAX as usize) as u16,
+                queued_rows: queued_lines.len().min(u16::MAX as usize) as u16,
+                notice_row: area.height >= 8 || has_notice,
+                agent_rows: 0,
+                overlay_rows: None,
+            },
+        );
+        let document = areas.transcript;
+        let notice = areas.notice;
+        let queued_area = areas.queued;
+        let composer = areas.composer;
         // The command list opens upward from the prompt, over the
         // transcript's last rows, so nothing below it moves.
         let completion_rows = completion_rows.min(composer.y.saturating_sub(area.y));

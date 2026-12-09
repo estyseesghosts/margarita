@@ -1,0 +1,341 @@
+//! The one pure layout for the conversation screen.
+//!
+//! `conversation_layout` turns terminal size plus screen facts into
+//! rectangles; painting happens in `draw.rs` into those rects. No `Frame`,
+//! no painting here.
+//!
+//! Top to bottom with no overlay: transcript, notice, queued, composer
+//! (including its two rules), footer, agents (below the footer).
+//!
+//! With an overlay open: transcript takes the top, the overlay takes the
+//! bottom (`min(overlay_rows, height-2)` rows), and every other area is
+//! zero-sized at the overlay's top row.
+
+use ratatui::layout::Rect;
+
+/// What the screen needs, measured by the caller.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(super) struct ScreenFacts {
+    /// Wrapped draft rows, at least 1.
+    pub composer_rows: u16,
+    /// Rows the queued preview wants.
+    pub queued_rows: u16,
+    /// Reserve the notice row (the B18 rule: reserved when the
+    /// conversation area is at least 8 rows — the caller folds that in).
+    pub notice_row: bool,
+    /// Agent list rows (C3-04); 0 until then. Painted below the footer.
+    pub agent_rows: u16,
+    /// `Some(h)` when an overlay is open (C1-05); `h` is its total height.
+    pub overlay_rows: Option<u16>,
+}
+
+/// Where each region lands.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(super) struct ScreenAreas {
+    /// Transcript viewport (everything left).
+    pub transcript: Rect,
+    /// The single notice row, or zero height.
+    pub notice: Rect,
+    /// Queued-prompt preview rows, or zero height.
+    pub queued: Rect,
+    /// Composer including its two rules.
+    pub composer: Rect,
+    /// The single footer row.
+    pub footer: Rect,
+    /// Agent list below the footer (C3-04), or zero height.
+    pub agents: Rect,
+    /// Bottom overlay slot (C1-05), or zero height.
+    pub overlay: Rect,
+}
+
+fn rect(x: u16, y: u16, width: u16, height: u16) -> Rect {
+    Rect::new(x, y, width, height)
+}
+
+/// Splits `area` per the screen facts. Pure: same inputs, same rects.
+///
+/// Shrink order when the terminal is too small: agents, queued, notice,
+/// then composer draft rows down to 1. Transcript keeps at least 2 rows
+/// (when the area has at least 2) and the footer keeps 1.
+#[must_use]
+pub(super) fn conversation_layout(area: Rect, facts: &ScreenFacts) -> ScreenAreas {
+    if area.is_empty() {
+        return ScreenAreas::default();
+    }
+    let (x, width, top, height) = (area.x, area.width, area.y, area.height);
+
+    if let Some(wanted) = facts.overlay_rows {
+        let overlay_height = wanted.min(height.saturating_sub(2));
+        let overlay_y = top + height - overlay_height;
+        let empty = |h: u16| rect(x, overlay_y, width, h);
+        return ScreenAreas {
+            transcript: rect(x, top, width, overlay_y - top),
+            notice: empty(0),
+            queued: empty(0),
+            composer: empty(0),
+            footer: empty(0),
+            agents: empty(0),
+            overlay: rect(x, overlay_y, width, overlay_height),
+        };
+    }
+
+    // Composer cap (spec 01 §13.1): at most max(3, h/2 - 5) draft rows
+    // for heights >= 16; the formula yields its 3-row floor below that.
+    // h/2 - 5 underflows for h < 10, so compute in i32 and clamp.
+    let cap = (i32::from(height) / 2 - 5).max(3);
+    let mut composer_draft = facts
+        .composer_rows
+        .max(1)
+        .min(u16::try_from(cap).unwrap_or(u16::MAX));
+    let mut queued = if height <= 6 {
+        0
+    } else {
+        facts.queued_rows.min(height / 4)
+    };
+    let mut notice: u16 = u16::from(facts.notice_row);
+    let mut agents = facts.agent_rows.min(height / 4);
+
+    // Fixed rows that never shrink below their minimums: footer 1,
+    // transcript at least 2 (or all rows when the area is smaller).
+    let transcript_min = height.min(2);
+    let used = |composer_draft: u16, queued: u16, notice: u16, agents: u16| -> u16 {
+        transcript_min + notice + queued + composer_draft.saturating_add(2) + 1 + agents
+    };
+    // Shrink in order: agents, queued, notice, composer draft rows.
+    while used(composer_draft, queued, notice, agents) > height && agents > 0 {
+        agents -= 1;
+    }
+    while used(composer_draft, queued, notice, agents) > height && queued > 0 {
+        queued -= 1;
+    }
+    while used(composer_draft, queued, notice, agents) > height && notice > 0 {
+        notice -= 1;
+    }
+    while used(composer_draft, queued, notice, agents) > height && composer_draft > 1 {
+        composer_draft -= 1;
+    }
+    let transcript_height = height
+        .saturating_sub(notice + queued + composer_draft.saturating_add(2) + 1 + agents)
+        .max(transcript_min)
+        .min(height);
+    // If even the minimums overflow a tiny area, the transcript floor
+    // wins and the bottom regions are clipped by the saturations below.
+    let mut y = top;
+    let transcript = rect(x, y, width, transcript_height);
+    y += transcript_height;
+    let notice_rect = rect(x, y, width, notice);
+    y += notice;
+    let queued_rect = rect(x, y, width, queued);
+    y += queued;
+    let composer = rect(x, y, width, composer_draft.saturating_add(2));
+    y += composer_draft.saturating_add(2);
+    let footer = rect(x, y, width, 1);
+    y += 1;
+    let agents_rect = rect(x, y, width, agents);
+    ScreenAreas {
+        transcript,
+        notice: notice_rect,
+        queued: queued_rect,
+        composer,
+        footer,
+        agents: agents_rect,
+        overlay: rect(x, top + height, width, 0),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ratatui::layout::Rect;
+
+    use super::conversation_layout;
+    use super::ScreenFacts;
+
+    fn facts(
+        composer_rows: u16,
+        queued_rows: u16,
+        notice_row: bool,
+        overlay_rows: Option<u16>,
+    ) -> ScreenFacts {
+        ScreenFacts {
+            composer_rows,
+            queued_rows,
+            notice_row,
+            agent_rows: 0,
+            overlay_rows,
+        }
+    }
+
+    fn areas(width: u16, height: u16, f: &ScreenFacts) -> super::ScreenAreas {
+        conversation_layout(Rect::new(0, 0, width, height), f)
+    }
+
+    #[test]
+    fn matrix_no_overlay_one_row_draft() {
+        // (w,h) -> transcript heights with queued=2, notice=true, draft=1.
+        // composer = 1+2 = 3 rows, footer 1, queued min(2, h/4).
+        for (width, height, transcript, queued, composer_y) in [
+            (40u16, 12u16, 5u16, 2u16, 8u16), // 5+1+2+3+1 = 12
+            (60, 18, 11, 2, 14),              // 11+1+2+3+1 = 18
+            (80, 24, 17, 2, 20),
+            (100, 30, 23, 2, 26),
+            (120, 35, 28, 2, 31),
+            (160, 48, 41, 2, 44),
+        ] {
+            let a = areas(width, height, &facts(1, 2, true, None));
+            assert_eq!(
+                a.transcript.height, transcript,
+                "{width}x{height} transcript"
+            );
+            assert_eq!(a.queued.height, queued, "{width}x{height} queued");
+            assert_eq!(a.notice.height, 1, "{width}x{height} notice");
+            assert_eq!(a.composer.height, 3, "{width}x{height} composer");
+            assert_eq!(a.composer.y, composer_y, "{width}x{height} composer y");
+            assert_eq!(a.footer.y, height - 1, "{width}x{height} footer last");
+            assert_eq!(a.footer.height, 1);
+            assert_eq!(a.agents.height, 0);
+            assert_eq!(a.overlay.height, 0);
+            assert_eq!(a.transcript.y, 0);
+            assert_eq!(
+                a.transcript.y + a.transcript.height + 1 + a.queued.height + a.composer.height + 1,
+                height,
+                "{width}x{height} regions tile the screen"
+            );
+        }
+    }
+
+    #[test]
+    fn matrix_no_overlay_twenty_row_draft_is_capped() {
+        // Composer cap: max(3, h/2 - 5); draft capped there (+2 rules).
+        for (width, height, composer_draft) in [
+            (40u16, 12u16, 3u16), // floor 3
+            (60, 18, 4),          // 9-5=4
+            (80, 24, 7),          // 12-5=7
+            (100, 30, 10),        // 15-5=10
+            (120, 35, 12),        // 17-5=12
+            (160, 48, 19),        // 24-5=19
+        ] {
+            let a = areas(width, height, &facts(20, 0, false, None));
+            assert_eq!(
+                a.composer.height,
+                composer_draft + 2,
+                "{width}x{height} composer"
+            );
+            assert_eq!(a.footer.y, height - 1, "{width}x{height} footer");
+            assert_eq!(
+                a.transcript.height + a.composer.height + a.footer.height,
+                height,
+                "{width}x{height} tiles"
+            );
+        }
+    }
+
+    #[test]
+    fn matrix_overlay_replaces_everything_below_transcript() {
+        for (width, height) in [
+            (40u16, 12u16),
+            (60, 18),
+            (80, 24),
+            (100, 30),
+            (120, 35),
+            (160, 48),
+        ] {
+            for draft in [1u16, 20] {
+                let a = areas(width, height, &facts(draft, 3, true, Some(8)));
+                let overlay_height = 8u16.min(height - 2);
+                assert_eq!(
+                    a.overlay.height, overlay_height,
+                    "{width}x{height} draft {draft} overlay"
+                );
+                assert_eq!(
+                    a.overlay.y,
+                    height - overlay_height,
+                    "{width}x{height} overlay y"
+                );
+                assert_eq!(a.transcript.height + a.overlay.height, height);
+                assert_eq!(a.transcript.y, 0);
+                for empty in [a.notice, a.queued, a.composer, a.footer, a.agents] {
+                    assert_eq!(empty.height, 0, "{width}x{height} draft {draft}");
+                    assert_eq!(empty.y, a.overlay.y, "zero-sized at overlay top");
+                    assert_eq!(empty.x, a.overlay.x);
+                    assert_eq!(empty.width, a.overlay.width);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn overlay_height_clamps_to_height_minus_two() {
+        let a = areas(80, 24, &facts(1, 0, false, Some(100)));
+        assert_eq!(a.overlay.height, 22);
+        assert_eq!(a.transcript.height, 2);
+        let b = areas(40, 12, &facts(1, 0, false, Some(100)));
+        assert_eq!(b.overlay.height, 10);
+        assert_eq!(b.transcript.height, 2);
+    }
+
+    #[test]
+    fn queued_is_zero_at_height_six_or_below() {
+        let a = areas(40, 6, &facts(1, 4, false, None));
+        assert_eq!(a.queued.height, 0);
+        let b = areas(40, 8, &facts(1, 4, false, None));
+        assert_eq!(b.queued.height, 2); // min(4, 8/4)
+    }
+
+    #[test]
+    fn shrink_order_agents_queued_notice_composer() {
+        // Tiny area: everything wanted, transcript keeps 2, footer 1.
+        let mut f = facts(20, 5, true, None);
+        f.agent_rows = 5;
+        let a = areas(40, 12, &f);
+        assert_eq!(a.transcript.height, 2, "transcript floor");
+        assert_eq!(a.footer.height, 1);
+        assert_eq!(a.footer.y, 11);
+        assert_eq!(a.agents.height, 0, "agents shrink first");
+        // Regions never overlap and stay inside the area vertically.
+        let mut cursor = 0u16;
+        for region in [
+            a.transcript,
+            a.notice,
+            a.queued,
+            a.composer,
+            a.footer,
+            a.agents,
+        ] {
+            assert_eq!(region.y, cursor, "contiguous tiling");
+            cursor += region.height;
+        }
+        assert!(cursor <= 12, "fits: {cursor}");
+    }
+
+    #[test]
+    fn agents_never_exceed_a_quarter_and_sit_below_footer() {
+        let mut f = facts(1, 0, false, None);
+        f.agent_rows = 99;
+        let a = areas(80, 24, &f);
+        assert_eq!(a.agents.height, 6); // h/4
+        assert_eq!(a.agents.y, a.footer.y + 1);
+        assert_eq!(
+            a.transcript.height + a.composer.height + 1 + a.agents.height,
+            24
+        );
+    }
+
+    #[test]
+    fn empty_area_is_all_default() {
+        let a = conversation_layout(Rect::default(), &facts(1, 1, true, None));
+        assert_eq!(a, super::ScreenAreas::default());
+        let b = conversation_layout(Rect::new(0, 0, 0, 24), &facts(1, 1, true, Some(5)));
+        assert_eq!(b, super::ScreenAreas::default());
+    }
+
+    #[test]
+    fn offset_area_is_respected() {
+        let a = conversation_layout(Rect::new(3, 2, 80, 24), &facts(1, 0, false, None));
+        assert_eq!(a.transcript.x, 3);
+        assert_eq!(a.transcript.y, 2);
+        assert_eq!(a.footer.y, 2 + 23);
+        let b = conversation_layout(Rect::new(3, 2, 80, 24), &facts(1, 0, false, Some(5)));
+        assert_eq!(b.overlay.y, 2 + 19);
+        assert_eq!(b.notice.y, b.overlay.y);
+    }
+}
