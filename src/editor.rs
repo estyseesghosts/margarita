@@ -233,7 +233,6 @@ impl Editor {
     }
 
     /// Snaps `at` to the nearest grapheme boundary at or before it.
-    #[allow(dead_code)] // completion acceptance (B16) sets the caret here
     pub fn set_cursor(&mut self, at: usize) {
         self.cursor = boundary_at_or_before(&self.text, at.min(self.text.len()));
     }

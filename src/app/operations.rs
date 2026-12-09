@@ -2641,9 +2641,18 @@ Reply with the numbered steps only; do not start working yet.";
                     self.notice = text;
                 }
             }
-            Completion::MentionFiles { query, entries } => {
+            Completion::MentionFiles { query, result } => {
                 if query == self.mention_files.1 {
-                    self.mention_files = (query.clone(), query, entries);
+                    self.mention_lookup = None;
+                    match result {
+                        Ok(entries) => {
+                            self.mention_error = None;
+                            self.mention_files = (query.clone(), query, entries);
+                        }
+                        Err(message) => {
+                            self.mention_error = Some((query, message));
+                        }
+                    }
                 }
             }
             Completion::OlderLoaded { session, text } => {

@@ -14,6 +14,11 @@ pub struct Item {
     pub label: String,
     pub detail: String,
     pub insert: String,
+    /// Byte offset of the caret after accepting (for a mention, right
+    /// after the inserted token; for a slash command, after the insert).
+    pub cursor: usize,
+    /// Whether the row can be selected/accepted (status rows cannot).
+    pub selectable: bool,
 }
 
 /// Candidates for `text`, or none when the list should be closed: not a
@@ -45,10 +50,15 @@ pub fn items(text: &str, server: &[CommandInfo]) -> Vec<Item> {
         });
     let items: Vec<Item> = local
         .chain(server)
-        .map(|(name, detail)| Item {
-            label: format!("/{name}"),
-            detail: plain(&detail),
-            insert: format!("/{name} "),
+        .map(|(name, detail)| {
+            let insert = format!("/{name} ");
+            Item {
+                label: format!("/{name}"),
+                detail: plain(&detail),
+                cursor: insert.len(),
+                insert,
+                selectable: true,
+            }
         })
         .collect();
     if items.len() == 1 && items[0].label == text {
@@ -83,7 +93,9 @@ pub fn mention_items(
         Item {
             label: plain(&token),
             detail: detail.to_owned(),
+            cursor: before.len() + token.len() + spacer.len(),
             insert: format!("{before}{token}{spacer}{after}"),
+            selectable: true,
         }
     };
     let mut items: Vec<Item> = client_core::mentionable_agents(agents, &mention.path)
@@ -162,6 +174,11 @@ mod tests {
         assert_eq!(items[0].label, "@explore");
         assert_eq!(items[0].detail, "Agent");
         assert_eq!(items[0].insert, "look at @explore please");
+        assert_eq!(
+            items[0].cursor, 16,
+            "before + token, no spacer because text follows"
+        );
+        assert!(items[0].selectable);
         assert!(mention_items("plain text", 5, &agents, &files).is_empty());
     }
 }

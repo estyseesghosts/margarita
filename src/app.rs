@@ -153,7 +153,7 @@ enum Completion {
     /// Server files for an `@reference` query.
     MentionFiles {
         query: String,
-        entries: Vec<harness_api::FsEntry>,
+        result: Result<Vec<harness_api::FsEntry>, String>,
     },
     /// A debounced draft save finished.
     DraftSaved {
@@ -542,6 +542,10 @@ struct App {
     /// Server files matching the `@reference` being typed: the query they
     /// answer, the query last asked for, and the entries.
     mention_files: (String, String, Vec<harness_api::FsEntry>),
+    /// The in-flight debounced mention lookup, aborted by the next query.
+    mention_lookup: Option<tokio::task::AbortHandle>,
+    /// The last failed mention lookup: (query, message).
+    mention_error: Option<(String, String)>,
     /// Drafts edited since their last save, and when each save is due.
     draft_saves: BTreeMap<SessionKey, Instant>,
     /// A session open is in flight in the background.
@@ -896,6 +900,8 @@ impl App {
             activity_clock: None,
             soft_cursor: None,
             mention_files: (String::new(), String::new(), Vec::new()),
+            mention_lookup: None,
+            mention_error: None,
             draft_saves: BTreeMap::new(),
             opening: false,
             jobs_panel: None,
@@ -1426,12 +1432,38 @@ impl App {
                 .and_then(|catalog| catalog.agents.loaded())
                 .map_or(&[][..], |agents| agents);
             let mention = client_core::file_reference::active_mention(text, cursor);
-            let files = if mention.is_some_and(|mention| mention.path == self.mention_files.0) {
+            let files = if mention
+                .as_ref()
+                .is_some_and(|mention| mention.path == self.mention_files.0)
+            {
                 &self.mention_files.2[..]
             } else {
                 &[]
             };
-            return crate::completion::mention_items(text, cursor, agents, files);
+            let mut items = crate::completion::mention_items(text, cursor, agents, files);
+            if let Some(mention) = &mention {
+                if mention.path == self.mention_files.1 && mention.path != self.mention_files.0 {
+                    match &self.mention_error {
+                        Some((query, message)) if *query == mention.path => {
+                            items.push(crate::completion::Item {
+                                label: format!("File search failed: {message}"),
+                                detail: String::new(),
+                                insert: String::new(),
+                                cursor: 0,
+                                selectable: false,
+                            });
+                        }
+                        _ => items.push(crate::completion::Item {
+                            label: "Searching files…".to_owned(),
+                            detail: String::new(),
+                            insert: String::new(),
+                            cursor: 0,
+                            selectable: false,
+                        }),
+                    }
+                }
+            }
+            return items;
         }
         crate::completion::items(text, server)
     }
@@ -1472,14 +1504,21 @@ impl App {
             return;
         };
         self.mention_files.1 = mention.path.clone();
+        if let Some(previous) = self.mention_lookup.take() {
+            previous.abort();
+        }
+        self.mention_error = None;
         let query = mention.path;
-        effects.spawn(async move {
-            let entries = match handle.find_files(directory, query.clone()).await {
-                Ok(Ok(entries)) => entries,
-                _ => Vec::new(),
+        let spawned = effects.spawn(async move {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            let result = match handle.find_files(directory, query.clone()).await {
+                Ok(Ok(entries)) => Ok(entries),
+                Ok(Err(error)) => Err(error),
+                Err(error) => Err(error.to_string()),
             };
-            Completion::MentionFiles { query, entries }
+            Completion::MentionFiles { query, result }
         });
+        self.mention_lookup = Some(spawned);
     }
 
     /// `routeCompletion`: Up/Down move, Tab or Enter accept, Esc dismisses.
@@ -1489,13 +1528,35 @@ impl App {
             self.completion_index = 0;
             return false;
         }
+        let selectable: Vec<usize> = items
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| item.selectable)
+            .map(|(index, _)| index)
+            .collect();
         let count = items.len();
         let plain = !key
             .modifiers
             .intersects(KeyModifiers::SHIFT | KeyModifiers::CONTROL | KeyModifiers::ALT);
         match key.code {
-            KeyCode::Up => self.completion_index = (self.completion_index + count - 1) % count,
-            KeyCode::Down => self.completion_index = (self.completion_index + 1) % count,
+            KeyCode::Up | KeyCode::Down => {
+                if selectable.is_empty() {
+                    return true;
+                }
+                let position = selectable
+                    .iter()
+                    .position(|index| *index >= self.completion_index.min(count - 1))
+                    .unwrap_or(0);
+                let next = if key.code == KeyCode::Up {
+                    selectable[(position + selectable.len() - 1) % selectable.len()]
+                } else {
+                    selectable[(position + 1) % selectable.len()]
+                };
+                // Up from index 0 wraps via the position math above; when
+                // the current row is the status row, Down lands on the
+                // first selectable row.
+                self.completion_index = next;
+            }
             KeyCode::Esc => {
                 self.completion_dismissed = self
                     .session
@@ -1504,11 +1565,28 @@ impl App {
                     .map(|draft| draft.editor.text().to_owned());
             }
             KeyCode::Tab | KeyCode::Enter if plain => {
-                let insert = items[self.completion_index.min(count - 1)].insert.clone();
+                let Some(item) = selectable
+                    .iter()
+                    .find_map(|index| {
+                        items
+                            .get(*index)
+                            .filter(|_| *index >= self.completion_index || selectable.len() == 1)
+                    })
+                    .or_else(|| {
+                        items
+                            .get(self.completion_index.min(count - 1))
+                            .filter(|item| item.selectable)
+                    })
+                else {
+                    return true;
+                };
+                let insert = item.insert.clone();
+                let caret = item.cursor;
                 self.completion_index = 0;
                 self.edit(service, |editor| {
                     *editor = Editor::new();
                     editor.insert(&insert);
+                    editor.set_cursor(caret);
                     true
                 });
             }
@@ -5054,6 +5132,101 @@ mod tests {
             fake.state().lock().await.permission_replies,
             vec![("perm_1".to_owned(), "reject".to_owned())]
         );
+        service.shutdown().await.expect("shut down fixture client");
+    }
+
+    #[tokio::test]
+    async fn accepting_a_mention_mid_draft_keeps_the_caret_after_the_token() {
+        let fake = FakeServer::start(FakeConfig::long(1))
+            .await
+            .expect("fake OpenCode");
+        let (_state, mut service, session) = connect_fake(&fake);
+        let server = session.server();
+        service
+            .ready_snapshot(server)
+            .await
+            .expect("fake server ready");
+        let mut app = App::new(None, None);
+        app.open(&mut service, session.clone())
+            .await
+            .expect("open fixture conversation");
+        // Seed mention files for query "sr" as the server would return.
+        app.mention_files = (
+            "sr".to_owned(),
+            "sr".to_owned(),
+            vec![harness_api::FsEntry {
+                path: "src/".to_owned(),
+                kind: "directory".to_owned(),
+            }],
+        );
+        app.edit(&mut service, |editor| {
+            editor.set_text("fix @sr now".to_owned());
+            editor.set_cursor("fix @sr".len());
+            true
+        });
+        let location = LocationKey::try_new("/srv/long").expect("fixture directory");
+        let mut effects = JoinSet::new();
+        app.key(
+            &mut service,
+            &mut effects,
+            server,
+            &location,
+            KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE),
+        )
+        .await
+        .expect("accept mention");
+        let draft = app.drafts.get(&session).expect("draft");
+        assert_eq!(
+            draft.editor.text(),
+            "fix @src/ now",
+            "the token replaces the typed prefix in place"
+        );
+        assert_eq!(
+            draft.editor.cursor(),
+            "fix @src/".len(),
+            "caret sits right after the inserted token"
+        );
+        service.shutdown().await.expect("shut down fixture client");
+    }
+
+    #[tokio::test]
+    async fn a_failed_mention_lookup_shows_a_failure_row() {
+        let fake = FakeServer::start(FakeConfig::long(1))
+            .await
+            .expect("fake OpenCode");
+        let (_state, mut service, session) = connect_fake(&fake);
+        let server = session.server();
+        service
+            .ready_snapshot(server)
+            .await
+            .expect("fake server ready");
+        let mut app = App::new(None, None);
+        app.open(&mut service, session.clone())
+            .await
+            .expect("open fixture conversation");
+        app.mention_files.1 = "zz".to_owned();
+        app.complete(
+            &mut service,
+            Completion::MentionFiles {
+                query: "zz".to_owned(),
+                result: Err("boom".to_owned()),
+            },
+        )
+        .await;
+        app.edit(&mut service, |editor| {
+            editor.set_text("see @zz".to_owned());
+            true
+        });
+        let items = app.completion_items();
+        assert!(
+            items
+                .iter()
+                .any(|item| item.label.contains("File search failed: boom")),
+            "failure row: {items:?}"
+        );
+        assert!(items
+            .iter()
+            .all(|item| !item.selectable || item.label.starts_with('@')));
         service.shutdown().await.expect("shut down fixture client");
     }
 
