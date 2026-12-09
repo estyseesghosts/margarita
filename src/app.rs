@@ -160,6 +160,14 @@ enum Completion {
         session: SessionKey,
         result: Result<(), String>,
     },
+    /// A session open finished its subscription and storage reads.
+    Opened {
+        session: SessionKey,
+        detail: Option<tokio::sync::watch::Receiver<Arc<runtime::SessionViewSnapshot>>>,
+        stored: Result<StoredComposer, String>,
+        captured: ComposerCapture,
+        awaiting: Vec<u64>,
+    },
     OlderLoaded {
         session: SessionKey,
         text: String,
@@ -480,6 +488,8 @@ struct App {
     mention_files: (String, String, Vec<harness_api::FsEntry>),
     /// Drafts edited since their last save, and when each save is due.
     draft_saves: BTreeMap<SessionKey, Instant>,
+    /// A session open is in flight in the background.
+    opening: bool,
     /// Where the prompt cursor is painted this frame.
     soft_cursor: Option<ratatui::layout::Position>,
     /// The first idle Ctrl+C arms exit; only a second press quits.
@@ -825,6 +835,7 @@ impl App {
             soft_cursor: None,
             mention_files: (String::new(), String::new(), Vec::new()),
             draft_saves: BTreeMap::new(),
+            opening: false,
             jobs_panel: None,
         }
     }
@@ -1520,25 +1531,20 @@ impl App {
         let _ = self.transcript.apply(active, self.detailed, outputs);
     }
 
-    async fn open(&mut self, service: &mut ClientService, session: SessionKey) -> Result<()> {
+    /// Synchronous part of opening a session: flush the draft being left,
+    /// select the session (a local mailbox send), reset local view state,
+    /// then spawn the subscription and storage reads in the background.
+    async fn begin_open(
+        &mut self,
+        service: &mut ClientService,
+        effects: &mut JoinSet<Completion>,
+        session: SessionKey,
+    ) -> Result<()> {
         if let Some(leaving) = &self.session {
             if leaving != &session {
                 let leaving = leaving.clone();
-                let mut pending = JoinSet::new();
-                // Flush the session being left through the normal path by
-                // re-scheduling it as due, then drive it to completion.
-                // DraftSaved completions only set the notice, so handle
-                // them inline instead of recursing through `complete`.
                 self.draft_saves.insert(leaving, Instant::now());
-                self.flush_due_drafts(&mut pending, false);
-                while let Some(result) = pending.join_next().await {
-                    if let Ok(Completion::DraftSaved {
-                        result: Err(error), ..
-                    }) = result
-                    {
-                        self.notice = format!("Draft could not be saved · {error}");
-                    }
-                }
+                self.flush_due_drafts(effects, false);
             }
         }
         if self.session.as_ref() != Some(&session) {
@@ -1549,16 +1555,6 @@ impl App {
         }
         service.select_session(&session).await?;
         self.detail = None;
-        if let Some(handle) = service
-            .coordinator()
-            .servers()
-            .handle(session.server())
-            .cloned()
-        {
-            if let Ok(receiver) = handle.subscribe_session(session.clone()).await {
-                self.detail = Some((session.clone(), receiver));
-            }
-        }
         self.close_changes();
         self.snapshot = service.snapshot(session.server());
         self.session = Some(session.clone());
@@ -1567,8 +1563,34 @@ impl App {
         self.transcript.reset();
         self.project();
         self.notice.clear();
+        self.opening = false;
 
         let Some(storage) = self.storage.clone() else {
+            // Without storage there are no reads, but the detail
+            // subscription still runs in the background.
+            let handle = service
+                .coordinator()
+                .servers()
+                .handle(session.server())
+                .cloned();
+            self.opening = true;
+            effects.spawn(async move {
+                let detail = match &handle {
+                    Some(handle) => handle.subscribe_session(session.clone()).await.ok(),
+                    None => None,
+                };
+                let session_key = session.clone();
+                Completion::Opened {
+                    session,
+                    detail,
+                    stored: Ok(StoredComposer {
+                        draft: None,
+                        submissions: Vec::new(),
+                    }),
+                    captured: ComposerCapture::new(session_key, 0, &String::new()),
+                    awaiting: Vec::new(),
+                }
+            });
             return Ok(());
         };
         let scope = draft_store::scope(&session);
@@ -1577,29 +1599,88 @@ impl App {
             .drafts
             .get(&session)
             .map_or(String::new(), |draft| draft.editor.text().to_owned());
-        let captured = ComposerCapture::new(
-            self.session.clone().unwrap_or_else(|| session.clone()),
-            generation,
-            &before,
-        );
+        let captured = ComposerCapture::new(session.clone(), generation, &before);
         let awaiting = self
             .submitted
             .values()
             .filter(|submission| submission.session == session)
             .map(|submission| submission.revision)
             .collect::<Vec<_>>();
-        let stored = async {
-            let draft = storage.read_draft(session.server(), scope.key()).await?;
-            let submissions = storage
-                .read_submissions(session.server(), scope.key())
-                .await?;
-            Ok::<_, storage_redb::StorageError>(StoredComposer { draft, submissions })
+        let handle = service
+            .coordinator()
+            .servers()
+            .handle(session.server())
+            .cloned();
+        self.opening = true;
+        effects.spawn(async move {
+            let detail = match &handle {
+                Some(handle) => handle.subscribe_session(session.clone()).await.ok(),
+                None => None,
+            };
+            let stored = async {
+                let draft = storage.read_draft(session.server(), scope.key()).await?;
+                let submissions = storage
+                    .read_submissions(session.server(), scope.key())
+                    .await?;
+                Ok::<_, storage_redb::StorageError>(StoredComposer { draft, submissions })
+            }
+            .await
+            .map_err(|error| error.to_string());
+            Completion::Opened {
+                session,
+                detail,
+                stored,
+                captured,
+                awaiting,
+            }
+        });
+        Ok(())
+    }
+
+    /// Thin async wrapper for tests: opens and drives the background
+    /// effect to completion so callers observe the recovered draft.
+    async fn open(&mut self, service: &mut ClientService, session: SessionKey) -> Result<()> {
+        let mut effects = JoinSet::new();
+        self.begin_open(service, &mut effects, session).await?;
+        while !effects.is_empty() {
+            match effects.join_next().await {
+                Some(Ok(completion)) => self.complete_opened(service, completion).await,
+                Some(Err(error)) => self.task_failed(error),
+                None => break,
+            }
+        }
+        Ok(())
+    }
+
+    /// Applies a finished open: recovery rules unchanged, with the
+    /// comparison capture rebuilt at completion time.
+    async fn complete_opened(&mut self, service: &mut ClientService, completion: Completion) {
+        let Completion::Opened {
+            session,
+            detail,
+            stored,
+            captured,
+            awaiting,
+        } = completion
+        else {
+            return;
         };
-        let stored = match stored.await {
+        self.opening = false;
+        if self.session.as_ref() != Some(&session) {
+            return;
+        }
+        if let Some(detail) = detail {
+            self.detail = Some((session.clone(), detail));
+        }
+        // The subscription just completed may have loaded the active
+        // conversation; re-read the snapshot so recovery and painting see it.
+        self.snapshot = service.snapshot(session.server());
+        self.project();
+        let stored = match stored {
             Ok(stored) => stored,
             Err(error) => {
                 self.notice = format!("Draft could not be read · {error}");
-                return Ok(());
+                return;
             }
         };
         let generation = service.coordinator().drafts().generation(&session);
@@ -1607,14 +1688,7 @@ impl App {
             .drafts
             .get(&session)
             .map_or(String::new(), |draft| draft.editor.text().to_owned());
-        let now = ComposerCapture::new(
-            self.session.clone().unwrap_or_else(|| session.clone()),
-            generation,
-            &current,
-        );
-        // Draft recovery runs once when a session opens, never per frame. The
-        // shared predicate still takes a flat slice, so collect the pointers
-        // once here rather than teaching this module a second row walk.
+        let now = ComposerCapture::new(session.clone(), generation, &current);
         let items = self
             .snapshot
             .as_ref()
@@ -1639,32 +1713,43 @@ impl App {
                 self.load_recovered(service, &session, draft.text, draft.revision);
             }
             Recovery::AlreadyConfirmed(sent) => {
-                if let Err(error) = storage
-                    .settle_submission(session.server(), scope.key(), sent.revision, sent.operation)
-                    .await
-                {
-                    self.notice = format!("Sent prompt could not be cleared · {error}");
+                if let Some(storage) = self.storage.clone() {
+                    let scope = draft_store::scope(&session);
+                    if let Err(error) = storage
+                        .settle_submission(
+                            session.server(),
+                            scope.key(),
+                            sent.revision,
+                            sent.operation,
+                        )
+                        .await
+                    {
+                        self.notice = format!("Sent prompt could not be cleared · {error}");
+                    }
                 }
             }
             Recovery::RequiresReview(sent) => {
                 self.load_recovered(service, &session, sent.text.clone(), 0);
                 self.notice = "A message was not confirmed as sent. Check the conversation before sending it again.".to_owned();
-                let record = draft_store::draft_record(&sent.text, storage.next_draft_revision());
-                if let Err(error) = storage
-                    .recover_submission(
-                        session.server(),
-                        scope.key(),
-                        sent.revision,
-                        sent.operation,
-                        record,
-                    )
-                    .await
-                {
-                    self.notice = format!("Unsent prompt could not be restored · {error}");
+                if let Some(storage) = self.storage.clone() {
+                    let scope = draft_store::scope(&session);
+                    let record =
+                        draft_store::draft_record(&sent.text, storage.next_draft_revision());
+                    if let Err(error) = storage
+                        .recover_submission(
+                            session.server(),
+                            scope.key(),
+                            sent.revision,
+                            sent.operation,
+                            record,
+                        )
+                        .await
+                    {
+                        self.notice = format!("Unsent prompt could not be restored · {error}");
+                    }
                 }
             }
         }
-        Ok(())
     }
 
     /// Loads stored text without counting as an edit, so a recovered draft has
@@ -2544,6 +2629,18 @@ mod tests {
         app.open(&mut service, session.clone())
             .await
             .expect("open fixture conversation");
+        for _ in 0..50 {
+            tokio::task::yield_now().await;
+            app.refresh(&mut service, server).await;
+            if app
+                .snapshot
+                .as_ref()
+                .and_then(|s| s.active.as_ref())
+                .is_some()
+            {
+                break;
+            }
+        }
         app.edit(&mut service, |editor| {
             editor.set_text("a draft stays behind the popup".to_owned());
             true
@@ -4292,6 +4389,50 @@ mod tests {
     fn a_closed_update_channel_is_reported_not_silent() {
         let error = super::service_stopped_error();
         assert_eq!(error.to_string(), "the client service stopped unexpectedly");
+    }
+
+    #[tokio::test]
+    async fn opening_a_then_b_quickly_ignores_the_late_completion() {
+        let mut config = FakeConfig::long(1);
+        let mut second = config.sessions[0].clone();
+        second["id"] = serde_json::json!("ses_second");
+        second["title"] = serde_json::json!("Second session");
+        config.sessions.push(second);
+        let fake = FakeServer::start(config).await.expect("fake OpenCode");
+        let (_state, mut service, session) = connect_fake(&fake);
+        let server = session.server();
+        service
+            .ready_snapshot(server)
+            .await
+            .expect("fake server ready");
+        let other = SessionKey::new(server, SessionId::try_new("ses_second").expect("id"));
+        let mut app = App::new(None, Some(service.storage()));
+        let mut effects = JoinSet::new();
+        // Open A, then B before A's background work finishes.
+        app.begin_open(&mut service, &mut effects, session.clone())
+            .await
+            .expect("begin open A");
+        assert!(app.opening, "opening A is in flight");
+        assert_eq!(app.drafts.get(&session).expect("A draft").editor.text(), "");
+        // Typing is not blocked while opening.
+        app.edit(&mut service, |editor| {
+            editor.insert("typed during open");
+            true
+        });
+        app.begin_open(&mut service, &mut effects, other.clone())
+            .await
+            .expect("begin open B");
+        while !effects.is_empty() {
+            match tokio::time::timeout(Duration::from_secs(5), effects.join_next()).await {
+                Ok(Some(Ok(completion))) => app.complete(&mut service, completion).await,
+                Ok(Some(Err(error))) => app.task_failed(error),
+                Ok(None) => break,
+                Err(_) => panic!("open effects settle"),
+            }
+        }
+        assert_eq!(app.session.as_ref(), Some(&other));
+        assert!(!app.opening, "no open remains in flight after completions");
+        service.shutdown().await.expect("shut down fixture client");
     }
 
     #[tokio::test]

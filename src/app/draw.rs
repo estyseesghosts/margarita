@@ -895,7 +895,7 @@ impl App {
     }
 
     fn has_notice(&self) -> bool {
-        !self.notice.is_empty() || self.creating || self.parent.is_some()
+        !self.notice.is_empty() || self.creating || self.opening || self.parent.is_some()
     }
 
     fn activity_facts(&mut self) -> Option<crate::throbber::Facts> {
@@ -987,6 +987,8 @@ impl App {
         });
         let notice = if !self.notice.is_empty() {
             &self.notice
+        } else if self.opening {
+            "Opening session…"
         } else if self.creating {
             "Creating session…"
         } else if let Some(compaction) = compaction_pending {

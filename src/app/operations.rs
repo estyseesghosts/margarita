@@ -2643,6 +2643,9 @@ Reply with the numbered steps only; do not start working yet.";
                     self.notice = text;
                 }
             }
+            Completion::Opened { .. } => {
+                self.complete_opened(service, completion).await;
+            }
             Completion::DraftSaved { result, session } => {
                 let _ = &session;
                 if let Err(error) = result {
