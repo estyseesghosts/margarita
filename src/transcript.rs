@@ -1623,6 +1623,7 @@ mod tests {
             duration_ms: None,
             exit_code: None,
             shell_end: None,
+            marker: None,
         })
     }
 
@@ -1737,11 +1738,14 @@ mod tests {
                 .map(|index| DiffLine {
                     kind: DiffLineKind::Add,
                     text: format!("+line {index}"),
+                    old_line: None,
+                    new_line: Some(u32::try_from(index + 1).expect("line number")),
                 })
                 .collect(),
             additions: 20,
             deletions: 0,
             hidden: 0,
+            numbered: false,
         });
         let mut failed = child("make", "Shell make", ItemStatus::Failed);
         failed.name = "bash".to_owned();

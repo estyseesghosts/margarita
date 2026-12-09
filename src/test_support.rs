@@ -175,6 +175,8 @@ fn diff_preview(spec: &Value) -> Option<DiffPreview> {
         rendered.push(DiffLine {
             kind,
             text: line.to_owned(),
+            old_line: None,
+            new_line: None,
         });
     }
     Some(DiffPreview {
@@ -183,6 +185,7 @@ fn diff_preview(spec: &Value) -> Option<DiffPreview> {
         additions,
         deletions,
         hidden: 0,
+        numbered: false,
     })
 }
 
@@ -243,6 +246,7 @@ fn build_item(spec: &Value, session: &SessionKey, position: usize) -> Transcript
             .as_i64()
             .and_then(|value| i32::try_from(value).ok()),
         shell_end: None,
+        marker: None,
     };
     if spec["location"].is_string() || spec["server"].is_string() {
         item.heading.push_str(" · ");

@@ -478,6 +478,7 @@ mod tests {
             last_execution: None,
             status_observed_ms: 0,
             busy: false,
+            busy_ms: None,
             archived: false,
             binding: BindingRevision::INITIAL,
         }

@@ -1179,11 +1179,7 @@ impl App {
             .and_then(|snapshot| snapshot.last_error.clone());
         if error != self.last_error_seen {
             if let Some(text) = &error {
-                // Benign diagnostic (removed with A2 in a later pin bump;
-                // keep until then per B20 step 1).
-                if text != "unrecognized server event" {
-                    self.notice_error(text.clone());
-                }
+                self.notice_error(text.clone());
             }
             self.last_error_seen = error;
         }
@@ -5426,7 +5422,11 @@ mod tests {
     }
 
     #[test]
-    fn an_unrecognized_event_error_is_not_shown_as_a_notice() {
+    fn a_new_last_error_becomes_an_error_notice_once() {
+        // Since A2, benign protocol diagnostics (such as an unrecognized
+        // server event) travel on `snapshot.diagnostics`, never on
+        // `last_error`, so `retire_notice` no longer special-cases them:
+        // any value arriving on `last_error` is a real error announcement.
         let server = ServerId::new();
         let mut snapshot = runtime::ServerSnapshot {
             server,
@@ -5454,13 +5454,15 @@ mod tests {
             forms: Arc::from(Vec::new()),
             location_forms: Arc::from(Vec::new()),
             shell_outputs: Arc::from(Vec::new()),
-            last_error: Some("unrecognized server event".to_owned()),
+            last_error: Some("the server stopped".to_owned()),
             transcript_revision: 0,
             sessions_revision: 0,
             resources_revision: 0,
             interactions_revision: 0,
             inbox_revision: 0,
             catalog_revision: 0,
+            child_activity: Default::default(),
+            diagnostics: Arc::from(Vec::new()),
             shell_output_revision: 0,
             connection_revision: 0,
             publication_revision: 0,
@@ -5468,21 +5470,26 @@ mod tests {
         let mut app = App::new(None, None);
         app.snapshot = Some(Arc::new(snapshot.clone()));
         app.retire_notice();
-        assert!(
-            app.notice.is_empty(),
-            "the benign diagnostic must never become a notice: {:?}",
-            app.notice
-        );
+        assert_eq!(app.notice.text, "the server stopped");
+        assert_eq!(app.notice.tone, super::Tone::Error);
         assert_eq!(
             app.last_error_seen.as_deref(),
-            Some("unrecognized server event"),
-            "it is still recorded as seen so it is not re-announced"
+            Some("the server stopped"),
+            "it is recorded as seen so it is not re-announced"
         );
-        // A real new error does become a red notice.
-        snapshot.last_error = Some("the server stopped".to_owned());
+        // The same error again does not re-announce.
+        app.notice.clear();
+        app.retire_notice();
+        assert!(
+            app.notice.is_empty(),
+            "a seen error must not become a notice again: {:?}",
+            app.notice
+        );
+        // A new, different error does become a red notice.
+        snapshot.last_error = Some("the connection was lost".to_owned());
         app.snapshot = Some(Arc::new(snapshot));
         app.retire_notice();
-        assert_eq!(app.notice.text, "the server stopped");
+        assert_eq!(app.notice.text, "the connection was lost");
         assert_eq!(app.notice.tone, super::Tone::Error);
     }
 

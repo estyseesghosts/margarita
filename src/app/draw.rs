@@ -1302,6 +1302,7 @@ mod tests {
             duration_ms: None,
             exit_code: None,
             shell_end: None,
+            marker: None,
         })
     }
 
