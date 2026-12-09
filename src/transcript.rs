@@ -886,7 +886,7 @@ impl TranscriptView {
     /// The newest user prompt the reader has scrolled past, if any. Only the
     /// reading position pins it: a followed tail lets the prompt scroll away.
     fn sticky_prompt(&self, top_row: usize, top_line: usize) -> Option<usize> {
-        // Line 0 is the block's blank row and line 1 its `❯` line; once that
+        // Line 0 is the block's blank row and line 1 its `> ` line; once that
         // line is above the viewport the prompt itself has been passed.
         let first = if top_line > 1 {
             top_row
@@ -1113,7 +1113,7 @@ impl TranscriptView {
     }
 
     /// Prose and notices: one blank row, then the reference marker gutter
-    /// (`❯ ` for the user, `● ` for the assistant).
+    /// (`> ` for the user, `● ` for the assistant).
     fn content_lines(
         &self,
         row: &PresentationRow,
@@ -1193,15 +1193,13 @@ impl TranscriptView {
                         prose.text.len()
                     }
                 } else {
-                    let prose = markdown::Markdown {
-                        text: source,
-                        styles: Vec::new(),
-                    };
+                    let (text, styles) = cut_long_prompt(&source);
+                    let prose = markdown::Markdown { text, styles };
                     lines.extend(wrap_text(
                         &prose.text,
                         &prose.styles,
                         width_cells,
-                        Some("❯ "),
+                        Some("> "),
                     ));
                     prose.text.len()
                 }
@@ -1431,6 +1429,48 @@ fn is_noisy_detailed_row(kind: ItemKind) -> bool {
 /// is the true total rather than a client-side sample.
 fn child_pages(row: &PresentationRow, page_size: usize) -> usize {
     row.children.len().div_ceil(page_size.max(1)).max(1)
+}
+
+/// Very long user prompts show at most the first 2,500 and the last 2,500
+/// characters with one DIM `… +N lines …` line between them, when the prompt
+/// is longer than 10,000 characters (spec 01 §6.2). N counts the hidden
+/// lines of the cut text. Copy reads painted cells, so a copy of a cut
+/// prompt is cut too.
+fn cut_long_prompt(source: &str) -> (String, Vec<(std::ops::Range<usize>, Style)>) {
+    const LIMIT: usize = 10_000;
+    const KEEP: usize = 2_500;
+    // Byte boundaries of the first/last KEEP characters, in one pass.
+    let mut boundaries: Vec<usize> = Vec::with_capacity(2);
+    let total = source.chars().count();
+    if total <= LIMIT {
+        return (source.to_owned(), Vec::new());
+    }
+    boundaries.push(byte_of_char(source, KEEP));
+    boundaries.push(byte_of_char(source, total - KEEP));
+    let head = &source[..boundaries[0]];
+    let tail = &source[boundaries[1]..];
+    let hidden_lines = source[boundaries[0]..boundaries[1]].lines().count().max(1);
+    let mut text = String::with_capacity(head.len() + tail.len() + 24);
+    text.push_str(head);
+    if !head.ends_with('\n') {
+        text.push('\n');
+    }
+    let note_start = text.len();
+    text.push_str(&format!("… +{hidden_lines} lines …\n"));
+    let note_end = text.len();
+    text.push_str(tail);
+    (
+        text,
+        vec![(note_start..note_end, Style::default().fg(crate::theme::DIM))],
+    )
+}
+
+/// Byte offset of the `index`-th character (or the end of the string).
+fn byte_of_char(source: &str, index: usize) -> usize {
+    source
+        .char_indices()
+        .nth(index)
+        .map_or(source.len(), |(offset, _)| offset)
 }
 
 fn clip(text: &str, cells: usize) -> String {
@@ -2105,7 +2145,7 @@ line two"
         terminal
             .draw(|frame| view.render(frame, frame.area()))
             .expect("draw history");
-        assert_eq!(top(&terminal), "❯ what changed?", "pinned once passed");
+        assert_eq!(top(&terminal), "> what changed?", "pinned once passed");
 
         view.scroll(1000, 40, 8);
         terminal
@@ -2592,6 +2632,132 @@ line two"
             painted.contains("ok"),
             "a short final assistant reply must be visible: {painted}"
         );
+    }
+
+    #[test]
+    fn user_prompt_strip_uses_chevron_and_full_width_background() {
+        let key = session("ses_user");
+        let mut prompt = item("prompt", "a user prompt");
+        Arc::get_mut(&mut prompt).expect("fresh item").kind = ItemKind::UserText;
+        let full = conversation_items(key, vec![prompt]);
+        let mut view = TranscriptView::new();
+        view.apply(Some(&full), false, &[]);
+        let lines = view.row_lines(0, 80);
+        // Line 0 is the blank separator; line 1 is the prompt itself.
+        assert!(
+            line_text(&lines[1]).starts_with("> a user prompt"),
+            "{lines:?}"
+        );
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).expect("terminal");
+        terminal
+            .draw(|frame| view.render(frame, frame.area()))
+            .expect("draw");
+        let buffer = terminal.backend().buffer();
+        // The prompt row (first painted row after the blank separator at the
+        // tail starts with blank, so the prompt is row 1) carries USER_BG in
+        // every cell; the blank row above carries none.
+        for column in 0..80 {
+            let prompt_cell = buffer.cell((column, 1)).expect("cell");
+            assert_eq!(
+                prompt_cell.bg,
+                crate::theme::USER_BG,
+                "prompt cell {column} keeps the strip background"
+            );
+            let blank_cell = buffer.cell((column, 0)).expect("cell");
+            assert_ne!(
+                blank_cell.bg,
+                crate::theme::USER_BG,
+                "blank separator cell {column} stays unstyled"
+            );
+        }
+        // Same strip at the narrow size.
+        let narrow = view.row_lines(0, 40);
+        assert!(line_text(&narrow[1]).starts_with("> a user prompt"));
+    }
+
+    #[test]
+    fn a_twenty_thousand_character_prompt_paints_the_cut_marker() {
+        let key = session("ses_long_prompt");
+        let body: String = (0..2_000)
+            .map(|index| format!("line {index} of the prompt\n"))
+            .collect();
+        assert!(body.chars().count() > 10_000);
+        let mut prompt = item("prompt", &body);
+        Arc::get_mut(&mut prompt).expect("fresh item").kind = ItemKind::UserText;
+        let full = conversation_items(key, vec![prompt]);
+        let mut view = TranscriptView::new();
+        view.apply(Some(&full), false, &[]);
+        let text = rendered(&view.row_lines(0, 80));
+        assert!(text.contains("… +"), "cut marker painted: {text:.200}");
+        assert!(text.contains("lines …"), "cut marker painted");
+        assert!(text.contains("line 0 of the prompt"), "head is kept");
+        assert!(
+            text.contains("line 1999 of the prompt"),
+            "tail is kept: {}",
+            &text[text.len().saturating_sub(200)..]
+        );
+        assert!(
+            !text.contains("line 1000 of the prompt"),
+            "the middle is cut"
+        );
+    }
+
+    /// TestBackend dump helper for the C2 capture files (owner sign-off).
+    #[test]
+    #[ignore = "capture generation"]
+    fn dump_c2_captures() {
+        let key = session("ses_a");
+        let mut prompt = item("p0", "please summarise the attached report");
+        Arc::get_mut(&mut prompt).expect("fresh item").kind = ItemKind::UserText;
+        let mut second = item("p1", "and keep it under one page");
+        Arc::get_mut(&mut second).expect("fresh item").kind = ItemKind::UserText;
+        let full = conversation_items(
+            key.clone(),
+            vec![prompt, item("a0", "Here is the summary."), second],
+        );
+        for (width, height) in [(80u16, 24u16), (120, 35)] {
+            let mut view = TranscriptView::new();
+            view.apply(Some(&full), false, &[]);
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("terminal");
+            terminal
+                .draw(|frame| view.render(frame, frame.area()))
+                .expect("draw");
+            let buffer = terminal.backend().buffer();
+            println!("{width}x{height}");
+            for row in 0..height {
+                let text: String = (0..width)
+                    .filter_map(|column| buffer.cell((column, row)))
+                    .map(|cell| cell.symbol().to_owned())
+                    .collect::<String>()
+                    .trim_end()
+                    .to_owned();
+                let bg: String = (0..width)
+                    .filter_map(|column| buffer.cell((column, row)))
+                    .map(|cell| match cell.bg {
+                        crate::theme::USER_BG => 'U',
+                        _ => '.',
+                    })
+                    .collect();
+                println!("{row:02}|{text}| bg:{bg}");
+            }
+        }
+        // The long-prompt cut line, from the laid-out row at 80 columns.
+        let body: String = (0..2_000)
+            .map(|i| format!("line {i} of the prompt\n"))
+            .collect();
+        let mut long = item("p2", &body);
+        Arc::get_mut(&mut long).expect("fresh item").kind = ItemKind::UserText;
+        let long_view = {
+            let mut v = TranscriptView::new();
+            v.apply(Some(&conversation_items(key, vec![long])), false, &[]);
+            v
+        };
+        for line in long_view.row_lines(0, 80).iter() {
+            let text = line_text(line);
+            if text.contains("lines …") {
+                println!("cut|{text}|");
+            }
+        }
     }
 
     #[test]
