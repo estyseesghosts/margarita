@@ -243,6 +243,15 @@ are supplied for each layout change instead.
 
 ---
 
+## Workstream B — functional deficiencies (2026-12-09)
+
+Implements `docs/margarita-implementation-package/B-margarita-functional.md`
+on Linux with Rust 1.98.1. One commit per task; see each commit message.
+
+| Task | Status |
+|---|---|
+| B0 | Done — `measure_key_latency_with_storage` added; Linux baseline recorded (storage p50 ~50 µs); Linux waiver lines replaced, physical-terminal waiver kept until B9; CI skipped (ask-first rule, not added unasked). |
+
 ## Rewrite cleanup after the plan tasks
 
 Work from `02a60a5` to `121e212`, outside the numbered task format. The commit

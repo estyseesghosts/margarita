@@ -119,11 +119,29 @@ are coalesced per `(server, location, epoch)` and completed stale reads are
 ignored. The numbers above use a static loaded conversation and do not include
 network latency or a live event burst.
 
+## 2026-12-09 Linux verification baseline (B0)
+
+Re-run on Linux (Fedora, kernel 7.3.6, Rust 1.98.1), release profile, at the
+pre-B1 baseline. The earlier figures excluded storage: they were measured with
+`App::new(None, None)`, so no durable draft write ran on any keystroke. The
+storage figure below is the real per-keystroke cost B1 must remove.
+
+| Path | Release p50 | Release p95 | Max |
+|---|---|---|---|
+| Full frame render (200 rows, 120×36) | 84.0 µs | 141.5 µs | — |
+| One composer edit key, no storage (insert then backspace) | 210 ns | 370 ns | — |
+| One composer key, with storage (`measure_key_latency_with_storage`, single `Char('a')`) | 49–56 µs | 97–128 µs | 0.96–1.11 ms |
+
+The storage runs vary with commit batching; three runs gave p50 55.5 µs /
+55.1 µs / 49.4 µs. Windows figures for the storage benchmark are pending; no
+Windows run was performed for this baseline. The pre-B1 baseline on this host
+(the audit's SSD run) was p50 318 µs, p95 686 µs, max 1.14 ms for keystrokes
+with storage.
+
 ## Still not measured
 
 - Live-service frame cadence and network delay.
 - Per-frame allocation counts. No allocator instrumentation was added.
 - Long-soak memory behaviour across process restarts or many distinct sessions.
-- Linux. WSL is registered as `FedoraLinux-44` but cannot start on this host:
-  `Wsl/Service/CreateInstance/MountDisk/ERROR_PATH_NOT_FOUND` for its
-  `ext4.vhdx`. No Linux host or cross-runner is available.
+- Linux figures were recorded 2026-12-09 (see the B0 section above); Windows
+  figures for the storage-inclusive key-latency benchmark are pending.

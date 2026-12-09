@@ -135,10 +135,14 @@ Measured responsiveness and its limits are in
 
 ## Not verified on this host
 
-- Linux build, test and terminal behavior. WSL is registered as
-  `FedoraLinux-44`, but every start fails with
-  `Wsl/Service/CreateInstance/MountDisk/ERROR_PATH_NOT_FOUND` for its
-  `ext4.vhdx`, so no Linux host or runner is usable here.
+- Linux build and tests: verified 2026-12-09 on Fedora (kernel 7.3.6) with
+  Rust 1.98.1 — `cargo fmt`, Clippy and the full test suite pass (193 unit,
+  4 corpus, 2 dependency-boundary, 3 print). Physical-terminal behaviour on
+  Linux remains in the B9 manual matrix (Shift+Enter and friends); that waiver
+  stays until B9 is verified by hand. The earlier WSL note
+  (`Wsl/Service/CreateInstance/MountDisk/ERROR_PATH_NOT_FOUND` for
+  `FedoraLinux-44`) described the Windows host at the time and no longer
+  applies.
 - Live OpenCode goal transitions, compaction refusal, authentication failure
   and remote hosting. These need an operator-supplied disposable service.
 - Live Codex goals, review, usage windows, attachments, skills/MCP inventory
@@ -206,16 +210,17 @@ $env:MARGARITA_PROFILE_DB = "$env:TEMP\margarita-live\profiles.redb"
 
 Run the same workflows on Windows and Linux at 40×12, 80×24 and 160×48:
 quoted CLI prompt, paste, multiline, Unicode, focus changes, clipboard,
-Escape, sleep/reconnect, a long transcript and two mixed servers. Linux is
-currently unavailable: the registered WSL distribution fails with
-`Wsl/Service/CreateInstance/MountDisk/ERROR_PATH_NOT_FOUND`.
+Escape, sleep/reconnect, a long transcript and two mixed servers. Linux
+builds/tests are verified (2026-12-09, Rust 1.98.1); the physical Linux
+terminal rows, including Shift+Enter support, are recorded in the B9 matrix
+and remain pending owner verification.
 
 ### Accepted limitations (2026-12-04)
 
-- **Linux is waived for this pass.** The operator stated that no Linux host is
-  available, and the registered WSL distribution fails with
-  `Wsl/Service/CreateInstance/MountDisk/ERROR_PATH_NOT_FOUND`. There is no Linux
-  build, test or physical-terminal receipt.
+- **Linux builds and tests are no longer waived.** Verified 2026-12-09 on
+  Fedora with Rust 1.98.1 (see above). The physical-terminal matrix on Linux
+  is still pending B9 hand verification; that part of the earlier waiver
+  stands.
 - **The physical Windows keyboard/mouse pass is waived.** Authorized ConPTY
   scripted runs exercised startup, prompts, an OpenCode staged rewind and a
   Codex history rollback, but mouse, clipboard, focus changes and restoration

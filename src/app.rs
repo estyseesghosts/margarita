@@ -3911,6 +3911,67 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "manual performance measurement on this machine"]
+    async fn measure_key_latency_with_storage() {
+        let fake = FakeServer::start(FakeConfig::long(300))
+            .await
+            .expect("fake OpenCode");
+        let (_state, mut service, session) = connect_fake(&fake);
+        let server = session.server();
+        let mut updates = service.subscribe();
+        service
+            .ready_snapshot(server)
+            .await
+            .expect("fake server ready");
+        let mut app = App::new(None, Some(service.storage()));
+        app.open(&mut service, session.clone())
+            .await
+            .expect("open long conversation");
+        tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                app.refresh(&mut service, server).await;
+                if app
+                    .snapshot
+                    .as_ref()
+                    .and_then(|snapshot| snapshot.active.as_ref())
+                    .is_some_and(|active| active.items.len() > 100)
+                {
+                    break;
+                }
+                updates.recv().await.expect("long history update");
+            }
+        })
+        .await
+        .expect("long history loads");
+        let location = LocationKey::try_new("/srv/long").expect("location");
+        let mut effects = JoinSet::new();
+        let mut samples = Vec::with_capacity(100);
+        for _ in 0..100 {
+            let started = std::time::Instant::now();
+            app.key(
+                &mut service,
+                &mut effects,
+                server,
+                &location,
+                KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE),
+            )
+            .await
+            .expect("benchmark key");
+            samples.push(started.elapsed());
+        }
+        samples.sort_unstable();
+        let at = |percent: usize| samples[samples.len() * percent / 100];
+        let max = samples.last().copied().unwrap_or_default();
+        println!(
+            "margarita key latency with storage: p50={:?} p95={:?} max={:?}",
+            at(50),
+            at(95),
+            max
+        );
+        service.shutdown().await.expect("shut down fixture client");
+    }
+
+    #[tokio::test]
     #[ignore = "manual memory and operation-count measurement on this machine"]
     async fn measure_session_switch_memory_and_operations() {
         let mut config = FakeConfig::long(60);

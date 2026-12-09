@@ -26,9 +26,10 @@ before the terminal opens.
 Known gaps:
 
 - Live disposable OpenCode 2.4.3 and Codex receipts were recorded for pairing,
-  prompts, an OpenCode staged rewind and a Codex history rollback. Linux builds
-  and physical-terminal checks are explicitly waived in
-  [Verification](docs/opencode-verification.md); the live runs used authorized
+  prompts, an OpenCode staged rewind and a Codex history rollback. Linux
+  builds and tests were verified 2026-12-09 on Fedora with Rust 1.98.1 (see
+  [Verification](docs/opencode-verification.md)); physical-terminal checks
+  remain pending the B9 matrix. The live runs used authorized
   scripted ConPTY input. Live performance is measured in
   [opencode-performance.md](docs/opencode-performance.md).
 - A Codex history rollback removes turns only; it never reverts files. The
