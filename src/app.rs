@@ -1661,6 +1661,7 @@ impl App {
                                 insert: String::new(),
                                 cursor: 0,
                                 selectable: false,
+                                is_path: false,
                             });
                         }
                         _ => items.push(crate::completion::Item {
@@ -1671,6 +1672,7 @@ impl App {
                             insert: String::new(),
                             cursor: 0,
                             selectable: false,
+                            is_path: false,
                         }),
                     }
                 }

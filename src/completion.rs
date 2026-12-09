@@ -23,6 +23,8 @@ pub struct Item {
     pub cursor: usize,
     /// Whether the row can be selected/accepted (status rows cannot).
     pub selectable: bool,
+    /// Whether `label` is a file/folder path (truncate_middle, C3-06).
+    pub is_path: bool,
 }
 
 /// Candidates for `text`, or none when the list should be closed: not a
@@ -71,6 +73,7 @@ pub fn items(text: &str, server: &[CommandInfo]) -> Vec<Item> {
                 cursor: insert.len(),
                 insert,
                 selectable: true,
+                is_path: false,
             }
         })
         .collect();
@@ -128,29 +131,31 @@ pub fn mention_items(
     } else {
         " "
     };
-    let row = |name: &str, detail: &str| {
+    let row = |name: &str, glyph: char, is_folder: bool, is_path: bool| {
         let token = client_core::mention_token(name);
+        let display_name = if is_folder && !name.ends_with('/') {
+            format!("{name}/")
+        } else {
+            name.to_owned()
+        };
         Item {
             label_match: None,
             detail_match: None,
-            label: plain(&token),
-            detail: detail.to_owned(),
+            label: plain(&format!("{glyph} {display_name}")),
+            detail: String::new(),
             cursor: before.len() + token.len() + spacer.len(),
             insert: format!("{before}{token}{spacer}{after}"),
             selectable: true,
+            is_path,
         }
     };
     let mut items: Vec<Item> = client_core::mentionable_agents(agents, &mention.path)
         .into_iter()
-        .map(|agent| row(&agent.id, "Agent"))
+        .map(|agent| row(&agent.id, '*', false, false))
         .collect();
     items.extend(files.iter().map(|entry| {
-        let kind = if entry.kind == "directory" {
-            "Folder"
-        } else {
-            "File"
-        };
-        row(&entry.path, kind)
+        let is_folder = entry.kind == "directory";
+        row(&entry.path, '+', is_folder, true)
     }));
     if items.len() == 1 && items[0].insert.trim_end() == text.trim_end() {
         return Vec::new();
@@ -167,6 +172,8 @@ fn plain(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use unicode_width::UnicodeWidthStr as _;
+
     use super::*;
 
     fn command(name: &str, description: Option<&str>) -> CommandInfo {
@@ -232,8 +239,9 @@ mod tests {
                 .unwrap_or_default();
         let text = "look at @ex please";
         let items = mention_items(text, "look at @ex".len(), &agents, &files);
-        assert_eq!(items[0].label, "@explore");
-        assert_eq!(items[0].detail, "Agent");
+        // C3-06 glyph form: "* <name>", empty detail; insert unchanged.
+        assert_eq!(items[0].label, "* explore");
+        assert_eq!(items[0].detail, "");
         assert_eq!(items[0].insert, "look at @explore please");
         assert_eq!(
             items[0].cursor, 16,
@@ -241,5 +249,33 @@ mod tests {
         );
         assert!(items[0].selectable);
         assert!(mention_items("plain text", 5, &agents, &files).is_empty());
+    }
+
+    #[test]
+    fn mention_glyphs_folders_and_long_paths() {
+        let long_path = format!("{}/{}.rs", "dir/".repeat(20), "f".repeat(20));
+        let files: Vec<harness_api::FsEntry> = vec![
+            harness_api::FsEntry {
+                path: long_path.clone(),
+                kind: "file".to_owned(),
+            },
+            harness_api::FsEntry {
+                path: "src/nested".to_owned(),
+                kind: "directory".to_owned(),
+            },
+        ];
+        let items = mention_items("see @", 5, &[], &files);
+        assert_eq!(items.len(), 2);
+        assert!(items[0].label.starts_with("+ "), "{:?}", items[0].label);
+        assert!(items[0].is_path);
+        assert!(items[1].label.ends_with('/'), "{:?}", items[1].label);
+        // truncate_middle keeps filename at 80-col column budget
+        let budget = 60usize;
+        let truncated = crate::ui::truncate_middle(&items[0].label, budget);
+        assert!(
+            truncated.ends_with(".rs") && truncated.contains("ffff"),
+            "{truncated}"
+        );
+        assert!(truncated.width() <= budget, "{}", truncated.width());
     }
 }

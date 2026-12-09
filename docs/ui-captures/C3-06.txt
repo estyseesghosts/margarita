@@ -1,0 +1,64 @@
+C3-06 captures: @ menu glyphs (fixture has no agents/files loaded, so menu empty here; glyph/truncate behaviour unit-tested).
+Label = '* name' agents, '+ path' files, '+ folder/' folders; detail empty; paths ui::truncate_middle(label_width-2) in completion_row; Searching/failure rows unchanged DIM non-selectable.
+
+CAPTURE 80x24
+00|          good morning!|
+01|  /\_/\   margarita v0.2.2|
+02| ( o.o )  build|
+03|  > ^ <   /work|
+04||
+05||
+06||
+07||
+08||
+09||
+10||
+11||
+12||
+13||
+14||
+15||
+16||
+17||
+18||
+19||
+20|────────────────────────────────────────────────────────────── margarita-redo ──|
+21|❯ @ex|
+22|────────────────────────────────────────────────────────────────────────────────|
+23| build · idle · $0.00|
+CAPTURE 120x35
+00|          up and at it?|
+01|  /\_/\   margarita v0.2.2|
+02| ( o.o )  build|
+03|  > ^ <   /work|
+04||
+05||
+06||
+07||
+08||
+09||
+10||
+11||
+12||
+13||
+14||
+15||
+16||
+17||
+18||
+19||
+20||
+21||
+22||
+23||
+24||
+25||
+26||
+27||
+28||
+29||
+30||
+31|────────────────────────────────────────────────────────────────────────────────────────────────────── margarita-redo ──|
+32|❯ @ex|
+33|────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────|
+34| build · idle · $0.00|
