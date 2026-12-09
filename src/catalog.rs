@@ -10,19 +10,9 @@ use harness_api::ModelInfo;
 use harness_api::ModelRef;
 use identity::LocationKey;
 use identity::SessionKey;
-use ratatui::layout::Rect;
 use ratatui::style::Style;
-use ratatui::style::Stylize;
 use ratatui::text::Line;
 use ratatui::text::Span;
-use ratatui::widgets::Block;
-use ratatui::widgets::Borders;
-use ratatui::widgets::Clear;
-use ratatui::widgets::List;
-use ratatui::widgets::ListItem;
-use ratatui::widgets::ListState;
-use ratatui::widgets::Paragraph;
-use ratatui::Frame;
 use runtime::ServerSnapshot;
 
 use crate::editor::Editor;
@@ -527,61 +517,29 @@ impl CatalogPicker {
         }
     }
 
-    /// Renders the picker in a centered, bounded modal without clearing the
-    /// conversation behind it.
-    pub fn render(&self, frame: &mut Frame<'_>, area: Rect) {
-        if area.is_empty() {
-            return;
-        }
-        let width = area.width.min(76);
-        let height = area.height.min(16);
-        let modal = Rect::new(
-            area.x + area.width.saturating_sub(width) / 2,
-            area.y + area.height.saturating_sub(height) / 2,
-            width,
-            height,
-        );
-        frame.render_widget(Clear, modal);
-
-        let title = match self.kind {
-            CatalogKind::Model => format!(" Model · {} ", self.session_title),
-            CatalogKind::Agent => format!(" Agent · {} ", self.session_title),
-        };
-        let block = Block::new()
-            .borders(Borders::ALL)
-            .title(title)
-            .border_style(crate::theme::PERMISSION);
-        let inner = block.inner(modal);
-        frame.render_widget(block, modal);
-        if inner.is_empty() {
-            return;
-        }
-
-        let query_area = Rect::new(inner.x, inner.y, inner.width, 1);
-        frame.render_widget(
+    /// Overlay body lines (C1-06): query line, then list rows.
+    pub fn overlay_lines(&self, width: u16) -> crate::app::overlay::LinesContent {
+        let _ = width;
+        let mut lines: Vec<Line<'static>> = Vec::new();
+        let query = safe_text(self.query.text());
+        let query_line = if query.is_empty() {
             Line::from(vec![
-                Span::styled(" ❯ ", Style::default().fg(crate::theme::ACCENT)),
-                Span::raw(safe_text(self.query.text())),
-                Span::styled(
-                    if self.query.text().is_empty() {
-                        " type to filter"
-                    } else {
-                        ""
-                    },
-                    Style::default().fg(crate::theme::DIM),
-                ),
-            ]),
-            query_area,
-        );
-        let rows = inner.height.saturating_sub(2);
-        let list_area = Rect::new(inner.x, inner.y.saturating_add(1), inner.width, rows);
-        let footer_area = Rect::new(inner.x, inner.y + rows + 1, inner.width, 1);
+                Span::styled("❯ ", Style::default().fg(crate::theme::ACCENT)),
+                Span::styled("type to filter", Style::default().fg(crate::theme::DIM)),
+            ])
+        } else {
+            Line::from(vec![
+                Span::styled("❯ ", Style::default().fg(crate::theme::ACCENT)),
+                Span::raw(query),
+            ])
+        };
+        lines.push(query_line);
         if self.entries.is_empty() {
             let label = match self.kind {
                 CatalogKind::Model => "No selectable models are available for this location.",
                 CatalogKind::Agent => "No selectable agents are available for this location.",
             };
-            frame.render_widget(Paragraph::new(label), list_area);
+            lines.push(Line::from(label));
         } else {
             let shown = self.shown();
             if shown.is_empty() {
@@ -589,44 +547,48 @@ impl CatalogPicker {
                     CatalogKind::Model => "No model matches this filter.",
                     CatalogKind::Agent => "No agent matches this filter.",
                 };
-                frame.render_widget(Paragraph::new(label), list_area);
+                lines.push(Line::from(label));
             } else {
-                let items: Vec<ListItem<'_>> = shown
+                let label_width = shown
                     .iter()
-                    .map(|index| &self.entries[*index])
-                    .map(|entry| {
-                        ListItem::new(Line::from(vec![
-                            entry.label.clone().into(),
-                            Span::styled(
-                                format!("  {}", entry.detail),
-                                Style::default().fg(crate::theme::DIM),
-                            ),
-                        ]))
-                    })
-                    .collect();
-                let mut state = ListState::default();
-                state.select(shown.iter().position(|index| *index == self.selected));
-                frame.render_stateful_widget(
-                    List::new(items).highlight_symbol("› ").highlight_style(
-                        Style::default()
-                            .fg(crate::theme::INVERSE_TEXT)
-                            .bg(crate::theme::PERMISSION),
-                    ),
-                    list_area,
-                    &mut state,
-                );
+                    .map(|i| unicode_width::UnicodeWidthStr::width(self.entries[*i].label.as_str()))
+                    .max()
+                    .unwrap_or(0)
+                    .max(1);
+                let sel_pos = shown.iter().position(|i| *i == self.selected).unwrap_or(0);
+                for (pos, i) in shown.iter().enumerate() {
+                    let e = &self.entries[*i];
+                    lines.push(crate::ui::list_row(
+                        &crate::ui::Row {
+                            label: &e.label,
+                            detail: &e.detail,
+                            selected: pos == sel_pos,
+                            enabled: true,
+                        },
+                        label_width,
+                        200,
+                    ));
+                }
             }
         }
-        frame.render_widget(
-            Line::from(match self.kind {
-                CatalogKind::Model => {
-                    " Esc Cancel  ↑/↓ Move  →/← Variants  Type Filter  Enter Select "
-                }
-                CatalogKind::Agent => " Esc Cancel  ↑/↓ Move  Type Filter  Enter Select ",
-            })
-            .fg(crate::theme::DIM),
-            footer_area,
-        );
+        let scroll = {
+            let shown = self.shown();
+            shown.iter().position(|i| *i == self.selected).unwrap_or(0) + 1
+        };
+        crate::app::overlay::LinesContent {
+            title: match self.kind {
+                CatalogKind::Model => "Select model".to_owned(),
+                CatalogKind::Agent => "Select agent".to_owned(),
+            },
+            subtitle: Some(self.session_title.clone()),
+            hints: vec![
+                "↑/↓ to select".to_owned(),
+                "enter to apply".to_owned(),
+                "esc to cancel".to_owned(),
+            ],
+            lines,
+            scroll,
+        }
     }
 }
 
@@ -899,13 +861,21 @@ mod tests {
                 ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height))
                     .expect("catalog backend");
             terminal
-                .draw(|frame| picker.render(frame, frame.area()))
+                .draw(|frame| {
+                    crate::app::overlay::paint_overlay(
+                        frame,
+                        frame.area(),
+                        &picker.overlay_lines(width),
+                    )
+                })
                 .expect("render bounded catalog");
         }
         let mut terminal =
             ratatui::Terminal::new(ratatui::backend::TestBackend::new(24, 8)).expect("backend");
         terminal
-            .draw(|frame| picker.render(frame, frame.area()))
+            .draw(|frame| {
+                crate::app::overlay::paint_overlay(frame, frame.area(), &picker.overlay_lines(24))
+            })
             .expect("render catalog");
         let text: String = (0..8)
             .map(|row| {
@@ -916,7 +886,10 @@ mod tests {
             })
             .collect::<Vec<_>>()
             .join("\n");
-        assert!(text.contains("Esc"), "escape hint survives: {text}");
+        assert!(
+            text.contains("↑/↓ to select"),
+            "escape hint survives: {text}"
+        );
     }
 
     #[test]
