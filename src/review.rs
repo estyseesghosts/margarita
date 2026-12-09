@@ -8,17 +8,8 @@ use crossterm::event::KeyCode;
 use crossterm::event::KeyEvent;
 use crossterm::event::KeyModifiers;
 use harness_api::NativeReviewTarget;
-use ratatui::layout::Constraint;
-use ratatui::layout::Layout;
-use ratatui::layout::Rect;
-use ratatui::style::Style;
-use ratatui::widgets::Block;
-use ratatui::widgets::Borders;
-use ratatui::widgets::List;
-use ratatui::widgets::ListItem;
-use ratatui::widgets::ListState;
-use ratatui::widgets::Paragraph;
-use ratatui::Frame;
+use ratatui::style::Stylize;
+use ratatui::text::Line;
 
 use crate::editor::Editor;
 
@@ -172,32 +163,28 @@ impl Default for ReviewPicker {
 }
 
 impl ReviewPicker {
-    /// Renders the bounded picker.
-    pub fn render(&self, frame: &mut Frame<'_>, area: Rect) {
-        let block = Block::new()
-            .borders(Borders::ALL)
-            .title(" Start a native review ");
-        let inner = block.inner(area);
-        frame.render_widget(block, area);
-        if inner.is_empty() {
-            return;
-        }
-        let [rows, argument] =
-            Layout::vertical([Constraint::Min(0), Constraint::Length(2)]).areas(inner);
-        let items: Vec<ListItem<'static>> = self
+    /// Overlay body lines (C1-06).
+    pub fn overlay_lines(&self) -> crate::app::overlay::LinesContent {
+        let mut lines: Vec<Line<'static>> = Vec::new();
+        let label_width = self
             .choices
             .iter()
-            .enumerate()
-            .map(|(index, choice)| {
-                let marker = if index == self.selected { "> " } else { "  " };
-                ListItem::new(format!("{marker}{}", choice.label()))
-            })
-            .collect();
-        let mut state = ListState::default().with_selected(Some(self.selected));
-        let list = List::new(items)
-            .highlight_style(Style::default().fg(crate::theme::PERMISSION))
-            .highlight_symbol("");
-        frame.render_stateful_widget(list, rows, &mut state);
+            .map(|c| unicode_width::UnicodeWidthStr::width(c.label()))
+            .max()
+            .unwrap_or(0)
+            .max(1);
+        for (index, choice) in self.choices.iter().enumerate() {
+            lines.push(crate::ui::list_row(
+                &crate::ui::Row {
+                    label: choice.label(),
+                    detail: "",
+                    selected: index == self.selected,
+                    enabled: true,
+                },
+                label_width,
+                200,
+            ));
+        }
         let selected = self.selected();
         if selected.needs_argument() {
             let text = if self.argument.text().is_empty() {
@@ -205,10 +192,19 @@ impl ReviewPicker {
             } else {
                 format!("{}: {}", selected.argument_label(), self.argument.text())
             };
-            frame.render_widget(
-                Paragraph::new(text).style(Style::default().fg(crate::theme::DIM)),
-                argument,
-            );
+            lines.push(Line::from(text).fg(crate::theme::DIM));
+        }
+        crate::app::overlay::LinesContent {
+            title: "Review changes".to_owned(),
+            subtitle: None,
+            hints: vec![
+                "↑/↓ to select".to_owned(),
+                "type a target".to_owned(),
+                "enter to start review".to_owned(),
+                "esc to close".to_owned(),
+            ],
+            lines,
+            scroll: self.selected,
         }
     }
 }
