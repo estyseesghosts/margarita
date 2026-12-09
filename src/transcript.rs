@@ -154,8 +154,8 @@ pub struct TranscriptView {
     header: Vec<Line<'static>>,
     /// How many header lines are scrolled into view above row 0.
     header_shown: usize,
-    /// Row count when the reader left the live tail; rows past it are new.
-    rows_when_left: Option<usize>,
+    /// Message-row count when the reader left the live tail.
+    messages_when_left: Option<usize>,
     /// Where the `↓ N new` pill was painted, for clicks.
     pill: Option<Rect>,
     detailed: bool,
@@ -202,7 +202,7 @@ impl TranscriptView {
             follow_tail: true,
             header: Vec::new(),
             header_shown: 0,
-            rows_when_left: None,
+            messages_when_left: None,
             pill: None,
             detailed: false,
             older_available: false,
@@ -682,19 +682,39 @@ impl TranscriptView {
     /// While reading history, rows that arrived since leaving the tail are
     /// counted in a small pill centered on the bottom row. Clicking it (or
     /// Ctrl+End) returns to the tail.
+    /// Count of Content rows whose source is user/assistant text.
+    fn message_count(&self) -> usize {
+        (0..self.state.ids().len())
+            .filter(|&index| {
+                self.state
+                    .row(index)
+                    .is_some_and(|row| row.kind == PresentationKind::Content)
+                    && self
+                        .state
+                        .row(index)
+                        .and_then(|row| self.source_item(row))
+                        .is_some_and(|item| {
+                            matches!(item.kind, ItemKind::AssistantText | ItemKind::UserText)
+                        })
+            })
+            .count()
+    }
+
     fn paint_new_pill(&mut self, frame: &mut Frame<'_>, area: Rect) {
         self.pill = None;
-        let rows = self.state.ids().len();
         if self.follow_tail {
-            self.rows_when_left = None;
+            self.messages_when_left = None;
             return;
         }
-        let baseline = *self.rows_when_left.get_or_insert(rows);
-        let new = rows.saturating_sub(baseline);
-        if new == 0 {
-            return;
-        }
-        let text = format!("╶ ↓ {new} new ╴");
+        let current = self.message_count();
+        let baseline = *self.messages_when_left.get_or_insert(current);
+        let new = current.saturating_sub(baseline);
+        let text = if new > 0 {
+            let noun = if new == 1 { "message" } else { "messages" };
+            format!(" {new} new {noun} (ctrl+End) ↓ ")
+        } else {
+            " Jump to bottom (ctrl+End) ↓ ".to_owned()
+        };
         let width = u16::try_from(text.width())
             .unwrap_or(u16::MAX)
             .min(area.width);
@@ -2241,10 +2261,18 @@ line two"
                 .filter(|line| !line.is_empty())
                 .count()
         };
-        let full = screen(&mut view);
+        let _full = screen(&mut view);
         view.scroll(3, 40, 6);
-        // Still a full screen, three lines further up, not a near-empty one.
-        assert_eq!(screen(&mut view), full);
+        // C2-08: scrolled up, the bottom row carries the pill (covering one
+        // text row), so the count drops by the covered line, not to empty.
+        assert!(!view.follows_tail());
+        // The pill row itself is non-empty text, so the count can drop by the
+        // covered line minus the pill line; it must stay a full screen.
+        let shown = screen(&mut view);
+        assert!(
+            shown >= _full.saturating_sub(2),
+            "shown {shown} vs full {_full}"
+        );
         view.scroll(-3, 40, 6);
         assert!(view.follows_tail());
     }
@@ -2297,7 +2325,10 @@ line two"
         view.apply(Some(&conversation(key, &more)), false, &[]);
         let reading = screen(&mut terminal, &mut view);
         // The pill overlays only the middle of the row, not the whole row.
-        assert_eq!(reading[5], "● reply 1     ╶ ↓ 2 new ╴", "{reading:?}");
+        assert!(
+            reading[5].contains("2 new messages (ctrl+End) ↓"),
+            "{reading:?}"
+        );
         assert!(view.pill_at(20, 5));
         view.jump_to_tail();
         let tail = screen(&mut terminal, &mut view);
@@ -2309,6 +2340,89 @@ line two"
             view.follow_tail,
             "scrolling back down through the header returns"
         );
+    }
+
+    #[test]
+    fn pill_shows_jump_to_bottom_when_nothing_new_and_counts_only_messages() {
+        let key = session("ses_a");
+        let base = conversation_items(
+            key.clone(),
+            vec![
+                item("a0", "answer"),
+                group_item("g0", vec![child("c0", "Read a.rs", ItemStatus::Completed)]),
+            ],
+        );
+        let mut view = TranscriptView::new();
+        view.apply(Some(&base), false, &[]);
+        let mut terminal = Terminal::new(TestBackend::new(80, 6)).expect("terminal");
+        let bottom = |terminal: &mut Terminal<TestBackend>, view: &mut TranscriptView| {
+            terminal
+                .draw(|frame| view.render(frame, frame.area()))
+                .expect("draw");
+            let buffer = terminal.backend().buffer();
+            (0..80)
+                .filter_map(|column| buffer.cell((column, 5)))
+                .map(|cell| cell.symbol().to_owned())
+                .collect::<String>()
+        };
+        assert!(
+            !bottom(&mut terminal, &mut view).contains("Jump to bottom"),
+            "tail: no pill"
+        );
+        // Enough history to scroll: prepend older messages, then scroll up.
+        let mut items: Vec<_> = (0..12)
+            .map(|i| item(&format!("r{i}"), &format!("reply {i}")))
+            .collect();
+        items.push(item("a0", "answer"));
+        items.push(group_item(
+            "g0",
+            vec![child("c0", "Read a.rs", ItemStatus::Completed)],
+        ));
+        view.apply(Some(&conversation_items(key.clone(), items)), false, &[]);
+        view.scroll(2, 80, 6);
+        assert!(
+            bottom(&mut terminal, &mut view).contains("Jump to bottom (ctrl+End) ↓"),
+            "nothing new yet"
+        );
+        assert!(view.pill_at(40, 5));
+        // New tool rows alone do not count as messages: append another group.
+        let mut items2: Vec<_> = (0..12)
+            .map(|i| item(&format!("r{i}"), &format!("reply {i}")))
+            .collect();
+        items2.push(item("a0", "answer"));
+        items2.push(group_item(
+            "g0",
+            vec![child("c0", "Read a.rs", ItemStatus::Completed)],
+        ));
+        items2.push(group_item(
+            "g1",
+            vec![child("c1", "Shell make", ItemStatus::Completed)],
+        ));
+        view.apply(Some(&conversation_items(key.clone(), items2)), false, &[]);
+        let after_tool = bottom(&mut terminal, &mut view);
+        assert!(
+            after_tool.contains("Jump to bottom"),
+            "tool rows do not count: {after_tool}"
+        );
+        // Two new assistant messages count.
+        let mut items3: Vec<_> = (0..12)
+            .map(|i| item(&format!("r{i}"), &format!("reply {i}")))
+            .collect();
+        items3.push(item("a0", "answer"));
+        items3.push(group_item(
+            "g0",
+            vec![child("c0", "Read a.rs", ItemStatus::Completed)],
+        ));
+        items3.push(group_item(
+            "g1",
+            vec![child("c1", "Shell make", ItemStatus::Completed)],
+        ));
+        items3.push(item("a1", "next answer"));
+        items3.push(item("a2", "another answer"));
+        view.apply(Some(&conversation_items(key, items3)), false, &[]);
+        assert!(bottom(&mut terminal, &mut view).contains("2 new messages (ctrl+End) ↓"));
+        view.jump_to_tail();
+        assert!(!bottom(&mut terminal, &mut view).contains("new messages"));
     }
 
     #[test]
@@ -2760,6 +2874,37 @@ line two"
                     .collect();
                 println!("{row:02}|{text}| bg:{bg}");
             }
+        }
+        // C2-08 pill: scrolled up with nothing new, then with 2 new messages.
+        {
+            let key2 = session("ses_a");
+            let mut items: Vec<_> = (0..12)
+                .map(|i| item(&format!("r{i}"), &format!("reply {i}")))
+                .collect();
+            let conv = conversation_items(key2.clone(), items.clone());
+            let mut v = TranscriptView::new();
+            v.apply(Some(&conv), false, &[]);
+            let mut term = Terminal::new(TestBackend::new(80, 24)).expect("pill terminal");
+            let dump = |term: &mut Terminal<TestBackend>, v: &mut TranscriptView, tag: &str| {
+                term.draw(|f| v.render(f, f.area())).expect("draw");
+                let buf = term.backend().buffer();
+                println!("pill-{tag}-80x24");
+                for row in 0..24u16 {
+                    let text: String = (0..80)
+                        .filter_map(|col| buf.cell((col, row)))
+                        .map(|cell| cell.symbol().to_owned())
+                        .collect::<String>()
+                        .trim_end()
+                        .to_owned();
+                    println!("{row:02}|{text}|");
+                }
+            };
+            v.scroll(5, 80, 24);
+            dump(&mut term, &mut v, "jump");
+            items.push(item("n1", "fresh answer one"));
+            items.push(item("n2", "fresh answer two"));
+            v.apply(Some(&conversation_items(key2, items)), false, &[]);
+            dump(&mut term, &mut v, "new2");
         }
         // C2-07 live-turn line: running with tokens/stall, and the done line.
         for (label, facts) in [

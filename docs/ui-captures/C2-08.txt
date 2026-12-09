@@ -1,0 +1,54 @@
+C2-08 captures: new-content pill (src/transcript.rs paint_new_pill) — centred PILL_FG/PILL_BG on the bottom row whenever scrolled up; ' Jump to bottom (ctrl+End) ↓ ' with nothing new, ' N new message(s) (ctrl+End) ↓ ' counting only Content AssistantText/UserText rows.
+
+pill-jump-80x24
+00||
+01|● reply 0|
+02||
+03|● reply 1|
+04||
+05|● reply 2|
+06||
+07|● reply 3|
+08||
+09|● reply 4|
+10||
+11|● reply 5|
+12||
+13|● reply 6|
+14||
+15|● reply 7|
+16||
+17|● reply 8|
+18||
+19|● reply 9|
+20||
+21|● reply 10|
+22||
+23|● reply 11                Jump to bottom (ctrl+End) ↓|
+
+With two new assistant messages:
+pill-new2-80x24
+00||
+01|● reply 0|
+02||
+03|● reply 1|
+04||
+05|● reply 2|
+06||
+07|● reply 3|
+08||
+09|● reply 4|
+10||
+11|● reply 5|
+12||
+13|● reply 6|
+14||
+15|● reply 7|
+16||
+17|● reply 8|
+18||
+19|● reply 9|
+20||
+21|● reply 10|
+22||
+23|● reply 11                2 new messages (ctrl+End) ↓|
