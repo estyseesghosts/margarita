@@ -200,9 +200,9 @@ impl App {
             }
             return Ok(());
         }
-        if self.jobs_panel.is_some()
+        if self.agent_focus.is_some()
             && matches!(self.route, Route::Conversation)
-            && self.panel_key(service, effects, key).await?
+            && self.agent_key(service, effects, key).await?
         {
             return Ok(());
         }
@@ -359,13 +359,18 @@ impl App {
                 };
                 self.transcript.move_focus(step, area.width, area.height);
             }
-            // ↓ past the newest history entry (or on an empty prompt) opens
-            // the running shells and subagents; ↑ still recalls history.
+            // ↓ on an empty draft focuses the agent list (C3-04), replacing
+            // the old ↓ jobs panel. ↓ browsing history forwards history.
+            KeyCode::Down
+                if modifiers.is_empty()
+                    && self.draft_is_empty()
+                    && !self.agent_rows().is_empty() =>
+            {
+                self.refresh_jobs();
+                self.agent_focus = Some(0);
+            }
             KeyCode::Down if modifiers.is_empty() && !self.browsing_history() => {
                 self.refresh_jobs();
-                if !self.jobs.running().is_empty() {
-                    self.jobs_panel = Some(0);
-                }
             }
             // Reference `recallQueuedUp`: Up on an empty composer edits the
             // newest queued prompt, and walks history when nothing is queued.

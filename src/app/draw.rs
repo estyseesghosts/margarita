@@ -26,6 +26,21 @@ use crate::footer::FooterFacts;
 use crate::queues::QueueEntry;
 use crate::queues::QueueProjection;
 
+/// One agent-list display row (C3-04).
+#[derive(Clone, Debug)]
+pub(super) enum AgentRowData {
+    Main,
+    Child {
+        child_key: identity::SessionKey,
+        job_id: String,
+        title: String,
+        activity_label: Option<String>,
+        elapsed: Option<String>,
+        tokens_output: f64,
+    },
+    Overflow(usize),
+}
+
 impl App {
     pub(super) fn render(&mut self, frame: &mut Frame<'_>) {
         #[cfg(test)]
@@ -96,14 +111,13 @@ impl App {
             return;
         }
         if matches!(self.route, Route::Overview | Route::Conversation) {
-            // The ↓ panel takes the footer's place while it is open.
-            let panel = self
-                .jobs_panel
-                .filter(|_| matches!(self.route, Route::Conversation));
-            let footer_height = panel.map_or(1, |_| {
-                let rows = self.jobs.running().len().min(crate::jobs::PANEL_ROWS);
-                u16::try_from(rows + 1).unwrap_or(1)
-            });
+            // Agent list (C3-04) sits below the footer; overview has none.
+            let agent_wanted = if matches!(self.route, Route::Conversation) {
+                self.desired_agent_rows(area.height)
+            } else {
+                0
+            };
+            let footer_height = agent_wanted.saturating_add(1);
             let [body, footer] =
                 Layout::vertical([Constraint::Min(0), Constraint::Length(footer_height)])
                     .areas(area);
@@ -116,12 +130,14 @@ impl App {
                 // Help overlay: base route paints no footer row.
                 self.footer_hits.clear();
             } else {
-                match panel {
-                    Some(selected) => {
-                        self.footer_hits.clear();
-                        self.jobs.render_panel(frame, footer, selected);
-                    }
-                    None => self.render_footer(frame, footer),
+                let footer_row = Rect::new(footer.x, footer.y, footer.width, 1);
+                self.render_footer(frame, footer_row);
+                if footer.height > 1 {
+                    let agents_area =
+                        Rect::new(footer.x, footer.y + 1, footer.width, footer.height - 1);
+                    self.render_agent_list(frame, agents_area);
+                } else {
+                    self.agent_hits.clear();
                 }
             }
             return;
@@ -301,6 +317,205 @@ impl App {
             }
         }
         names
+    }
+
+    /// Display rows for the agent list (C3-04).
+    pub(super) fn agent_rows(&self) -> Vec<AgentRowData> {
+        let Some(root) = self.root_session_key() else {
+            return Vec::new();
+        };
+        let snapshot = self.snapshot.as_deref();
+        let mut rows = vec![AgentRowData::Main];
+        let mut child_jobs: Vec<&runtime::JobInfo> = self
+            .jobs
+            .running()
+            .iter()
+            .filter(|j| j.kind == "subagent" && j.child_session_id.is_some())
+            .copied()
+            .collect();
+        child_jobs.sort_by(|a, b| a.id.cmp(&b.id));
+        let total = child_jobs.len();
+        for job in child_jobs.iter().take(5) {
+            let Some(child_id_str) = &job.child_session_id else {
+                continue;
+            };
+            let Ok(child_id) = identity::SessionId::try_new(child_id_str.clone()) else {
+                continue;
+            };
+            let child_key = identity::SessionKey::new(root.server(), child_id);
+            let summary =
+                snapshot.and_then(|snap| snap.sessions.iter().find(|item| item.key == child_key));
+            let title = summary.map_or_else(|| child_id_str.clone(), |item| item.title.clone());
+            let activity_label = snapshot
+                .and_then(|snap| snap.child_activity.get(&child_key))
+                .and_then(|a| a.label.clone());
+            let busy_ms = summary.and_then(|item| item.busy_ms);
+            let elapsed =
+                snapshot.and_then(|snap| crate::jobs::elapsed_label(busy_ms, snap.server_now_ms));
+            let tokens_output = summary.map_or(0.0, |item| item.tokens.output);
+            rows.push(AgentRowData::Child {
+                child_key,
+                job_id: job.id.clone(),
+                title,
+                activity_label,
+                elapsed,
+                tokens_output,
+            });
+        }
+        if total > 5 {
+            rows.push(AgentRowData::Overflow(total - 5));
+        }
+        if rows.len() <= 1 {
+            Vec::new()
+        } else {
+            rows
+        }
+    }
+
+    /// Desired agent-list rows (0 when hidden/under overlay handled by layout).
+    pub(super) fn desired_agent_rows(&self, height: u16) -> u16 {
+        let rows = self.agent_rows().len();
+        if rows == 0 {
+            return 0;
+        }
+        let capped = (rows as u16).min((height / 4).max(1)).min(7);
+        // Keep transcript>=2, composer>=3, footer 1: shrink like layout shrink order.
+        let mut agents = capped;
+        while agents > 0 && height < 2 + 1 + 3 + 1 + agents {
+            agents -= 1;
+        }
+        agents
+    }
+
+    /// Paints agent rows into `area` (below footer) and records hits.
+    fn render_agent_list(&mut self, frame: &mut Frame<'_>, area: Rect) {
+        self.agent_hits.clear();
+        if area.is_empty() {
+            return;
+        }
+        let rows = self.agent_rows();
+        let viewing_root = self.parent.is_none();
+        let width = usize::from(area.width);
+        for (index, row) in rows.iter().enumerate().take(usize::from(area.height)) {
+            let y = area.y + index as u16;
+            let rect = Rect::new(area.x, y, area.width, 1);
+            let focused = self.agent_focus == Some(index);
+            let prefix = if focused { "❯" } else { " " };
+            let prefix_style = if focused {
+                Style::default().fg(crate::theme::SELECTION)
+            } else {
+                Style::default().fg(crate::theme::TEXT)
+            };
+            match row {
+                AgentRowData::Main => {
+                    let (glyph, style) = if viewing_root {
+                        (
+                            "●",
+                            Style::default()
+                                .fg(crate::theme::TEXT_STRONG)
+                                .add_modifier(ratatui::style::Modifier::BOLD),
+                        )
+                    } else {
+                        ("○", Style::default().fg(crate::theme::DIM))
+                    };
+                    let line = Line::from(vec![
+                        Span::styled(prefix.to_owned(), prefix_style),
+                        Span::styled(glyph.to_owned(), style),
+                        Span::styled(
+                            " main".to_owned(),
+                            if viewing_root {
+                                Style::default()
+                                    .fg(crate::theme::TEXT_STRONG)
+                                    .add_modifier(ratatui::style::Modifier::BOLD)
+                            } else {
+                                Style::default().fg(crate::theme::DIM)
+                            },
+                        ),
+                    ]);
+                    frame.render_widget(line, rect);
+                    self.agent_hits.push((rect, crate::app::AgentTarget::Main));
+                }
+                AgentRowData::Overflow(extra) => {
+                    frame.render_widget(
+                        Line::from(format!("{prefix}  … {extra} more")).fg(crate::theme::DIM),
+                        rect,
+                    );
+                }
+                AgentRowData::Child {
+                    child_key,
+                    title,
+                    activity_label,
+                    elapsed,
+                    tokens_output,
+                    ..
+                } => {
+                    let is_viewed = self.session.as_ref() == Some(child_key);
+                    let glyph = if is_viewed { "●" } else { "○" };
+                    let glyph_style = if is_viewed {
+                        Style::default()
+                            .fg(crate::theme::TEXT)
+                            .add_modifier(ratatui::style::Modifier::BOLD)
+                    } else {
+                        Style::default().fg(crate::theme::DIM)
+                    };
+                    let mut right_parts: Vec<String> = Vec::new();
+                    if let Some(elapsed) = elapsed {
+                        right_parts.push(elapsed.clone());
+                    }
+                    if *tokens_output > 0.0 && width >= 45 {
+                        right_parts.push(format!(
+                            "↓ {} tokens",
+                            crate::throbber::compact_tokens(*tokens_output as u64)
+                        ));
+                    }
+                    let right = right_parts.join(" · ");
+                    let show_activity = width >= 60;
+                    let title_text = crate::ui::truncate_end(&safe_text(title), 24);
+                    let title_padded = format!("{title_text:<24}", title_text = title_text);
+                    let activity = if show_activity {
+                        activity_label.clone().unwrap_or_default()
+                    } else {
+                        String::new()
+                    };
+                    let activity = crate::ui::truncate_end(
+                        &safe_text(&activity),
+                        width.saturating_sub(1 + 1 + 1 + 24 + 2),
+                    );
+                    // Build: prefix glyph space title(24) two spaces activity ... right-aligned right
+                    let mut spans = vec![
+                        Span::styled(prefix.to_owned(), prefix_style),
+                        Span::styled(glyph.to_owned(), glyph_style),
+                        Span::raw(" "),
+                        Span::styled(
+                            title_padded.clone(),
+                            Style::default().fg(crate::theme::TEXT),
+                        ),
+                        Span::raw("  "),
+                    ];
+                    if !activity.is_empty() {
+                        spans.push(Span::styled(
+                            activity,
+                            Style::default().fg(crate::theme::DIM),
+                        ));
+                    }
+                    let used: usize = spans
+                        .iter()
+                        .map(|sp| unicode_width::UnicodeWidthStr::width(sp.content.as_ref()))
+                        .sum();
+                    let right_width = right.width();
+                    if !right.is_empty() && used + right_width < width {
+                        let pad = width - used - right_width;
+                        spans.push(Span::raw(" ".repeat(pad)));
+                        spans.push(Span::styled(right, Style::default().fg(crate::theme::DIM)));
+                    }
+                    frame.render_widget(Line::from(spans), rect);
+                    self.agent_hits.push((
+                        rect,
+                        crate::app::AgentTarget::Child(child_key.session().clone()),
+                    ));
+                }
+            }
+        }
     }
 
     fn render_footer(&mut self, frame: &mut Frame<'_>, area: Rect) {
@@ -1129,14 +1344,20 @@ impl App {
         // plus that footer row); its footer rect is painted by
         // `render_base`, everything else is painted here. The B18 notice
         // rule is evaluated on the body height, exactly as before.
-        let layout_area = Rect::new(area.x, area.y, area.width, area.height.saturating_add(1));
+        let agent_wanted = self.desired_agent_rows(area.height.saturating_add(1));
+        let layout_area = Rect::new(
+            area.x,
+            area.y,
+            area.width,
+            area.height.saturating_add(1).saturating_add(agent_wanted),
+        );
         let areas = super::layout::conversation_layout(
             layout_area,
             &super::layout::ScreenFacts {
                 composer_rows: lines.len().min(u16::MAX as usize) as u16,
                 queued_rows: queued_lines.len().min(u16::MAX as usize) as u16,
                 notice_row: area.height >= 8 || has_notice,
-                agent_rows: 0,
+                agent_rows: agent_wanted,
                 // C1-05: when an overlay is open the base route only
                 // paints the transcript into the shrunken rect.
                 overlay_rows: (self.overlay_area.height > 0).then_some(self.overlay_area.height),
@@ -1273,6 +1494,44 @@ impl App {
         !self.notice.is_empty() || self.creating || self.opening || self.parent.is_some()
     }
 
+    /// Facts for the waiting slot when root is idle but children run (C3-04).
+    pub(super) fn waiting_children_facts(&self) -> Option<crate::throbber::Facts> {
+        let rows = self.agent_rows();
+        let child_count = rows
+            .iter()
+            .filter(|r| matches!(r, AgentRowData::Child { .. }))
+            .count();
+        if child_count == 0 {
+            return None;
+        }
+        // Earliest child busy start on the server clock, for elapsed/meta.
+        let started = rows
+            .iter()
+            .filter_map(|r| match r {
+                AgentRowData::Child { child_key, .. } => self
+                    .snapshot
+                    .as_deref()
+                    .and_then(|snap| snap.sessions.iter().find(|s| &s.key == child_key))
+                    .and_then(|s| s.busy_ms),
+                _ => None,
+            })
+            .fold(None::<u128>, |acc, busy| {
+                let ms = busy.max(0.0) as u128;
+                Some(acc.map_or(ms, |a: u128| a.min(ms)))
+            })
+            .unwrap_or_else(crate::throbber::now_ms);
+        Some(crate::throbber::Facts {
+            phase: crate::throbber::Phase::Running,
+            started_at_ms: started,
+            completed_label: None,
+            output_tokens: None,
+            activity: None,
+            seed: started as u64 ^ 0xC3_04,
+            reduced_motion: self.reduced_motion,
+            ascii: false,
+        })
+    }
+
     pub(super) fn activity_facts(&mut self) -> Option<crate::throbber::Facts> {
         if self.requests.needs_input(self.session.as_ref()) {
             return None;
@@ -1282,6 +1541,13 @@ impl App {
             Some(SessionActivity::Busy | SessionActivity::Retry { .. })
         );
         if !busy {
+            // C3-04 waiting line slot: root idle but children run -> keep the
+            // orbit alive in the live-turn slot. Exact "Waiting for N..."
+            // wording needs throbber::Facts.label_override (C2 file, not ours);
+            // chrome side supplies started/activity facts only (see progress).
+            if let Some(waiting) = self.waiting_children_facts() {
+                return Some(waiting);
+            }
             // Brief idle between agent steps keeps the same throbber row
             // (same start and seed) until the grace period expires, so the
             // transcript does not jump.
@@ -2234,6 +2500,122 @@ mod tests {
         assert!(crate::ui::truncate_end("a very long notice here", allowed).width() <= allowed);
         assert_eq!(crate::theme::GOAL, crate::theme::GOAL);
         let _ = badge;
+    }
+
+    fn app_with_children() -> (App, SessionKey, SessionKey, SessionKey) {
+        let server = ServerId::new();
+        let root = SessionKey::new(server, SessionId::try_new("ses_root").expect("root"));
+        let child1 = SessionKey::new(server, SessionId::try_new("ses_child1").expect("child1"));
+        let child2 = SessionKey::new(server, SessionId::try_new("ses_child2").expect("child2"));
+        let mut snap = (*snapshot_with(summary_for(&root, "root title"))).clone();
+        let mut s1 = summary_for(&child1, "general-purpose");
+        s1.tokens.output = 110_500.0;
+        s1.busy_ms = Some(10_000.0);
+        s1.parent = Some(root.session().clone());
+        let mut s2 = summary_for(&child2, "explorer");
+        s2.parent = Some(root.session().clone());
+        snap.sessions = Arc::from(vec![snap.sessions[0].clone(), s1, s2]);
+        snap.server_now_ms = 114_000;
+        snap.child_activity = std::collections::BTreeMap::from([
+            (
+                child1.clone(),
+                runtime::ChildActivity {
+                    session: child1.clone(),
+                    label: Some("Reading five files…".to_owned()),
+                    category: None,
+                    tool_calls: 5,
+                },
+            ),
+            (
+                child2.clone(),
+                runtime::ChildActivity {
+                    session: child2.clone(),
+                    label: Some("Searching…".to_owned()),
+                    category: None,
+                    tool_calls: 1,
+                },
+            ),
+        ]);
+        let mut app = App::new(None, None);
+        app.route = Route::Conversation;
+        app.session = Some(root.clone());
+        app.snapshot = Some(Arc::new(snap));
+        app.drafts.insert(root.clone(), Draft::default());
+        // jobs: two running subagents
+        let job1 = runtime::JobInfo {
+            id: "job1".to_owned(),
+            kind: "subagent".to_owned(),
+            status: "running".to_owned(),
+            title: None,
+            description: None,
+            shell_id: None,
+            command: None,
+            child_session_id: Some("ses_child1".to_owned()),
+        };
+        let mut job2 = job1.clone();
+        job2.id = "job2".to_owned();
+        job2.child_session_id = Some("ses_child2".to_owned());
+        app.jobs
+            .update(&root, &runtime::JobsState::Confirmed(vec![job1, job2]), &[]);
+        (app, root, child1, child2)
+    }
+
+    #[test]
+    fn agent_list_renders_main_and_children() {
+        let (mut app, _root, child1, _child2) = app_with_children();
+        let rows = app.agent_rows();
+        assert_eq!(rows.len(), 3, "main + 2 children: {rows:?}");
+        let mut terminal = Terminal::new(TestBackend::new(120, 35)).expect("backend");
+        terminal.draw(|f| app.render(f)).expect("draw");
+        let b = terminal.backend().buffer();
+        let text: Vec<String> = (0..35).map(|y| screen_row(b, y)).collect();
+        assert!(text.iter().any(|r| r.contains("● main")), "{text:?}");
+        assert!(
+            text.iter().any(|r| r.contains("general-purpose")
+                && r.contains("Reading five files")
+                && r.contains("1m 44s")
+                && r.contains("110.5k tokens")),
+            "{text:?}"
+        );
+        assert!(!app.agent_hits.is_empty());
+        assert_eq!(app.agent_hits[0].1, crate::app::AgentTarget::Main);
+        assert_eq!(
+            app.agent_hits[1].1,
+            crate::app::AgentTarget::Child(child1.session().clone())
+        );
+    }
+
+    #[test]
+    fn agent_list_narrow_drops_activity_and_tokens() {
+        let (mut app, _r, _c1, _c2) = app_with_children();
+        let mut terminal = Terminal::new(TestBackend::new(40, 12)).expect("backend");
+        terminal.draw(|f| app.render(f)).expect("draw");
+        let b = terminal.backend().buffer();
+        let text: Vec<String> = (0..12).map(|y| screen_row(b, y)).collect();
+        assert!(
+            text.iter().any(|r| r.contains("general-purpose")),
+            "{text:?}"
+        );
+        assert!(
+            !text.iter().any(|r| r.contains("Reading five")),
+            "activity dropped <60: {text:?}"
+        );
+        assert!(
+            !text.iter().any(|r| r.contains("tokens")),
+            "tokens dropped <45: {text:?}"
+        );
+    }
+
+    #[test]
+    fn agent_list_hidden_without_children_and_pending_permission_waiting() {
+        let (app, _session) = composer_app("");
+        assert!(app.agent_rows().is_empty());
+        assert!(app.waiting_children_facts().is_none());
+        let (app2, _r, _c1, _c2) = app_with_children();
+        assert!(
+            app2.waiting_children_facts().is_some(),
+            "root idle + children -> waiting slot facts"
+        );
     }
 
     fn screen_row(buffer: &ratatui::buffer::Buffer, row: u16) -> String {

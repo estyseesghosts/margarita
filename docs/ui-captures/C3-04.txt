@@ -1,0 +1,65 @@
+C3-04 captures: agent list below footer (● main + children with activity/elapsed/tokens), footer counts right.
+Deviation: waiting-line exact wording needs throbber::Facts.label_override (C2 file src/throbber.rs, not edited); chrome supplies waiting facts (orbit slot live) — see progress.
+
+
+CAPTURE 80x24
+00|          live laugh love linux|
+01|  /\_/\   build             ← overview|
+02| ( o.o )  /work             alt+p model|
+03|  > ^ <   margarita v0.2.2  ctrl+o full transcript · f1 binds|
+04||
+05||
+06| ◞ sketching… (499115h 36m)|
+07||
+08||
+09||
+10||
+11||
+12||
+13||
+14||
+15||
+16||
+17|────────────────────────────────────────────────────────────────── root title ──|
+18|❯|
+19|────────────────────────────────────────────────────────────────────────────────|
+20| build · idle · $0.00                                    2 agents · ↓ to manage|
+21| ● main|
+22| ○ general-purpose           Reading five files…        1m 44s · ↓ 110.5k tokens|
+23| ○ explorer                  Searching…|
+CAPTURE 120x35
+00|          new day, new project?|
+01|  /\_/\   build             ← overview|
+02| ( o.o )  /work             alt+p model|
+03|  > ^ <   margarita v0.2.2  ctrl+o full transcript · f1 binds|
+04||
+05||
+06| ◞ sketching… (499115h 36m)|
+07||
+08||
+09||
+10||
+11||
+12||
+13||
+14||
+15||
+16||
+17||
+18||
+19||
+20||
+21||
+22||
+23||
+24||
+25||
+26||
+27||
+28|────────────────────────────────────────────────────────────────────────────────────────────────────────── root title ──|
+29|❯|
+30|────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────|
+31| build · idle · $0.00                                                                            2 agents · ↓ to manage|
+32| ● main|
+33| ○ general-purpose           Reading five files…                                                1m 44s · ↓ 110.5k tokens|
+34| ○ explorer                  Searching…|

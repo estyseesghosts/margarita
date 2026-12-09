@@ -399,6 +399,13 @@ struct ParentConversation {
     transcript: TranscriptView,
 }
 
+/// Clickable agent-list target (C3-04).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) enum AgentTarget {
+    Main,
+    Child(identity::SessionId),
+}
+
 /// See [`App::new_choice`].
 #[derive(Clone, Debug, Default)]
 struct NewChoice {
@@ -541,9 +548,13 @@ struct App {
     /// The turn's start on the wall clock, fixed once per turn: it seeds
     /// the verb, so recomputing it each frame re-picked the word.
     activity_clock: Option<(Instant, u128)>,
-    /// The inline ↓ panel of running shells and subagents, with its
-    /// selected row; it takes the footer's place while open.
-    jobs_panel: Option<usize>,
+    /// Focused agent-list row index (C3-04; replaces the ↓ jobs panel focus).
+    /// `Some(i)` rows: 0 = main, 1.. = children in display order.
+    agent_focus: Option<usize>,
+    /// Painted agent-row hit rects (C3-04), rebuilt each frame.
+    agent_hits: Vec<(Rect, AgentTarget)>,
+    /// Root session currently watched for child activity (A8), if any.
+    watched_root: Option<SessionKey>,
     /// Server files matching the `@reference` being typed: the query they
     /// answer, the query last asked for, and the entries.
     mention_files: (String, String, Vec<harness_api::FsEntry>),
@@ -968,7 +979,9 @@ impl App {
             mention_error: None,
             draft_saves: BTreeMap::new(),
             opening: false,
-            jobs_panel: None,
+            agent_focus: None,
+            agent_hits: Vec::new(),
+            watched_root: None,
         }
     }
 
@@ -1083,17 +1096,10 @@ impl App {
         } else {
             self.idle_since.get_or_insert_with(Instant::now);
         }
-        if matches!(self.route, Route::Jobs) || self.jobs_panel.is_some() {
+        if matches!(self.route, Route::Jobs) {
             self.refresh_jobs();
-            if let Some(selected) = &mut self.jobs_panel {
-                let count = self.jobs.running().len();
-                if count == 0 {
-                    self.jobs_panel = None;
-                } else {
-                    *selected = (*selected).min(count - 1);
-                }
-            }
         }
+        self.sync_child_watch(service).await;
         if let Some(initial) = &self.initial {
             if self.snapshot.as_ref().is_some_and(|snapshot| {
                 snapshot
@@ -1402,7 +1408,7 @@ impl App {
                 }
                 _ => {
                     self.selection = None;
-                    self.click(service, effects, mouse.column, mouse.row);
+                    self.click(service, effects, mouse.column, mouse.row).await;
                 }
             },
             MouseEventKind::Down(MouseButton::Right) => {
@@ -1448,13 +1454,37 @@ impl App {
 
     /// A press and release in the same place: footer actions, the new-rows
     /// pill and transcript disclosure rows.
-    fn click(
+    async fn click(
         &mut self,
         service: &mut ClientService,
         effects: &mut JoinSet<Completion>,
         column: u16,
         row: u16,
     ) {
+        let agent_target = self
+            .agent_hits
+            .iter()
+            .find(|(rect, _)| rect.contains(ratatui::layout::Position::new(column, row)))
+            .map(|(_, target)| target.clone());
+        if let Some(target) = agent_target {
+            match target {
+                AgentTarget::Main => {
+                    if let Err(error) = self.return_to_parent(service).await {
+                        self.notice_error(error.to_string());
+                    }
+                }
+                AgentTarget::Child(child_id) => {
+                    let Some(root) = self.root_session_key() else {
+                        return;
+                    };
+                    let child_key = SessionKey::new(root.server(), child_id);
+                    if let Err(error) = self.open_child_session(service, &child_key).await {
+                        self.notice_error(error.to_string());
+                    }
+                }
+            }
+            return;
+        }
         let footer = self
             .footer_hits
             .iter()
@@ -2362,53 +2392,90 @@ impl App {
             })
     }
 
-    /// Keys for the open ↓ panel. Returns whether the key was used; any
-    /// other key closes the panel and goes on to the prompt.
-    async fn panel_key(
+    /// Keys while the agent list is focused (C3-04).
+    async fn agent_key(
         &mut self,
         service: &mut ClientService,
         effects: &mut JoinSet<Completion>,
         key: KeyEvent,
     ) -> Result<bool> {
-        let Some(selected) = self.jobs_panel else {
+        let Some(focused) = self.agent_focus else {
             return Ok(false);
         };
-        let running = self.jobs.running();
-        let count = running.len();
-        let job = running.get(selected).map(|job| (*job).clone());
+        let rows = self.agent_rows();
+        let count = rows.len();
+        if count == 0 {
+            self.agent_focus = None;
+            return Ok(false);
+        }
+        let focused = focused.min(count - 1);
         match key.code {
-            KeyCode::Up => self.jobs_panel = Some(selected.saturating_sub(1)),
-            KeyCode::Down => self.jobs_panel = Some((selected + 1).min(count.saturating_sub(1))),
-            KeyCode::Esc => self.jobs_panel = None,
+            KeyCode::Up => self.agent_focus = Some(focused.saturating_sub(1)),
+            KeyCode::Down => self.agent_focus = Some((focused + 1).min(count - 1)),
+            KeyCode::Esc => self.agent_focus = None,
             KeyCode::Enter => {
-                let Some(job) = job else { return Ok(true) };
-                self.jobs.select(&job.id);
-                self.jobs_panel = None;
-                if job.child_session_id.is_some() {
-                    self.open_child(service).await?;
-                } else {
-                    // A shell's output is read in the jobs view.
-                    self.base_for_overlay();
-                    self.route = Route::Jobs;
+                self.agent_focus = None;
+                match rows.get(focused) {
+                    Some(crate::app::draw::AgentRowData::Main) => {
+                        self.return_to_parent(service).await?
+                    }
+                    Some(crate::app::draw::AgentRowData::Child { child_key, .. }) => {
+                        let child_key = child_key.clone();
+                        self.open_child_session(service, &child_key).await?;
+                    }
+                    _ => {}
                 }
             }
             KeyCode::Char('x' | 'X')
                 if key.modifiers.difference(KeyModifiers::SHIFT).is_empty() =>
             {
-                let Some(job) = job else { return Ok(true) };
-                self.jobs.select(&job.id);
-                if crate::jobs::can_kill_shell(&job) {
-                    self.kill_shell(service, effects, &job)?;
-                } else {
+                if let Some(crate::app::draw::AgentRowData::Child { job_id, .. }) =
+                    rows.get(focused)
+                {
+                    let job_id = job_id.clone();
+                    self.jobs.select(&job_id);
                     self.stop_selected_child(service, effects)?;
                 }
             }
             _ => {
-                self.jobs_panel = None;
+                self.agent_focus = None;
                 return Ok(false);
             }
         }
         Ok(true)
+    }
+
+    /// Toggles A8 child watching for the current root (C3-04).
+    async fn sync_child_watch(&mut self, service: &mut ClientService) {
+        let want = if self.agent_rows_preview().is_some() {
+            self.root_session_key()
+        } else {
+            None
+        };
+        if want == self.watched_root {
+            return;
+        }
+        let server = want.as_ref().map_or_else(
+            || self.session.as_ref().map(SessionKey::server),
+            |k| Some(k.server()),
+        );
+        // Turn off old.
+        if let Some(old_root) = self.watched_root.take() {
+            if let Some(handle) = service
+                .coordinator()
+                .servers()
+                .handle(old_root.server())
+                .cloned()
+            {
+                let _ = handle.watch_children(old_root, false).await;
+            }
+        }
+        self.watched_root = want.clone();
+        if let (Some(root), Some(server)) = (want, server) {
+            if let Some(handle) = service.coordinator().servers().handle(server).cloned() {
+                let _ = handle.watch_children(root, true).await;
+            }
+        }
     }
 
     async fn history(&mut self, older: bool) -> Result<()> {
@@ -2473,21 +2540,49 @@ impl App {
             .session
             .clone()
             .context("select a parent session first")?;
-        let child = SessionKey::new(parent.server(), SessionId::try_new(child)?);
+        let child_key = SessionKey::new(parent.server(), SessionId::try_new(child)?);
+        self.open_child_session(service, &child_key).await
+    }
+
+    /// Opens a child session by qualified key (C3-04; no jobs-selection dependency).
+    async fn open_child_session(
+        &mut self,
+        service: &mut ClientService,
+        child: &SessionKey,
+    ) -> Result<()> {
+        let parent = if let Some(parent) = &self.parent {
+            parent.session.clone()
+        } else {
+            self.session
+                .clone()
+                .context("select a parent session first")?
+        };
         anyhow::ensure!(
-            child != parent,
+            child != &parent,
             "the selected job points to the current session"
         );
+        anyhow::ensure!(
+            child.server() == parent.server(),
+            "the child is on another server"
+        );
         let previous_transcript = std::mem::take(&mut self.transcript);
-        if let Err(error) = self.open(service, child).await {
+        // Viewing a sibling child: keep the root parent, swap transcript.
+        let was_viewing_child = self.parent.is_some();
+        if let Err(error) = self.open(service, child.clone()).await {
             self.transcript = previous_transcript;
             return Err(error);
         }
         self.restoring_parent = None;
-        self.parent = Some(ParentConversation {
-            session: parent,
-            transcript: previous_transcript,
-        });
+        if !was_viewing_child {
+            self.parent = Some(ParentConversation {
+                session: parent,
+                transcript: previous_transcript,
+            });
+        } else if let Some(p) = &mut self.parent {
+            // Keep root parent session; discard sibling transcript (root transcript retained).
+            let _ = previous_transcript;
+            let _ = &p.transcript;
+        }
         Ok(())
     }
 

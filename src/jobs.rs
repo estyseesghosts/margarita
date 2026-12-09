@@ -1,12 +1,7 @@
 //! Session-scoped task list and bounded shell-tail view.
 
 use identity::SessionKey;
-use ratatui::layout::Rect;
 use ratatui::style::Style;
-use ratatui::text::Line;
-use ratatui::text::Span;
-use ratatui::widgets::Paragraph;
-use ratatui::Frame;
 use runtime::JobInfo;
 use runtime::JobsState;
 use runtime::ShellOutputView;
@@ -27,8 +22,17 @@ pub(super) fn can_kill_shell(job: &JobInfo) -> bool {
     job.status == "running" && job.kind == "shell" && job.shell_id.is_some()
 }
 
-/// Most rows the inline panel shows before it scrolls.
-pub const PANEL_ROWS: usize = 6;
+/// Elapsed label from `busy_ms` against the server clock (C3-04/C2-07 rule).
+/// `None` when busy is unknown — never invents a duration.
+#[must_use]
+pub(crate) fn elapsed_label(busy_ms: Option<f64>, server_now_ms: i64) -> Option<String> {
+    let busy = busy_ms?;
+    if !busy.is_finite() || server_now_ms <= 0 {
+        return None;
+    }
+    let elapsed = ((server_now_ms as f64) - busy).max(0.0);
+    Some(crate::throbber::format_elapsed(elapsed as u128))
+}
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 enum Freshness {
@@ -188,51 +192,6 @@ impl JobsView {
         }
     }
 
-    /// The inline panel under the prompt: one row per running job, the
-    /// selected one marked, then the key hint.
-    pub fn render_panel(&self, frame: &mut Frame<'_>, area: Rect, selected: usize) {
-        let running = self.running();
-        let rows = usize::from(area.height.saturating_sub(1)).min(PANEL_ROWS);
-        let first = selected.saturating_sub(rows.saturating_sub(1));
-        let width = usize::from(area.width);
-        let mut lines = Vec::new();
-        for (index, job) in running.iter().enumerate().skip(first).take(rows) {
-            let focused = index == selected;
-            let kind = if job.kind == "shell" {
-                "shell"
-            } else {
-                "agent"
-            };
-            let label = sanitize(&job_title(job)).replace(['\n', '\t'], " ");
-            let status = status_label(&job.status);
-            // " ▸ ● shell  label   running"
-            let room = width.saturating_sub(3 + 2 + 7 + 3 + status.len() + 1);
-            let label = crate::ui::truncate_end(&label, room);
-            let gap = room.saturating_sub(unicode_width::UnicodeWidthStr::width(label.as_str()));
-            let label_style = if focused {
-                Style::default().fg(crate::theme::ACCENT)
-            } else {
-                Style::default()
-            };
-            lines.push(Line::from(vec![
-                Span::styled(
-                    if focused { " ▸ " } else { "   " },
-                    Style::default().fg(crate::theme::ACCENT),
-                ),
-                Span::styled("● ", job_status_style(&job.status)),
-                Span::styled(format!("{kind:<7}"), Style::default().fg(crate::theme::DIM)),
-                Span::styled(label, label_style),
-                Span::raw(" ".repeat(gap + 3)),
-                Span::styled(status, Style::default().fg(crate::theme::DIM)),
-            ]));
-        }
-        lines.push(Line::from(Span::styled(
-            " ↑↓ select · Enter open · x kill · Esc",
-            Style::default().fg(crate::theme::DIM),
-        )));
-        frame.render_widget(Paragraph::new(lines), area);
-    }
-
     pub(crate) fn freshness_label(&self) -> String {
         let omitted = self.total_jobs.saturating_sub(self.jobs.len());
         let suffix = if omitted > 0 {
@@ -275,6 +234,7 @@ impl JobsView {
     }
 }
 
+#[allow(dead_code)] // C3-07 background overlay reuses this
 fn job_title(job: &JobInfo) -> String {
     match job.kind.as_str() {
         "shell" => job
@@ -294,6 +254,7 @@ fn job_title(job: &JobInfo) -> String {
     }
 }
 
+#[allow(dead_code)] // C3-07 background overlay reuses this
 fn status_label(status: &str) -> &'static str {
     match status {
         "running" => "running",
@@ -304,6 +265,7 @@ fn status_label(status: &str) -> &'static str {
     }
 }
 
+#[allow(dead_code)] // C3-07 background overlay reuses this
 fn job_status_style(status: &str) -> Style {
     match status {
         "running" => Style::default().fg(crate::theme::BACKGROUND_WORK),
@@ -326,6 +288,7 @@ fn bounded_tail(text: &str) -> String {
     lines[first..].join("\n")
 }
 
+#[allow(dead_code)] // C3-07 background overlay reuses this
 fn sanitize(text: &str) -> String {
     let mut safe = String::with_capacity(text.len());
     for character in text.chars() {
@@ -345,6 +308,7 @@ fn sanitize(text: &str) -> String {
     safe
 }
 
+#[allow(dead_code)] // C3-07 background overlay reuses this
 fn is_bidi_control(character: char) -> bool {
     matches!(
         character,
@@ -370,40 +334,17 @@ mod tests {
     use runtime::ShellOutputView;
 
     #[test]
-    fn the_inline_panel_lists_running_jobs_with_the_hint() {
-        let session = session(ServerId::new());
-        let mut agent = job("b");
-        agent.kind = "subagent".to_owned();
-        agent.shell_id = None;
-        agent.command = None;
-        agent.title = Some("explore: find tests".to_owned());
-        agent.child_session_id = Some("ses_child".to_owned());
-        let mut done = job("c");
-        done.status = "completed".to_owned();
-        let mut view = JobsView::new();
-        view.update(
-            &session,
-            &JobsState::Confirmed(vec![job("a"), agent, done]),
-            &[],
+    fn elapsed_label_uses_server_clock_and_never_invents() {
+        assert_eq!(
+            super::elapsed_label(Some(6_000.0), 66_000),
+            Some("1m 0s".to_owned())
         );
-        let mut terminal =
-            ratatui::Terminal::new(ratatui::backend::TestBackend::new(48, 3)).expect("terminal");
-        terminal
-            .draw(|frame| view.render_panel(frame, frame.area(), 0))
-            .expect("draw");
-        let rows = (0..3)
-            .map(|y| {
-                (0..48)
-                    .map(|x| terminal.backend().buffer()[(x, y)].symbol().to_owned())
-                    .collect::<String>()
-                    .trim_end()
-                    .to_owned()
-            })
-            .collect::<Vec<_>>();
-        assert_eq!(rows[0], " ▸ ● shell  cargo test                  running");
-        assert_eq!(rows[1], "   ● agent  explore: find tests         running");
-        assert_eq!(rows[2], " ↑↓ select · Enter open · x kill · Esc");
-        assert!(super::can_kill_shell(&job("a")));
+        assert_eq!(super::elapsed_label(None, 66_000), None);
+        assert_eq!(super::elapsed_label(Some(6_000.0), 0), None);
+        assert_eq!(
+            super::elapsed_label(Some(70_000.0), 66_000),
+            Some("0s".to_owned())
+        );
     }
 
     #[test]
