@@ -1,19 +1,9 @@
 //! Bounded prompt-history picker over the portable prompt history.
 
 use client_core::PromptHistory;
-use ratatui::layout::Rect;
 use ratatui::style::Style;
-use ratatui::style::Stylize;
 use ratatui::text::Line;
 use ratatui::text::Span;
-use ratatui::widgets::Block;
-use ratatui::widgets::Borders;
-use ratatui::widgets::Clear;
-use ratatui::widgets::List;
-use ratatui::widgets::ListItem;
-use ratatui::widgets::ListState;
-use ratatui::widgets::Paragraph;
-use ratatui::Frame;
 
 use crate::editor::Editor;
 
@@ -141,82 +131,51 @@ impl HistoryView {
         }
     }
 
-    /// Paints a centered, bounded list. Nothing outside it is touched.
-    pub fn render(&self, frame: &mut Frame<'_>, area: Rect) {
-        if area.width < 8 || area.height < 4 {
-            return;
+    /// Overlay body lines (C1-06): query, then rows.
+    pub fn overlay_lines(&self) -> crate::app::overlay::LinesContent {
+        let mut lines: Vec<Line<'static>> = Vec::new();
+        let query = crate::app::draw::safe_text(self.query.text());
+        if query.is_empty() {
+            lines.push(Line::from(vec![
+                Span::styled("❯ ", Style::default().fg(crate::theme::ACCENT)),
+                Span::styled("type to filter", Style::default().fg(crate::theme::DIM)),
+            ]));
+        } else {
+            lines.push(Line::from(vec![
+                Span::styled("❯ ", Style::default().fg(crate::theme::ACCENT)),
+                Span::raw(query),
+            ]));
         }
-        let width = area.width.min(64);
-        let height = area.height.min(14);
-        let modal = Rect::new(
-            area.x + area.width.saturating_sub(width) / 2,
-            area.y + area.height.saturating_sub(height) / 2,
-            width,
-            height,
-        );
-        frame.render_widget(Clear, modal);
-        let block = Block::new()
-            .borders(Borders::ALL)
-            .title(format!(" History · {} ", self.title))
-            .border_style(crate::theme::PERMISSION);
-        let inner = block.inner(modal);
-        frame.render_widget(block, modal);
-        if inner.height < 3 || inner.width == 0 {
-            return;
-        }
-        frame.render_widget(
-            Line::from(vec![
-                Span::styled(" ❯ ", Style::default().fg(crate::theme::ACCENT)),
-                Span::raw(crate::app::draw::safe_text(self.query.text())),
-                Span::styled(
-                    if self.query.text().is_empty() {
-                        " type to filter"
-                    } else {
-                        ""
-                    },
-                    Style::default().fg(crate::theme::DIM),
-                ),
-            ]),
-            Rect::new(inner.x, inner.y, inner.width, 1),
-        );
-        let rows = inner.height.saturating_sub(2);
-        let list_area = Rect::new(inner.x, inner.y.saturating_add(1), inner.width, rows);
         let shown = self.shown();
         if shown.is_empty() {
-            frame.render_widget(
-                Paragraph::new("No accepted prompt matches this filter."),
-                list_area,
-            );
+            lines.push(Line::from("No accepted prompt matches this filter."));
         } else {
-            let items: Vec<ListItem<'_>> = shown
-                .iter()
-                .map(|index| {
-                    ListItem::new(Line::from(crate::app::draw::safe_text(
-                        &self.entries[*index],
-                    )))
-                })
-                .collect();
-            let mut state = ListState::default();
-            state.select(shown.iter().position(|index| *index == self.selected));
-            frame.render_stateful_widget(
-                List::new(items).highlight_symbol("› ").highlight_style(
-                    Style::default()
-                        .fg(crate::theme::INVERSE_TEXT)
-                        .bg(crate::theme::PERMISSION),
-                ),
-                list_area,
-                &mut state,
-            );
+            let sel_pos = shown.iter().position(|i| *i == self.selected).unwrap_or(0);
+            for (pos, i) in shown.iter().enumerate() {
+                let label = crate::app::draw::safe_text(&self.entries[*i]);
+                lines.push(crate::ui::list_row(
+                    &crate::ui::Row {
+                        label: &label,
+                        detail: "",
+                        selected: pos == sel_pos,
+                        enabled: true,
+                    },
+                    unicode_width::UnicodeWidthStr::width(label.as_str()).max(1),
+                    200,
+                ));
+            }
         }
-        frame.render_widget(
-            Line::from(" Esc Close  ↑/↓ Move  Type Filter  Enter Use ").fg(crate::theme::DIM),
-            Rect::new(
-                inner.x,
-                inner.y + inner.height.saturating_sub(1),
-                inner.width,
-                1,
-            ),
-        );
+        crate::app::overlay::LinesContent {
+            title: "Prompt history".to_owned(),
+            subtitle: Some(self.title.clone()),
+            hints: vec![
+                "↑/↓ to select".to_owned(),
+                "enter to apply".to_owned(),
+                "esc to cancel".to_owned(),
+            ],
+            lines,
+            scroll: shown.iter().position(|i| *i == self.selected).unwrap_or(0) + 1,
+        }
     }
 }
 
@@ -253,13 +212,17 @@ mod tests {
                 ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height))
                     .expect("history backend");
             terminal
-                .draw(|frame| view.render(frame, frame.area()))
+                .draw(|frame| {
+                    crate::app::overlay::paint_overlay(frame, frame.area(), &view.overlay_lines())
+                })
                 .expect("render bounded history");
         }
         let mut terminal =
             ratatui::Terminal::new(ratatui::backend::TestBackend::new(24, 8)).expect("backend");
         terminal
-            .draw(|frame| view.render(frame, frame.area()))
+            .draw(|frame| {
+                crate::app::overlay::paint_overlay(frame, frame.area(), &view.overlay_lines())
+            })
             .expect("render history");
         let text: String = (0..8)
             .map(|row| {
@@ -270,7 +233,10 @@ mod tests {
             })
             .collect::<Vec<_>>()
             .join("\n");
-        assert!(text.contains("Esc"), "escape hint survives: {text}");
+        assert!(
+            text.contains("↑/↓ to select"),
+            "escape hint survives: {text}"
+        );
     }
 
     #[test]
