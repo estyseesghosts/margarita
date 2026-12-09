@@ -15,15 +15,6 @@ use crossterm::event::KeyEvent;
 use crossterm::event::KeyEventKind;
 use harness_api::Delivery;
 use identity::SessionKey;
-use ratatui::layout::Constraint;
-use ratatui::layout::Layout;
-use ratatui::layout::Rect;
-use ratatui::style::Style;
-use ratatui::widgets::List;
-use ratatui::widgets::ListItem;
-use ratatui::widgets::ListState;
-use ratatui::widgets::Paragraph;
-use ratatui::Frame;
 use runtime::ConnectionStatus;
 use runtime::InboxMutationOutcome;
 use runtime::QueueRecallOutcome;
@@ -49,17 +40,19 @@ impl App {
         });
         self.queue_confirm = None;
         self.notice.clear();
+        self.base_for_overlay();
         self.route = Route::Queue;
     }
 
     /// The queue of the open session from whichever authority publishes it.
-    fn queue_projection(&self) -> Option<(SessionKey, QueueProjection)> {
+    pub(super) fn queue_projection(&self) -> Option<(SessionKey, QueueProjection)> {
         let session = self.session.clone()?;
         let snapshot = self.snapshot.as_deref()?;
         QueueProjection::for_session(snapshot, &session).map(|projection| (session, projection))
     }
 
     /// The authority behind the open session's queue, for hints only.
+    #[allow(dead_code)] // hint-table consumer deleted with C1-06; kept for queue hints
     pub(super) fn queue_authority(&self) -> Option<QueueAuthority> {
         self.queue_projection()
             .and_then(|(_, projection)| projection.authority)
@@ -73,7 +66,7 @@ impl App {
     ) -> Result<()> {
         if key.code == KeyCode::Esc {
             if self.queue_confirm.take().is_none() {
-                self.route = Route::Conversation;
+                self.close_overlay();
             }
             return Ok(());
         }
@@ -442,50 +435,5 @@ impl App {
             }
         });
         Ok(())
-    }
-
-    pub(super) fn render_queue(&self, frame: &mut Frame<'_>, area: Rect) {
-        let [entries, status] =
-            Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(area);
-        let projection = self.queue_projection().map(|(_, projection)| projection);
-        match &projection {
-            None => frame.render_widget(Paragraph::new("Queue unavailable for this view"), entries),
-            Some(projection) if projection.entries.is_empty() => {
-                let text = if projection.paused.is_some() {
-                    "No queued prompts; the queue is still paused"
-                } else {
-                    "No published pending prompts"
-                };
-                frame.render_widget(Paragraph::new(text), entries)
-            }
-            Some(projection) => {
-                let rows = projection.entries.iter().map(|entry| {
-                    ListItem::new(format!(
-                        "{}  {}",
-                        entry.state,
-                        super::draw::safe_text(&entry.text),
-                    ))
-                });
-                let selected = self
-                    .queue_selection
-                    .as_ref()
-                    .and_then(|identity| projection.index_of(identity));
-                let mut state = ListState::default().with_selected(selected);
-                let list = List::new(rows)
-                    .highlight_symbol("› ")
-                    .highlight_style(Style::new().fg(crate::theme::PERMISSION));
-                frame.render_stateful_widget(list, entries, &mut state);
-            }
-        }
-        let message = if self.queue_confirm.is_some() {
-            "Cancel the selected queued prompt?"
-        } else if self.queue_pending {
-            "Waiting for the harness…"
-        } else if let Some(label) = projection.as_ref().and_then(QueueProjection::paused_label) {
-            label
-        } else {
-            self.notice.text.as_str()
-        };
-        frame.render_widget(Paragraph::new(super::draw::safe_text(message)), status);
     }
 }
