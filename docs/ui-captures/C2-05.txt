@@ -1,0 +1,21 @@
+C2-05 captures: activity summaries with bold counts and live tense (src/transcript/blocks.rs summary_spans). Running group at 80x24:
+
+summary-80x24
+00||
+01|   Running 2 shell commands, reading 1 file…|
+02|    └ $ test|
+03||
+04||
+05||
+06||
+07||
+08||
+120x35:
+summary-120x35
+00||
+01|   Running 2 shell commands, reading 1 file…|
+02|    └ $ test|
+03||
+04||
+05||
+06||

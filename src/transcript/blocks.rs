@@ -182,9 +182,30 @@ fn is_foldable(child: &ToolChild) -> bool {
         && projection::classify(&child.name) != ToolCategory::Delegate
 }
 
+/// Plain-text done-tense summary, kept for tests and callers that need a
+/// string; the painted line uses [`summary_spans`].
 /// `summarizeTools`: buckets in first-appearance order, later ones lowercase.
 #[must_use]
+#[allow(dead_code)]
 fn summarize(children: &[&ToolChild]) -> String {
+    let phrases = phrases(children, false);
+    let mut summary = String::new();
+    for (index, phrase) in phrases.iter().enumerate() {
+        if index > 0 {
+            summary.push_str(", ");
+        }
+        let verb = if index == 0 {
+            phrase.verb.to_owned()
+        } else {
+            phrase.verb.to_lowercase()
+        };
+        summary.push_str(&verb);
+        summary.push_str(&format!(" {} {}", phrase.count, phrase.noun));
+    }
+    summary
+}
+
+fn phrases(children: &[&ToolChild], running: bool) -> Vec<Phrase> {
     let mut buckets: Vec<(ToolCategory, usize)> = Vec::new();
     for child in children {
         let category = projection::classify(&child.name);
@@ -193,38 +214,87 @@ fn summarize(children: &[&ToolChild]) -> String {
             None => buckets.push((category, 1)),
         }
     }
-    let mut summary = String::new();
-    for (index, (category, count)) in buckets.into_iter().enumerate() {
-        let phrase = phrase(category, count);
-        if index == 0 {
-            summary.push_str(&phrase);
-        } else {
-            summary.push_str(", ");
-            let mut characters = phrase.chars();
-            if let Some(first) = characters.next() {
-                summary.extend(first.to_lowercase());
-                summary.push_str(characters.as_str());
-            }
-        }
-    }
-    summary
+    buckets
+        .into_iter()
+        .map(|(category, count)| phrase(category, count, running))
+        .collect()
 }
 
-/// `strings.transcript.tools` from the reference English catalogue.
-fn phrase(category: ToolCategory, count: usize) -> String {
-    let (verb, one, many) = match category {
-        ToolCategory::Read => ("Read", "file", "files"),
-        ToolCategory::Search => ("Searched for", "pattern", "patterns"),
-        ToolCategory::Edit => ("Edited", "file", "files"),
-        ToolCategory::Shell => ("Ran", "shell command", "shell commands"),
-        ToolCategory::Code => ("Ran", "code script", "code scripts"),
-        ToolCategory::Web => ("Fetched", "page", "pages"),
-        ToolCategory::Delegate => ("Delegated", "task", "tasks"),
+struct Phrase {
+    verb: &'static str,
+    count: usize,
+    noun: &'static str,
+}
+
+/// `strings.transcript.tools`: running present tense per category, past tense
+/// when the group is done. Nouns and plurals stay as they were.
+fn phrase(category: ToolCategory, count: usize, running: bool) -> Phrase {
+    let (run_verb, done_verb, one, many) = match category {
+        ToolCategory::Read => ("Reading", "Read", "file", "files"),
+        ToolCategory::Search => ("Searching for", "Searched for", "pattern", "patterns"),
+        ToolCategory::Edit => ("Editing", "Edited", "file", "files"),
+        ToolCategory::Shell => ("Running", "Ran", "shell command", "shell commands"),
+        ToolCategory::Code => ("Running", "Ran", "code script", "code scripts"),
+        ToolCategory::Web => ("Fetching", "Fetched", "page", "pages"),
+        ToolCategory::Delegate => ("Delegating", "Delegated", "task", "tasks"),
         // Margarita has no configured MCP server list, so an unknown name is
         // honestly external rather than attributed to a server.
-        ToolCategory::Other => ("Called", "external tool", "external tools"),
+        ToolCategory::Other => ("Calling", "Called", "external tool", "external tools"),
     };
-    format!("{verb} {count} {}", if count == 1 { one } else { many })
+    Phrase {
+        verb: if running { run_verb } else { done_verb },
+        count,
+        noun: if count == 1 { one } else { many },
+    }
+}
+
+/// The summary line spans: three leading spaces, then per phrase a DIM verb,
+/// a bold TEXT_STRONG count and a DIM noun, joined by `", "`. Later verbs are
+/// lowercased. A running group ends with a single `…`.
+fn summary_spans(children: &[&ToolChild], running: bool, width: usize) -> Vec<Span<'static>> {
+    let dim = Style::default().fg(theme::DIM);
+    let bold = Style::default()
+        .fg(theme::TEXT_STRONG)
+        .add_modifier(Modifier::BOLD);
+    let mut spans = vec![Span::styled("   ", dim)];
+    for (index, phrase) in phrases(children, running).into_iter().enumerate() {
+        if index > 0 {
+            spans.push(Span::styled(", ", dim));
+        }
+        let verb = if index == 0 {
+            phrase.verb.to_owned()
+        } else {
+            phrase.verb.to_lowercase()
+        };
+        spans.push(Span::styled(verb, dim));
+        spans.push(Span::styled(" ", dim));
+        spans.push(Span::styled(phrase.count.to_string(), bold));
+        spans.push(Span::styled(format!(" {}", phrase.noun), dim));
+    }
+    if running {
+        spans.push(Span::styled("…", dim));
+    }
+    // Clip the joined text to the width without splitting a span's style away
+    // from its characters: repaint by walking spans cell by cell.
+    let mut fitted: Vec<Span<'static>> = Vec::with_capacity(spans.len());
+    let mut used = 0usize;
+    for span in spans {
+        if used >= width {
+            break;
+        }
+        let room = width - used;
+        let content = span.content.as_ref();
+        let cells = unicode_width::UnicodeWidthStr::width(content);
+        if cells <= room {
+            used += cells;
+            fitted.push(span);
+        } else {
+            let clipped = super::clip(content, room);
+            fitted.push(Span::styled(clipped, span.style));
+            break;
+        }
+    }
+    fitted
 }
 
 fn status_label(status: ItemStatus) -> &'static str {
@@ -264,15 +334,9 @@ fn group_block(lines: &mut Vec<LayoutLine>, children: &[&ToolChild], context: &C
         .iter()
         .any(|child| child.status == ItemStatus::Running);
     blank(lines);
-    let summary = format!(
-        "   {}{}",
-        summarize(children),
-        if running { "…" } else { "" }
-    );
-    push(
+    push_spans(
         lines,
-        super::clip(&summary, context.width),
-        Style::default().fg(theme::DIM),
+        summary_spans(children, running, context.width),
         Some(key),
     );
     if !expanded {
@@ -926,5 +990,27 @@ mod tests {
         assert_eq!(got[0], "     … +5 earlier lines");
         assert_eq!(got[1], "  ⎿  row 6");
         assert_eq!(got[3], "     row 8");
+    }
+    #[test]
+    fn running_group_uses_present_tense_with_bold_counts() {
+        let mut shell_a = call("sa", "bash");
+        shell_a.status = ItemStatus::Running;
+        let calls = [shell_a, call("sb", "bash"), call("rc", "read")];
+        let spans = super::summary_spans(&calls.iter().collect::<Vec<_>>(), true, 80);
+        let text: String = spans.iter().map(|s| s.content.as_ref()).collect();
+        assert_eq!(text, "   Running 2 shell commands, reading 1 file…");
+        let bold: Vec<String> = spans
+            .iter()
+            .filter(|span| span.style.add_modifier.contains(Modifier::BOLD))
+            .map(|span| span.content.to_string())
+            .collect();
+        assert_eq!(bold, vec!["2".to_owned(), "1".to_owned()]);
+        let lowered = spans.iter().find(|span| span.content.contains("reading"));
+        assert!(lowered.is_some(), "later verbs are lowercased");
+        assert_eq!(
+            super::summarize(&calls.iter().collect::<Vec<_>>()),
+            "Ran 2 shell commands, read 1 file",
+            "the done-tense string stays for callers that need plain text"
+        );
     }
 }

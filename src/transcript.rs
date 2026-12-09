@@ -1848,7 +1848,7 @@ mod tests {
         );
         assert!(
             text.contains(
-                "   Ran 1 shell command…
+                "   Running 1 shell command…
     └ $ cargo test"
             ),
             "{text}"
@@ -2747,6 +2747,35 @@ line two"
                     })
                     .collect();
                 println!("{row:02}|{text}| bg:{bg}");
+            }
+        }
+        // C2-05 summaries: running group in present tense, done group past.
+        for (w, h) in [(80u16, 24u16), (120, 35)] {
+            let mut v = TranscriptView::new();
+            let live = conversation_items(
+                key.clone(),
+                vec![group_item(
+                    "sum",
+                    vec![
+                        child("s1", "Shell make", ItemStatus::Running),
+                        child("s2", "Shell test", ItemStatus::Running),
+                        child("s3", "Read a.rs", ItemStatus::Completed),
+                    ],
+                )],
+            );
+            v.apply(Some(&live), false, &[]);
+            let mut term = Terminal::new(TestBackend::new(w, h)).expect("summary terminal");
+            term.draw(|f| v.render(f, f.area())).expect("draw");
+            let buf = term.backend().buffer();
+            println!("summary-{w}x{h}");
+            for row in 0..h {
+                let text: String = (0..w)
+                    .filter_map(|col| buf.cell((col, row)))
+                    .map(|cell| cell.symbol().to_owned())
+                    .collect::<String>()
+                    .trim_end()
+                    .to_owned();
+                println!("{row:02}|{text}|");
             }
         }
         // C2-04 result previews: 3-line compact budget, gutter and marker.
