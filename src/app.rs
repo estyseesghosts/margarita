@@ -498,6 +498,13 @@ fn event_needs_draw(event: &Event) -> bool {
     }
 }
 
+/// Outcome for a closed update channel: a stopped client service is an
+/// error, not a silent exit. `main` prints it after the terminal drops.
+fn service_stopped_error() -> anyhow::Error {
+    crate::log::append("event loop ended: update stream closed");
+    anyhow::anyhow!("the client service stopped unexpectedly")
+}
+
 pub(crate) async fn run(
     terminal: &mut DefaultTerminal,
     service: &mut ClientService,
@@ -634,15 +641,13 @@ pub(crate) async fn run(
                             }
                         }
                         if closed {
-                            loop_reason = "update stream closed";
-                            break;
+                            return Err(service_stopped_error());
                         }
                         app.refresh(service, server).await;
                         needs_draw = true;
                     }
                     Err(RecvError::Closed) => {
-                        loop_reason = "update stream closed";
-                        break;
+                        return Err(service_stopped_error());
                     }
                 }
             }
@@ -4281,6 +4286,12 @@ mod tests {
         });
         assert_eq!(app.notice, before, "cancellation sets no notice");
         service.shutdown().await.expect("shut down fixture client");
+    }
+
+    #[test]
+    fn a_closed_update_channel_is_reported_not_silent() {
+        let error = super::service_stopped_error();
+        assert_eq!(error.to_string(), "the client service stopped unexpectedly");
     }
 
     #[tokio::test]

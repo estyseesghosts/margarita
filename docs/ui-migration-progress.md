@@ -255,6 +255,7 @@ on Linux with Rust 1.98.1. One commit per task; see each commit message.
 | B2 | Done — pastes over 10,000 chars collapse to [Pasted text #N · M chars]; expand_pastes on submit, expanded text stored, restored drafts re-collapse; tests a_large_paste_shows_a_placeholder_and_submits_the_full_text, expand_pastes_keeps_unknown_placeholders_literal. |
 | B3 | Done — Moved mouse events neither call app.mouse nor redraw (event_needs_draw helper); Drag/wheel/Resize/keys/updates/effects still redraw; test mouse_motion_does_not_need_a_redraw. |
 | B4 | Done — src/log.rs (1 MB cap, one rotation, errors ignored), panic hook chains ratatui restore hook, App::task_failed keeps UI alive with margarita.log notice, loop-exit reasons logged; tests a_panicking_task_sets_a_notice_instead_of_exiting, log::tests::*. Manual panic terminal-restore hand check pending owner verification. |
+| B5 | Done — both Closed update arms log and return "the client service stopped unexpectedly" via service_stopped_error (main prints it after TerminalGuard drops); stdin-end stays a normal exit; test a_closed_update_channel_is_reported_not_silent. A live run-loop shutdown test cannot run without a real terminal, so the helper is the testable seam. |
 
 ## Rewrite cleanup after the plan tasks
 
