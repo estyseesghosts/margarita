@@ -1,0 +1,64 @@
+C3-08 captures: Permission dialog on overlay: PERMISSION bold title, subtitle action truncate_start (+ child title suffix when child), message/resources TEXT scrollable, blank, numbered ❯ options always visible (SELECTION bold selected).
+Diff: permission_diff_lines maps resource path to active transcript diff via diff_view::paint when present. Pending-notice: 'Waiting for permission…' DIM on notice row (chrome), footer needs-input state unchanged. B15 decisions data unchanged; no auto-open over typed draft (existing refresh rule).
+
+CAPTURE 80x24
+00||
+01||
+02|▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔|
+03|  Permission request  Run cargo test in the workspace|
+04||
+05|  Allow this?|
+06|  src/main.rs|
+07||
+08||
+09||
+10||
+11||
+12||
+13||
+14||
+15||
+16||
+17||
+18||
+19|  ❯ 1. Yes|
+20|    2. Yes, and don't ask again for: cargo test|
+21|    3. No|
+22||
+23|  ↑/↓ to select · enter to confirm · pgup/pgdn to scroll · esc to dismiss|
+CAPTURE 120x35
+00||
+01||
+02|▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔|
+03|  Permission request  Run cargo test in the workspace|
+04||
+05|  Allow this?|
+06|  src/main.rs|
+07||
+08||
+09||
+10||
+11||
+12||
+13||
+14||
+15||
+16||
+17||
+18||
+19||
+20||
+21||
+22||
+23||
+24||
+25||
+26||
+27||
+28||
+29||
+30|  ❯ 1. Yes|
+31|    2. Yes, and don't ask again for: cargo test|
+32|    3. No|
+33||
+34|  ↑/↓ to select · enter to confirm · pgup/pgdn to scroll · esc to dismiss|

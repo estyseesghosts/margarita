@@ -10,7 +10,6 @@ use ratatui::text::Span;
 use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 use runtime::ConnectionStatus;
-use runtime::PermissionView;
 use runtime::SessionActivity;
 use runtime::SessionSummary;
 use unicode_width::UnicodeWidthStr;
@@ -1066,6 +1065,8 @@ impl App {
     }
 
     /// Permission body: today's text plus choices (slot only; C3-08 restyles).
+    /// Permission dialog on the overlay (C3-08). Choices come from B15
+    /// `request.decisions` via PermissionScreen (unchanged data).
     fn permission_overlay_lines(
         &self,
         screen: &PermissionScreen,
@@ -1073,44 +1074,151 @@ impl App {
         height: u16,
     ) -> super::overlay::LinesContent {
         use super::overlay::LinesContent;
-        let text = permission_text(&screen.view);
-        let layout = composer_lines(&text, 0, usize::from(width.max(1)));
-        let text_rows = layout.lines.len();
-        let mut lines: Vec<Line<'static>> = layout.lines.into_iter().map(Line::from).collect();
-        for (index, choice) in screen.choices.iter().enumerate() {
-            let marker = if index == screen.selected { ">" } else { " " };
-            lines.push(Line::from(format!(
-                "{marker} {}. {}",
-                index + 1,
-                choice.label
-            )));
+        // Subtitle: action keeping its end, plus child title suffix.
+        let request = &screen.view.request;
+        let _ = &request.session_id;
+        let child_suffix =
+            if let Some(summary) = self.session_summary().filter(|s| s.parent.is_some()) {
+                format!(" · {}", safe_text(&summary.title))
+            } else {
+                String::new()
+            };
+        let subtitle_raw = format!("{}{child_suffix}", safe_text(&request.action));
+        let subtitle =
+            crate::ui::truncate_start(&subtitle_raw, usize::from(width).saturating_sub(24).max(8));
+        // Body text: message + resources, or a transcript diff preview when one maps.
+        let mut body_lines: Vec<Line<'static>> = Vec::new();
+        let diff_lines =
+            self.permission_diff_lines(screen, usize::from(width.max(1)).saturating_sub(4));
+        if let Some(diff) = diff_lines.filter(|l| !l.is_empty()) {
+            body_lines.extend(diff);
+        } else {
+            let mut parts: Vec<String> = Vec::new();
+            if let Some(message) = &request.message {
+                parts.push(safe_text(message));
+            }
+            for resource in &request.resources {
+                parts.push(safe_text(resource));
+            }
+            let text = if parts.is_empty() {
+                safe_text(&request.action)
+            } else {
+                parts.join("\n")
+            };
+            let layout =
+                composer_lines(&text, 0, usize::from(width.max(1)).saturating_sub(4).max(1));
+            body_lines.extend(
+                layout
+                    .lines
+                    .into_iter()
+                    .map(|l| Line::from(l).fg(crate::theme::TEXT)),
+            );
         }
-        let visible = usize::from(
+        // Options always visible: reserve their rows + blank separator first.
+        let option_count = screen.choices.len();
+        let visible_total = usize::from(
             height
                 .saturating_sub(super::overlay::OVERLAY_FIXED_ROWS)
                 .max(1),
         );
-        let total = lines.len();
-        let selected_row = total.saturating_sub(1).min(text_rows + screen.selected);
-        let mut scroll = screen.scroll;
-        if scroll + visible <= selected_row {
-            scroll = selected_row + 1 - visible;
+        let option_rows = option_count + 1; // blank + options
+        let text_visible = visible_total.saturating_sub(option_rows).max(1);
+        let max_scroll = body_lines.len().saturating_sub(text_visible);
+        let scroll = screen.scroll.min(max_scroll);
+        let mut lines: Vec<Line<'static>> = body_lines
+            .into_iter()
+            .skip(scroll)
+            .take(text_visible)
+            .collect();
+        while lines.len() < text_visible {
+            lines.push(Line::from(""));
         }
-        if scroll + visible > total {
-            scroll = total.saturating_sub(visible);
+        lines.push(Line::from(""));
+        for (index, choice) in screen.choices.iter().enumerate() {
+            let selected = index == screen.selected;
+            let marker = if selected { "❯" } else { " " };
+            let label = format!("{marker} {}. {}", index + 1, safe_text(&choice.label));
+            let style = if selected {
+                Style::default()
+                    .fg(crate::theme::SELECTION)
+                    .add_modifier(ratatui::style::Modifier::BOLD)
+            } else {
+                Style::default().fg(crate::theme::TEXT)
+            };
+            lines.push(Line::from(Span::styled(label, style)));
         }
         LinesContent {
             title: "Permission request".to_owned(),
-            subtitle: None,
+            subtitle: Some(subtitle),
             hints: vec![
                 "↑/↓ to select".to_owned(),
                 "enter to confirm".to_owned(),
                 "pgup/pgdn to scroll".to_owned(),
-                "esc to close".to_owned(),
+                "esc to dismiss".to_owned(),
             ],
             lines,
-            scroll,
+            scroll: 0,
         }
+    }
+
+    /// Diff preview lines for a permission whose request maps to a transcript
+    /// tool call with a diff (C3-08): match by resource path against active items.
+    fn permission_diff_lines(
+        &self,
+        screen: &PermissionScreen,
+        width: usize,
+    ) -> Option<Vec<Line<'static>>> {
+        let active = self.snapshot.as_deref()?.active.as_ref()?;
+        if Some(&active.key) != self.session.as_ref() {
+            return None;
+        }
+        let resources: Vec<String> = screen
+            .view
+            .request
+            .resources
+            .iter()
+            .map(|r| safe_text(r))
+            .collect();
+        for item in active.items.iter().rev() {
+            let Some(diff) = &item.diff else { continue };
+            let path_matches = diff.path.as_ref().is_none_or(|p| {
+                resources
+                    .iter()
+                    .any(|r| r.contains(p) || p.contains(r.as_str()))
+            });
+            if !path_matches {
+                continue;
+            }
+            let gutter = if diff.numbered {
+                diff.lines
+                    .iter()
+                    .filter_map(|l| l.new_line.or(l.old_line))
+                    .max()
+                    .map_or(0, |n| n.to_string().len())
+            } else {
+                0
+            };
+            let mut out = Vec::new();
+            for line in &diff.lines {
+                // DiffLine.text includes its diff prefix; strip +- for painter text.
+                let text = line
+                    .text
+                    .strip_prefix(['+', '-', ' '])
+                    .unwrap_or(&line.text);
+                let row = crate::diff_view::DiffRow {
+                    kind: line.kind,
+                    text,
+                    old_line: line.old_line,
+                    new_line: line.new_line,
+                    word_ranges: &[],
+                };
+                out.extend(crate::diff_view::paint(&row, gutter, width.max(1)));
+            }
+            if !out.is_empty() {
+                return Some(out);
+            }
+        }
+        None
     }
 
     /// Background-work overlay body (C3-07): list or detail pane.
@@ -1833,19 +1941,30 @@ impl App {
                 };
                 format!("Viewing {title} · {escape}")
             });
-        let notice: &str = if !self.notice.is_empty() {
-            &self.notice.text
-        } else if self.opening {
-            "Opening session…"
-        } else if self.creating {
-            "Creating session…"
-        } else if let Some(compaction) = compaction_pending {
-            compaction
-        } else if let Some(viewing) = &viewing {
-            viewing
+        let waiting_permission = if self.overlay_base.is_none()
+            && matches!(self.route, Route::Conversation)
+            && self.requests.needs_input(self.session.as_ref())
+        {
+            Some("Waiting for permission…")
         } else {
-            ""
+            None
         };
+        let notice: &str =
+            if let Some(waiting) = waiting_permission.filter(|_| self.notice.is_empty()) {
+                waiting
+            } else if !self.notice.is_empty() {
+                &self.notice.text
+            } else if self.opening {
+                "Opening session…"
+            } else if self.creating {
+                "Creating session…"
+            } else if let Some(compaction) = compaction_pending {
+                compaction
+            } else if let Some(viewing) = &viewing {
+                viewing
+            } else {
+                ""
+            };
         let tone = if self.notice.tone == super::Tone::Error {
             crate::theme::ERROR
         } else {
@@ -2183,20 +2302,6 @@ fn directory_name(directory: &str) -> String {
     let directory = directory.trim_end_matches(['/', '\\']);
     let name = directory.rsplit(['/', '\\']).next().unwrap_or(directory);
     safe_text(if name.is_empty() { "." } else { name })
-}
-
-fn permission_text(permission: &PermissionView) -> String {
-    let request = &permission.request;
-    let mut text = safe_text(&request.action);
-    if let Some(message) = &request.message {
-        text.push('\n');
-        text.push_str(&safe_text(message));
-    }
-    for resource in &request.resources {
-        text.push('\n');
-        text.push_str(&safe_text(resource));
-    }
-    text
 }
 
 const fn approval_word(policy: harness_api::ApprovalPolicy) -> &'static str {
@@ -2913,6 +3018,67 @@ mod tests {
             app2.waiting_children_facts().is_some(),
             "root idle + children -> waiting slot facts"
         );
+    }
+
+    fn permission_screen() -> super::super::PermissionScreen {
+        let session = SessionKey::new(
+            ServerId::new(),
+            SessionId::try_new("ses_perm").expect("session"),
+        );
+        let request = harness_api::PermissionRequest {
+            id: identity::PermissionId::try_new("perm_test").expect("perm"),
+            session_id: session.session().clone(),
+            action: "Run cargo test in the workspace".to_owned(),
+            resources: vec!["src/main.rs".to_owned()],
+            save: vec!["cargo test".to_owned()],
+            message: Some("Allow this?".to_owned()),
+            decisions: vec![
+                harness_api::PermissionReply::Once,
+                harness_api::PermissionReply::Always,
+                harness_api::PermissionReply::Reject,
+            ],
+        };
+        let target = identity::OperationTarget::new(
+            session.clone(),
+            identity::BindingRevision::new(1),
+            identity::ConnectionEpoch::new(1),
+        );
+        super::super::PermissionScreen::new(runtime::PermissionView {
+            request,
+            target,
+            stale: false,
+        })
+    }
+
+    #[test]
+    fn permission_options_always_visible_at_small_sizes() {
+        let (app, _s) = composer_app("");
+        let screen = permission_screen();
+        for (w, h) in [(80u16, 24u16), (40, 12)] {
+            let content = app.permission_overlay_lines(&screen, w, h);
+            use super::super::overlay::OverlayContent as _;
+            assert_eq!(content.title(), "Permission request");
+            // overlay title PERMISSION bold is painted by paint_overlay (C1); subtitle keeps action end
+            assert!(
+                content.subtitle().is_some_and(|t| t.contains("workspace")),
+                "{:?}",
+                content.subtitle()
+            );
+            let body: Vec<String> = content
+                .lines
+                .iter()
+                .map(|l| {
+                    l.spans
+                        .iter()
+                        .map(|sp| sp.content.as_ref())
+                        .collect::<String>()
+                })
+                .collect();
+            assert!(body.iter().any(|l| l.contains("1. Yes")), "{body:?}");
+            assert!(body.iter().any(|l| l.contains("3. No")), "{body:?}");
+            assert!(content.hints().iter().any(|h| h.contains("esc to dismiss")));
+            assert!(body.iter().any(|l| l.contains("Allow this?")), "{body:?}");
+        }
     }
 
     fn screen_row(buffer: &ratatui::buffer::Buffer, row: u16) -> String {
