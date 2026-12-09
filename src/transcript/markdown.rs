@@ -10,6 +10,7 @@ use pulldown_cmark::Parser;
 
 use pulldown_cmark::Tag;
 
+use pulldown_cmark::HeadingLevel;
 use pulldown_cmark::TagEnd;
 use ratatui::style::Modifier;
 use ratatui::style::Style;
@@ -49,14 +50,16 @@ impl Markdown {
 
 fn inline_style(tag: &Tag<'_>) -> Option<Style> {
     let style = match tag {
-        Tag::Heading { .. } | Tag::Strong | Tag::TableHead => {
-            Style::new().add_modifier(Modifier::BOLD)
+        Tag::Heading { level, .. } => {
+            if *level == HeadingLevel::H1 {
+                Style::new().add_modifier(Modifier::BOLD | Modifier::ITALIC | Modifier::UNDERLINED)
+            } else {
+                Style::new().add_modifier(Modifier::BOLD)
+            }
         }
+        Tag::Strong | Tag::TableHead => Style::new().add_modifier(Modifier::BOLD),
         Tag::Emphasis | Tag::BlockQuote(_) => Style::new().add_modifier(Modifier::ITALIC),
-        Tag::Strikethrough => Style::new().add_modifier(Modifier::CROSSED_OUT),
-        Tag::Link { .. } => Style::new()
-            .fg(crate::theme::SELECTION)
-            .add_modifier(Modifier::UNDERLINED),
+        Tag::Link { .. } => Style::new().fg(crate::theme::SELECTION),
         Tag::CodeBlock(_) => code_style(),
         _ => return None,
     };
@@ -68,10 +71,7 @@ fn code_style() -> Style {
 }
 
 pub(super) fn render(source: &str, width: usize) -> Markdown {
-    let parser = Parser::new_ext(
-        source,
-        Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH,
-    );
+    let parser = Parser::new_ext(source, Options::ENABLE_TABLES);
     let mut output = Markdown::default();
     let mut states = Vec::new();
     let mut lists = Vec::new();
@@ -94,7 +94,7 @@ pub(super) fn render(source: &str, width: usize) -> Markdown {
                     Tag::Heading { .. } | Tag::CodeBlock(_) => output.break_with(2),
                     Tag::BlockQuote(_) => {
                         output.break_with(2);
-                        output.append("│ ", style);
+                        output.append("│ ", Style::new().fg(crate::theme::DIM));
                     }
                     Tag::List(start) => lists.push(start),
                     Tag::Item => {
@@ -161,7 +161,10 @@ pub(super) fn render(source: &str, width: usize) -> Markdown {
                     }
                 }
             }
-            Event::Code(text) => output.append(&text, style.patch(code_style())),
+            Event::Code(text) => output.append(
+                &text,
+                style.patch(Style::new().fg(crate::theme::PERMISSION)),
+            ),
             Event::SoftBreak => {
                 if table.is_none() {
                     output.append(" ", style);
@@ -305,5 +308,84 @@ mod tests {
             );
         }
         assert!(rendered.text.contains('…'), "clipping is visible");
+    }
+    fn style_of(rendered: &Markdown, needle: &str) -> Option<Style> {
+        let start = rendered.text.find(needle)?;
+        rendered
+            .styles
+            .iter()
+            .find(|(range, _)| range.contains(&start))
+            .map(|(_, style)| *style)
+    }
+
+    #[test]
+    fn tilde_is_plain_text_without_strikethrough() {
+        let rendered = render("wait ~5 minutes please", 80);
+        assert!(rendered.text.contains("~5 minutes"), "{}", rendered.text);
+        let style = style_of(&rendered, "~5").unwrap_or_default();
+        assert!(!style.add_modifier.contains(Modifier::CROSSED_OUT));
+    }
+
+    #[test]
+    fn links_use_selection_colour_without_underline() {
+        let rendered = render("[docs](https://example.invalid)", 80);
+        assert_eq!(
+            style_of(&rendered, "docs"),
+            Some(Style::new().fg(crate::theme::SELECTION))
+        );
+        let style = style_of(&rendered, "docs").expect("link style");
+        assert!(!style.add_modifier.contains(Modifier::UNDERLINED));
+    }
+
+    #[test]
+    fn inline_code_uses_permission_colour_fenced_uses_code() {
+        let rendered = render("run `make it`\n\n```\nblock\n```", 80);
+        assert_eq!(
+            style_of(&rendered, "make it"),
+            Some(Style::new().fg(crate::theme::PERMISSION))
+        );
+        assert_eq!(
+            style_of(&rendered, "block"),
+            Some(Style::new().fg(crate::theme::CODE))
+        );
+    }
+
+    #[test]
+    fn heading_levels_carry_the_reference_modifiers() {
+        let rendered = render("# Top\n\n## Second", 80);
+        let h1 = style_of(&rendered, "Top").expect("h1 style");
+        assert!(h1.add_modifier.contains(Modifier::BOLD));
+        assert!(h1.add_modifier.contains(Modifier::ITALIC));
+        assert!(h1.add_modifier.contains(Modifier::UNDERLINED));
+        let h2 = style_of(&rendered, "Second").expect("h2 style");
+        assert!(h2.add_modifier.contains(Modifier::BOLD));
+        assert!(!h2.add_modifier.contains(Modifier::ITALIC));
+        assert!(!h2.add_modifier.contains(Modifier::UNDERLINED));
+    }
+
+    #[test]
+    fn blockquote_marks_dim_and_keeps_italic_text() {
+        let rendered = render("> quoted words", 80);
+        assert!(
+            rendered.text.contains("│ quoted words"),
+            "{}",
+            rendered.text
+        );
+        assert_eq!(
+            style_of(&rendered, "│ "),
+            Some(Style::new().fg(crate::theme::DIM))
+        );
+        let text = style_of(&rendered, "quoted").expect("quote text style");
+        assert!(text.add_modifier.contains(Modifier::ITALIC));
+    }
+
+    #[test]
+    fn horizontal_rule_is_dim_dashes() {
+        let rendered = render("above\n\n---\n\nbelow", 80);
+        assert!(rendered.text.contains("───"), "{}", rendered.text);
+        assert_eq!(
+            style_of(&rendered, "───"),
+            Some(Style::new().fg(crate::theme::DIM))
+        );
     }
 }

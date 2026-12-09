@@ -2741,6 +2741,28 @@ line two"
                 println!("{row:02}|{text}| bg:{bg}");
             }
         }
+        // C2-02 markdown details through the real prose path.
+        let md = item(
+            "a1",
+            "# Top heading\n\nWait ~5 minutes, see [docs](https://example.invalid) and run `make it`.\n\n> quoted line\n\n---\n\n```\nfenced block\n```",
+        );
+        let mut md_view = TranscriptView::new();
+        md_view.apply(Some(&conversation_items(key.clone(), vec![md])), false, &[]);
+        let mut md_terminal = Terminal::new(TestBackend::new(80, 24)).expect("md terminal");
+        md_terminal
+            .draw(|frame| md_view.render(frame, frame.area()))
+            .expect("md draw");
+        let md_buffer = md_terminal.backend().buffer();
+        println!("markdown-80x24");
+        for row in 0..24u16 {
+            let text: String = (0..80)
+                .filter_map(|column| md_buffer.cell((column, row)))
+                .map(|cell| cell.symbol().to_owned())
+                .collect::<String>()
+                .trim_end()
+                .to_owned();
+            println!("{row:02}|{text}|");
+        }
         // The long-prompt cut line, from the laid-out row at 80 columns.
         let body: String = (0..2_000)
             .map(|i| format!("line {i} of the prompt\n"))

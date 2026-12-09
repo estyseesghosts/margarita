@@ -1,0 +1,27 @@
+C2-02 captures: Markdown details in src/transcript/markdown.rs (no strikethrough, links SELECTION no underline, inline code PERMISSION, H1 bold+italic+underlined / H2-H6 bold, blockquote DIM '│ ' + italic, hr DIM '───').
+80x24 TestBackend prose path (row_style TEXT fg applied over span fg where the row style sets one; span-level assertions live in markdown::tests):
+markdown-80x24
+00||
+01|● Top heading|
+02||
+03|  Wait ~5 minutes, see docs and run make it.|
+04||
+05|  │ quoted line|
+06||
+07|  ───|
+08||
+09|  fenced block|
+10||
+11||
+12||
+13||
+14||
+15||
+16||
+17||
+18||
+19||
+20||
+21||
+22||
+23||
