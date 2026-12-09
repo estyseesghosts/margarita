@@ -138,7 +138,7 @@ enum Completion {
     },
     Queue {
         session: SessionKey,
-        text: String,
+        text: Notice,
         /// A cancelled prompt's text, to put back in the composer.
         recalled: Option<String>,
     },
@@ -148,7 +148,7 @@ enum Completion {
     },
     Notice {
         session: Option<SessionKey>,
-        text: String,
+        text: Notice,
     },
     /// Server files for an `@reference` query.
     MentionFiles {
@@ -170,7 +170,7 @@ enum Completion {
     },
     OlderLoaded {
         session: SessionKey,
-        text: String,
+        text: Notice,
     },
     /// `/fork` or `/rename` finished.
     Mutation {
@@ -181,7 +181,7 @@ enum Completion {
     Plan {
         session: SessionKey,
         state: crate::plan::PlanState,
-        notice: String,
+        notice: Notice,
     },
     /// A read-only rewind preview finished.
     RewindPreview {
@@ -522,7 +522,7 @@ struct App {
     /// The open session's last authoritative account usage-window read.
     usage_limits: Option<UsageLimitView>,
     loading_older: bool,
-    notice: String,
+    notice: Notice,
     /// The notice text being shown and when it appeared, so it can retire
     /// on the reference schedule instead of sitting on screen forever.
     notice_shown: Option<(String, Instant)>,
@@ -631,7 +631,7 @@ pub(crate) async fn run(
                 )
                 .await
             {
-                app.notice = error.to_string();
+                app.notice_error(error.to_string());
             }
         }
     }
@@ -650,13 +650,13 @@ pub(crate) async fn run(
                         .stage_initial_prompt(service, session, epoch, prompt, true)
                         .await
                     {
-                        app.notice = error.to_string();
+                        app.notice_error(error.to_string());
                     }
                 }
             }
         }
         if let Err(error) = app.send_new_prompt(service, &mut effects).await {
-            app.notice = error.to_string();
+            app.notice_error(error.to_string());
             needs_draw = true;
         }
         app.retire_notice();
@@ -682,13 +682,13 @@ pub(crate) async fn run(
                             match app.ctrl_c(service, &mut effects).await {
                                 Ok(CtrlC::Exit) => break,
                                 Ok(CtrlC::Handled) => {}
-                                Err(error) => app.notice = error.to_string(),
+                                Err(error) => app.notice_error(error.to_string()),
                             }
                             continue;
                         }
                         app.disarm_exit();
                         if let Err(error) = app.key(service, &mut effects, server, &location, key).await {
-                            app.notice = error.to_string();
+                            app.notice_error(error.to_string());
                         }
                         app.request_mention_files(service, &mut effects);
                     }
@@ -756,6 +756,43 @@ pub(crate) async fn run(
 
 /// `strings.notices.session.exitHint('Ctrl+C')`.
 const EXIT_HINT: &str = "Press Ctrl+C again to exit · sessions keep running";
+
+/// Notice tone: errors paint red and linger; everything else is dim.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum Tone {
+    #[default]
+    Info,
+    Error,
+}
+
+/// A status notice: text plus explicit tone (never keyword-matched).
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct Notice {
+    pub(crate) text: String,
+    pub(crate) tone: Tone,
+}
+
+impl Notice {
+    pub(crate) fn info(text: String) -> Self {
+        Self {
+            text,
+            tone: Tone::Info,
+        }
+    }
+    pub(crate) fn error(text: String) -> Self {
+        Self {
+            text,
+            tone: Tone::Error,
+        }
+    }
+    fn is_empty(&self) -> bool {
+        self.text.is_empty()
+    }
+    fn clear(&mut self) {
+        self.text.clear();
+        self.tone = Tone::Info;
+    }
+}
 
 /// An idle gap shorter than this between agent steps is the same turn.
 const TURN_IDLE_GRACE: Duration = Duration::from_secs(3);
@@ -883,7 +920,7 @@ impl App {
             permission_policy: None,
             usage_limits: None,
             loading_older: false,
-            notice: String::new(),
+            notice: Notice::default(),
             exit_armed: false,
             esc_armed: None,
             help_scroll: 0,
@@ -946,7 +983,17 @@ impl App {
             let current = compaction::phase(next.as_deref(), session);
             if previous != current && matches!(self.route, Route::Conversation) {
                 if let Some(notice) = current.and_then(compaction::notice) {
-                    self.notice = notice;
+                    if matches!(
+                        current,
+                        Some(
+                            runtime::CompactionPhase::Failed { .. }
+                                | runtime::CompactionPhase::Unknown
+                        )
+                    ) {
+                        self.notice_error(notice);
+                    } else {
+                        self.notice_info(notice);
+                    }
                 }
             }
         }
@@ -1037,7 +1084,7 @@ impl App {
                 let initial = self.initial.take();
                 if let Some(initial) = initial {
                     if let Err(error) = self.open(service, initial).await {
-                        self.notice = error.to_string();
+                        self.notice_error(error.to_string());
                     }
                 }
             }
@@ -1085,14 +1132,14 @@ impl App {
             return Ok(CtrlC::Exit);
         }
         self.exit_armed = true;
-        self.notice = EXIT_HINT.to_owned();
+        self.notice_info(EXIT_HINT);
         Ok(CtrlC::Handled)
     }
 
     /// Any other key disarms the exit and retires its hint.
     fn disarm_exit(&mut self) {
         self.esc_armed = None;
-        if std::mem::take(&mut self.exit_armed) && self.notice == EXIT_HINT {
+        if std::mem::take(&mut self.exit_armed) && self.notice.text == EXIT_HINT {
             self.notice.clear();
         }
     }
@@ -1132,7 +1179,11 @@ impl App {
             .and_then(|snapshot| snapshot.last_error.clone());
         if error != self.last_error_seen {
             if let Some(text) = &error {
-                self.notice = text.clone();
+                // Benign diagnostic (removed with A2 in a later pin bump;
+                // keep until then per B20 step 1).
+                if text != "unrecognized server event" {
+                    self.notice_error(text.clone());
+                }
             }
             self.last_error_seen = error;
         }
@@ -1143,9 +1194,9 @@ impl App {
         let fresh = self
             .notice_shown
             .as_ref()
-            .is_none_or(|(text, _)| text != &self.notice);
+            .is_none_or(|(text, _)| text != &self.notice.text);
         if fresh {
-            self.notice_shown = Some((self.notice.clone(), Instant::now()));
+            self.notice_shown = Some((self.notice.text.clone(), Instant::now()));
             return;
         }
         if self.notice_remaining().is_some_and(|left| left.is_zero()) {
@@ -1157,12 +1208,8 @@ impl App {
     }
 
     fn notice_remaining(&self) -> Option<Duration> {
-        let (text, since) = self.notice_shown.as_ref()?;
-        let lowered = text.to_lowercase();
-        let lifetime = if ["error", "fail", "could not", "unavailable"]
-            .iter()
-            .any(|word| lowered.contains(word))
-        {
+        let (_text, since) = self.notice_shown.as_ref()?;
+        let lifetime = if self.notice.tone == Tone::Error {
             ERROR_NOTICE_LIFETIME
         } else {
             NOTICE_LIFETIME
@@ -1181,6 +1228,16 @@ impl App {
         wakeups.into_iter().flatten().min()
     }
 
+    /// Sets an informational notice.
+    pub(crate) fn notice_info(&mut self, text: impl Into<String>) {
+        self.notice = Notice::info(text.into());
+    }
+
+    /// Sets an error notice (red, longer-lived).
+    pub(crate) fn notice_error(&mut self, text: impl Into<String>) {
+        self.notice = Notice::error(text.into());
+    }
+
     /// Handles a failed background task: cancellations are expected
     /// (aborted effects), anything else is logged and surfaced without
     /// closing the UI.
@@ -1189,7 +1246,7 @@ impl App {
             return;
         }
         crate::log::append(&format!("operation task failed: {error}"));
-        self.notice = "An operation failed unexpectedly · details in margarita.log".to_owned();
+        self.notice_error("An operation failed unexpectedly · details in margarita.log");
     }
 
     /// Schedules a background draft save, taking the storage revision only
@@ -1277,7 +1334,13 @@ impl App {
                 Some(selection) if selection.dragged() => {
                     let text = self.selected_text();
                     if !text.trim().is_empty() {
-                        self.notice = crate::clipboard::copy(&text).notice("the selection");
+                        let outcome = crate::clipboard::copy(&text);
+                        let message = outcome.notice("the selection");
+                        if matches!(outcome, crate::clipboard::CopyOutcome::Unavailable(_)) {
+                            self.notice_error(message);
+                        } else {
+                            self.notice_info(message);
+                        }
                     }
                 }
                 _ => {
@@ -1290,10 +1353,16 @@ impl App {
                 if text.trim().is_empty() {
                     match crate::clipboard::paste() {
                         Some(text) => self.paste(service, &text).await,
-                        None => self.notice = "the clipboard could not be read.".to_owned(),
+                        None => self.notice_error("the clipboard could not be read."),
                     }
                 } else {
-                    self.notice = crate::clipboard::copy(&text).notice("the selection");
+                    let outcome = crate::clipboard::copy(&text);
+                    let message = outcome.notice("the selection");
+                    if matches!(outcome, crate::clipboard::CopyOutcome::Unavailable(_)) {
+                        self.notice_error(message);
+                    } else {
+                        self.notice_info(message);
+                    }
                 }
             }
             kind => {
@@ -1305,7 +1374,7 @@ impl App {
                             self.transcript_area.height,
                         );
                         if let Err(error) = self.maybe_load_older(service, effects) {
-                            self.notice = error.to_string();
+                            self.notice_error(error.to_string());
                         }
                     }
                 }
@@ -1339,7 +1408,7 @@ impl App {
         if let Some(action) = footer {
             if self.permission().is_none() && self.form().is_none() {
                 if let Err(error) = self.footer_click(service, effects, action) {
-                    self.notice = error.to_string();
+                    self.notice_error(error.to_string());
                 }
             }
             return;
@@ -1834,7 +1903,7 @@ impl App {
         let stored = match stored {
             Ok(stored) => stored,
             Err(error) => {
-                self.notice = format!("Draft could not be read · {error}");
+                self.notice_error(format!("Draft could not be read · {error}"));
                 return;
             }
         };
@@ -1879,13 +1948,13 @@ impl App {
                         )
                         .await
                     {
-                        self.notice = format!("Sent prompt could not be cleared · {error}");
+                        self.notice_error(format!("Sent prompt could not be cleared · {error}"));
                     }
                 }
             }
             Recovery::RequiresReview(sent) => {
                 self.load_recovered(service, &session, sent.text.clone(), 0);
-                self.notice = "A message was not confirmed as sent. Check the conversation before sending it again.".to_owned();
+                self.notice_info("A message was not confirmed as sent. Check the conversation before sending it again.");
                 if let Some(storage) = self.storage.clone() {
                     let scope = draft_store::scope(&session);
                     let record =
@@ -1900,7 +1969,7 @@ impl App {
                         )
                         .await
                     {
-                        self.notice = format!("Unsent prompt could not be restored · {error}");
+                        self.notice_error(format!("Unsent prompt could not be restored · {error}"));
                     }
                 }
             }
@@ -2331,11 +2400,11 @@ impl App {
         if self.search.trim().is_empty() {
             return;
         }
-        self.notice = if self.transcript.find_next(&self.search, reverse) {
-            String::new()
+        if self.transcript.find_next(&self.search, reverse) {
+            self.notice.clear();
         } else {
-            format!("No match in loaded transcript · {}", self.search)
-        };
+            self.notice_info(format!("No match in loaded transcript · {}", self.search));
+        }
     }
 
     async fn open_child(&mut self, service: &mut ClientService) -> Result<()> {
@@ -2403,9 +2472,9 @@ impl App {
         let access = service.coordinator().session_access(&session)?;
         effects.spawn(async move {
             let text = match access.background_tools().await {
-                Ok(Ok(())) => "Background requested".to_owned(),
-                Ok(Err(reason)) => reason,
-                Err(error) => error.to_string(),
+                Ok(Ok(())) => Notice::info("Background requested".to_owned()),
+                Ok(Err(reason)) => Notice::error(reason),
+                Err(error) => Notice::error(error.to_string()),
             };
             Completion::Notice {
                 session: Some(session),
@@ -2525,7 +2594,7 @@ impl App {
                         .coordinator_mut()
                         .prepare_form_reply(&displayed, captured, answer)?;
                     self.interaction_pending.insert(session.clone());
-                    self.notice = "Submitting answer…".to_owned();
+                    self.notice_info("Submitting answer…");
                     effects.spawn(async move {
                         Completion::Interaction {
                             session,
@@ -2537,7 +2606,7 @@ impl App {
                         .coordinator_mut()
                         .prepare_location_form_reply(form, answer)?;
                     self.interaction_pending.insert(session.clone());
-                    self.notice = "Submitting answer…".to_owned();
+                    self.notice_info("Submitting answer…");
                     effects.spawn(async move {
                         Completion::Interaction {
                             session,
@@ -3328,7 +3397,7 @@ mod tests {
             .expect("stop task");
         app.complete(&mut service, completion).await;
         assert_ne!(
-            app.notice, "Shell killed",
+            app.notice.text, "Shell killed",
             "a failed stop must not report success"
         );
         service.shutdown().await.expect("shut down fixture client");
@@ -3466,7 +3535,7 @@ mod tests {
             "the later navigation owns the visible session"
         );
         assert_ne!(
-            app.notice, "Forked into a new session",
+            app.notice.text, "Forked into a new session",
             "a stale fork must not claim navigation"
         );
         let state = fake.state();
@@ -3795,7 +3864,7 @@ mod tests {
             &mut service,
             super::Completion::Queue {
                 session: captured.clone(),
-                text: "Recalled the queued prompt".to_owned(),
+                text: super::Notice::info("Recalled the queued prompt".to_owned()),
                 recalled: Some("held prompt".to_owned()),
             },
         )
@@ -4094,7 +4163,7 @@ mod tests {
         let running_completion = running_completion.expect("running completion");
         app.notice.clear();
         app.complete(&mut service, idle_completion).await;
-        assert_eq!(app.notice, "Reply recorded");
+        assert_eq!(app.notice.text, "Reply recorded");
         assert!(
             app.interaction_pending.contains(&running),
             "the other session's reply is still pending"
@@ -4105,7 +4174,7 @@ mod tests {
             "both replies have settled"
         );
         assert_eq!(
-            app.notice, "Reply recorded",
+            app.notice.text, "Reply recorded",
             "the later completion for another session does not clear this notice"
         );
         {
@@ -4546,7 +4615,7 @@ mod tests {
         };
         app.task_failed(error);
         assert!(
-            app.notice.contains("details in margarita.log"),
+            app.notice.text.contains("details in margarita.log"),
             "notice: {:?}",
             app.notice
         );
@@ -4881,7 +4950,7 @@ mod tests {
             .await
             .expect("first esc");
         assert_eq!(text(&app), "long draft");
-        assert_eq!(app.notice, "Esc again to clear the draft");
+        assert_eq!(app.notice.text, "Esc again to clear the draft");
         // A second Esc within 800 ms clears.
         app.key(&mut service, &mut effects, server, &location, esc)
             .await
@@ -4972,9 +5041,9 @@ mod tests {
             .expect("requests alias");
         assert!(matches!(app.route, Route::Conversation));
         assert!(
-            app.notice.contains("No request is waiting"),
+            app.notice.text.contains("No request is waiting"),
             "{}",
-            app.notice
+            app.notice.text
         );
         assert!(effects.is_empty(), "nothing dispatched");
         assert!(fake.state().lock().await.admitted_prompts.is_empty());
@@ -5299,6 +5368,125 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn notice_tone_decides_the_colour_not_the_words() {
+        let fake = FakeServer::start(FakeConfig::long(6))
+            .await
+            .expect("fake OpenCode");
+        let (_state, mut service, session) = connect_fake(&fake);
+        let server = session.server();
+        service
+            .ready_snapshot(server)
+            .await
+            .expect("fake server ready");
+        let mut app = App::new(None, None);
+        app.open(&mut service, session.clone())
+            .await
+            .expect("open fixture conversation");
+        let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24))
+            .expect("test backend");
+        fn notice_fg(
+            terminal: &mut ratatui::Terminal<ratatui::backend::TestBackend>,
+            app: &mut App,
+        ) -> ratatui::style::Color {
+            terminal.draw(|frame| app.render(frame)).expect("draw");
+            let buffer = terminal.backend().buffer();
+            // The notice row is the one carrying either palette colour for
+            // the notice text; the footer hint is dim too, so scan every
+            // cell for the first ERROR/DIM run that spells the notice.
+            for row in 0..buffer.area.height {
+                let line: String = (0..buffer.area.width)
+                    .map(|column| buffer[(column, row)].symbol())
+                    .collect();
+                let color = buffer[(1, row)].fg;
+                if line.contains(&app.notice.text)
+                    && (color == crate::theme::ERROR || color == crate::theme::DIM)
+                {
+                    return color;
+                }
+            }
+            panic!("notice not painted: {:?}", app.notice.text);
+        }
+        // Info text that merely contains error-ish words stays dim.
+        app.notice_info("No errors found");
+        assert_eq!(
+            notice_fg(&mut terminal, &mut app),
+            crate::theme::DIM,
+            "info notice containing 'errors' must not be red"
+        );
+        assert_eq!(app.notice.tone, super::Tone::Info);
+        // A failed operation's notice is red whatever its wording.
+        app.notice_error("An operation failed unexpectedly");
+        assert_eq!(
+            notice_fg(&mut terminal, &mut app),
+            crate::theme::ERROR,
+            "error notice must be red"
+        );
+        assert_eq!(app.notice.tone, super::Tone::Error);
+        service.shutdown().await.expect("shut down fixture client");
+    }
+
+    #[test]
+    fn an_unrecognized_event_error_is_not_shown_as_a_notice() {
+        let server = ServerId::new();
+        let mut snapshot = runtime::ServerSnapshot {
+            server,
+            epoch: identity::ConnectionEpoch::INITIAL,
+            status: runtime::ConnectionStatus::Ready,
+            version: None,
+            server_now_ms: 0,
+            sessions: Arc::from(Vec::new()),
+            resources: Arc::from(Vec::new()),
+            models: Arc::from(Vec::new()),
+            agents: Arc::from(Vec::new()),
+            commands: Arc::from(Vec::new()),
+            mcp_servers: Arc::from(Vec::new()),
+            location_catalogs: Arc::from(Vec::new()),
+            capabilities: runtime::Capabilities::default(),
+            inbox: Arc::from(Vec::new()),
+            compaction: None,
+            goal: Default::default(),
+            revert_phase: None,
+            jobs: Default::default(),
+            queue: None,
+            turn_work: None,
+            active: None,
+            permissions: Arc::from(Vec::new()),
+            forms: Arc::from(Vec::new()),
+            location_forms: Arc::from(Vec::new()),
+            shell_outputs: Arc::from(Vec::new()),
+            last_error: Some("unrecognized server event".to_owned()),
+            transcript_revision: 0,
+            sessions_revision: 0,
+            resources_revision: 0,
+            interactions_revision: 0,
+            inbox_revision: 0,
+            catalog_revision: 0,
+            shell_output_revision: 0,
+            connection_revision: 0,
+            publication_revision: 0,
+        };
+        let mut app = App::new(None, None);
+        app.snapshot = Some(Arc::new(snapshot.clone()));
+        app.retire_notice();
+        assert!(
+            app.notice.is_empty(),
+            "the benign diagnostic must never become a notice: {:?}",
+            app.notice
+        );
+        assert_eq!(
+            app.last_error_seen.as_deref(),
+            Some("unrecognized server event"),
+            "it is still recorded as seen so it is not re-announced"
+        );
+        // A real new error does become a red notice.
+        snapshot.last_error = Some("the server stopped".to_owned());
+        app.snapshot = Some(Arc::new(snapshot));
+        app.retire_notice();
+        assert_eq!(app.notice.text, "the server stopped");
+        assert_eq!(app.notice.tone, super::Tone::Error);
+    }
+
+    #[tokio::test]
     async fn notice_and_idle_grace_do_not_move_the_transcript() {
         let fake = FakeServer::start(FakeConfig::long(6))
             .await
@@ -5336,7 +5524,7 @@ mod tests {
             .draw(|frame| app.render(frame))
             .expect("draw without notice");
         let (row_without, _) = last_line(&terminal);
-        app.notice = "something happened".to_owned();
+        app.notice_info("something happened");
         terminal
             .draw(|frame| app.render(frame))
             .expect("draw with notice");
@@ -6198,7 +6386,11 @@ mod tests {
             .expect("criteria effect")
             .expect("criteria task");
         app.complete(&mut service, saved).await;
-        assert!(app.notice.contains("Criteria saved"), "{}", app.notice);
+        assert!(
+            app.notice.text.contains("Criteria saved"),
+            "{}",
+            app.notice.text
+        );
         let record = service
             .storage()
             .read_plan(server, session.session().clone())
@@ -6379,7 +6571,7 @@ mod tests {
         .await
         .expect("requested phase publishes");
         assert!(
-            app.notice.contains("pending"),
+            app.notice.text.contains("pending"),
             "request notice: {:?}",
             app.notice
         );
@@ -6418,7 +6610,7 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 app.refresh(&mut service, server).await;
-                if app.notice == "Context compacted" {
+                if app.notice.text == "Context compacted" {
                     break;
                 }
                 updates.recv().await.expect("next fake snapshot");
@@ -6486,7 +6678,7 @@ mod tests {
             .expect("compaction task succeeds");
         app.complete(&mut service, done).await;
         assert!(
-            app.notice.contains("unknown"),
+            app.notice.text.contains("unknown"),
             "compaction notice: {:?}",
             app.notice
         );
@@ -6848,7 +7040,7 @@ mod tests {
         )
         .await;
         assert!(
-            app.notice.contains("Pinned"),
+            app.notice.text.contains("Pinned"),
             "set notice: {:?}",
             app.notice
         );
@@ -6866,7 +7058,7 @@ mod tests {
 
         submit_text(&mut app, &mut service, &mut effects, "/model default show").await;
         assert!(
-            app.notice.contains("project anthropic/claude-sonnet"),
+            app.notice.text.contains("project anthropic/claude-sonnet"),
             "show notice: {:?}",
             app.notice
         );
@@ -6879,7 +7071,7 @@ mod tests {
         )
         .await;
         assert!(
-            app.notice.contains("Cleared"),
+            app.notice.text.contains("Cleared"),
             "clear notice: {:?}",
             app.notice
         );

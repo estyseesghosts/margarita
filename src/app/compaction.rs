@@ -29,7 +29,7 @@ impl App {
         let prepared = service.coordinator_mut().prepare_compaction(session)?;
         self.compaction_requests.insert(session.clone());
         self.mark_pending(session);
-        self.notice = "Requesting compaction…".to_owned();
+        self.notice_info("Requesting compaction…");
         effects.spawn(async move {
             Completion::Compaction {
                 result: prepared.dispatch().await,
@@ -55,24 +55,35 @@ impl App {
             accepted && draft.revision == revision
         });
         if self.session.as_ref() == Some(&session) && matches!(self.route, Route::Conversation) {
-            self.notice = match outcome.result {
+            match outcome.result {
                 Ok(CommandOutcome::Succeeded) => {
                     let snapshot = service.snapshot(session.server());
-                    phase(snapshot.as_deref(), &session)
+                    let current = phase(snapshot.as_deref(), &session);
+                    let text = current
                         .and_then(notice)
-                        .unwrap_or_else(|| "Compaction request accepted · pending".to_owned())
+                        .unwrap_or_else(|| "Compaction request accepted · pending".to_owned());
+                    if matches!(
+                        current,
+                        Some(CompactionPhase::Failed { .. } | CompactionPhase::Unknown)
+                    ) {
+                        self.notice_error(text);
+                    } else {
+                        self.notice_info(text);
+                    }
                 }
                 Ok(CommandOutcome::Unknown { reason }) => {
-                    format!("Compaction result unknown · {reason}")
+                    self.notice_error(format!("Compaction result unknown · {reason}"));
                 }
                 Ok(
                     CommandOutcome::Rejected { reason }
                     | CommandOutcome::NotAdmitted { reason }
                     | CommandOutcome::LocalOverload { reason }
                     | CommandOutcome::Stale { reason },
-                ) => format!("Compaction not accepted · {reason}"),
-                Ok(_) => "Compaction result unknown".to_owned(),
-                Err(error) => format!("Compaction request could not settle · {error}"),
+                ) => self.notice_error(format!("Compaction not accepted · {reason}")),
+                Ok(_) => self.notice_error("Compaction result unknown"),
+                Err(error) => {
+                    self.notice_error(format!("Compaction request could not settle · {error}"))
+                }
             };
         }
         if clear {

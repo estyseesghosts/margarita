@@ -35,7 +35,8 @@ use identity::LocationKey;
 use identity::ServerId;
 
 use super::{
-    NewChoice, NewEditor, NewLocationDefaults, NewLocationRead, NewModelSource, StoredSubmission,
+    NewChoice, NewEditor, NewLocationDefaults, NewLocationRead, NewModelSource, Notice,
+    StoredSubmission,
 };
 use crate::draft_store;
 use crate::editor::Editor;
@@ -127,7 +128,7 @@ impl App {
             // `/requests` is the typed alias for F4 (the request inbox).
             if input.trim() == "/requests" {
                 if self.requests.pending().is_empty() {
-                    self.notice = "No request is waiting for input.".to_owned();
+                    self.notice_info("No request is waiting for input.");
                 } else {
                     self.route = Route::Requests;
                 }
@@ -230,7 +231,7 @@ impl App {
                         Self::interrupt(service, effects, session.clone())?
                     }
                     LocalInvocation::CopyLastResponse => {
-                        self.notice = self.copy_last_response();
+                        self.notice = self.copy_last_response(); // Notice already carries tone
                     }
                     LocalInvocation::New => {
                         // A blank new session in this conversation's directory,
@@ -347,8 +348,7 @@ impl App {
             LocalExtension::DiffTurn => {
                 let from = self.newest_user_message();
                 if from.is_none() {
-                    self.notice =
-                        "No user message is loaded; showing the whole session.".to_owned();
+                    self.notice_info("No user message is loaded; showing the whole session.");
                 }
                 self.request_changes(service, effects, from)?;
             }
@@ -368,11 +368,11 @@ impl App {
         action: Option<ModelDefaultAction>,
     ) -> Result<()> {
         let Some(action) = action else {
-            self.notice = "Usage: /model default [show|set|clear] [user|project]".to_owned();
+            self.notice_info("Usage: /model default [show|set|clear] [user|project]");
             return Ok(());
         };
         let Some(storage) = self.storage.clone() else {
-            self.notice = "Local storage is not available.".to_owned();
+            self.notice_info("Local storage is not available.");
             return Ok(());
         };
         let location = self
@@ -386,8 +386,7 @@ impl App {
                     | ModelDefaultAction::Clear(DefaultScope::Project)
             )
         {
-            self.notice =
-                "This session's directory is not available for a project default.".to_owned();
+            self.notice_info("This session's directory is not available for a project default.");
             return Ok(());
         }
         match action {
@@ -427,19 +426,18 @@ impl App {
                 } else {
                     pins.join(" · ")
                 };
-                self.notice = format!("New sessions use {current}. Pins: {pins}.");
+                self.notice_info(format!("New sessions use {current}. Pins: {pins}."));
             }
             ModelDefaultAction::Set(scope) => {
                 if self.pending_models.contains_key(session) {
-                    self.notice =
-                        "Apply or cancel the pending model change before pinning.".to_owned();
+                    self.notice_info("Apply or cancel the pending model change before pinning.");
                     return Ok(());
                 }
                 let Some(model) = self
                     .session_summary()
                     .and_then(|summary| summary.model.clone())
                 else {
-                    self.notice = "This session reports no model to pin.".to_owned();
+                    self.notice_info("This session reports no model to pin.");
                     return Ok(());
                 };
                 let preference = client_core::SessionPreference {
@@ -454,11 +452,11 @@ impl App {
                     })
                     .await
                     .context("save the model default")?;
-                self.notice = format!(
+                self.notice_info(format!(
                     "Pinned {} for {}.",
                     model_defaults::format_model(&model),
                     scope.label()
-                );
+                ));
                 self.invalidate_new_location_pins(scope, session.server(), &location, false);
             }
             ModelDefaultAction::Clear(scope) => {
@@ -468,7 +466,7 @@ impl App {
                     .await
                     .context("read the model default")?;
                 if model_defaults::decode(stored.as_deref()).is_none() {
-                    self.notice = format!("No {} default is pinned.", scope.label());
+                    self.notice_info(format!("No {} default is pinned.", scope.label()));
                     return Ok(());
                 }
                 storage
@@ -477,7 +475,7 @@ impl App {
                     })
                     .await
                     .context("clear the model default")?;
-                self.notice = format!("Cleared the {} default.", scope.label());
+                self.notice_info(format!("Cleared the {} default.", scope.label()));
                 self.invalidate_new_location_pins(scope, session.server(), &location, true);
             }
         }
@@ -638,7 +636,7 @@ impl App {
         );
         match command {
             crate::goal::GoalCommand::Show => {
-                self.notice = crate::goal::status_text(&snapshot.goal);
+                self.notice_info(crate::goal::status_text(&snapshot.goal));
                 Ok(())
             }
             crate::goal::GoalCommand::Change(action) => {
@@ -669,18 +667,18 @@ impl App {
                 let target_session = session.clone();
                 effects.spawn(async move {
                     let text = match handle.change_native_goal(target, action).await {
-                        Ok(CommandOutcome::Succeeded) => "Goal updated".to_owned(),
+                        Ok(CommandOutcome::Succeeded) => Notice::info("Goal updated".to_owned()),
                         Ok(
                             CommandOutcome::Rejected { reason }
                             | CommandOutcome::NotAdmitted { reason }
                             | CommandOutcome::LocalOverload { reason }
                             | CommandOutcome::Stale { reason },
-                        ) => format!("Goal not changed · {reason}"),
+                        ) => Notice::error(format!("Goal not changed · {reason}")),
                         Ok(CommandOutcome::Unknown { reason }) => {
-                            format!("Goal change unknown · {reason}")
+                            Notice::error(format!("Goal change unknown · {reason}"))
                         }
-                        Ok(_) => "Goal change not confirmed".to_owned(),
-                        Err(error) => format!("Goal change failed · {error}"),
+                        Ok(_) => Notice::error("Goal change not confirmed".to_owned()),
+                        Err(error) => Notice::error(format!("Goal change failed · {error}")),
                     };
                     Completion::Notice {
                         session: Some(target_session),
@@ -773,8 +771,8 @@ impl App {
         let prepared = service.coordinator_mut().prepare_interrupt(&session)?;
         effects.spawn(async move {
             let text = match prepared.dispatch().await.result {
-                Ok(()) => "Interrupt requested".to_owned(),
-                Err(error) => error.to_string(),
+                Ok(()) => Notice::info("Interrupt requested".to_owned()),
+                Err(error) => Notice::error(error.to_string()),
             };
             Completion::Notice {
                 session: Some(session),
@@ -810,9 +808,9 @@ impl App {
         let access = service.coordinator().session_access(&child)?;
         effects.spawn(async move {
             let text = match access.interrupt_child().await {
-                Ok(Ok(())) => "Child session interrupted".to_owned(),
-                Ok(Err(reason)) => reason,
-                Err(error) => error.to_string(),
+                Ok(Ok(())) => Notice::info("Child session interrupted".to_owned()),
+                Ok(Err(reason)) => Notice::error(reason),
+                Err(error) => Notice::error(error.to_string()),
             };
             Completion::Notice {
                 session: Some(parent),
@@ -840,9 +838,9 @@ impl App {
             .clone();
         effects.spawn(async move {
             let text = match handle.remove_shell(target, shell_id).await {
-                Ok(Ok(())) => "Shell killed".to_owned(),
-                Ok(Err(reason)) => reason,
-                Err(error) => error.to_string(),
+                Ok(Ok(())) => Notice::info("Shell killed".to_owned()),
+                Ok(Err(reason)) => Notice::error(reason),
+                Err(error) => Notice::error(error.to_string()),
             };
             Completion::Notice {
                 session: Some(session),
@@ -953,11 +951,11 @@ impl App {
             .clone();
         let destination = PathBuf::from(path);
         self.route = Route::Conversation;
-        self.notice = "Exporting transcript…".to_owned();
+        self.notice_info("Exporting transcript…");
         effects.spawn(async move {
             let text = match export::export(handle, target, destination).await {
-                Ok(messages) => format!("Exported {messages} messages"),
-                Err(error) => format!("Export failed · {error:#}"),
+                Ok(messages) => Notice::info(format!("Exported {messages} messages")),
+                Err(error) => Notice::error(format!("Export failed · {error:#}")),
             };
             Completion::Notice {
                 session: Some(session),
@@ -987,11 +985,13 @@ impl App {
             let text = match access.load_older().await {
                 Ok(runtime::HistoryOutcome::Loaded { added, more }) => {
                     let suffix = if more { " · more available" } else { "" };
-                    format!("Loaded {added} older messages{suffix}")
+                    Notice::info(format!("Loaded {added} older messages{suffix}"))
                 }
-                Ok(runtime::HistoryOutcome::Exhausted) => "No older messages".to_owned(),
-                Ok(runtime::HistoryOutcome::Unavailable { reason }) => reason,
-                Err(error) => error.to_string(),
+                Ok(runtime::HistoryOutcome::Exhausted) => {
+                    Notice::info("No older messages".to_owned())
+                }
+                Ok(runtime::HistoryOutcome::Unavailable { reason }) => Notice::error(reason),
+                Err(error) => Notice::error(error.to_string()),
             };
             Completion::OlderLoaded { session, text }
         });
@@ -1053,14 +1053,14 @@ impl App {
     }
 
     /// `/copy`: the whole latest response, byte for byte.
-    fn copy_last_response(&self) -> String {
+    fn copy_last_response(&self) -> Notice {
         let Some(active) = self
             .snapshot
             .as_ref()
             .and_then(|snapshot| snapshot.active.as_ref())
             .filter(|active| Some(&active.key) == self.session.as_ref())
         else {
-            return "No response to copy yet.".to_owned();
+            return Notice::info("No response to copy yet.".to_owned());
         };
         let latest = active
             .items
@@ -1075,8 +1075,16 @@ impl App {
                 .find(|candidate| candidate.kind == projection::copy::CopyKind::WholeResponse)
         });
         match candidate {
-            Some(candidate) => crate::clipboard::copy(&candidate.text).notice("the last response"),
-            None => "No response to copy yet.".to_owned(),
+            Some(candidate) => {
+                let outcome = crate::clipboard::copy(&candidate.text);
+                let message = outcome.notice("the last response");
+                if matches!(outcome, crate::clipboard::CopyOutcome::Unavailable(_)) {
+                    Notice::error(message)
+                } else {
+                    Notice::info(message)
+                }
+            }
+            None => Notice::info("No response to copy yet.".to_owned()),
         }
     }
 
@@ -1116,10 +1124,10 @@ impl App {
             .and_then(|summary| summary.model.as_ref());
         if current == Some(&model) {
             self.pending_models.remove(&session);
-            self.notice = "Model unchanged".to_owned();
+            self.notice_info("Model unchanged");
         } else {
             self.pending_models.insert(session, model);
-            self.notice = "Applies to your next message".to_owned();
+            self.notice_info("Applies to your next message");
         }
     }
 
@@ -1649,7 +1657,7 @@ impl App {
                 let target = match target {
                     Ok(target) => target,
                     Err(reason) => {
-                        self.notice = reason;
+                        self.notice_error(reason);
                         return Ok(());
                     }
                 };
@@ -1674,22 +1682,22 @@ impl App {
                     .cloned()
                     .context("the harness is not attached")?;
                 self.close_overlay();
-                self.notice = "Starting native review…".to_owned();
+                self.notice_info("Starting native review…");
                 let target_session = session.clone();
                 effects.spawn(async move {
                     let text = match handle.start_confirmed_review(captured, target).await {
-                        Ok(CommandOutcome::Succeeded) => "Review started".to_owned(),
+                        Ok(CommandOutcome::Succeeded) => Notice::info("Review started".to_owned()),
                         Ok(
                             CommandOutcome::Rejected { reason }
                             | CommandOutcome::NotAdmitted { reason }
                             | CommandOutcome::LocalOverload { reason }
                             | CommandOutcome::Stale { reason },
-                        ) => format!("Review not started · {reason}"),
+                        ) => Notice::error(format!("Review not started · {reason}")),
                         Ok(CommandOutcome::Unknown { reason }) => {
-                            format!("Review start unknown · {reason}")
+                            Notice::error(format!("Review start unknown · {reason}"))
                         }
-                        Ok(_) => "Review start not confirmed".to_owned(),
-                        Err(error) => format!("Review failed · {error}"),
+                        Ok(_) => Notice::error("Review start not confirmed".to_owned()),
+                        Err(error) => Notice::error(format!("Review failed · {error}")),
                     };
                     Completion::Notice {
                         session: Some(target_session),
@@ -2039,7 +2047,7 @@ impl App {
         text: Option<String>,
     ) -> Result<()> {
         match text {
-            None => self.request_plan_read(effects, session, "Plan read".to_owned()),
+            None => self.request_plan_read(effects, session, Notice::info("Plan read".to_owned())),
             Some(text) => self.request_plan_save(
                 effects,
                 session,
@@ -2060,7 +2068,7 @@ impl App {
     ) -> Result<()> {
         match request {
             client_core::PlanRequest::Show => {
-                self.request_plan_read(effects, session, "Plan read".to_owned())
+                self.request_plan_read(effects, session, Notice::info("Plan read".to_owned()))
             }
             client_core::PlanRequest::Propose => {
                 const PROPOSAL_PROMPT: &str =
@@ -2115,7 +2123,7 @@ Reply with the numbered steps only; do not start working yet.";
         &mut self,
         effects: &mut JoinSet<Completion>,
         session: &SessionKey,
-        notice: String,
+        notice: Notice,
     ) {
         self.overlay_base = Some(super::OverlayBase::Conversation);
         self.route = Route::Plan(Box::new(PlanView::new(
@@ -2158,7 +2166,7 @@ Reply with the numbered steps only; do not start working yet.";
         done: String,
     ) {
         let Some(storage) = self.storage.clone() else {
-            self.notice = "Local storage is not available.".to_owned();
+            self.notice_info("Local storage is not available.");
             return;
         };
         let session = session.clone();
@@ -2172,14 +2180,14 @@ Reply with the numbered steps only; do not start working yet.";
                     Ok((plan, merged)) => (
                         PlanState::Loaded(plan),
                         if merged {
-                            format!("{done} Merged with a newer change.")
+                            Notice::info(format!("{done} Merged with a newer change."))
                         } else {
-                            done
+                            Notice::info(done)
                         },
                     ),
                     Err(reason) => (
                         PlanState::Unreadable(reason.clone()),
-                        format!("Not saved: {reason}"),
+                        Notice::error(format!("Not saved: {reason}")),
                     ),
                 };
             Completion::Plan {
@@ -2284,18 +2292,22 @@ Reply with the numbered steps only; do not start working yet.";
                 let session = result.session.clone();
                 let current = session.is_some() && self.session == session;
                 let mut notice = match &result.result {
-                    Ok(SubmissionOutcome::Accepted { .. }) => "Prompt accepted".to_owned(),
+                    Ok(SubmissionOutcome::Accepted { .. }) => {
+                        Notice::info("Prompt accepted".to_owned())
+                    }
                     Ok(SubmissionOutcome::NotAdmitted { reason, .. }) => {
-                        format!("Prompt kept · {reason}")
+                        Notice::error(format!("Prompt kept · {reason}"))
                     }
                     Ok(SubmissionOutcome::Unknown { reason, .. }) => {
-                        format!("Admission unknown · {reason}")
+                        Notice::error(format!("Admission unknown · {reason}"))
                     }
-                    Err(error) => format!("Prompt kept · {error}"),
+                    Err(error) => Notice::error(format!("Prompt kept · {error}")),
                 };
                 if let Some(session) = &session {
                     if let Err(error) = self.finish_prompt_draft(session, revision, &result).await {
-                        notice = format!("Prompt · could not reconcile saved draft · {error}");
+                        notice = Notice::error(format!(
+                            "Prompt · could not reconcile saved draft · {error}"
+                        ));
                     }
                 }
                 let _ =
@@ -2327,7 +2339,7 @@ Reply with the numbered steps only; do not start working yet.";
                             .navigation_eligible(&intent, session.server())
                         {
                             if let Err(error) = self.open(service, session.clone()).await {
-                                self.notice = error.to_string();
+                                self.notice_error(error.to_string());
                             } else {
                                 self.fresh = false;
                                 if let Some(draft) = draft {
@@ -2351,12 +2363,14 @@ Reply with the numbered steps only; do not start working yet.";
                                             }
                                             self.overview_focused = false;
                                         }
-                                        Err(error) => self.notice = error.to_string(),
+                                        Err(error) => self.notice_error(error.to_string()),
                                     }
                                 }
                             }
                         } else {
-                            self.notice = format!("Session {session} created · initial draft kept");
+                            self.notice_info(format!(
+                                "Session {session} created · initial draft kept"
+                            ));
                         }
                         if let Some(model) = confirmed_model {
                             self.remember_model(session.server(), model).await;
@@ -2367,9 +2381,9 @@ Reply with the numbered steps only; do not start working yet.";
                         | CreateSessionOutcome::Unknown { reason }
                         | CreateSessionOutcome::Stale { reason }
                         | CreateSessionOutcome::LocalOverload { reason },
-                    ) => self.notice = reason,
-                    Ok(_) => self.notice = "Session creation could not be confirmed".to_owned(),
-                    Err(error) => self.notice = error.to_string(),
+                    ) => self.notice_error(reason),
+                    Ok(_) => self.notice_error("Session creation could not be confirmed"),
+                    Err(error) => self.notice_error(error.to_string()),
                 }
             }
             Completion::Mutation { result, intent } => match result.result {
@@ -2381,9 +2395,9 @@ Reply with the numbered steps only; do not start working yet.";
                     });
                     if current {
                         if let Err(error) = self.open(service, session).await {
-                            self.notice = error.to_string();
+                            self.notice_error(error.to_string());
                         } else {
-                            self.notice = "Forked into a new session".to_owned();
+                            self.notice_info("Forked into a new session");
                         }
                     }
                 }
@@ -2391,11 +2405,11 @@ Reply with the numbered steps only; do not start working yet.";
                 Ok(
                     runtime::SessionMutationOutcome::Failed { reason }
                     | runtime::SessionMutationOutcome::Unknown { reason },
-                ) => self.notice = reason,
+                ) => self.notice_error(reason),
                 Ok(runtime::SessionMutationOutcome::LocalOverload { reason }) => {
-                    self.notice = reason;
+                    self.notice_error(reason);
                 }
-                Err(error) => self.notice = error.to_string(),
+                Err(error) => self.notice_error(error.to_string()),
             },
             Completion::Plan {
                 session,
@@ -2455,7 +2469,7 @@ Reply with the numbered steps only; do not start working yet.";
                     }
                 }
                 if !reason.is_empty() {
-                    self.notice = reason;
+                    self.notice_error(reason);
                 }
                 let _ = session;
             }
@@ -2464,15 +2478,15 @@ Reply with the numbered steps only; do not start working yet.";
                     match result {
                         Ok(runtime::SessionMutationOutcome::Succeeded) => {
                             self.close_overlay();
-                            self.notice = "Turns removed. Files were not changed.".to_owned();
+                            self.notice_info("Turns removed. Files were not changed.");
                         }
                         Ok(
                             runtime::SessionMutationOutcome::Failed { reason }
                             | runtime::SessionMutationOutcome::Unknown { reason }
                             | runtime::SessionMutationOutcome::LocalOverload { reason },
-                        ) => self.notice = reason,
-                        Ok(_) => self.notice = "The turns were not removed.".to_owned(),
-                        Err(error) => self.notice = error,
+                        ) => self.notice_error(reason),
+                        Ok(_) => self.notice_error("The turns were not removed."),
+                        Err(error) => self.notice_error(error),
                     }
                 }
             }
@@ -2549,7 +2563,9 @@ Reply with the numbered steps only; do not start working yet.";
                             if self.choosing_new()
                                 && self.new_choice_target.as_ref() == Some(&target) =>
                         {
-                            self.notice = format!("Could not read new-session defaults · {error}");
+                            self.notice_error(format!(
+                                "Could not read new-session defaults · {error}"
+                            ));
                         }
                         Err(_) => {} // A detached target cannot replace the visible notice.
                     }
@@ -2559,23 +2575,25 @@ Reply with the numbered steps only; do not start working yet.";
                 let accepted = matches!(result.result, Ok(CommandOutcome::Succeeded));
                 let mut notice = match result.result {
                     // Success shows in the transcript; only refusals need words.
-                    Ok(CommandOutcome::Succeeded) => String::new(),
+                    Ok(CommandOutcome::Succeeded) => Notice::info(String::new()),
                     Ok(
                         CommandOutcome::Rejected { reason }
                         | CommandOutcome::NotAdmitted { reason }
                         | CommandOutcome::LocalOverload { reason }
                         | CommandOutcome::Unknown { reason }
                         | CommandOutcome::Stale { reason },
-                    ) => reason,
-                    Ok(_) => "The command's result is unknown".to_owned(),
-                    Err(error) => error.to_string(),
+                    ) => Notice::error(reason),
+                    Ok(_) => Notice::error("The command's result is unknown".to_owned()),
+                    Err(error) => Notice::error(error.to_string()),
                 };
                 if let Some(session) = &result.session {
                     if let Err(error) = self
                         .finish_command_draft(service, session, revision, accepted)
                         .await
                     {
-                        notice = format!("Command · could not reconcile saved draft · {error}");
+                        notice = Notice::error(format!(
+                            "Command · could not reconcile saved draft · {error}"
+                        ));
                     }
                 }
                 if result.session == self.session {
@@ -2615,25 +2633,25 @@ Reply with the numbered steps only; do not start working yet.";
             Completion::Interaction { session, result } => {
                 self.interaction_pending.remove(&session);
                 if self.session.as_ref() == Some(&session) {
-                    self.notice = match result.result {
+                    match result.result {
                         Ok(InteractionReplyOutcome::Settled) => {
                             if matches!(self.route, Route::Question(_)) {
                                 self.route = Route::Conversation;
                             }
-                            "Reply recorded".to_owned()
+                            self.notice_info("Reply recorded");
                         }
                         Ok(InteractionReplyOutcome::Stale { .. }) => {
-                            "The request changed; the reply was not applied".to_owned()
+                            self.notice_error("The request changed; the reply was not applied");
                         }
                         Ok(
                             InteractionReplyOutcome::Unavailable { reason }
                             | InteractionReplyOutcome::Rejected { reason }
                             | InteractionReplyOutcome::Unknown { reason }
                             | InteractionReplyOutcome::LocalOverload { reason },
-                        ) => reason,
-                        Ok(_) => "The reply outcome is unknown".to_owned(),
-                        Err(error) => error.to_string(),
-                    };
+                        ) => self.notice_error(reason),
+                        Ok(_) => self.notice_error("The reply outcome is unknown"),
+                        Err(error) => self.notice_error(error.to_string()),
+                    }
                 }
             }
             Completion::Notice { session, text } => {
@@ -2667,7 +2685,7 @@ Reply with the numbered steps only; do not start working yet.";
             Completion::DraftSaved { result, session } => {
                 let _ = &session;
                 if let Err(error) = result {
-                    self.notice = format!("Draft could not be saved · {error}");
+                    self.notice_error(format!("Draft could not be saved · {error}"));
                 }
             }
         }
@@ -2719,10 +2737,10 @@ fn unix_millis() -> u64 {
         })
 }
 
-fn switch_notice(result: OperationOutcome<Result<(), String>>) -> String {
+fn switch_notice(result: OperationOutcome<Result<(), String>>) -> Notice {
     match result.result {
-        Ok(Ok(())) => "Selection applied".to_owned(),
-        Ok(Err(reason)) => reason,
-        Err(error) => error.to_string(),
+        Ok(Ok(())) => Notice::info("Selection applied".to_owned()),
+        Ok(Err(reason)) => Notice::error(reason),
+        Err(error) => Notice::error(error.to_string()),
     }
 }

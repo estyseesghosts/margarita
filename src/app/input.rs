@@ -192,7 +192,7 @@ impl App {
                         _ => self.stop_selected_child(service, effects),
                     };
                     if let Err(error) = result {
-                        self.notice = error.to_string();
+                        self.notice_error(error.to_string());
                     }
                 }
                 KeyCode::Up => self.jobs.move_selection(-1),
@@ -303,7 +303,7 @@ impl App {
                         });
                     } else {
                         self.esc_armed = Some(Instant::now());
-                        self.notice = "Esc again to clear the draft".to_owned();
+                        self.notice_info("Esc again to clear the draft");
                     }
                 }
             }
@@ -404,7 +404,7 @@ impl App {
                     .is_none_or(|session| !self.interaction_pending.contains(session)) =>
             {
                 if self.requests.pending().is_empty() {
-                    self.notice = "No request is waiting for input.".to_owned();
+                    self.notice_info("No request is waiting for input.");
                 } else {
                     // The picker lists every actionable request, including a
                     // dismissed one, a child's and one owned by another
@@ -418,8 +418,8 @@ impl App {
                     effects.spawn(async move {
                         let text = match access.load_older().await {
                             // The transcript itself shows what was loaded.
-                            Ok(_) => String::new(),
-                            Err(error) => error.to_string(),
+                            Ok(_) => super::Notice::info(String::new()),
+                            Err(error) => super::Notice::error(error.to_string()),
                         };
                         Completion::Notice {
                             session: Some(session),

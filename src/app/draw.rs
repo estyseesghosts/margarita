@@ -1056,8 +1056,8 @@ impl App {
             };
             format!("Viewing {title} · {escape}")
         });
-        let notice = if !self.notice.is_empty() {
-            &self.notice
+        let notice: &str = if !self.notice.is_empty() {
+            &self.notice.text
         } else if self.opening {
             "Opening session…"
         } else if self.creating {
@@ -1069,11 +1069,7 @@ impl App {
         } else {
             ""
         };
-        let lowered = notice.to_lowercase();
-        let tone = if ["error", "fail", "could not", "unavailable", "denied"]
-            .iter()
-            .any(|word| lowered.contains(word))
-        {
+        let tone = if self.notice.tone == super::Tone::Error {
             crate::theme::ERROR
         } else {
             crate::theme::DIM

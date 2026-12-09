@@ -317,17 +317,20 @@ impl App {
         effects.spawn(async move {
             let (text, recalled) = match prepared.dispatch().await.result {
                 Ok(InboxMutationOutcome::Succeeded) if recalled.is_some() => {
-                    (String::new(), recalled)
+                    (super::Notice::info(String::new()), recalled)
                 }
-                Ok(InboxMutationOutcome::Succeeded) => ("Queue updated".to_owned(), None),
-                Ok(InboxMutationOutcome::Unknown { reason }) => {
-                    (format!("Queue update unknown · {reason}"), None)
+                Ok(InboxMutationOutcome::Succeeded) => {
+                    (super::Notice::info("Queue updated".to_owned()), None)
                 }
+                Ok(InboxMutationOutcome::Unknown { reason }) => (
+                    super::Notice::error(format!("Queue update unknown · {reason}")),
+                    None,
+                ),
                 Ok(
                     InboxMutationOutcome::Failed { reason }
                     | InboxMutationOutcome::LocalOverload { reason },
-                ) => (reason, None),
-                Err(error) => (error.to_string(), None),
+                ) => (super::Notice::error(reason), None),
+                Err(error) => (super::Notice::error(error.to_string()), None),
             };
             Completion::Queue {
                 session,
@@ -366,9 +369,9 @@ impl App {
         self.queue_pending = true;
         effects.spawn(async move {
             let text = match handle.queue(target, request).await {
-                Ok(Ok(_queue)) => "Queue updated".to_owned(),
-                Ok(Err(reason)) => format!("Queue update failed · {reason}"),
-                Err(error) => format!("Queue update failed · {error}"),
+                Ok(Ok(_queue)) => super::Notice::info("Queue updated".to_owned()),
+                Ok(Err(reason)) => super::Notice::error(format!("Queue update failed · {reason}")),
+                Err(error) => super::Notice::error(format!("Queue update failed · {error}")),
             };
             Completion::Queue {
                 session,
@@ -414,27 +417,27 @@ impl App {
             {
                 Ok(QueueRecallOutcome::Recalled(record)) => Completion::Queue {
                     session,
-                    text: "Recalled the queued prompt".to_owned(),
+                    text: super::Notice::info("Recalled the queued prompt".to_owned()),
                     recalled: Some(record.text),
                 },
                 Ok(QueueRecallOutcome::Refused(refusal)) => Completion::Queue {
                     session,
-                    text: format!("Recall refused · {refusal}"),
+                    text: super::Notice::error(format!("Recall refused · {refusal}")),
                     recalled: None,
                 },
                 Ok(QueueRecallOutcome::Unavailable(reason)) => Completion::Queue {
                     session,
-                    text: format!("Recall unavailable · {reason}"),
+                    text: super::Notice::error(format!("Recall unavailable · {reason}")),
                     recalled: None,
                 },
                 Err(error) => Completion::Queue {
                     session,
-                    text: format!("Recall failed · {error}"),
+                    text: super::Notice::error(format!("Recall failed · {error}")),
                     recalled: None,
                 },
                 Ok(_) => Completion::Queue {
                     session,
-                    text: "Recall did not complete".to_owned(),
+                    text: super::Notice::error("Recall did not complete".to_owned()),
                     recalled: None,
                 },
             }
@@ -482,7 +485,7 @@ impl App {
         } else if let Some(label) = projection.as_ref().and_then(QueueProjection::paused_label) {
             label
         } else {
-            self.notice.as_str()
+            self.notice.text.as_str()
         };
         frame.render_widget(Paragraph::new(super::draw::safe_text(message)), status);
     }
