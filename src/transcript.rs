@@ -1833,8 +1833,11 @@ mod tests {
         for (line, want) in text.lines().zip(expected) {
             assert_eq!(line.trim_end(), want, "{text}");
         }
-        assert!(text.contains("  +line 15"), "{text}");
-        assert!(!text.contains("+line 16"), "compact diff budget is 16 rows");
+        assert!(text.contains("+ line 15"), "{text}");
+        assert!(
+            !text.contains("+ line 16"),
+            "compact diff budget is 16 painted rows"
+        );
         assert!(
             text.contains("    … 4 more lines · Enter to expand"),
             "{text}"
@@ -2749,6 +2752,90 @@ line two"
                 println!("{row:02}|{text}| bg:{bg}");
             }
         }
+        // C2-06 two-hunk diff, numbered and wrapped, at 40/80/120.
+        let make_diff = |numbered: bool| {
+            let patch = [
+                "@@ -10,3 +20,3 @@",
+                "-the quick brown fox jumps",
+                "+the quick red fox jumps over the lazy dog repeatedly and onwards",
+                " unchanged line here",
+                "@@ -30,2 +40,2 @@",
+                "-second hunk old",
+                "+second hunk new",
+            ];
+            let mut additions = 0usize;
+            let mut deletions = 0usize;
+            let mut lines = Vec::new();
+            let (mut old_no, mut new_no) = (10u32, 20u32);
+            for raw in patch {
+                let kind = match raw.chars().next() {
+                    Some('+') if !raw.starts_with("+++") => DiffLineKind::Add,
+                    Some('-') if !raw.starts_with("---") => DiffLineKind::Remove,
+                    Some('@') => DiffLineKind::Header,
+                    _ => DiffLineKind::Context,
+                };
+                let (old_line, new_line) = if numbered {
+                    match kind {
+                        DiffLineKind::Add => {
+                            let n = new_no;
+                            new_no += 1;
+                            (None, Some(n))
+                        }
+                        DiffLineKind::Remove => {
+                            let n = old_no;
+                            old_no += 1;
+                            (Some(n), None)
+                        }
+                        DiffLineKind::Context => {
+                            let n = new_no;
+                            old_no += 1;
+                            new_no += 1;
+                            (Some(n), Some(n))
+                        }
+                        DiffLineKind::Header => (None, None),
+                    }
+                } else {
+                    (None, None)
+                };
+                match kind {
+                    DiffLineKind::Add => additions += 1,
+                    DiffLineKind::Remove => deletions += 1,
+                    _ => {}
+                }
+                lines.push(DiffLine {
+                    kind,
+                    text: raw.to_owned(),
+                    old_line,
+                    new_line,
+                });
+            }
+            DiffPreview {
+                path: Some("src/a.rs".to_owned()),
+                lines,
+                additions,
+                deletions,
+                hidden: 0,
+                numbered,
+            }
+        };
+        for numbered in [true, false] {
+            for w in [40u16, 80, 120] {
+                let mut e = child("e0", "Edit src/a.rs", ItemStatus::Completed);
+                e.name = "edit".to_owned();
+                e.diff = Some(make_diff(numbered));
+                let conv = conversation_items(key.clone(), vec![group_item("g6", vec![e])]);
+                let mut v = TranscriptView::new();
+                v.apply(Some(&conv), true, &[]);
+                let term_lines = v.row_lines(0, w);
+                println!("diff-{w} numbered={numbered}");
+                for line in term_lines.iter() {
+                    let text = line_text(line);
+                    if !text.trim().is_empty() {
+                        println!("{text}|");
+                    }
+                }
+            }
+        }
         // C2-05 summaries: running group in present tense, done group past.
         for (w, h) in [(80u16, 24u16), (120, 35)] {
             let mut v = TranscriptView::new();
@@ -2901,16 +2988,47 @@ line two"
 
     #[test]
     fn inline_diff_uses_full_width_add_remove_backgrounds() {
+        let add = crate::diff_view::DiffRow {
+            kind: DiffLineKind::Add,
+            text: "added",
+            old_line: None,
+            new_line: Some(1),
+            word_ranges: &[],
+        };
+        let lines = crate::diff_view::paint(&add, 1, 20);
+        assert!(lines[0].spans.iter().all(|span| span.style.bg
+            == Some(crate::theme::DIFF_ADDED_BG)
+            || span
+                .content
+                .chars()
+                .all(|c| c == ' ' && span.style.bg == Some(crate::theme::DIFF_ADDED_BG))));
+        let remove = crate::diff_view::DiffRow {
+            kind: DiffLineKind::Remove,
+            text: "gone",
+            old_line: Some(1),
+            new_line: None,
+            word_ranges: &[],
+        };
+        let lines = crate::diff_view::paint(&remove, 1, 20);
         assert_eq!(
-            crate::diff_view::style(DiffLineKind::Add).bg,
-            Some(crate::theme::DIFF_ADDED_BG)
-        );
-        assert_eq!(
-            crate::diff_view::style(DiffLineKind::Remove).bg,
+            lines[0].spans.first().expect("mark span").style.bg,
             Some(crate::theme::DIFF_REMOVED_BG)
         );
-        assert_eq!(crate::diff_view::style(DiffLineKind::Context).bg, None);
+        let context = crate::diff_view::DiffRow {
+            kind: DiffLineKind::Context,
+            text: "same",
+            old_line: Some(1),
+            new_line: Some(1),
+            word_ranges: &[],
+        };
+        let lines = crate::diff_view::paint(&context, 1, 20);
+        assert!(lines[0]
+            .spans
+            .iter()
+            .all(|span| span.style.bg.is_none()
+                || span.style.bg == Some(ratatui::style::Color::Reset)));
     }
+
     #[test]
     fn interrupted_marker_paints_with_result_gutter_in_compact() {
         let key = session("ses_a");

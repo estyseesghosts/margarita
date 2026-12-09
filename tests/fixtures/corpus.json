@@ -36,13 +36,13 @@
       "items": [
         { "kind": "ToolGroup", "heading": "Work", "children": [
           { "name": "read", "label": "Read a.rs", "status": "Completed", "body": "before" },
-          { "name": "edit", "label": "Edit a.rs", "status": "Completed", "body": "a.rs +2 -1", "patch": ["@@ -1 +1 @@", "-old", "+new", "+extra"] },
+          { "name": "edit", "label": "Edit a.rs", "status": "Completed", "body": "a.rs +2 -1", "patch": ["@@ -1 +1 @@", "- old", "+ new", "+extra"] },
           { "name": "read", "label": "Read a.rs", "status": "Completed", "body": "after" }
         ] }
       ],
       "expected": {
         "compact": ["Read 1 file", "● Update(a.rs)", "⎿  Added 2 lines, removed 1 line"],
-        "detailed": ["-old", "+new"],
+        "detailed": ["- old", "+ new"],
         "absent": [],
         "max_rows": 60
       }
@@ -61,7 +61,7 @@
       ],
       "expected": {
         "compact": ["Edited 3 files"],
-        "detailed": ["+line 00", "+line 02"],
+        "detailed": ["+ line 00", "+ line 02"],
         "absent": ["net diff"],
         "max_rows": 60
       }
@@ -194,7 +194,7 @@
       ],
       "expected": {
         "compact": ["Edited 400 files"],
-        "detailed": ["+line 399"],
+        "detailed": ["+ line 399"],
         "absent": [],
         "max_rows": 120
       }

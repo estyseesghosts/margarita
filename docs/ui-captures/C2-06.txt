@@ -1,0 +1,58 @@
+C2-06 captures: diff painter (src/diff_view.rs paint) — full-width rows, numbered gutter only when DiffPreview.numbered, wrapped continuations repeat the marker, word highlights under the 40% rule. Two-hunk edit dumps:
+
+diff-40 numbered=true
+● Update(src/a.rs)|
+  ⎿  Added 2 lines, removed 2 lines|
+10  - the quick brown fox jumps         |
+20  + the quick red fox jumps over the l|
+    + azy dog repeatedly and onwards    |
+21    unchanged line here               |
+   ...|
+12  - second hunk old                   |
+22  + second hunk new                   |
+diff-80 numbered=true
+● Update(src/a.rs)|
+  ⎿  Added 2 lines, removed 2 lines|
+10  - the quick brown fox jumps                                                 |
+diff-80 numbered=true
+● Update(src/a.rs)|
+  ⎿  Added 2 lines, removed 2 lines|
+10  - the quick brown fox jumps                                                 |
+20  + the quick red fox jumps over the lazy dog repeatedly and onwards          |
+21    unchanged line here                                                       |
+   ...|
+12  - second hunk old                                                           |
+22  + second hunk new                                                           |
+diff-120 numbered=true
+● Update(src/a.rs)|
+  ⎿  Added 2 lines, removed 2 lines|
+10  - the quick brown fox jumps                                                                                         |
+20  + the quick red fox jumps over the lazy dog repeatedly and onwards                                                  |
+diff-120 numbered=true
+● Update(src/a.rs)|
+  ⎿  Added 2 lines, removed 2 lines|
+10  - the quick brown fox jumps                                                                                         |
+20  + the quick red fox jumps over the lazy dog repeatedly and onwards                                                  |
+21    unchanged line here                                                                                               |
+   ...|
+12  - second hunk old                                                                                                   |
+22  + second hunk new                                                                                                   |
+diff-40 numbered=false
+● Update(src/a.rs)|
+  ⎿  Added 2 lines, removed 2 lines|
+  - the quick brown fox jumps           |
+  + the quick red fox jumps over the laz|
+diff-80 numbered=false
+● Update(src/a.rs)|
+  ⎿  Added 2 lines, removed 2 lines|
+  - the quick brown fox jumps                                                   |
+  + the quick red fox jumps over the lazy dog repeatedly and onwards            |
+    unchanged line here                                                         |
+   ...|
+  - second hunk old                                                             |
+  + second hunk new                                                             |
+diff-120 numbered=false
+● Update(src/a.rs)|
+  ⎿  Added 2 lines, removed 2 lines|
+  - the quick brown fox jumps                                                                                           |
+  + the quick red fox jumps over the lazy dog repeatedly and onwards                                                    |

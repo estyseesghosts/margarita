@@ -21,3 +21,4 @@ was reviewed. Do not invert an assertion to close an entry.
 - The Compact missing-marker case is recorded rather than silently hidden. It
   requires changing shared `core` presentation code, which affects the desktop
   consumer and is therefore deliberately scoped separately.
+- C2-06 (owner decision): the reference diff wrapping replaces Task 09's clip-only rule. Long diff lines now wrap with the marker repeated and backgrounds padded to width (`diff_view::paint`); budgets count painted rows. The `large-diff` case stays bounded with a true hidden count.

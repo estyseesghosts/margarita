@@ -19,6 +19,7 @@ use projection::TranscriptItemId;
 use ratatui::style::Modifier;
 use ratatui::style::Style;
 use ratatui::text::Span;
+use unicode_segmentation::UnicodeSegmentation;
 
 use super::Hit;
 use super::LayoutLine;
@@ -648,28 +649,95 @@ fn diff_body(
     } else {
         COMPACT_DIFF_ROWS
     };
-    let inner = context.width.saturating_sub(2);
-    for line in diff.lines.iter().take(budget) {
-        let text = super::sanitize(&line.text);
-        let (fg, _bg) = match line.kind {
-            DiffLineKind::Add => (theme::DIFF_ADDED_MARK, theme::DIFF_ADDED_BG),
-            DiffLineKind::Remove => (theme::DIFF_REMOVED_MARK, theme::DIFF_REMOVED_BG),
-            DiffLineKind::Header => (theme::PERMISSION, ratatui::style::Color::Reset),
-            DiffLineKind::Context => (theme::DIM, ratatui::style::Color::Reset),
-        };
-        let mut spans = vec![Span::raw("  ")];
-        if user_expanded && matches!(line.kind, DiffLineKind::Add | DiffLineKind::Remove) {
-            let style = crate::diff_view::style(line.kind);
-            spans.extend(crate::diff_view::padded_spans(&text, style, inner));
-        } else {
-            spans.push(Span::styled(
-                super::clip(&text, inner),
-                Style::default().fg(fg),
-            ));
+    // Word highlights for remove/add pairs (see word_ranges_for).
+    let highlights = word_ranges_for(&diff.lines);
+    let gutter_digits = if diff.numbered {
+        diff.lines
+            .iter()
+            .filter_map(|line| line.new_line.or(line.old_line))
+            .max()
+            .map_or(0, |max| max.to_string().len())
+    } else {
+        0
+    };
+    let width = context.width;
+    let mut painted_rows = 0usize;
+    let mut consumed_lines = 0usize;
+    let mut header_seen = false;
+    for (index, line) in diff.lines.iter().enumerate() {
+        let raw = line.text.as_str();
+        // Header lines: skip ---/+++ and the first @@; later @@ paints "   ..."
+        if line.kind == DiffLineKind::Header {
+            let trimmed = raw.trim_start_matches(['+', '-', ' ']);
+            let _ = trimmed;
+            if raw.starts_with("---") || raw.starts_with("+++") {
+                consumed_lines += 1;
+                continue;
+            }
+            if raw.starts_with("@@") {
+                consumed_lines += 1;
+                if header_seen {
+                    if painted_rows < budget {
+                        push(
+                            lines,
+                            super::clip("   ...", width),
+                            Style::default().fg(theme::DIM),
+                            None,
+                        );
+                        painted_rows += 1;
+                    }
+                } else {
+                    header_seen = true;
+                }
+                continue;
+            }
+            consumed_lines += 1;
+            continue;
         }
-        push_spans(lines, spans, None);
+        if painted_rows >= budget {
+            break;
+        }
+        let text_full = super::sanitize(raw);
+        let text_owned = match line.kind {
+            DiffLineKind::Add | DiffLineKind::Remove => text_full
+                .strip_prefix(['+', '-'])
+                .map_or(text_full.as_str(), |rest| {
+                    rest.strip_prefix(' ').unwrap_or(rest)
+                })
+                .to_owned(),
+            DiffLineKind::Context => text_full
+                .strip_prefix(' ')
+                .unwrap_or(text_full.as_str())
+                .to_owned(),
+            DiffLineKind::Header => text_full.clone(),
+        };
+        let empty: &[std::ops::Range<usize>] = &[];
+        let ranges: &[std::ops::Range<usize>] = highlights.get(index).map_or(empty, Vec::as_slice);
+        let row = crate::diff_view::DiffRow {
+            kind: line.kind,
+            text: &text_owned,
+            old_line: line.old_line,
+            new_line: line.new_line,
+            word_ranges: ranges,
+        };
+        let painted = crate::diff_view::paint(&row, gutter_digits, width);
+        let take = painted.len().min(budget - painted_rows);
+        for pl in painted.into_iter().take(take) {
+            let start = lines.len();
+            lines.push(LayoutLine {
+                spans: pl
+                    .spans
+                    .into_iter()
+                    .map(|span| Span::styled(span.content.into_owned(), span.style))
+                    .collect(),
+                start,
+                hit: None,
+            });
+            painted_rows += 1;
+        }
+        consumed_lines += 1;
     }
-    let hidden = diff.lines.len().saturating_sub(budget) + diff.hidden;
+    let hidden = diff.lines.len().saturating_sub(consumed_lines) + diff.hidden;
     if hidden > 0 {
         let (text, hit) = if context.mode == Mode::Detailed || user_expanded {
             (
@@ -692,6 +760,115 @@ fn diff_body(
             hit,
         );
     }
+}
+
+/// Word-level emphasis: for each removed line paired by index with the
+/// following added line of an equal-length run, mark the words outside the
+/// longest common subsequence when under 40% of the pair changed. Pairs with
+/// more than 200 words on either side get nothing.
+fn word_ranges_for(lines: &[projection::DiffLine]) -> Vec<Vec<std::ops::Range<usize>>> {
+    let mut out: Vec<Vec<std::ops::Range<usize>>> = vec![Vec::new(); lines.len()];
+    let mut i = 0usize;
+    while i < lines.len() {
+        if lines[i].kind != DiffLineKind::Remove {
+            i += 1;
+            continue;
+        }
+        let run_start = i;
+        while i < lines.len() && lines[i].kind == DiffLineKind::Remove {
+            i += 1;
+        }
+        let removed_end = i;
+        let adds_start = i;
+        while i < lines.len() && lines[i].kind == DiffLineKind::Add {
+            i += 1;
+        }
+        let adds_end = i;
+        if removed_end - run_start != adds_end - adds_start || removed_end == run_start {
+            continue;
+        }
+        for offset in 0..(removed_end - run_start) {
+            let rem = &lines[run_start + offset];
+            let add = &lines[adds_start + offset];
+            let rem_text = strip_marker(&rem.text);
+            let add_text = strip_marker(&add.text);
+            let (rem_ranges, add_ranges) = pair_word_ranges(rem_text, add_text);
+            out[run_start + offset] = rem_ranges;
+            out[adds_start + offset] = add_ranges;
+        }
+    }
+    out
+}
+
+fn strip_marker(text: &str) -> &str {
+    text.strip_prefix(['+', '-', ' ']).unwrap_or(text)
+}
+
+fn pair_word_ranges(
+    old: &str,
+    new: &str,
+) -> (Vec<std::ops::Range<usize>>, Vec<std::ops::Range<usize>>) {
+    let old_words: Vec<(usize, &str)> = old.split_word_bound_indices().collect();
+    let new_words: Vec<(usize, &str)> = new.split_word_bound_indices().collect();
+    if old_words.len() > 200 || new_words.len() > 200 {
+        return (Vec::new(), Vec::new());
+    }
+    // LCS over words.
+    let (n, m) = (old_words.len(), new_words.len());
+    let mut dp = vec![vec![0usize; m + 1]; n + 1];
+    for i in (0..n).rev() {
+        for j in (0..m).rev() {
+            dp[i][j] = if old_words[i].1 == new_words[j].1 {
+                dp[i + 1][j + 1] + 1
+            } else {
+                dp[i + 1][j].max(dp[i][j + 1])
+            };
+        }
+    }
+    let mut old_keep = vec![false; n];
+    let mut new_keep = vec![false; m];
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < n && j < m {
+        if old_words[i].1 == new_words[j].1 {
+            old_keep[i] = true;
+            new_keep[j] = true;
+            i += 1;
+            j += 1;
+        } else if dp[i + 1][j] >= dp[i][j + 1] {
+            i += 1;
+        } else {
+            j += 1;
+        }
+    }
+    let changed_bytes: usize = old_words
+        .iter()
+        .zip(&old_keep)
+        .filter(|(_, keep)| !**keep)
+        .map(|((_, word), _)| word.len())
+        .sum::<usize>()
+        + new_words
+            .iter()
+            .zip(&new_keep)
+            .filter(|(_, keep)| !**keep)
+            .map(|((_, word), _)| word.len())
+            .sum::<usize>();
+    let combined = old.len() + new.len();
+    if combined == 0 || (changed_bytes as f64) > 0.4 * combined as f64 {
+        return (Vec::new(), Vec::new());
+    }
+    let old_ranges: Vec<std::ops::Range<usize>> = old_words
+        .iter()
+        .zip(&old_keep)
+        .filter(|(_, keep)| !**keep)
+        .map(|((offset, word), _)| *offset..*offset + word.len())
+        .collect();
+    let new_ranges: Vec<std::ops::Range<usize>> = new_words
+        .iter()
+        .zip(&new_keep)
+        .filter(|(_, keep)| !**keep)
+        .map(|((offset, word), _)| *offset..*offset + word.len())
+        .collect();
+    (old_ranges, new_ranges)
 }
 
 /// The reference shell node: `! command`, `  └ status (exit N)`, then output.
@@ -814,6 +991,7 @@ mod tests {
     use crate::theme;
 
     use super::fold;
+    use super::pair_word_ranges;
     use super::preview;
     use super::split_label;
     use super::summarize;
@@ -1012,5 +1190,35 @@ mod tests {
             "Ran 2 shell commands, read 1 file",
             "the done-tense string stays for callers that need plain text"
         );
+    }
+    #[test]
+    fn word_pair_marks_changed_words_under_forty_percent() {
+        let (old, new) = pair_word_ranges("the quick brown fox", "the quick red fox");
+        assert_eq!(
+            old.iter()
+                .map(|r| "the quick brown fox"[r.clone()].to_owned())
+                .collect::<Vec<_>>(),
+            vec!["brown"]
+        );
+        assert_eq!(
+            new.iter()
+                .map(|r| "the quick red fox"[r.clone()].to_owned())
+                .collect::<Vec<_>>(),
+            vec!["red"]
+        );
+    }
+
+    #[test]
+    fn word_pair_over_forty_percent_marks_nothing() {
+        let (old, new) = pair_word_ranges("alpha beta gamma delta", "one two three four");
+        assert!(old.is_empty() && new.is_empty());
+    }
+
+    #[test]
+    fn word_pair_over_two_hundred_words_is_skipped() {
+        let old: String = (0..201).map(|i| format!("w{i} ")).collect();
+        let new: String = (0..201).map(|i| format!("x{i} ")).collect();
+        let (o, n) = pair_word_ranges(&old, &new);
+        assert!(o.is_empty() && n.is_empty());
     }
 }

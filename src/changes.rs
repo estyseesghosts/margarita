@@ -244,13 +244,12 @@ impl ChangesPanel {
                 Style::default().fg(crate::theme::DIM),
             )));
         }
-        visible.extend(
-            file.patch
-                .lines()
-                .skip(self.hunk_offset)
-                .take(self.body_height)
-                .map(|line| patch_line(line, usize::from(area.width))),
-        );
+        visible.extend(patch_lines(
+            &file.patch,
+            self.hunk_offset,
+            self.body_height,
+            usize::from(area.width),
+        ));
         frame.render_widget(Paragraph::new(visible), area);
     }
 
@@ -297,14 +296,101 @@ fn file_list_item(file: &FileDiff) -> ListItem<'static> {
     ]))
 }
 
-fn patch_line(line: &str, width: usize) -> Line<'static> {
-    let safe = sanitize(line);
-    let kind = crate::diff_view::kind_for_patch_line(&safe);
-    Line::from(crate::diff_view::padded_spans(
-        &safe,
-        crate::diff_view::style(kind),
-        width,
-    ))
+/// Paints raw server patch lines with the shared diff painter, numbering
+/// from the `@@` hunk headers (real server patches). Later hunks open with a
+/// single DIM `   ...` row; `---`/`+++` and the first `@@` are skipped.
+fn patch_lines(patch: &str, skip: usize, take: usize, width: usize) -> Vec<Line<'static>> {
+    let mut out: Vec<Line<'static>> = Vec::new();
+    let mut old_no: u32 = 0;
+    let mut new_no: u32 = 0;
+    let mut seen_header = false;
+    let mut skipped = 0usize;
+    let mut budget = take;
+    for raw in patch.lines() {
+        let safe = sanitize(raw);
+        if let Some((old_start, new_start)) = parse_hunk_header(&safe) {
+            old_no = old_start;
+            new_no = new_start;
+            if seen_header {
+                if skipped < skip {
+                    skipped += 1;
+                    continue;
+                }
+                if budget == 0 {
+                    break;
+                }
+                out.push(Line::from(Span::styled(
+                    "   ...",
+                    Style::default().fg(crate::theme::DIM),
+                )));
+                budget -= 1;
+            }
+            seen_header = true;
+            continue;
+        }
+        if safe.starts_with("---") || safe.starts_with("+++") {
+            continue;
+        }
+        let kind = crate::diff_view::kind_for_patch_line(&safe);
+        let text = safe.strip_prefix(['+', '-', ' ']).unwrap_or(safe.as_str());
+        let (old_line, new_line) = match kind {
+            projection::DiffLineKind::Add => {
+                let n = new_no;
+                new_no += 1;
+                (None, Some(n))
+            }
+            projection::DiffLineKind::Remove => {
+                let n = old_no;
+                old_no += 1;
+                (Some(n), None)
+            }
+            _ => {
+                let n = new_no;
+                old_no += 1;
+                new_no += 1;
+                (Some(n), Some(n))
+            }
+        };
+        if skipped < skip {
+            skipped += 1;
+            continue;
+        }
+        if budget == 0 {
+            break;
+        }
+        let max_line = old_line.max(new_line).unwrap_or(0);
+        let digits = if seen_header || max_line > 0 {
+            max_line.to_string().len()
+        } else {
+            0
+        };
+        let row = crate::diff_view::DiffRow {
+            kind,
+            text,
+            old_line,
+            new_line,
+            word_ranges: &[],
+        };
+        for line in crate::diff_view::paint(&row, digits, width) {
+            if budget == 0 {
+                break;
+            }
+            out.push(line);
+            budget -= 1;
+        }
+    }
+    out
+}
+
+fn parse_hunk_header(line: &str) -> Option<(u32, u32)> {
+    let inner = line.strip_prefix("@@")?;
+    let inner = inner.strip_prefix('-')?;
+    let (old_part, rest) = inner.split_once(' ')?;
+    let old_start: u32 = old_part.split(',').next()?.trim().parse().ok()?;
+    let rest = rest.strip_prefix('+')?;
+    let new_part = rest.split([' ', '@']).next()?;
+    let new_start: u32 = new_part.split(',').next()?.trim().parse().ok()?;
+    Some((old_start, new_start))
 }
 
 fn sanitize(text: &str) -> String {
