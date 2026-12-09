@@ -654,8 +654,7 @@ impl App {
                         editor.set_text(String::new());
                         true
                     }
-                })
-                .await?;
+                });
                 let target_session = session.clone();
                 effects.spawn(async move {
                     let text = match handle.change_native_goal(target, action).await {
@@ -704,8 +703,7 @@ impl App {
             self.edit_session(service, session, |editor| {
                 editor.set_text(String::new());
                 true
-            })
-            .await?;
+            });
         }
         Ok(())
     }
@@ -1776,9 +1774,7 @@ impl App {
                     self.edit_session(service, &session, |editor| {
                         editor.set_text(text);
                         true
-                    })
-                    .await
-                    .context("put the chosen prompt in the composer")?;
+                    });
                 }
                 self.close_overlay();
             }
@@ -2585,26 +2581,20 @@ Reply with the numbered steps only; do not start working yet.";
                 self.queue_pending = false;
                 // The captured session owns the recalled text even when the
                 // reader has since switched routes or conversations.
-                let mut recalled_ok = true;
+                let recalled_ok = true;
                 if let Some(recalled) = recalled {
-                    let result = self
-                        .edit_session(service, &session, |editor| {
-                            // A draft typed while the cancel ran is kept; the
-                            // recalled prompt follows it rather than replacing
-                            // it.
-                            let joined = if editor.text().is_empty() {
-                                recalled
-                            } else {
-                                format!("{}\n{recalled}", editor.text())
-                            };
-                            editor.set_text(joined);
-                            true
-                        })
-                        .await;
-                    if let Err(error) = result {
-                        recalled_ok = false;
-                        self.notice = format!("Recalled draft could not be saved · {error}");
-                    }
+                    self.edit_session(service, &session, |editor| {
+                        // A draft typed while the cancel ran is kept; the
+                        // recalled prompt follows it rather than replacing
+                        // it.
+                        let joined = if editor.text().is_empty() {
+                            recalled
+                        } else {
+                            format!("{}\n{recalled}", editor.text())
+                        };
+                        editor.set_text(joined);
+                        true
+                    });
                 }
                 if recalled_ok && self.session.as_ref() == Some(&session) {
                     self.notice = text;
@@ -2648,6 +2638,12 @@ Reply with the numbered steps only; do not start working yet.";
                 self.loading_older = false;
                 if Some(session) == self.session {
                     self.notice = text;
+                }
+            }
+            Completion::DraftSaved { result, session } => {
+                let _ = &session;
+                if let Err(error) = result {
+                    self.notice = format!("Draft could not be saved · {error}");
                 }
             }
         }

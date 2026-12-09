@@ -76,15 +76,10 @@ impl App {
             };
         }
         if clear {
-            if let Err(error) = self
-                .edit_session(service, &session, |editor| {
-                    editor.set_text(String::new());
-                    true
-                })
-                .await
-            {
-                self.notice = format!("Compaction · could not reconcile saved draft · {error}");
-            }
+            self.edit_session(service, &session, |editor| {
+                editor.set_text(String::new());
+                true
+            });
         }
     }
 }

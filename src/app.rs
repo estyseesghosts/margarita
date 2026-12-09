@@ -155,6 +155,11 @@ enum Completion {
         query: String,
         entries: Vec<harness_api::FsEntry>,
     },
+    /// A debounced draft save finished.
+    DraftSaved {
+        session: SessionKey,
+        result: Result<(), String>,
+    },
     OlderLoaded {
         session: SessionKey,
         text: String,
@@ -418,6 +423,8 @@ struct App {
     /// Server files matching the `@reference` being typed: the query they
     /// answer, the query last asked for, and the entries.
     mention_files: (String, String, Vec<harness_api::FsEntry>),
+    /// Drafts edited since their last save, and when each save is due.
+    draft_saves: BTreeMap<SessionKey, Instant>,
     /// Where the prompt cursor is painted this frame.
     soft_cursor: Option<ratatui::layout::Position>,
     /// The first idle Ctrl+C arms exit; only a second press quits.
@@ -478,6 +485,7 @@ pub(crate) async fn run(
         }
     }
     loop {
+        app.flush_due_drafts(&mut effects, false);
         app.drive_new_location(service, &mut effects);
         if resumed_prompt
             .as_ref()
@@ -561,8 +569,14 @@ pub(crate) async fn run(
             }
         }
     }
-    // Retire unfinished operations before the registry stops.
-    // The registry will stop its own client workers after the terminal is restored.
+    // Flush pending drafts (bounded, so a quick exit cannot hang) before
+    // retiring unfinished operations; the registry stops its client
+    // workers after the terminal is restored.
+    app.flush_due_drafts(&mut effects, true);
+    let _ = tokio::time::timeout(Duration::from_secs(2), async {
+        while effects.join_next().await.is_some() {}
+    })
+    .await;
     effects.abort_all();
     while effects.join_next().await.is_some() {}
     Ok(())
@@ -576,6 +590,9 @@ const TURN_IDLE_GRACE: Duration = Duration::from_secs(3);
 /// The throbber keeps a named activity at least this long, so a burst of
 /// short calls reads as one steady status instead of flickering wording.
 const ACTIVITY_HOLD: Duration = Duration::from_secs(4);
+/// How long typing must pause before the draft is written to disk.
+const DRAFT_SAVE_DELAY: Duration = Duration::from_millis(300);
+
 /// `showNotice` lifetimes from the reference controller.
 const NOTICE_LIFETIME: Duration = Duration::from_millis(3500);
 const ERROR_NOTICE_LIFETIME: Duration = Duration::from_secs(8);
@@ -712,6 +729,7 @@ impl App {
             activity_clock: None,
             soft_cursor: None,
             mention_files: (String::new(), String::new(), Vec::new()),
+            draft_saves: BTreeMap::new(),
             jobs_panel: None,
         }
     }
@@ -883,8 +901,7 @@ impl App {
             self.edit(service, |editor| {
                 editor.set_text(String::new());
                 true
-            })
-            .await;
+            });
             return Ok(CtrlC::Handled);
         }
         if self.exit_armed {
@@ -977,9 +994,66 @@ impl App {
 
     /// The sooner of the next spinner frame and the current notice's expiry.
     fn next_wakeup(&self) -> Option<Duration> {
-        match (self.activity_redraw(), self.notice_remaining()) {
-            (Some(frame), Some(notice)) => Some(frame.min(notice)),
-            (frame, notice) => frame.or(notice),
+        let draft = self
+            .draft_saves
+            .values()
+            .min()
+            .map(|due| due.saturating_duration_since(Instant::now()));
+        let wakeups = [self.activity_redraw(), self.notice_remaining(), draft];
+        wakeups.into_iter().flatten().min()
+    }
+
+    /// Schedules a background draft save, taking the storage revision only
+    /// when the save is flushed so a late write cannot beat a newer one.
+    fn schedule_draft_save(&mut self, session: SessionKey) {
+        if self.storage.is_some() {
+            self.draft_saves
+                .insert(session, Instant::now() + DRAFT_SAVE_DELAY);
+        }
+    }
+
+    /// Spawns due (or, with `all`, every) pending draft saves. One pending
+    /// save per session; the revision is taken here, at flush time.
+    fn flush_due_drafts(&mut self, effects: &mut JoinSet<Completion>, all: bool) {
+        let Some(storage) = self.storage.clone() else {
+            self.draft_saves.clear();
+            return;
+        };
+        let now = Instant::now();
+        let due: Vec<SessionKey> = self
+            .draft_saves
+            .iter()
+            .filter(|(_, due)| all || **due <= now)
+            .map(|(session, _)| session.clone())
+            .collect();
+        for session in due {
+            self.draft_saves.remove(&session);
+            let Some(draft) = self.drafts.get_mut(&session) else {
+                continue;
+            };
+            let text = draft.editor.text().to_owned();
+            let revision = storage.next_draft_revision();
+            draft.storage_revision = revision;
+            let scope = draft_store::scope(&session);
+            let storage = storage.clone();
+            effects.spawn(async move {
+                let result = if text.is_empty() {
+                    storage
+                        .remove_draft(session.server(), scope.key(), revision)
+                        .await
+                        .map(|_| ())
+                } else {
+                    let record = draft_store::draft_record(&text, revision);
+                    storage
+                        .write_draft(session.server(), scope.key(), record)
+                        .await
+                        .map(|_| ())
+                };
+                Completion::DraftSaved {
+                    session,
+                    result: result.map_err(|error| error.to_string()),
+                }
+            });
         }
     }
 
@@ -1107,7 +1181,7 @@ impl App {
             Route::Catalog(picker) => picker.insert_query(&text),
             Route::History(view) => view.insert_query(&text),
             Route::Conversation if !self.changes_focused => {
-                self.edit(service, |editor| editor.insert(&text)).await;
+                self.edit(service, |editor| editor.insert(&text));
             }
             Route::Overview if !self.creating => {
                 self.overview_focused = true;
@@ -1239,8 +1313,7 @@ impl App {
                     *editor = Editor::new();
                     editor.insert(&insert);
                     true
-                })
-                .await;
+                });
             }
             _ => return false,
         }
@@ -1325,6 +1398,26 @@ impl App {
     }
 
     async fn open(&mut self, service: &mut ClientService, session: SessionKey) -> Result<()> {
+        if let Some(leaving) = &self.session {
+            if leaving != &session {
+                let leaving = leaving.clone();
+                let mut pending = JoinSet::new();
+                // Flush the session being left through the normal path by
+                // re-scheduling it as due, then drive it to completion.
+                // DraftSaved completions only set the notice, so handle
+                // them inline instead of recursing through `complete`.
+                self.draft_saves.insert(leaving, Instant::now());
+                self.flush_due_drafts(&mut pending, false);
+                while let Some(result) = pending.join_next().await {
+                    if let Ok(Completion::DraftSaved {
+                        result: Err(error), ..
+                    }) = result
+                    {
+                        self.notice = format!("Draft could not be saved · {error}");
+                    }
+                }
+            }
+        }
         if self.session.as_ref() != Some(&session) {
             self.activity_started = None;
         }
@@ -1471,52 +1564,31 @@ impl App {
             .baseline(session, &text);
     }
 
-    async fn edit(&mut self, service: &mut ClientService, edit: impl FnOnce(&mut Editor) -> bool) {
+    fn edit(&mut self, service: &mut ClientService, edit: impl FnOnce(&mut Editor) -> bool) {
         let Some(session) = self.session.clone() else {
             return;
         };
-        if let Err(error) = self.edit_session(service, &session, edit).await {
-            self.notice = format!("Draft could not be saved · {error}");
-        }
+        self.edit_session(service, &session, edit);
     }
 
-    async fn edit_session(
+    fn edit_session(
         &mut self,
         service: &mut ClientService,
         session: &SessionKey,
         edit: impl FnOnce(&mut Editor) -> bool,
-    ) -> Result<()> {
-        let mut storage_write = None;
+    ) {
         if let Some(draft) = self.drafts.get_mut(session) {
             if edit(&mut draft.editor) {
                 draft.history = None;
                 draft.revision = draft.revision.wrapping_add(1);
                 service.coordinator_mut().drafts_mut().edited(session);
-                if let Some(storage) = self.storage.clone() {
-                    let revision = storage.next_draft_revision();
-                    draft.storage_revision = revision;
-                    let text = draft.editor.text().to_owned();
-                    storage_write = Some((storage, session.clone(), text, revision));
-                }
-            }
-        }
-        if let Some((storage, session, text, revision)) = storage_write {
-            let scope = draft_store::scope(&session);
-            let record = draft_store::draft_record(&text, revision);
-            let result = if text.is_empty() {
-                storage
-                    .remove_draft(session.server(), scope.key(), revision)
-                    .await
-                    .map(|_| ())
             } else {
-                storage
-                    .write_draft(session.server(), scope.key(), record)
-                    .await
-                    .map(|_| ())
-            };
-            result.context("update the saved draft")?;
+                return;
+            }
+        } else {
+            return;
         }
-        Ok(())
+        self.schedule_draft_save(session.clone());
     }
 
     fn move_cursor(&mut self, action: impl FnOnce(&mut Editor) -> bool) {
@@ -1703,9 +1775,7 @@ impl App {
         self.edit_session(service, &session, |editor| {
             editor.set_text(text);
             true
-        })
-        .await
-        .context("Could not save the initial prompt")?;
+        });
         let revision = self
             .drafts
             .get(&session)
@@ -1830,7 +1900,7 @@ impl App {
         let Some(session) = self.session.clone() else {
             return Ok(());
         };
-        let mut storage_write = None;
+        let mut changed = false;
         if let Some(draft) = self.drafts.get_mut(&session) {
             let active = self
                 .snapshot
@@ -1858,24 +1928,13 @@ impl App {
                 None
             };
             if let Some(text) = next {
-                if let Some(storage) = self.storage.clone() {
-                    let revision = storage.next_draft_revision();
-                    draft.storage_revision = revision;
-                    storage_write = Some((storage, session.clone(), text.clone(), revision));
-                }
                 draft.editor.set_text(text);
                 draft.revision = draft.revision.wrapping_add(1);
+                changed = true;
             }
         }
-        if let Some((storage, session, text, revision)) = storage_write {
-            let scope = draft_store::scope(&session);
-            let record = draft_store::draft_record(&text, revision);
-            if let Err(error) = storage
-                .write_draft(session.server(), scope.key(), record)
-                .await
-            {
-                self.notice = format!("Draft could not be saved · {error}");
-            }
+        if changed {
+            self.schedule_draft_save(session);
         }
         Ok(())
     }
@@ -2221,7 +2280,7 @@ impl App {
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use crossterm::event::MouseButton;
     use crossterm::event::MouseEventKind;
@@ -2235,6 +2294,7 @@ mod tests {
 
     use super::wheel_rows;
     use super::{App, Draft, Route};
+    use crate::draft_store;
     use crate::editor::Editor;
     use crate::service::ClientService;
 
@@ -2270,8 +2330,7 @@ mod tests {
         app.edit(service, |editor| {
             editor.set_text(text.to_owned());
             true
-        })
-        .await;
+        });
         app.submit(service, effects, false)
             .await
             .expect("submit local command");
@@ -2339,8 +2398,7 @@ mod tests {
         app.edit(&mut service, |editor| {
             editor.set_text("a draft stays behind the popup".to_owned());
             true
-        })
-        .await;
+        });
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 app.refresh(&mut service, server).await;
@@ -2947,8 +3005,7 @@ mod tests {
         app.edit(&mut service, |editor| {
             editor.insert("/fork");
             true
-        })
-        .await;
+        });
         let mut effects = JoinSet::new();
         app.submit(&mut service, &mut effects, false)
             .await
@@ -3911,6 +3968,173 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn typing_does_not_wait_for_storage() {
+        let fake = FakeServer::start(FakeConfig::long(1))
+            .await
+            .expect("fake OpenCode");
+        let (_state, mut service, session) = connect_fake(&fake);
+        let location = LocationKey::try_new("/srv/long").expect("fixture directory");
+        service
+            .ready_snapshot(session.server())
+            .await
+            .expect("fake server ready");
+        let mut app = App::new(None, Some(service.storage()));
+        app.open(&mut service, session.clone())
+            .await
+            .expect("open fixture conversation");
+        let mut effects = JoinSet::new();
+        for _ in 0..50 {
+            app.key(
+                &mut service,
+                &mut effects,
+                session.server(),
+                &location,
+                KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE),
+            )
+            .await
+            .expect("type a character");
+        }
+        assert_eq!(
+            app.draft_saves.len(),
+            1,
+            "50 keystrokes keep one pending save"
+        );
+        let scope = draft_store::scope(&session);
+        let stored = service
+            .storage()
+            .read_draft(session.server(), scope.key())
+            .await
+            .expect("read stored draft");
+        assert!(
+            stored.is_none(),
+            "no storage write ran while typing: {stored:?}"
+        );
+        assert_eq!(
+            app.drafts
+                .get(&session)
+                .expect("session draft")
+                .editor
+                .text()
+                .len(),
+            50
+        );
+        // Backdate the due time and flush as the loop top does.
+        for due in app.draft_saves.values_mut() {
+            *due = Instant::now() - Duration::from_secs(1);
+        }
+        app.flush_due_drafts(&mut effects, false);
+        assert!(app.draft_saves.is_empty());
+        let done = tokio::time::timeout(Duration::from_secs(5), effects.join_next())
+            .await
+            .expect("draft save settles")
+            .expect("draft save effect")
+            .expect("draft save task");
+        app.complete(&mut service, done).await;
+        let stored = service
+            .storage()
+            .read_draft(session.server(), scope.key())
+            .await
+            .expect("read stored draft after flush")
+            .expect("draft stored after flush");
+        assert_eq!(stored.text, "a".repeat(50));
+        service.shutdown().await.expect("shut down fixture client");
+    }
+
+    #[tokio::test]
+    async fn a_submit_is_never_resurrected_by_a_late_draft_save() {
+        let fake = FakeServer::start(FakeConfig::long(1))
+            .await
+            .expect("fake OpenCode");
+        let (_state, mut service, session) = connect_fake(&fake);
+        service
+            .ready_snapshot(session.server())
+            .await
+            .expect("fake server ready");
+        let mut app = App::new(None, Some(service.storage()));
+        app.open(&mut service, session.clone())
+            .await
+            .expect("open fixture conversation");
+        app.edit(&mut service, |editor| {
+            editor.set_text("a prompt that will be sent".to_owned());
+            true
+        });
+        assert_eq!(app.draft_saves.len(), 1);
+        let mut effects = JoinSet::new();
+        app.submit(&mut service, &mut effects, false)
+            .await
+            .expect("submit the typed prompt");
+        while let Some(done) = tokio::time::timeout(Duration::from_secs(5), effects.join_next())
+            .await
+            .expect("submit settles")
+        {
+            app.complete(&mut service, done.expect("submit effect"))
+                .await;
+        }
+        // The stale save now runs; its flush-time revision is newer than
+        // the submission record, so flushing it must not resurrect the
+        // prompt as an unsent draft. (The accepted clear also scheduled a
+        // save of the empty text, which removes the draft.)
+        app.flush_due_drafts(&mut effects, true);
+        while let Some(done) = tokio::time::timeout(Duration::from_secs(5), effects.join_next())
+            .await
+            .expect("late save settles")
+        {
+            app.complete(&mut service, done.expect("late save effect"))
+                .await;
+        }
+        let scope = draft_store::scope(&session);
+        let stored = service
+            .storage()
+            .read_draft(session.server(), scope.key())
+            .await
+            .expect("read stored draft");
+        assert!(
+            stored.is_none(),
+            "a submitted prompt is not resurrected: {stored:?}"
+        );
+        service.shutdown().await.expect("shut down fixture client");
+    }
+
+    #[tokio::test]
+    async fn exit_flushes_pending_drafts() {
+        let fake = FakeServer::start(FakeConfig::long(1))
+            .await
+            .expect("fake OpenCode");
+        let (_state, mut service, session) = connect_fake(&fake);
+        service
+            .ready_snapshot(session.server())
+            .await
+            .expect("fake server ready");
+        let mut app = App::new(None, Some(service.storage()));
+        app.open(&mut service, session.clone())
+            .await
+            .expect("open fixture conversation");
+        app.edit(&mut service, |editor| {
+            editor.set_text("typed just before exit".to_owned());
+            true
+        });
+        assert_eq!(app.draft_saves.len(), 1);
+        let mut effects = JoinSet::new();
+        app.flush_due_drafts(&mut effects, true);
+        while let Some(done) = tokio::time::timeout(Duration::from_secs(5), effects.join_next())
+            .await
+            .expect("exit flush settles")
+        {
+            app.complete(&mut service, done.expect("exit flush effect"))
+                .await;
+        }
+        let scope = draft_store::scope(&session);
+        let stored = service
+            .storage()
+            .read_draft(session.server(), scope.key())
+            .await
+            .expect("read stored draft")
+            .expect("exit flush stored the draft");
+        assert_eq!(stored.text, "typed just before exit");
+        service.shutdown().await.expect("shut down fixture client");
+    }
+
+    #[tokio::test]
     #[ignore = "manual performance measurement on this machine"]
     async fn measure_key_latency_with_storage() {
         let fake = FakeServer::start(FakeConfig::long(300))
@@ -4327,8 +4551,7 @@ mod tests {
         app.edit(&mut service, |editor| {
             editor.set_text("queued while busy".to_owned());
             true
-        })
-        .await;
+        });
         app.submit(&mut service, &mut effects, false)
             .await
             .expect("queue busy prompt");
@@ -4342,8 +4565,7 @@ mod tests {
         app.edit(&mut service, |editor| {
             editor.set_text("steer into the turn".to_owned());
             true
-        })
-        .await;
+        });
         assert_eq!(
             app.action(true),
             client_core::ComposerAction::Steer,
@@ -4432,8 +4654,7 @@ mod tests {
         app.edit(&mut service, |editor| {
             editor.set_text("/history".to_owned());
             true
-        })
-        .await;
+        });
         app.submit(&mut service, &mut effects, false)
             .await
             .expect("open history");
@@ -4447,8 +4668,7 @@ mod tests {
         app.edit(&mut service, |editor| {
             editor.set_text("/plan".to_owned());
             true
-        })
-        .await;
+        });
         app.submit(&mut service, &mut effects, false)
             .await
             .expect("read plan");
@@ -4466,8 +4686,7 @@ mod tests {
         app.edit(&mut service, |editor| {
             editor.set_text("/rewind".to_owned());
             true
-        })
-        .await;
+        });
         app.submit(&mut service, &mut effects, false)
             .await
             .expect("open rewind");
@@ -4536,8 +4755,7 @@ mod tests {
         app.edit(&mut service, |editor| {
             editor.set_text("/revert".to_owned());
             true
-        })
-        .await;
+        });
         // OpenCode advertises staged rewind but not history-only removal.
         let error = app
             .submit(&mut service, &mut effects, false)
@@ -4572,8 +4790,7 @@ mod tests {
         app.edit(&mut service, |editor| {
             editor.set_text("/criteria the build is green; tests pass".to_owned());
             true
-        })
-        .await;
+        });
         app.submit(&mut service, &mut effects, false)
             .await
             .expect("save criteria");
@@ -4626,8 +4843,7 @@ mod tests {
         app.edit(&mut service, |editor| {
             editor.set_text("newer draft".to_owned());
             true
-        })
-        .await;
+        });
         let mut effects = JoinSet::new();
         let error = app
             .send_new_prompt(&mut service, &mut effects)
@@ -4741,8 +4957,7 @@ mod tests {
         app.edit(&mut service, |editor| {
             editor.set_text("/compact".to_owned());
             true
-        })
-        .await;
+        });
         app.submit(&mut service, &mut effects, false)
             .await
             .expect("request compaction");
@@ -4773,8 +4988,7 @@ mod tests {
         app.edit(&mut service, |editor| {
             editor.set_text("/compact".to_owned());
             true
-        })
-        .await;
+        });
         let duplicate = app
             .submit(&mut service, &mut effects, false)
             .await
@@ -4858,8 +5072,7 @@ mod tests {
         app.edit(&mut service, |editor| {
             editor.set_text("/compact".to_owned());
             true
-        })
-        .await;
+        });
         let mut effects = JoinSet::new();
         app.submit(&mut service, &mut effects, false)
             .await
@@ -4867,8 +5080,7 @@ mod tests {
         app.edit(&mut service, |editor| {
             editor.set_text("newer draft".to_owned());
             true
-        })
-        .await;
+        });
         let done = tokio::time::timeout(Duration::from_secs(5), effects.join_next())
             .await
             .expect("compaction request settles")
@@ -5018,8 +5230,7 @@ mod tests {
         app.edit(&mut service, |editor| {
             editor.set_text("/goal".to_owned());
             true
-        })
-        .await;
+        });
         app.submit(&mut service, &mut effects, false)
             .await
             .expect("show the goal");
@@ -5029,8 +5240,7 @@ mod tests {
             app.edit(&mut service, |editor| {
                 editor.set_text(format!("/goal {argument}"));
                 true
-            })
-            .await;
+            });
             app.submit(&mut service, &mut effects, false)
                 .await
                 .expect("submit native goal action");

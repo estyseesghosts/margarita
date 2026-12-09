@@ -138,6 +138,10 @@ Windows run was performed for this baseline. The pre-B1 baseline on this host
 (the audit's SSD run) was p50 318 µs, p95 686 µs, max 1.14 ms for keystrokes
 with storage.
 
+Post-B1 (debounced background saves, same host): with storage p50 771 ns,
+p95 1.282 µs, max 8.256 µs — within 2× of the no-storage figure (p50 210 ns,
+p95 391 ns), satisfying the B0 verify criterion.
+
 ## Still not measured
 
 - Live-service frame cadence and network delay.

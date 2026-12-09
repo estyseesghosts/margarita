@@ -221,7 +221,7 @@ impl App {
         }
         match key.code {
             KeyCode::Enter if modifiers.contains(KeyModifiers::SHIFT) => {
-                self.edit(service, |editor| editor.insert("\n")).await;
+                self.edit(service, |editor| editor.insert("\n"));
             }
             // An empty prompt gives Enter and Space to the selected item.
             KeyCode::Enter | KeyCode::Char(' ')
@@ -371,8 +371,8 @@ impl App {
             KeyCode::Right => self.move_cursor(Editor::move_right),
             KeyCode::Home => self.move_cursor(Editor::home),
             KeyCode::End => self.move_cursor(Editor::end),
-            KeyCode::Backspace => self.edit(service, Editor::backspace).await,
-            KeyCode::Delete => self.edit(service, Editor::delete).await,
+            KeyCode::Backspace => self.edit(service, Editor::backspace),
+            KeyCode::Delete => self.edit(service, Editor::delete),
             KeyCode::Char('[' | ']')
                 if modifiers.is_empty()
                     && self
@@ -393,8 +393,7 @@ impl App {
                     && !modifiers.intersects(KeyModifiers::ALT | KeyModifiers::CONTROL) =>
             {
                 self.transcript.clear_focus();
-                self.edit(service, |editor| editor.insert(ch.encode_utf8(&mut [0; 4])))
-                    .await;
+                self.edit(service, |editor| editor.insert(ch.encode_utf8(&mut [0; 4])));
             }
             _ => {}
         }
