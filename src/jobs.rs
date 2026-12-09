@@ -1,21 +1,11 @@
 //! Session-scoped task list and bounded shell-tail view.
 
 use identity::SessionKey;
-use ratatui::layout::Constraint;
-use ratatui::layout::Direction;
-use ratatui::layout::Layout;
 use ratatui::layout::Rect;
-use ratatui::style::Modifier;
 use ratatui::style::Style;
 use ratatui::text::Line;
 use ratatui::text::Span;
-use ratatui::widgets::Block;
-use ratatui::widgets::Borders;
-use ratatui::widgets::List;
-use ratatui::widgets::ListItem;
-use ratatui::widgets::ListState;
 use ratatui::widgets::Paragraph;
-use ratatui::widgets::Wrap;
 use ratatui::Frame;
 use runtime::JobInfo;
 use runtime::JobsState;
@@ -166,52 +156,15 @@ impl JobsView {
             .and_then(|job| job.child_session_id.as_deref())
     }
 
-    /// Renders the session job list and selected job detail responsively.
-    pub fn render(&mut self, frame: &mut Frame<'_>, area: Rect) {
-        if area.width == 0 || area.height == 0 {
-            return;
-        }
-        let outer = Block::default()
-            .title("Session tasks")
-            .borders(Borders::ALL);
-        let inner = outer.inner(area);
-        frame.render_widget(outer, area);
-        if inner.width == 0 || inner.height == 0 {
-            return;
-        }
+    /// All jobs currently held (for the overlay slot, C1-06).
+    pub(crate) fn jobs(&self) -> &[JobInfo] {
+        &self.jobs
+    }
 
-        let header_height = 1.min(inner.height);
-        let regions = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([Constraint::Length(header_height), Constraint::Min(0)])
-            .split(inner);
-        frame.render_widget(
-            Paragraph::new(self.freshness_label()).style(self.freshness_style()),
-            regions[0],
-        );
-
-        if self.jobs.is_empty() {
-            return;
-        }
-        let content = regions[1];
-        let (list_area, detail_area) = if content.width < 72 {
-            let list_height = content.height.clamp(1, 6);
-            let areas = Layout::default()
-                .direction(Direction::Vertical)
-                .constraints([Constraint::Length(list_height), Constraint::Min(0)])
-                .split(content);
-            (areas[0], areas[1])
-        } else {
-            let list_width = (content.width / 3).clamp(20, 36);
-            let areas = Layout::default()
-                .direction(Direction::Horizontal)
-                .constraints([Constraint::Length(list_width), Constraint::Min(1)])
-                .split(content);
-            (areas[0], areas[1])
-        };
-
-        self.render_job_list(frame, list_area);
-        self.render_job_detail(frame, detail_area);
+    /// Index of the selected job (for overlay scrolling, C1-06).
+    #[must_use]
+    pub(crate) fn selected_index(&self) -> usize {
+        self.selected
     }
 
     pub(super) fn selected_job(&self) -> Option<&JobInfo> {
@@ -280,7 +233,7 @@ impl JobsView {
         frame.render_widget(Paragraph::new(lines), area);
     }
 
-    fn freshness_label(&self) -> String {
+    pub(crate) fn freshness_label(&self) -> String {
         let omitted = self.total_jobs.saturating_sub(self.jobs.len());
         let suffix = if omitted > 0 {
             format!(" · {} more not shown", omitted)
@@ -306,122 +259,6 @@ impl JobsView {
         }
     }
 
-    fn freshness_style(&self) -> Style {
-        match self.freshness {
-            Freshness::Stale | Freshness::Unavailable => Style::default().fg(crate::theme::WARNING),
-            Freshness::Unsupported => Style::default().fg(crate::theme::DIM),
-            Freshness::Confirmed => Style::default().fg(crate::theme::BACKGROUND_WORK),
-        }
-    }
-
-    fn render_job_list(&self, frame: &mut Frame<'_>, area: Rect) {
-        if area.width == 0 || area.height == 0 {
-            return;
-        }
-        let items = self.jobs.iter().map(job_list_item).collect::<Vec<_>>();
-        let mut state = ListState::default();
-        state.select(Some(self.selected));
-        let list = List::new(items)
-            .highlight_style(Style::default().add_modifier(Modifier::REVERSED))
-            .highlight_symbol("› ");
-        frame.render_stateful_widget(list, area, &mut state);
-    }
-
-    fn render_job_detail(&mut self, frame: &mut Frame<'_>, area: Rect) {
-        if area.width == 0 || area.height == 0 {
-            return;
-        }
-        let Some(job) = self.selected_job() else {
-            return;
-        };
-        let job_id = job.id.clone();
-        let title = job_title(job);
-        let status = status_label(&job.status);
-        let details = job_details(job);
-        let shell_id = job.shell_id.clone();
-        let shell_state = job.status.clone();
-
-        let header_height = 2.min(area.height);
-        let regions = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([Constraint::Length(header_height), Constraint::Min(0)])
-            .split(area);
-        let heading = vec![
-            Line::from(vec![
-                Span::styled(
-                    sanitize(&title),
-                    Style::default().add_modifier(Modifier::BOLD),
-                ),
-                Span::raw(" · "),
-                Span::styled(status, job_status_style(&shell_state)),
-            ]),
-            Line::from(Span::styled(
-                sanitize(&details),
-                Style::default().fg(crate::theme::DIM),
-            )),
-        ];
-        frame.render_widget(
-            Paragraph::new(heading).wrap(Wrap { trim: false }),
-            regions[0],
-        );
-
-        let Some(shell_id) = shell_id else {
-            frame.render_widget(
-                Paragraph::new(format!(
-                    "Job {} · no shell output for this task",
-                    sanitize(&job_id)
-                ))
-                .style(Style::default().fg(crate::theme::DIM)),
-                regions[1],
-            );
-            return;
-        };
-        let output = self
-            .shell_outputs
-            .iter()
-            .find(|output| output.shell_id == shell_id)
-            .cloned();
-        let Some(output) = output else {
-            frame.render_widget(
-                Paragraph::new("No live shell tail in this snapshot")
-                    .style(Style::default().fg(crate::theme::DIM)),
-                regions[1],
-            );
-            return;
-        };
-
-        let lines = output.tail.lines().collect::<Vec<_>>();
-        self.output_height = usize::from(regions[1].height);
-        self.clamp_output_offset();
-        let end = lines.len().saturating_sub(self.output_offset);
-        let start = end.saturating_sub(self.output_height);
-        let visible = lines[start..end]
-            .iter()
-            .map(|line| Line::from(Span::raw(sanitize(line))))
-            .collect::<Vec<_>>();
-        let mut text = Vec::new();
-        if output.truncated {
-            text.push(Line::from(Span::styled(
-                "Earlier retained shell output was truncated",
-                Style::default().fg(crate::theme::WARNING),
-            )));
-        }
-        if visible.is_empty() {
-            let empty = match shell_state.as_str() {
-                "running" => "No shell output received yet",
-                "completed" | "error" | "cancelled" => "No shell output was received",
-                _ => "Shell output status is unknown",
-            };
-            text.push(Line::from(Span::styled(
-                empty,
-                Style::default().fg(crate::theme::DIM),
-            )));
-        } else {
-            text.extend(visible);
-        }
-        frame.render_widget(Paragraph::new(text), regions[1]);
-    }
-
     fn clamp_output_offset(&mut self) {
         let line_count = self
             .selected_job()
@@ -436,28 +273,6 @@ impl JobsView {
             .output_offset
             .min(line_count.saturating_sub(self.output_height));
     }
-}
-
-fn job_list_item(job: &JobInfo) -> ListItem<'static> {
-    let kind = match job.kind.as_str() {
-        "shell" => "shell",
-        "subagent" => "agent",
-        _ => "task",
-    };
-    let label = job
-        .title
-        .as_deref()
-        .or(job.command.as_deref())
-        .or(job.description.as_deref())
-        .unwrap_or("Background task");
-    ListItem::new(Line::from(vec![
-        Span::styled(
-            format!("{} ", status_glyph(&job.status)),
-            job_status_style(&job.status),
-        ),
-        Span::styled(format!("{kind}  "), Style::default().fg(crate::theme::DIM)),
-        Span::raw(sanitize(label)),
-    ]))
 }
 
 fn job_title(job: &JobInfo) -> String {
@@ -479,20 +294,6 @@ fn job_title(job: &JobInfo) -> String {
     }
 }
 
-fn job_details(job: &JobInfo) -> String {
-    let mut details = Vec::new();
-    if let Some(command) = &job.command {
-        details.push(format!("Command: {command}"));
-    }
-    if let Some(description) = &job.description {
-        details.push(description.clone());
-    }
-    if let Some(child) = &job.child_session_id {
-        details.push(format!("Child session: {child}"));
-    }
-    details.join(" · ")
-}
-
 fn status_label(status: &str) -> &'static str {
     match status {
         "running" => "running",
@@ -500,16 +301,6 @@ fn status_label(status: &str) -> &'static str {
         "error" => "failed",
         "cancelled" => "cancelled",
         _ => "unknown",
-    }
-}
-
-fn status_glyph(status: &str) -> &'static str {
-    match status {
-        "running" => "●",
-        "completed" => "✓",
-        "error" => "!",
-        "cancelled" => "–",
-        _ => "?",
     }
 }
 
