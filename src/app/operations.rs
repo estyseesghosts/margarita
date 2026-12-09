@@ -96,7 +96,9 @@ impl App {
         if draft.pending || draft.editor.text().trim().is_empty() {
             return Ok(());
         }
-        let input = draft.editor.text().to_owned();
+        // Expansion first: local commands, goal parsing, classification
+        // and dispatch all see the full pasted text.
+        let input = super::expand_pastes(draft.editor.text(), &draft.pastes);
         let revision = draft.revision;
         if !literal {
             if let Some(extension) = crate::local_extension::parse(&input) {
@@ -721,6 +723,8 @@ impl App {
             if accepted && unchanged {
                 draft.editor.set_text(String::new());
                 draft.history = None;
+                draft.pastes.clear();
+                draft.next_paste = 1;
             }
             unchanged
         });
@@ -740,10 +744,9 @@ impl App {
                 .await
                 .context("could not clear the saved prompt")?;
         } else if rejected {
-            let text = self
-                .drafts
-                .get(session)
-                .map_or(String::new(), |draft| draft.editor.text().to_owned());
+            let text = self.drafts.get(session).map_or_else(String::new, |draft| {
+                super::expand_pastes(draft.editor.text(), &draft.pastes)
+            });
             let record = draft_store::draft_record(&text, storage.next_draft_revision());
             storage
                 .recover_submission(server, scope.key(), pending.revision, operation, record)

@@ -226,9 +226,64 @@ enum RevertStep {
     Clear,
 }
 
+/// Pastes longer than this are shown as a placeholder in the composer.
+const PASTE_COLLAPSE_CHARS: usize = 10_000;
+
+/// Formats a char count with thousands separators (`48,213`).
+fn grouped_count(count: usize) -> String {
+    let digits = count.to_string();
+    let mut grouped = String::with_capacity(digits.len() + digits.len() / 3);
+    for (index, digit) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index).is_multiple_of(3) {
+            grouped.push(',');
+        }
+        grouped.push(digit);
+    }
+    grouped
+}
+
+/// Replaces each `[Pasted text #N · M chars]` placeholder in `text` with
+/// its stored paste. A placeholder whose number is not in the map (typed by
+/// hand) stays as typed.
+fn expand_pastes(text: &str, pastes: &BTreeMap<u32, String>) -> String {
+    if pastes.is_empty() || !text.contains("[Pasted text #") {
+        return text.to_owned();
+    }
+    let mut expanded = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find("[Pasted text #") {
+        let after = &rest[start + "[Pasted text #".len()..];
+        let number_end = after.find(|ch: char| !ch.is_ascii_digit());
+        let Some(number_end) = number_end.filter(|end| *end > 0) else {
+            break;
+        };
+        let Some(close) = after[number_end..].find(']') else {
+            break;
+        };
+        let placeholder_end = start + "[Pasted text #".len() + number_end + close + 1;
+        let number: u32 = after[..number_end].parse().unwrap_or(0);
+        expanded.push_str(&rest[..start]);
+        match pastes.get(&number) {
+            Some(stored) => expanded.push_str(stored),
+            None => expanded.push_str(&rest[start..placeholder_end]),
+        }
+        rest = &rest[placeholder_end..];
+    }
+    expanded.push_str(rest);
+    expanded
+}
+
+/// The placeholder shown for a collapsed paste.
+fn paste_placeholder(number: u32, chars: usize) -> String {
+    format!("[Pasted text #{number} · {} chars]", grouped_count(chars))
+}
+
 #[derive(Default)]
 struct Draft {
     editor: Editor,
+    /// Large pasted texts shown in the composer as a placeholder.
+    pastes: BTreeMap<u32, String>,
+    next_paste: u32,
     /// Local correlation counter for completion handling.
     revision: u64,
     /// Storage revision of the last persisted draft.
@@ -1031,7 +1086,9 @@ impl App {
             let Some(draft) = self.drafts.get_mut(&session) else {
                 continue;
             };
-            let text = draft.editor.text().to_owned();
+            // The stored draft is the expanded text: a restart never
+            // loses a collapsed paste.
+            let text = expand_pastes(draft.editor.text(), &draft.pastes);
             let revision = storage.next_draft_revision();
             draft.storage_revision = revision;
             let scope = draft_store::scope(&session);
@@ -1181,6 +1238,21 @@ impl App {
             Route::Catalog(picker) => picker.insert_query(&text),
             Route::History(view) => view.insert_query(&text),
             Route::Conversation if !self.changes_focused => {
+                let chars = text.chars().count();
+                if chars > PASTE_COLLAPSE_CHARS {
+                    let session = self.session.clone();
+                    if let Some(session) = session {
+                        let placeholder = {
+                            let draft = self.drafts.entry(session.clone()).or_default();
+                            let number = draft.next_paste.max(1);
+                            draft.next_paste = number.saturating_add(1);
+                            draft.pastes.insert(number, text.clone());
+                            paste_placeholder(number, chars)
+                        };
+                        self.edit_session(service, &session, |editor| editor.insert(&placeholder));
+                        return;
+                    }
+                }
                 self.edit(service, |editor| editor.insert(&text));
             }
             Route::Overview if !self.creating => {
@@ -1553,8 +1625,16 @@ impl App {
         text: String,
         storage_revision: u64,
     ) {
+        // The stored baseline keeps the full text so later comparisons and
+        // generation checks see what was written; the editor shows a
+        // collapsed placeholder for an over-limit draft.
+        let shown = if text.chars().count() > PASTE_COLLAPSE_CHARS {
+            self.collapse_recovered(session, text.clone())
+        } else {
+            text.clone()
+        };
         if let Some(draft) = self.drafts.get_mut(session) {
-            draft.editor.set_text(text.clone());
+            draft.editor.set_text(shown);
             draft.history = None;
             draft.storage_revision = storage_revision;
         }
@@ -1562,6 +1642,16 @@ impl App {
             .coordinator_mut()
             .drafts_mut()
             .baseline(session, &text);
+    }
+
+    /// Stores a restored over-limit text so it shows as one placeholder.
+    fn collapse_recovered(&mut self, session: &SessionKey, text: String) -> String {
+        let chars = text.chars().count();
+        let draft = self.drafts.entry(session.clone()).or_default();
+        let number = draft.next_paste.max(1);
+        draft.next_paste = number.saturating_add(1);
+        draft.pastes.insert(number, text);
+        paste_placeholder(number, chars)
     }
 
     fn edit(&mut self, service: &mut ClientService, edit: impl FnOnce(&mut Editor) -> bool) {
@@ -1577,16 +1667,23 @@ impl App {
         session: &SessionKey,
         edit: impl FnOnce(&mut Editor) -> bool,
     ) {
-        if let Some(draft) = self.drafts.get_mut(session) {
+        let emptied = if let Some(draft) = self.drafts.get_mut(session) {
             if edit(&mut draft.editor) {
                 draft.history = None;
                 draft.revision = draft.revision.wrapping_add(1);
                 service.coordinator_mut().drafts_mut().edited(session);
+                draft.editor.text().is_empty()
             } else {
                 return;
             }
         } else {
             return;
+        };
+        if emptied {
+            if let Some(draft) = self.drafts.get_mut(session) {
+                draft.pastes.clear();
+                draft.next_paste = 1;
+            }
         }
         self.schedule_draft_save(session.clone());
     }
@@ -3964,6 +4061,82 @@ mod tests {
             input_at(50),
             input_at(95)
         );
+        service.shutdown().await.expect("shut down fixture client");
+    }
+
+    #[test]
+    fn expand_pastes_keeps_unknown_placeholders_literal() {
+        let mut pastes = std::collections::BTreeMap::new();
+        pastes.insert(1, "stored text".to_owned());
+        assert_eq!(
+            super::expand_pastes("[Pasted text #1 · 11 chars] rest", &pastes),
+            "stored text rest"
+        );
+        assert_eq!(
+            super::expand_pastes("[Pasted text #99 · 11 chars]", &pastes),
+            "[Pasted text #99 · 11 chars]",
+            "a hand-typed placeholder with an unknown number is sent literally"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_large_paste_shows_a_placeholder_and_submits_the_full_text() {
+        let fake = FakeServer::start(FakeConfig::long(1))
+            .await
+            .expect("fake OpenCode");
+        let (_state, mut service, session) = connect_fake(&fake);
+        service
+            .ready_snapshot(session.server())
+            .await
+            .expect("fake server ready");
+        let mut app = App::new(None, Some(service.storage()));
+        app.open(&mut service, session.clone())
+            .await
+            .expect("open fixture conversation");
+        let big = "x".repeat(50_000);
+        app.paste(&mut service, &big).await;
+        let shown = app
+            .drafts
+            .get(&session)
+            .expect("session draft")
+            .editor
+            .text()
+            .to_owned();
+        assert_eq!(shown, "[Pasted text #1 · 50,000 chars]");
+        // The stored draft holds the full text, not the placeholder.
+        let mut effects = JoinSet::new();
+        app.flush_due_drafts(&mut effects, true);
+        while let Some(done) = tokio::time::timeout(Duration::from_secs(5), effects.join_next())
+            .await
+            .expect("draft save settles")
+        {
+            app.complete(&mut service, done.expect("draft save effect"))
+                .await;
+        }
+        let scope = draft_store::scope(&session);
+        let stored = service
+            .storage()
+            .read_draft(session.server(), scope.key())
+            .await
+            .expect("read stored draft")
+            .expect("stored draft");
+        assert_eq!(stored.text, big, "the stored draft holds the full text");
+        // Submitting sends the full text whole.
+        let mut effects = JoinSet::new();
+        app.submit(&mut service, &mut effects, false)
+            .await
+            .expect("submit the collapsed paste");
+        while let Some(done) = tokio::time::timeout(Duration::from_secs(5), effects.join_next())
+            .await
+            .expect("prompt settles")
+        {
+            app.complete(&mut service, done.expect("prompt effect"))
+                .await;
+        }
+        let state = fake.state();
+        let state = state.lock().await;
+        assert_eq!(state.admitted_prompts.len(), 1);
+        assert_eq!(state.admitted_prompts[0]["payload"]["text"], big);
         service.shutdown().await.expect("shut down fixture client");
     }
 
