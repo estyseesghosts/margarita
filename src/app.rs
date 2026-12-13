@@ -7750,13 +7750,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn plain_text_harness_builds_no_uri_and_hides_staged_rewind() {
+    async fn wire_and_picker_follow_the_target_policy_not_the_visible_default() {
         let fake = FakeServer::start(FakeConfig::long(1))
             .await
             .expect("fake OpenCode");
         let (_state, mut service, session) = connect_fake(&fake);
         let mut app = opened_fake_app(&mut service, session.clone()).await;
-        let reported = app.prompt_policy();
+        let reported = super::operations::target_prompt_policy(&service, &session);
         assert_eq!(
             reported.mention_dialect,
             harness_api::MentionDialect::OpenCodeUri,
@@ -7768,17 +7768,20 @@ mod tests {
             "the fake OpenCode server reports staged-files rewind: {reported:?}"
         );
 
-        // The plain-text harness shape: the visible snapshot reports
-        // the fail-closed default policy, whatever the server behind
-        // the fixture would report.
+        // The visible snapshot now reports the fail-closed default
+        // policy, while the target session's server still reports
+        // its OpenCode policy through the coordinator. Help reads
+        // the visible snapshot; dispatch and the rewind picker read
+        // the target session. This fixture runs no plain-text
+        // harness: it pins that split.
         let mut plain: runtime::ServerSnapshot =
             (**app.snapshot.as_ref().expect("visible snapshot")).clone();
         plain.prompt_policy = harness_api::PromptPolicy::default();
         app.snapshot = Some(Arc::new(plain));
         assert_eq!(
-            app.rewind_model(),
+            app.visible_rewind_model(),
             harness_api::RewindModel::None,
-            "no reported rewind model"
+            "the visible snapshot reports no rewind model"
         );
         let (commands, _) = app.help_unavailable();
         assert!(
@@ -7790,21 +7793,29 @@ mod tests {
             "turn removal stays hidden without the history-revert model: {commands:?}"
         );
 
+        // The picker follows the target session's reported staged
+        // model, so it opens even though the visible snapshot hid
+        // the command in help.
+        assert_eq!(
+            super::operations::target_rewind_model(&service, &session),
+            harness_api::RewindModel::StagedFiles,
+            "the target harness reports staged-files rewind"
+        );
         let mut effects = JoinSet::new();
-        let staged = app.open_rewind(
+        app.open_rewind(
             &mut service,
             &mut effects,
             crate::rewind::RewindMode::Staged,
-        );
-        assert!(
-            staged
-                .expect_err("staged rewind is refused")
-                .to_string()
-                .contains("rewind is unavailable"),
-            "the refusal names the missing staged model"
-        );
-        assert!(!matches!(app.route, Route::Rewind(_)));
-        assert!(effects.is_empty(), "a hidden picker dispatches nothing");
+        )
+        .expect("the target policy opens staged rewind");
+        assert!(matches!(app.route, Route::Rewind(_)));
+        let preview = tokio::time::timeout(Duration::from_secs(5), effects.join_next())
+            .await
+            .expect("preview settles")
+            .expect("preview effect")
+            .expect("preview task");
+        app.complete(&mut service, preview).await;
+        app.close_overlay();
 
         submit_text(
             &mut app,
@@ -7825,43 +7836,91 @@ mod tests {
             assert_eq!(state.admitted_prompts.len(), 1, "one prompt admitted");
             assert_eq!(
                 state.admitted_prompts[0]["payload"]["text"], "look at @src/main.rs please",
-                "plain text reaches the harness unchanged"
+                "the typed text reaches the harness"
             );
             let admitted = state.admitted_prompts[0].to_string();
             assert!(
-                !admitted.contains("file://"),
-                "no OpenCode URI is built for a plain-text harness: {admitted}"
+                admitted.contains("file://"),
+                "the target session's OpenCode dialect builds the URI even though the visible snapshot reports the default: {admitted}"
             );
         }
 
-        // Restoring the reported OpenCode policy builds the URI again.
-        let mut restored: runtime::ServerSnapshot =
-            (**app.snapshot.as_ref().expect("visible snapshot")).clone();
-        restored.prompt_policy = reported;
-        app.snapshot = Some(Arc::new(restored));
-        submit_text(
-            &mut app,
-            &mut service,
-            &mut effects,
-            "look at @src/main.rs again",
-        )
-        .await;
-        let sent = tokio::time::timeout(Duration::from_secs(5), effects.join_next())
+        service.shutdown().await.expect("shut down fixture client");
+    }
+
+    #[tokio::test]
+    async fn target_policy_resolves_the_target_server_not_the_visible_snapshot() {
+        let fake = FakeServer::start(FakeConfig::long(1))
             .await
-            .expect("second prompt settles")
-            .expect("second prompt effect")
-            .expect("second prompt task");
-        app.complete(&mut service, sent).await;
-        {
-            let state = fake.state();
-            let state = state.lock().await;
-            assert_eq!(state.admitted_prompts.len(), 2, "both prompts admitted");
-            let admitted = state.admitted_prompts[1].to_string();
-            assert!(
-                admitted.contains("file://"),
-                "the OpenCode dialect still builds a file URI: {admitted}"
-            );
-        }
+            .expect("fake OpenCode");
+        let (_state, mut service, session) = connect_fake(&fake);
+        let ready = service
+            .ready_snapshot(session.server())
+            .await
+            .expect("first fake session");
+        let mut visible: runtime::ServerSnapshot = ready.as_ref().clone();
+        visible.prompt_policy = harness_api::PromptPolicy::default();
+        let mut app = App::new(None, None);
+        app.session = Some(session.clone());
+        app.snapshot = Some(Arc::new(visible));
+        assert_eq!(
+            app.visible_prompt_policy(),
+            harness_api::PromptPolicy::default(),
+            "the visible snapshot reports the default policy"
+        );
+
+        // A second fake server on the same service, carrying a
+        // session on a different server than the visible one.
+        let other_fake = FakeServer::start(FakeConfig::long(1))
+            .await
+            .expect("second fake OpenCode");
+        let other_server = ServerId::new();
+        let other_session = SessionKey::new(
+            other_server,
+            SessionId::try_new("ses_long").expect("fixture ID"),
+        );
+        service
+            .register_server(
+                other_server,
+                ServerEndpoint::parse(&other_fake.base_url(), TransportSecurity::AllowPlaintext)
+                    .expect("second fake endpoint"),
+                None,
+                Some(other_session.clone()),
+                client_core::ServerLocality::Local,
+            )
+            .expect("register the second fake server");
+        service
+            .ready_snapshot(other_server)
+            .await
+            .expect("second fake session");
+
+        let target = super::operations::target_prompt_policy(&service, &other_session);
+        assert_eq!(
+            target.mention_dialect,
+            harness_api::MentionDialect::OpenCodeUri,
+            "the target server's dialect wins over the visible default: {target:?}"
+        );
+        assert_eq!(
+            target.rewind_model,
+            harness_api::RewindModel::StagedFiles,
+            "the target server's rewind model wins over the visible default: {target:?}"
+        );
+
+        // A target whose server was never registered fails closed.
+        let unattached = SessionKey::new(
+            ServerId::new(),
+            SessionId::try_new("ses_long").expect("fixture ID"),
+        );
+        assert_eq!(
+            super::operations::target_prompt_policy(&service, &unattached),
+            harness_api::PromptPolicy::default(),
+            "an unattached target reports the fail-closed default"
+        );
+        assert_eq!(
+            super::operations::target_rewind_model(&service, &unattached),
+            harness_api::RewindModel::None,
+            "an unattached target reports no rewind model"
+        );
         service.shutdown().await.expect("shut down fixture client");
     }
 

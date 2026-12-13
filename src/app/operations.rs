@@ -70,6 +70,34 @@ pub(super) fn remove_turns_refusal(history_revert: runtime::Capability) -> Optio
         .map(|_| "/revert is not available on this server.")
 }
 
+/// The prompt policy the target session's harness reported, from
+/// that server's latest snapshot: attachment admission, mention
+/// dialect and rewind model. This is the form dispatch and rewind
+/// preparation use, keyed by the session being acted on rather
+/// than by whatever snapshot is visible.
+///
+/// An unattached target server falls back to the fail-closed
+/// default (plain text, no rewind); a harness that reports nothing
+/// publishes that default itself.
+pub(super) fn target_prompt_policy(
+    service: &ClientService,
+    session: &SessionKey,
+) -> harness_api::PromptPolicy {
+    service
+        .coordinator()
+        .prompt_policy(session)
+        .unwrap_or_default()
+}
+
+/// How the target session's harness rewinds, as it reported; the
+/// fail-closed default for an unattached target.
+pub(super) fn target_rewind_model(
+    service: &ClientService,
+    session: &SessionKey,
+) -> harness_api::RewindModel {
+    target_prompt_policy(service, session).rewind_model
+}
+
 impl App {
     pub(super) fn action(&self, steer: bool) -> client_core::ComposerAction {
         let busy = self.snapshot.as_ref().is_some_and(|snapshot| {
@@ -577,7 +605,7 @@ impl App {
                 &text,
                 &directory,
                 &agents,
-                self.prompt_policy(),
+                target_prompt_policy(service, session),
             )
             .map_err(|refused| {
                 anyhow::anyhow!("{} can't be sent: {}", refused.mention.text, refused.error)
@@ -1559,14 +1587,18 @@ impl App {
             .and_then(|snapshot| snapshot.capabilities.state(feature).reason())
     }
 
-    /// The prompt policy the visible snapshot's harness reported:
-    /// attachment admission, mention dialect and rewind model.
+    /// The prompt policy reported by the harness the visible
+    /// snapshot belongs to.
     ///
-    /// An unattached reader or a harness that reports nothing falls
-    /// back to the fail-closed default (plain text, no rewind), so no
-    /// OpenCode URI or staged rewind is ever assumed from another
-    /// harness' dialect.
-    pub(super) fn prompt_policy(&self) -> harness_api::PromptPolicy {
+    /// Help reads this only: it describes the harness on screen. It
+    /// is not the policy prompt dispatch or rewind preparation uses.
+    /// Those resolve the target session's own server through
+    /// target_prompt_policy where the service is in scope, so the
+    /// dialect and rewind model applied on the wire are the ones
+    /// that session's harness reported, whatever is visible. An
+    /// unattached target or a harness that reports nothing falls
+    /// back to the fail-closed default (plain text, no rewind).
+    pub(super) fn visible_prompt_policy(&self) -> harness_api::PromptPolicy {
         self.snapshot
             .as_ref()
             .map(|snapshot| snapshot.prompt_policy())
@@ -1575,8 +1607,8 @@ impl App {
 
     /// How the visible harness rewinds, as it reported. The default
     /// when no snapshot is visible.
-    pub(super) fn rewind_model(&self) -> harness_api::RewindModel {
-        self.prompt_policy().rewind_model
+    pub(super) fn visible_rewind_model(&self) -> harness_api::RewindModel {
+        self.visible_prompt_policy().rewind_model
     }
 
     /// Whether the open session's model positively has no variants in
@@ -1633,14 +1665,15 @@ impl App {
             commands.push("queue");
         }
         if self.feature_reason(harness_api::Feature::Rewind).is_some()
-            || !client_core::RewindRoute::from_model(self.rewind_model()).uses_backend_stage()
+            || !client_core::RewindRoute::from_model(self.visible_rewind_model())
+                .uses_backend_stage()
         {
             commands.push("rewind");
         }
         if self
             .feature_reason(harness_api::Feature::HistoryRevert)
             .is_some()
-            || self.rewind_model() != harness_api::RewindModel::HistoryRevert
+            || self.visible_rewind_model() != harness_api::RewindModel::HistoryRevert
         {
             commands.push("revert");
         }
@@ -2150,7 +2183,9 @@ impl App {
                 {
                     anyhow::bail!("rewind is unavailable on this harness: {reason}");
                 }
-                if !client_core::RewindRoute::from_model(self.rewind_model()).uses_backend_stage() {
+                if !client_core::RewindRoute::from_model(target_rewind_model(service, &session))
+                    .uses_backend_stage()
+                {
                     anyhow::bail!(
                         "rewind is unavailable on this harness: it reports no staged rewind model"
                     );
@@ -2163,7 +2198,8 @@ impl App {
                 if let Some(reason) = remove_turns_refusal(history) {
                     anyhow::bail!("{reason}");
                 }
-                if self.rewind_model() != harness_api::RewindModel::HistoryRevert {
+                if target_rewind_model(service, &session) != harness_api::RewindModel::HistoryRevert
+                {
                     anyhow::bail!("/revert is not available on this server.");
                 }
             }
@@ -2250,7 +2286,23 @@ impl App {
                     }
                     return Ok(());
                 };
-                let rewind_model = self.rewind_model();
+                let target_session = {
+                    let Route::Rewind(view) = &self.route else {
+                        return Ok(());
+                    };
+                    view.review().session().clone()
+                };
+                let rewind_model = target_rewind_model(service, &target_session);
+                if !client_core::RewindRoute::from_model(rewind_model).uses_backend_stage() {
+                    if let Route::Rewind(view) = &mut self.route {
+                        view.set_status(
+                            "rewind is unavailable on this harness: it reports no staged rewind model"
+                                .to_owned(),
+                            None,
+                        );
+                    }
+                    return Ok(());
+                }
                 let prepared = {
                     let Route::Rewind(view) = &mut self.route else {
                         return Ok(());
@@ -2302,11 +2354,9 @@ impl App {
                     return Ok(());
                 };
                 let session = self.session.clone().context("open a session first")?;
-                let prepared = service.coordinator_mut().prepare_revert_commit(
-                    &session,
-                    boundary.clone(),
-                    self.rewind_model(),
-                )?;
+                let prepared = service
+                    .coordinator_mut()
+                    .prepare_revert_commit_reported(&session, boundary.clone())?;
                 if let Route::Rewind(view) = &mut self.route {
                     view.set_status(
                         "Committing the staged revert…".to_owned(),
@@ -2325,7 +2375,7 @@ impl App {
                 let session = self.session.clone().context("open a session first")?;
                 let prepared = service
                     .coordinator_mut()
-                    .prepare_revert_clear(&session, self.rewind_model())?;
+                    .prepare_revert_clear_reported(&session)?;
                 effects.spawn(async move {
                     Completion::Revert {
                         session,
@@ -2388,7 +2438,7 @@ impl App {
                     let session = self.session.clone().context("open a session first")?;
                     if let Ok(prepared) = service
                         .coordinator_mut()
-                        .prepare_revert_clear(&session, self.rewind_model())
+                        .prepare_revert_clear_reported(&session)
                     {
                         effects.spawn(async move {
                             Completion::Revert {
