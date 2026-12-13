@@ -6112,6 +6112,7 @@ mod tests {
             mcp_servers: Arc::from(Vec::new()),
             location_catalogs: Arc::from(Vec::new()),
             capabilities: runtime::Capabilities::default(),
+            prompt_policy: harness_api::PromptPolicy::default(),
             inbox: Arc::from(Vec::new()),
             compaction: None,
             goal: Default::default(),
@@ -7745,6 +7746,122 @@ mod tests {
         );
         assert!(!matches!(app.route, Route::Rewind(_)));
         assert!(effects.is_empty(), "a hidden panel dispatches nothing");
+        service.shutdown().await.expect("shut down fixture client");
+    }
+
+    #[tokio::test]
+    async fn plain_text_harness_builds_no_uri_and_hides_staged_rewind() {
+        let fake = FakeServer::start(FakeConfig::long(1))
+            .await
+            .expect("fake OpenCode");
+        let (_state, mut service, session) = connect_fake(&fake);
+        let mut app = opened_fake_app(&mut service, session.clone()).await;
+        let reported = app.prompt_policy();
+        assert_eq!(
+            reported.mention_dialect,
+            harness_api::MentionDialect::OpenCodeUri,
+            "the fake OpenCode server reports the URI dialect: {reported:?}"
+        );
+        assert_eq!(
+            reported.rewind_model,
+            harness_api::RewindModel::StagedFiles,
+            "the fake OpenCode server reports staged-files rewind: {reported:?}"
+        );
+
+        // The plain-text harness shape: the visible snapshot reports
+        // the fail-closed default policy, whatever the server behind
+        // the fixture would report.
+        let mut plain: runtime::ServerSnapshot =
+            (**app.snapshot.as_ref().expect("visible snapshot")).clone();
+        plain.prompt_policy = harness_api::PromptPolicy::default();
+        app.snapshot = Some(Arc::new(plain));
+        assert_eq!(
+            app.rewind_model(),
+            harness_api::RewindModel::None,
+            "no reported rewind model"
+        );
+        let (commands, _) = app.help_unavailable();
+        assert!(
+            commands.contains(&"rewind"),
+            "staged rewind stays hidden without a staged model: {commands:?}"
+        );
+        assert!(
+            commands.contains(&"revert"),
+            "turn removal stays hidden without the history-revert model: {commands:?}"
+        );
+
+        let mut effects = JoinSet::new();
+        let staged = app.open_rewind(
+            &mut service,
+            &mut effects,
+            crate::rewind::RewindMode::Staged,
+        );
+        assert!(
+            staged
+                .expect_err("staged rewind is refused")
+                .to_string()
+                .contains("rewind is unavailable"),
+            "the refusal names the missing staged model"
+        );
+        assert!(!matches!(app.route, Route::Rewind(_)));
+        assert!(effects.is_empty(), "a hidden picker dispatches nothing");
+
+        submit_text(
+            &mut app,
+            &mut service,
+            &mut effects,
+            "look at @src/main.rs please",
+        )
+        .await;
+        let sent = tokio::time::timeout(Duration::from_secs(5), effects.join_next())
+            .await
+            .expect("prompt settles")
+            .expect("prompt effect")
+            .expect("prompt task");
+        app.complete(&mut service, sent).await;
+        {
+            let state = fake.state();
+            let state = state.lock().await;
+            assert_eq!(state.admitted_prompts.len(), 1, "one prompt admitted");
+            assert_eq!(
+                state.admitted_prompts[0]["payload"]["text"], "look at @src/main.rs please",
+                "plain text reaches the harness unchanged"
+            );
+            let admitted = state.admitted_prompts[0].to_string();
+            assert!(
+                !admitted.contains("file://"),
+                "no OpenCode URI is built for a plain-text harness: {admitted}"
+            );
+        }
+
+        // Restoring the reported OpenCode policy builds the URI again.
+        let mut restored: runtime::ServerSnapshot =
+            (**app.snapshot.as_ref().expect("visible snapshot")).clone();
+        restored.prompt_policy = reported;
+        app.snapshot = Some(Arc::new(restored));
+        submit_text(
+            &mut app,
+            &mut service,
+            &mut effects,
+            "look at @src/main.rs again",
+        )
+        .await;
+        let sent = tokio::time::timeout(Duration::from_secs(5), effects.join_next())
+            .await
+            .expect("second prompt settles")
+            .expect("second prompt effect")
+            .expect("second prompt task");
+        app.complete(&mut service, sent).await;
+        {
+            let state = fake.state();
+            let state = state.lock().await;
+            assert_eq!(state.admitted_prompts.len(), 2, "both prompts admitted");
+            let admitted = state.admitted_prompts[1].to_string();
+            assert!(
+                admitted.contains("file://"),
+                "the OpenCode dialect still builds a file URI: {admitted}"
+            );
+        }
         service.shutdown().await.expect("shut down fixture client");
     }
 
