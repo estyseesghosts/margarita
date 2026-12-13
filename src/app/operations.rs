@@ -61,6 +61,15 @@ use super::RevertStep;
 
 use super::Route;
 
+/// Why turn removal cannot open under one reported history-revert
+/// capability state, when it cannot. Ready and unproven both pass: the
+/// feature is offered, and evidence is recorded only after use.
+pub(super) fn remove_turns_refusal(history_revert: runtime::Capability) -> Option<&'static str> {
+    history_revert
+        .reason()
+        .map(|_| "/revert is not available on this server.")
+}
+
 impl App {
     pub(super) fn action(&self, steer: bool) -> client_core::ComposerAction {
         let busy = self.snapshot.as_ref().is_some_and(|snapshot| {
@@ -927,6 +936,10 @@ impl App {
             .context("this session has no model yet")?;
         let mut picker = CatalogPicker::from_snapshot(snapshot, &session, CatalogKind::Model)?;
         picker.select_effort(&current);
+        if let Some(reason) = picker.variants_refusal() {
+            self.notice_info(reason);
+            return Ok(());
+        }
         self.overlay_base = Some(super::OverlayBase::Conversation);
         self.route = Route::Catalog(Box::new(picker));
         Ok(())
@@ -1044,6 +1057,10 @@ impl App {
         let mut picker = CatalogPicker::from_snapshot(&snapshot, &session, CatalogKind::Model)?;
         if let Some(pending) = self.pending_models.get(&session) {
             picker.select_model(pending);
+        }
+        if let Some(reason) = picker.variants_refusal() {
+            self.notice_info(reason);
+            return Ok(());
         }
         picker.step_variant(delta);
         let CatalogChoice::Model(model) = picker
@@ -1485,13 +1502,105 @@ impl App {
             crate::footer::FooterAction::QueueInspect => self.open_queue(),
             crate::footer::FooterAction::Status => self.open_status(service, effects)?,
             crate::footer::FooterAction::Usage => self.open_usage(service, effects)?,
-            crate::footer::FooterAction::Jobs => {
-                self.refresh_jobs();
-                self.base_for_overlay();
-                self.route = Route::Jobs;
-            }
+            crate::footer::FooterAction::Jobs => self.open_jobs(),
         }
         Ok(())
+    }
+
+    /// Why a feature cannot be used on the visible snapshot, when it
+    /// cannot.
+    pub(super) fn feature_reason(&self, feature: harness_api::Feature) -> Option<&'static str> {
+        self.snapshot
+            .as_ref()
+            .and_then(|snapshot| snapshot.capabilities.state(feature).reason())
+    }
+
+    /// Whether the open session's model positively has no variants in
+    /// the loaded catalog. Unknown (no snapshot, model or catalog yet)
+    /// counts as true here: help only hides the effort keys on positive
+    /// evidence, and the picker paths recheck against their own rows.
+    pub(super) fn current_model_has_variants(&self) -> bool {
+        let Some(snapshot) = self.snapshot.as_ref() else {
+            return true;
+        };
+        let Some(session) = self.session.as_ref() else {
+            return true;
+        };
+        let Some(summary) = snapshot
+            .sessions
+            .iter()
+            .find(|summary| &summary.key == session)
+        else {
+            return true;
+        };
+        let Some(model) = summary.model.as_ref() else {
+            return true;
+        };
+        let Some(catalog) = snapshot.catalog_for(session) else {
+            return true;
+        };
+        let Some(models) = catalog.models.loaded() else {
+            return true;
+        };
+        models
+            .iter()
+            .find(|candidate| {
+                candidate.model_id() == model.id && candidate.provider_id == model.provider_id
+            })
+            .is_none_or(|candidate| !candidate.variants.is_empty())
+    }
+
+    /// The commands and key prefixes help must mark unavailable for
+    /// the visible harness: no inbox (and no local queue), no rewind or
+    /// history revert, no jobs, and no variants on the current model.
+    pub(super) fn help_unavailable(&self) -> (Vec<&'static str>, Vec<&'static str>) {
+        let mut commands: Vec<&'static str> = Vec::new();
+        let mut keys: Vec<&'static str> = Vec::new();
+        if self.feature_reason(harness_api::Feature::Inbox).is_some()
+            && self
+                .snapshot
+                .as_ref()
+                .is_some_and(|snapshot| snapshot.queue.is_none())
+        {
+            commands.push("queue");
+        }
+        if self.feature_reason(harness_api::Feature::Rewind).is_some() {
+            commands.push("rewind");
+        }
+        if self
+            .feature_reason(harness_api::Feature::HistoryRevert)
+            .is_some()
+        {
+            commands.push("revert");
+        }
+        if self.feature_reason(harness_api::Feature::Jobs).is_some() {
+            keys.push("F12");
+        }
+        if !self.current_model_has_variants() {
+            keys.push("Alt+E");
+        }
+        (commands, keys)
+    }
+
+    /// Whether the jobs panel may be shown for the visible harness.
+    pub(super) fn jobs_supported(&self) -> bool {
+        self.snapshot.is_some() && self.feature_reason(harness_api::Feature::Jobs).is_none()
+    }
+
+    /// Opens the jobs panel, or explains in one line why it is hidden.
+    /// A harness that advertises no jobs (Amaretto, Codex) gets no panel
+    /// and no fake empty list behind F12 or the footer.
+    pub(super) fn open_jobs(&mut self) {
+        if self.snapshot.is_none() {
+            return;
+        }
+        if let Some(reason) = self.feature_reason(harness_api::Feature::Jobs) {
+            self.notice_error(format!("Jobs are not available on this harness · {reason}"));
+            return;
+        }
+        self.refresh_jobs();
+        self.base_for_overlay();
+        self.route = Route::Jobs;
     }
 
     pub(super) fn open_catalog(&mut self, kind: CatalogKind) -> Result<()> {
@@ -1860,6 +1969,13 @@ impl App {
     }
 
     /// Opens the staged rewind or turn-removal picker at the loaded history.
+    ///
+    /// The two modes are different operations with different gates.
+    /// Staged rewind needs `Feature::Rewind`; turn removal needs
+    /// `Feature::HistoryRevert` alone. No harness offers turn removal
+    /// through rewind alone, and help hides `/revert` on exactly that
+    /// rule. Amaretto advertises neither feature, so both pickers stay
+    /// hidden there and the refusal names the missing feature.
     pub(super) fn open_rewind(
         &mut self,
         service: &mut ClientService,
@@ -1867,6 +1983,29 @@ impl App {
         mode: RewindMode,
     ) -> Result<()> {
         let session = self.session.clone().context("open a session first")?;
+        let snapshot = self
+            .snapshot
+            .as_ref()
+            .context("waiting for the server snapshot")?;
+        match mode {
+            RewindMode::Staged => {
+                if let Some(reason) = snapshot
+                    .capabilities
+                    .state(harness_api::Feature::Rewind)
+                    .reason()
+                {
+                    anyhow::bail!("rewind is unavailable on this harness: {reason}");
+                }
+            }
+            RewindMode::RemoveTurns => {
+                let history = snapshot
+                    .capabilities
+                    .state(harness_api::Feature::HistoryRevert);
+                if let Some(reason) = remove_turns_refusal(history) {
+                    anyhow::bail!("{reason}");
+                }
+            }
+        }
         let items = self
             .snapshot
             .as_ref()

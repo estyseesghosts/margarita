@@ -45,6 +45,8 @@ Margarita can also open a profile saved by Sandcat:
 marg --profile Work "my prompt here"
 marg --profile Work --cwd C:\src\project
 marg --harness codex
+marg --harness amaretto
+marg --harness amaretto --profile Daily
 marg --pair https://host/auth/connect/abc123
 marg --pair https://host.example --cwd /server/worktree
 marg --unpair Work
@@ -62,6 +64,23 @@ use another file. Codex profiles attach to the Codex app-server the person
 already runs. Margarita never starts, signs in to or configures Codex; a missing
 or signed-out app-server is reported as a setup reason before the terminal
 opens.
+
+An Amaretto profile is a saved daemon socket plus a working directory (see
+the profile paragraph above for where profiles live). It is made in Sandcat
+or through OpenClient's profile store, never by Margarita starting anything:
+point the profile at a live daemon socket, then reconnect. With
+`--harness amaretto` and no `--profile`, Margarita uses the one saved
+Amaretto profile when exactly one exists, lists them all when several do,
+and attaches to the running daemon when none does. That fallback is the one
+exception to the saved-profile rule above: the daemon is found at its
+default socket, `$XDG_RUNTIME_DIR/amaretto/amaretto-daemon.sock` when
+`XDG_RUNTIME_DIR` is set and is a directory, otherwise
+`<state dir>/run/amaretto-daemon.sock` (the state dir is
+`${XDG_STATE_HOME:-$HOME/.local/state}/amaretto`). The attachment is
+ephemeral: nothing is saved or selected for it. When no daemon is running,
+the refusal names the socket that was checked and says to start the daemon
+or create a saved profile first. Margarita never starts, stops or
+configures the Amaretto daemon, exactly as with OpenCode and Codex.
 
 For an explicit server, supply `--server <url> --cwd <directory>` with the path
 as it is known to that server. Use `--resume <session-id>` to open it directly,
@@ -168,12 +187,35 @@ The TypeScript conveniences `/keys`, `/quit`, `/servers` and a `/copy` selector
 are not local commands here. They are absent from help and completion. `/copy`
 and `/copy last` both copy the latest whole response.
 Saved profiles are shared with Sandcat. Use `marg --profile <name|id>` to open
-one, `marg --harness <opencode|codex>` when exactly one profile of that family
-exists, and `marg --pair <link-or-url>` or `marg --unpair <name|id>` to manage
-OpenCode profiles from the terminal. The backend family comes from the saved
+one, `marg --harness <opencode|codex|amaretto>` when exactly one profile of
+that family exists (or, for Amaretto alone, to attach to the running daemon
+when none does), and `marg --pair <link-or-url>` or
+`marg --unpair <name|id>` to manage OpenCode profiles from the terminal. The backend family comes from the saved
 profile, never from a model or provider name. `--print` and `--json` remain
 OpenCode-only. See [docs/opencode-parity.md](docs/opencode-parity.md) for the
 exact reasons.
+
+The terminal only shows what the connected harness advertises. The queue
+panel and its steer, recall and remove actions appear under the server
+inbox feature, or from the client-side durable local queue when that is
+what is published. Amaretto advertises no server inbox, but the durable
+local queue is generic to every harness without one: on Amaretto, as on
+Codex, a prompt sent while the session is busy can land in that local
+queue, and the panel then appears for what is actually there. Until a
+prompt has queued that way, `/queue` explains itself in one line and no
+queue preview or footer count is painted. `/rewind` appears only
+under staged rewind and `/revert` only under history-only turn removal, so
+neither opens on Amaretto. The jobs panel behind F12 and the footer counts
+appears only under the jobs feature. The effort keys and a bare `/effort`
+open the variant picker only when the current model actually has variants;
+a model without any says so instead of showing a one-row picker. `/status`
+shows the harness's own permission policy exactly as reported, approval
+and sandbox independently, with an unrecognized half shown as `unknown`
+rather than filled in. Margarita attaches no local file bytes and imposes
+no attachment limit of its own: byte admission is the harness's prompt
+policy inside OpenClient (Amaretto reports 32 MiB for PNG, JPEG, GIF,
+WebP and PDF; Codex reports none admitted), and typed `@` references are
+sent through the shared reference builder.
 
 `/model default` shows, sets or clears a project or application model pin:
 `/model default [show|set|clear] [user|project]`. A project pin outranks the

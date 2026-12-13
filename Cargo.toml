@@ -52,6 +52,15 @@ protocol-v2 = { git = "https://github.com/estyseesghosts/openclient", rev = "221
 backend-opencode = { git = "https://github.com/estyseesghosts/openclient", rev = "221ffa9507561ce9288eb7656718cbf545d7bd0e" }
 fake-opencode = { git = "https://github.com/estyseesghosts/openclient", rev = "221ffa9507561ce9288eb7656718cbf545d7bd0e" }
 
+# The Amaretto daemon double and the wire types it scripts with. FakeDaemon
+# binds a Unix socket, so these stay Unix-only. Direct paths, not the pinned
+# OpenClient revision: the pin predates tools/fake-amaretto, and the local
+# checkout is the documented development mode for this unpublished project
+# (see the [patch] wiring below).
+[target.'cfg(unix)'.dev-dependencies]
+amaretto-proto = { package = "proto", path = "/home/terezi/workdir/amaretto/crates/proto" }
+fake-amaretto = { path = "/home/terezi/workdir/opencode-stuff/openclient/tools/fake-amaretto" }
+
 [lints.rust]
 unsafe_code = "forbid"
 

@@ -1473,7 +1473,14 @@ impl App {
             .and_then(|(snapshot, session)| snapshot.catalog_for(session))
             .and_then(|catalog| catalog.commands.loaded())
             .unwrap_or_default();
-        let rows = crate::help::rows(commands);
+        let (hidden_commands, hidden_keys) = self.help_unavailable();
+        let rows = crate::help::rows(
+            commands,
+            &crate::help::Unavailable {
+                commands: &hidden_commands,
+                keys: &hidden_keys,
+            },
+        );
         let width = if self.overlay_area.width > 0 {
             self.overlay_area.width
         } else {
@@ -7647,6 +7654,411 @@ mod tests {
         service.shutdown().await.expect("shut down fixture client");
     }
 
+    /// An app over the fake server with every capability unsupported,
+    /// the Amaretto shape for inbox, rewind and jobs.
+    async fn app_without_capabilities(service: &ClientService, session: SessionKey) -> super::App {
+        let snapshot = service
+            .ready_snapshot(session.server())
+            .await
+            .expect("ready fake session");
+        let mut snapshot = (*snapshot).clone();
+        snapshot.capabilities = runtime::Capabilities::default();
+        let mut app = super::App::new(None, None);
+        app.session = Some(session);
+        app.snapshot = Some(Arc::new(snapshot));
+        app
+    }
+
+    #[tokio::test]
+    async fn unsupported_queue_jobs_and_rewind_stay_hidden_with_a_reason() {
+        let fake = FakeServer::start(FakeConfig::long(1))
+            .await
+            .expect("fake OpenCode");
+        let (_state, mut service, session) = connect_fake(&fake);
+        let mut app = app_without_capabilities(&service, session.clone()).await;
+        let mut effects = JoinSet::new();
+
+        app.open_queue();
+        assert!(
+            !matches!(app.route, Route::Queue),
+            "no queue panel without the inbox feature"
+        );
+        assert!(
+            app.notice.text.contains("Queue is not available"),
+            "the queue refusal is one visible line: {}",
+            app.notice.text
+        );
+
+        app.open_jobs();
+        assert!(
+            !matches!(app.route, Route::Jobs),
+            "no jobs panel without the jobs feature"
+        );
+        assert!(
+            app.notice.text.contains("Jobs are not available"),
+            "the jobs refusal is one visible line: {}",
+            app.notice.text
+        );
+
+        let staged = app.open_rewind(
+            &mut service,
+            &mut effects,
+            crate::rewind::RewindMode::Staged,
+        );
+        assert!(
+            staged
+                .expect_err("staged rewind is refused")
+                .to_string()
+                .contains("rewind is unavailable"),
+            "the rewind refusal names the missing feature"
+        );
+        assert!(!matches!(app.route, Route::Rewind(_)));
+
+        let removal = app.open_rewind(
+            &mut service,
+            &mut effects,
+            crate::rewind::RewindMode::RemoveTurns,
+        );
+        assert!(
+            removal.is_err(),
+            "turn removal is refused with neither feature"
+        );
+        assert!(!matches!(app.route, Route::Rewind(_)));
+        assert!(effects.is_empty(), "a hidden panel dispatches nothing");
+        service.shutdown().await.expect("shut down fixture client");
+    }
+
+    #[tokio::test]
+    async fn supported_queue_and_jobs_panels_open() {
+        let fake = FakeServer::start(FakeConfig::long(1))
+            .await
+            .expect("fake OpenCode");
+        let (_state, mut service, session) = connect_fake(&fake);
+        let server = session.server();
+        let mut updates = service.subscribe();
+        service
+            .ready_snapshot(server)
+            .await
+            .expect("fake server ready");
+        let mut app = App::new(None, None);
+        app.open(&mut service, session.clone())
+            .await
+            .expect("open fixture conversation");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                app.refresh(&mut service, server).await;
+                if app
+                    .snapshot
+                    .as_ref()
+                    .and_then(|snapshot| snapshot.active.as_ref())
+                    .is_some_and(|active| active.key == session)
+                {
+                    break;
+                }
+                updates.recv().await.expect("next fake snapshot");
+            }
+        })
+        .await
+        .expect("the conversation becomes active");
+
+        app.open_queue();
+        assert!(
+            matches!(app.route, Route::Queue),
+            "the inbox feature keeps the queue panel: {:?}",
+            app.notice
+        );
+        app.close_overlay();
+
+        app.open_jobs();
+        assert!(
+            matches!(app.route, Route::Jobs),
+            "the jobs feature keeps the jobs panel: {:?}",
+            app.notice
+        );
+        service.shutdown().await.expect("shut down fixture client");
+    }
+
+    #[tokio::test]
+    async fn a_bare_effort_on_a_model_without_variants_opens_no_picker() {
+        let mut config = FakeConfig::long(1);
+        config.models = vec![serde_json::json!({
+            "modelID": "claude-sonnet", "providerID": "anthropic", "name": "Claude Sonnet",
+            "type": "chat", "enabled": true, "variants": []
+        })];
+        let fake = FakeServer::start(config).await.expect("fake OpenCode");
+        let (_state, mut service, session) = connect_fake(&fake);
+        let server = session.server();
+        let mut updates = service.subscribe();
+        service
+            .ready_snapshot(server)
+            .await
+            .expect("fake server ready");
+        let mut app = App::new(None, Some(service.storage()));
+        app.open(&mut service, session.clone())
+            .await
+            .expect("open fixture conversation");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                app.refresh(&mut service, server).await;
+                if app
+                    .snapshot
+                    .as_ref()
+                    .and_then(|snapshot| snapshot.active.as_ref())
+                    .is_some_and(|active| active.key == session)
+                {
+                    break;
+                }
+                updates.recv().await.expect("next fake snapshot");
+            }
+        })
+        .await
+        .expect("the conversation becomes active");
+        let mut effects = JoinSet::new();
+        submit_text(&mut app, &mut service, &mut effects, "/effort").await;
+        assert!(
+            matches!(app.route, Route::Conversation),
+            "no variant picker opens for a model with no variants"
+        );
+        assert!(
+            app.notice.text.contains("no variants"),
+            "the refusal is one visible line: {}",
+            app.notice.text
+        );
+        assert!(effects.is_empty(), "nothing was dispatched");
+        service.shutdown().await.expect("shut down fixture client");
+    }
+
+    #[tokio::test]
+    async fn queue_shown_covers_the_local_authority_branch() {
+        let fake = FakeServer::start(FakeConfig::long(1))
+            .await
+            .expect("fake OpenCode");
+        let (_state, service, session) = connect_fake(&fake);
+        let ready = service
+            .ready_snapshot(session.server())
+            .await
+            .expect("ready fake session");
+        let record: storage_redb::QueueRecord = serde_json::from_value(serde_json::json!({
+            "revision": 3,
+            "paused": null,
+            "entries": [
+                {"id": 1, "revision": 1, "state": "Queued",
+                 "text": "held", "files": []},
+            ]
+        }))
+        .expect("queue record");
+        let local = crate::queues::QueueProjection::local(&record, None);
+        let server = crate::queues::QueueProjection::server(&[]);
+
+        let mut unsupported = (*ready).clone();
+        unsupported.capabilities = runtime::Capabilities::default();
+        assert!(
+            App::queue_shown(&unsupported, &local),
+            "a published durable local queue stays visible with no inbox feature (the Codex and busy-Amaretto shape)"
+        );
+        assert!(
+            !App::queue_shown(&unsupported, &server),
+            "the server projection stays hidden without the inbox feature"
+        );
+        assert!(
+            App::queue_shown(&ready, &server),
+            "the server projection shows under the inbox feature"
+        );
+        assert!(
+            App::queue_shown(&ready, &local),
+            "the local projection shows under the inbox feature too"
+        );
+        service.shutdown().await.expect("shut down fixture client");
+    }
+
+    #[test]
+    fn turn_removal_opens_only_under_history_revert() {
+        use runtime::Capability;
+
+        use super::operations::remove_turns_refusal;
+
+        assert_eq!(
+            remove_turns_refusal(Capability::Ready),
+            None,
+            "a proven history-revert capability opens turn removal"
+        );
+        assert_eq!(
+            remove_turns_refusal(Capability::Unproven),
+            None,
+            "an offered but unproven history revert still opens it"
+        );
+        assert_eq!(
+            remove_turns_refusal(Capability::Unsupported),
+            Some("/revert is not available on this server.")
+        );
+        assert_eq!(
+            remove_turns_refusal(Capability::Offline),
+            Some("/revert is not available on this server.")
+        );
+    }
+
+    #[tokio::test]
+    async fn help_unavailable_names_the_hidden_surface() {
+        let fake = FakeServer::start(FakeConfig::long(1))
+            .await
+            .expect("fake OpenCode");
+        let (_state, service, session) = connect_fake(&fake);
+        let hidden = app_without_capabilities(&service, session.clone()).await;
+        let (commands, keys) = hidden.help_unavailable();
+        assert_eq!(commands, ["queue", "rewind", "revert"], "{commands:?}");
+        assert_eq!(keys, ["F12"], "{keys:?}");
+
+        let ready = service
+            .ready_snapshot(session.server())
+            .await
+            .expect("ready fake session");
+        let mut shown = App::new(None, None);
+        shown.session = Some(session);
+        shown.snapshot = Some(ready);
+        let (commands, keys) = shown.help_unavailable();
+        assert_eq!(
+            commands, ["revert"],
+            "fake OpenCode offers rewind but not history revert, so only /revert stays hidden: {commands:?}"
+        );
+        assert!(
+            !keys.contains(&"F12"),
+            "supported keys stay listed: {keys:?}"
+        );
+        service.shutdown().await.expect("shut down fixture client");
+    }
+
+    /// Opens the fixture conversation, then replaces the visible
+    /// snapshot capabilities with unsupported-all. The service keeps
+    /// the fake's own snapshot, which is exactly the split the queue
+    /// action gate must refuse on.
+    async fn open_app_without_visible_capabilities(
+        service: &mut ClientService,
+        session: SessionKey,
+    ) -> App {
+        let server = session.server();
+        let mut updates = service.subscribe();
+        service
+            .ready_snapshot(server)
+            .await
+            .expect("fake server ready");
+        let mut app = App::new(None, None);
+        app.open(service, session.clone())
+            .await
+            .expect("open fixture conversation");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                app.refresh(service, server).await;
+                if app
+                    .snapshot
+                    .as_ref()
+                    .and_then(|snapshot| snapshot.active.as_ref())
+                    .is_some_and(|active| active.key == session)
+                {
+                    break;
+                }
+                updates.recv().await.expect("next fake snapshot");
+            }
+        })
+        .await
+        .expect("the conversation becomes active");
+        let visible = app.snapshot.clone().expect("visible snapshot");
+        let mut snapshot = (*visible).clone();
+        snapshot.capabilities = runtime::Capabilities::default();
+        app.snapshot = Some(Arc::new(snapshot));
+        app
+    }
+
+    #[tokio::test]
+    async fn hidden_queue_refuses_keys_steer_and_recall() {
+        let fake = FakeServer::start(FakeConfig::long(1))
+            .await
+            .expect("fake OpenCode");
+        let (_state, mut service, session) = connect_fake(&fake);
+        let mut app = open_app_without_visible_capabilities(&mut service, session).await;
+        let mut effects = JoinSet::new();
+
+        app.route = Route::Queue;
+        app.queue_key(
+            &mut service,
+            &mut effects,
+            KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
+        )
+        .expect("a hidden queue key is handled by refusal");
+        assert!(
+            matches!(app.route, Route::Conversation),
+            "the hidden queue panel closes on its first key"
+        );
+        assert!(
+            app.notice.text.contains("Queue is not available"),
+            "the queue-key refusal is one visible line: {}",
+            app.notice.text
+        );
+        assert!(effects.is_empty(), "the hidden queue dispatches nothing");
+
+        assert!(
+            !app.steer_next_queued(&mut service, &mut effects)
+                .expect("steer refusal is not an error"),
+            "steer falls back when the queue is hidden"
+        );
+        assert!(
+            !app.recall_newest_queued(&mut service, &mut effects)
+                .expect("recall refusal is not an error"),
+            "recall falls back to history when the queue is hidden"
+        );
+        assert!(effects.is_empty(), "steer and recall dispatch nothing");
+        service.shutdown().await.expect("shut down fixture client");
+    }
+
+    #[tokio::test]
+    async fn cycle_effort_refuses_a_model_without_variants() {
+        let mut config = FakeConfig::long(1);
+        config.models = vec![serde_json::json!({
+            "modelID": "claude-sonnet", "providerID": "anthropic", "name": "Claude Sonnet",
+            "type": "chat", "enabled": true, "variants": []
+        })];
+        let fake = FakeServer::start(config).await.expect("fake OpenCode");
+        let (_state, mut service, session) = connect_fake(&fake);
+        let server = session.server();
+        let mut updates = service.subscribe();
+        service
+            .ready_snapshot(server)
+            .await
+            .expect("fake server ready");
+        let mut app = App::new(None, Some(service.storage()));
+        app.open(&mut service, session.clone())
+            .await
+            .expect("open fixture conversation");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                app.refresh(&mut service, server).await;
+                if app
+                    .snapshot
+                    .as_ref()
+                    .and_then(|snapshot| snapshot.active.as_ref())
+                    .is_some_and(|active| active.key == session)
+                {
+                    break;
+                }
+                updates.recv().await.expect("next fake snapshot");
+            }
+        })
+        .await
+        .expect("the conversation becomes active");
+        app.cycle_effort(&mut service, 1)
+            .expect("effort cycling refusal is a notice, not an error");
+        assert!(
+            app.notice.text.contains("This model has no variants."),
+            "the cycle refusal names the missing variants: {}",
+            app.notice.text
+        );
+        assert!(
+            !app.pending_models.contains_key(&session),
+            "no model change is deferred"
+        );
+        assert!(matches!(app.route, Route::Conversation));
+        service.shutdown().await.expect("shut down fixture client");
+    }
+
     #[test]
     fn the_throbber_holds_a_named_activity_through_short_gaps() {
         use crate::throbber::Activity;
@@ -7753,9 +8165,12 @@ mod tests {
 
     #[tokio::test]
     async fn a_bare_effort_opens_the_existing_picker_on_the_current_model() {
-        let fake = FakeServer::start(FakeConfig::long(1))
-            .await
-            .expect("fake OpenCode");
+        let mut config = FakeConfig::long(1);
+        config.models = vec![serde_json::json!({
+            "modelID": "claude-sonnet", "providerID": "anthropic", "name": "Claude Sonnet",
+            "type": "chat", "enabled": true, "variants": [{"id": "high"}, {"id": "low"}]
+        })];
+        let fake = FakeServer::start(config).await.expect("fake OpenCode");
         let (_state, mut service, session) = connect_fake(&fake);
         let server = session.server();
         let mut updates = service.subscribe();

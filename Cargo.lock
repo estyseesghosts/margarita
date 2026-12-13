@@ -670,6 +670,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "fake-amaretto"
+version = "0.2.2"
+dependencies = [
+ "base64 0.22.1",
+ "proto",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+]
+
+[[package]]
 name = "fake-opencode"
 version = "0.2.2"
 dependencies = [
@@ -1435,6 +1447,7 @@ dependencies = [
  "backend-opencode",
  "client-core",
  "crossterm",
+ "fake-amaretto",
  "fake-opencode",
  "fastrand",
  "futures-util",
@@ -1445,6 +1458,7 @@ dependencies = [
  "presentation",
  "profiles",
  "projection",
+ "proto",
  "protocol-v2",
  "pulldown-cmark",
  "ratatui",

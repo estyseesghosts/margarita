@@ -682,6 +682,7 @@ impl App {
             interruptible: matches!(state, ExecutionState::Working | ExecutionState::Retrying),
             shells: running_shells,
             agents: running_agents,
+            jobs_supported: self.jobs_supported(),
             cost: summary.map(|item| item.cost),
             stale: status != Some(ConnectionStatus::Ready),
         };
@@ -913,7 +914,14 @@ impl App {
         };
         match &self.route {
             Route::Help => {
-                let rows = crate::help::rows(&self.help_server_commands());
+                let (commands, keys) = self.help_unavailable();
+                let rows = crate::help::rows(
+                    &self.help_server_commands(),
+                    &crate::help::Unavailable {
+                        commands: &commands,
+                        keys: &keys,
+                    },
+                );
                 let lines = help_lines(&rows, width);
                 Some(make(
                     "Help",
@@ -1498,11 +1506,7 @@ impl App {
             .filter(|policy| policy.session == summary.key)
         {
             let text = match &policy.result {
-                Ok(policy) => format!(
-                    "{} · sandbox {}",
-                    approval_word(policy.approval),
-                    sandbox_word(policy.sandbox)
-                ),
+                Ok(policy) => policy_text(*policy),
                 Err(reason) => format!("unavailable · {reason}"),
             };
             rows.push((
@@ -1839,7 +1843,11 @@ impl App {
     /// first, from whichever authority publishes the queue.
     fn queued_projection(&self) -> Option<QueueProjection> {
         let session = self.session.as_ref()?;
-        QueueProjection::for_session(self.snapshot.as_deref()?, session)
+        let snapshot = self.snapshot.as_deref()?;
+        let projection = QueueProjection::for_session(snapshot, session)?;
+        // The conversation preview and the footer count follow the same
+        // rule as the queue panel: no inbox feature, no queue shown.
+        Self::queue_shown(snapshot, &projection).then_some(projection)
     }
 
     fn has_notice(&self) -> bool {
@@ -2501,6 +2509,17 @@ fn directory_name(directory: &str) -> String {
     safe_text(if name.is_empty() { "." } else { name })
 }
 
+/// The reported approval and sandbox words, exactly as the harness
+/// spelled them. An unrecognized half stays `unknown`; neither half is
+/// ever filled in from the other or from a harness default.
+fn policy_text(policy: harness_api::PermissionPolicy) -> String {
+    format!(
+        "{} · sandbox {}",
+        approval_word(policy.approval),
+        sandbox_word(policy.sandbox)
+    )
+}
+
 const fn approval_word(policy: harness_api::ApprovalPolicy) -> &'static str {
     match policy {
         harness_api::ApprovalPolicy::Untrusted => "untrusted",
@@ -2551,6 +2570,7 @@ mod tests {
     use ratatui::Terminal;
 
     use super::composer_lines;
+    use super::policy_text;
     use super::queued_lines;
     use super::running_activity;
     use super::safe_text;
@@ -2666,6 +2686,37 @@ mod tests {
 
     fn plain(lines: &[Line<'_>]) -> Vec<String> {
         lines.iter().map(ToString::to_string).collect()
+    }
+
+    #[test]
+    fn permission_policy_is_shown_as_reported_never_guessed() {
+        use harness_api::ApprovalPolicy;
+        use harness_api::PermissionPolicy;
+        use harness_api::SandboxPolicy;
+
+        assert_eq!(
+            policy_text(PermissionPolicy::new(
+                ApprovalPolicy::OnRequest,
+                SandboxPolicy::WorkspaceWrite
+            )),
+            "on request · sandbox workspace write"
+        );
+        assert_eq!(
+            policy_text(PermissionPolicy::new(
+                ApprovalPolicy::Unknown,
+                SandboxPolicy::DangerFullAccess
+            )),
+            "unknown · sandbox full access",
+            "an unknown approval stays unknown and does not hide the sandbox"
+        );
+        assert_eq!(
+            policy_text(PermissionPolicy::new(
+                ApprovalPolicy::Never,
+                SandboxPolicy::Unknown
+            )),
+            "never · sandbox unknown",
+            "an unknown sandbox stays unknown and does not hide the approval"
+        );
     }
 
     #[test]

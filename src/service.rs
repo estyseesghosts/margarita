@@ -355,6 +355,41 @@ mod tests {
     use tempfile::tempdir;
     use tokio::sync::broadcast;
 
+    #[cfg(unix)]
+    use amaretto_proto::client::CommandInfo as ProtoCommand;
+    #[cfg(unix)]
+    use amaretto_proto::client::ModelStatus;
+    #[cfg(unix)]
+    use amaretto_proto::client::Prompt;
+    #[cfg(unix)]
+    use amaretto_proto::client::PromptKind;
+    #[cfg(unix)]
+    use amaretto_proto::client::ProviderStatus;
+    #[cfg(unix)]
+    use amaretto_proto::events::PromptChoice;
+    #[cfg(unix)]
+    use fake_amaretto::assistant_message_event;
+    #[cfg(unix)]
+    use fake_amaretto::session_meta;
+    #[cfg(unix)]
+    use fake_amaretto::turn_ended_event;
+    #[cfg(unix)]
+    use fake_amaretto::turn_started_event;
+    #[cfg(unix)]
+    use fake_amaretto::user_message_event;
+    #[cfg(unix)]
+    use fake_amaretto::FakeDaemon;
+    #[cfg(unix)]
+    use fake_amaretto::Scenario;
+    #[cfg(unix)]
+    use fake_amaretto::SessionScenario;
+    #[cfg(unix)]
+    use harness_api::AnswerValue;
+    #[cfg(unix)]
+    use harness_api::FormAnswer;
+    #[cfg(unix)]
+    use harness_api::PermissionReply;
+
     use super::ClientService;
 
     const WAIT: Duration = Duration::from_secs(10);
@@ -793,5 +828,415 @@ mod tests {
 
         service.shutdown().await.expect("graceful client shutdown");
         fake.shutdown();
+    }
+
+    #[cfg(unix)]
+    const AMARETTO_SID: &str = "ses_amaretto";
+
+    #[cfg(unix)]
+    fn amaretto_key(server: ServerId) -> SessionKey {
+        SessionKey::new(
+            server,
+            SessionId::try_new(AMARETTO_SID).expect("valid fake Amaretto session id"),
+        )
+    }
+
+    #[cfg(unix)]
+    fn approval_prompt() -> Prompt {
+        Prompt {
+            prompt_id: "p-0123456789abcdef".to_owned(),
+            tool_call_id: "call_1".to_owned(),
+            title: "Run shell command?".to_owned(),
+            detail: "cargo test".to_owned(),
+            choices: vec![
+                PromptChoice {
+                    id: "approve_once".to_owned(),
+                    key: "y".to_owned(),
+                    label: "Allow once".to_owned(),
+                },
+                PromptChoice {
+                    id: "deny".to_owned(),
+                    key: "n".to_owned(),
+                    label: "Deny".to_owned(),
+                },
+            ],
+            kind: PromptKind::Approval,
+            allow_text: false,
+            text_placeholder: None,
+            timeout_s: None,
+            via_child: None,
+        }
+    }
+
+    #[cfg(unix)]
+    fn question_prompt() -> Prompt {
+        Prompt {
+            prompt_id: "p-fedcba9876543210".to_owned(),
+            tool_call_id: "call_2".to_owned(),
+            title: "Which colour?".to_owned(),
+            detail: String::new(),
+            // No predefined choices: a free-text question. Choice-bearing
+            // questions currently cannot be answered through the
+            // coordinator at all, because the backend labels them with
+            // field kind "select" and the runtime form validation
+            // rejects that kind. See docs/phase3-notes/repair-fake.md.
+            choices: Vec::new(),
+            kind: PromptKind::Question,
+            allow_text: true,
+            text_placeholder: Some("type an answer".to_owned()),
+            timeout_s: None,
+            via_child: None,
+        }
+    }
+
+    /// Registers a stored Amaretto profile against the fake daemon, exactly
+    /// as a resolved saved profile would be: the profile store owns the
+    /// socket, `profiles::amaretto_connector` builds the connector, and
+    /// Margarita's service registers it with the session already open.
+    /// Nothing here starts a daemon; the fake is already listening.
+    #[cfg(unix)]
+    fn amaretto_service(
+        directory: &std::path::Path,
+        socket: &std::path::Path,
+    ) -> (ClientService, ServerId, SessionKey) {
+        let store =
+            storage_redb::Store::open(&directory.join("profiles.redb")).expect("profile store");
+        let server = profiles::add_amaretto_profile(&store, socket, directory)
+            .expect("saved Amaretto profile");
+        let connector = profiles::amaretto_connector(&store, server)
+            .expect("read the Amaretto connector")
+            .expect("the saved profile has a connector");
+        let session = amaretto_key(server);
+        let mut service = ClientService::try_new(
+            directory.join("margarita.redb"),
+            StorageConfig::default(),
+            tokio::runtime::Handle::current(),
+        )
+        .expect("create Margarita service");
+        service
+            .register_connector(
+                server,
+                connector,
+                Some(session.clone()),
+                ServerLocality::Local,
+            )
+            .expect("register the Amaretto profile");
+        (service, server, session)
+    }
+
+    #[cfg(unix)]
+    async fn wait_for_amaretto_snapshot<F>(
+        service: &ClientService,
+        server: ServerId,
+        what: &str,
+        predicate: F,
+    ) -> Arc<runtime::ServerSnapshot>
+    where
+        F: Fn(&runtime::ServerSnapshot) -> bool,
+    {
+        let deadline = tokio::time::Instant::now() + WAIT;
+        loop {
+            if let Some(snapshot) = service.snapshot(server) {
+                if predicate(&snapshot) {
+                    return snapshot;
+                }
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for {what}: {:?}",
+                service.snapshot(server).map(|snapshot| (
+                    snapshot.status,
+                    snapshot.sessions.len(),
+                    snapshot.permissions.len(),
+                    snapshot.forms.len(),
+                    snapshot.models.len(),
+                    snapshot.commands.len(),
+                    snapshot.last_error.clone(),
+                ))
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    #[cfg(unix)]
+    fn active_bodies(snapshot: &runtime::ServerSnapshot) -> Vec<String> {
+        snapshot
+            .active
+            .as_ref()
+            .map(|active| active.items.iter().map(|item| item.body.clone()).collect())
+            .unwrap_or_default()
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn amaretto_profile_lists_attaches_and_runs_a_turn_to_completion() {
+        let directory = tempdir().expect("temporary Amaretto directory");
+        let mut meta = session_meta(AMARETTO_SID);
+        meta.cwd = directory
+            .path()
+            .to_str()
+            .expect("temporary path is text")
+            .to_owned();
+        let scenario = Scenario::default()
+            .with_session(
+                SessionScenario::new(meta)
+                    .event(turn_started_event(1, "t-1"))
+                    .event(user_message_event(2, "earlier prompt"))
+                    .event(assistant_message_event(3, "earlier answer"))
+                    .event(turn_ended_event(4, "t-1", "end_turn"))
+                    .commands(vec![
+                        ProtoCommand {
+                            name: "status".to_owned(),
+                            args: String::new(),
+                            description: "Show status".to_owned(),
+                            hidden: false,
+                        },
+                        ProtoCommand {
+                            name: "compact".to_owned(),
+                            args: String::new(),
+                            description: "Compact context".to_owned(),
+                            hidden: false,
+                        },
+                    ]),
+            )
+            .with_model(ModelStatus {
+                model_ref: "fake/test-model".to_owned(),
+                autocompact_at_tokens: Some(400_000),
+                prompt_caching: true,
+                vision: true,
+                pdf: false,
+            })
+            .with_provider(ProviderStatus {
+                name: "fake".to_owned(),
+                auth_configured: true,
+            });
+        let daemon = FakeDaemon::start(scenario).await.expect("bind fake daemon");
+        let (mut service, server, session) =
+            amaretto_service(directory.path(), daemon.socket_path());
+        let mut updates = service.subscribe();
+
+        // The profile connects, lists the session, and the initial session
+        // attaches with its replayed history.
+        let ready = service
+            .ready_snapshot(server)
+            .await
+            .expect("the Amaretto profile becomes ready");
+        assert!(
+            ready.sessions.iter().any(|item| item.key == session),
+            "the listed sessions carry the fake session qualified by the profile server"
+        );
+        let attached = wait_for_active_session(&service, &mut updates, server, &session).await;
+        assert!(
+            active_bodies(&attached)
+                .iter()
+                .any(|body| body == "earlier answer"),
+            "attach replays the scripted history into the active conversation"
+        );
+
+        // Models come from daemon.status; commands from the attach push.
+        let location = identity::LocationKey::try_new(directory.path().to_str().expect("text"))
+            .expect("fixture directory");
+        service
+            .load_catalogs(server, location)
+            .await
+            .expect("load the Amaretto catalogs");
+        let catalogued = wait_for_amaretto_snapshot(
+            &service,
+            server,
+            "model and command catalogs",
+            |snapshot| !snapshot.models.is_empty() && !snapshot.commands.is_empty(),
+        )
+        .await;
+        assert_eq!(catalogued.models.len(), 1);
+        assert_eq!(catalogued.models[0].provider_id, "fake");
+        assert_eq!(catalogued.models[0].id, "test-model");
+        assert!(catalogued.models[0].enabled);
+        let names: Vec<&str> = catalogued
+            .commands
+            .iter()
+            .map(|command| command.name.as_str())
+            .collect();
+        assert_eq!(names, vec!["status", "compact"]);
+        assert_eq!(
+            catalogued.commands[1].description.as_deref(),
+            Some("Compact context")
+        );
+
+        // Send a prompt through the coordinator. The fake echoes it back
+        // and closes the turn; the snapshot must show the answer with the
+        // session no longer busy.
+        let prompt_text = "hello amaretto";
+        let outcome = service
+            .coordinator_mut()
+            .prepare_prompt(
+                &session,
+                ComposerAction::Send,
+                prompt_text.to_owned(),
+                PromptDraft {
+                    text: prompt_text.to_owned(),
+                    ..PromptDraft::default()
+                },
+            )
+            .expect("prepare prompt for the Amaretto session")
+            .dispatch()
+            .await;
+        assert!(
+            matches!(&outcome.result, Ok(SubmissionOutcome::Accepted { .. })),
+            "the fake daemon should acknowledge prompt admission: {outcome:?}"
+        );
+        assert!(matches!(
+            service
+                .coordinator_mut()
+                .settle_prompt(outcome, Some(&session), true),
+            PromptSettlement::Finished(_)
+        ));
+        let echo = format!("echo: {prompt_text}");
+        let finished = wait_for_amaretto_snapshot(
+            &service,
+            server,
+            "the echoed answer with the turn closed",
+            |snapshot| {
+                active_bodies(snapshot).iter().any(|body| body == &echo)
+                    && snapshot
+                        .sessions
+                        .iter()
+                        .any(|item| item.key == session && !item.busy)
+            },
+        )
+        .await;
+        assert!(
+            finished
+                .active
+                .as_ref()
+                .expect("active conversation")
+                .items
+                .iter()
+                .any(|item| item.kind == projection::ItemKind::AssistantText && item.body == echo),
+            "the turn ends with the fake assistant answer in the transcript"
+        );
+        let inputs = daemon.received_of_type(amaretto_proto::client::SESSION_INPUT);
+        assert_eq!(
+            inputs.len(),
+            1,
+            "exactly one input frame reached the daemon"
+        );
+        assert_eq!(inputs[0].body["text"], prompt_text);
+
+        service.shutdown().await.expect("graceful client shutdown");
+        daemon.shutdown().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn amaretto_permission_and_question_prompts_are_answered_through_the_coordinator() {
+        let directory = tempdir().expect("temporary Amaretto directory");
+        let mut meta = session_meta(AMARETTO_SID);
+        meta.cwd = directory
+            .path()
+            .to_str()
+            .expect("temporary path is text")
+            .to_owned();
+        let prompt = approval_prompt();
+        let scenario = Scenario::default().with_session(
+            SessionScenario::new(meta)
+                .event(user_message_event(1, "earlier prompt"))
+                .prompt(prompt.clone()),
+        );
+        let daemon = FakeDaemon::start(scenario).await.expect("bind fake daemon");
+        let (mut service, server, session) =
+            amaretto_service(directory.path(), daemon.socket_path());
+        let mut updates = service.subscribe();
+        let _ = wait_for_active_session(&service, &mut updates, server, &session).await;
+
+        // The approval seeded on attach surfaces as a pending permission.
+        let pending = wait_for_amaretto_snapshot(
+            &service,
+            server,
+            "the seeded approval permission",
+            |snapshot| {
+                snapshot
+                    .permissions
+                    .iter()
+                    .any(|view| view.request.id.as_str() == prompt.prompt_id)
+            },
+        )
+        .await;
+        let view = pending
+            .permissions
+            .iter()
+            .find(|view| view.request.id.as_str() == prompt.prompt_id)
+            .expect("the approval permission")
+            .clone();
+        assert_eq!(view.request.action, "Run shell command?");
+        assert!(view.request.decisions.contains(&PermissionReply::Once));
+        assert!(view.request.decisions.contains(&PermissionReply::Reject));
+        let outcome = service
+            .coordinator_mut()
+            .prepare_permission_reply(&session, &view, PermissionReply::Once)
+            .expect("prepare the permission reply")
+            .dispatch()
+            .await;
+        assert!(
+            outcome.result.is_ok(),
+            "allowing once should be admitted: {outcome:?}"
+        );
+        let _ =
+            wait_for_amaretto_snapshot(&service, server, "the permission to clear", |snapshot| {
+                snapshot.permissions.is_empty()
+            })
+            .await;
+        let responded = daemon.received_of_type(amaretto_proto::client::SESSION_RESPOND);
+        assert_eq!(responded.len(), 1);
+        assert_eq!(responded[0].body["prompt_id"], prompt.prompt_id);
+        assert_eq!(responded[0].body["choice"], "approve_once");
+
+        // A question pushed live becomes a one-field form; a free-text
+        // answer goes back as the daemon's __text choice.
+        let question = question_prompt();
+        daemon.set_prompt(AMARETTO_SID, question.clone());
+        let pending_form =
+            wait_for_amaretto_snapshot(&service, server, "the live question form", |snapshot| {
+                snapshot
+                    .forms
+                    .iter()
+                    .any(|view| view.form.id.as_str() == question.prompt_id)
+            })
+            .await;
+        let form_view = pending_form
+            .forms
+            .iter()
+            .find(|view| view.form.id.as_str() == question.prompt_id)
+            .expect("the question form")
+            .clone();
+        assert_eq!(form_view.form.fields.len(), 1);
+        let field = form_view.form.fields[0].key.clone();
+        assert!(
+            form_view.form.fields[0].custom,
+            "the question allows free text"
+        );
+        let mut answer = FormAnswer::new();
+        answer.insert(field, AnswerValue::Text("blue".to_owned()));
+        let outcome = service
+            .coordinator_mut()
+            .prepare_form_reply(&session, &form_view, answer)
+            .expect("prepare the form reply")
+            .dispatch()
+            .await;
+        assert!(
+            outcome.result.is_ok(),
+            "answering the question should be admitted: {outcome:?}"
+        );
+        let _ = wait_for_amaretto_snapshot(&service, server, "the form to clear", |snapshot| {
+            snapshot.forms.is_empty()
+        })
+        .await;
+        let responded = daemon.received_of_type(amaretto_proto::client::SESSION_RESPOND);
+        assert_eq!(responded.len(), 2);
+        assert_eq!(responded[1].body["prompt_id"], question.prompt_id);
+        assert_eq!(responded[1].body["choice"], "__text");
+        assert_eq!(responded[1].body["text"], "blue");
+
+        service.shutdown().await.expect("graceful client shutdown");
+        daemon.shutdown().await;
     }
 }

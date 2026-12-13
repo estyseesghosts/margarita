@@ -120,6 +120,9 @@ pub struct FooterFacts<'a> {
     pub shells: usize,
     /// Running agent (subagent) jobs.
     pub agents: usize,
+    /// Whether the harness advertises jobs at all. When it does not,
+    /// the counts and their manage action are hidden, not faked.
+    pub jobs_supported: bool,
     /// Lifetime server-reported cost in US dollars.
     pub cost: Option<f64>,
     /// Whether the underlying figures may be out of date.
@@ -270,14 +273,14 @@ pub fn footer_right(facts: &FooterFacts<'_>, width: u16, left_cells: usize) -> V
         });
     }
     let has_counts = !counts.is_empty();
-    if has_counts {
+    if has_counts && facts.jobs_supported {
         parts.push(FooterSegment {
             text: counts.join(", "),
             role: SegmentRole::Background,
             action: Some(FooterAction::Jobs),
         });
     }
-    if has_counts {
+    if has_counts && facts.jobs_supported {
         parts.push(FooterSegment {
             text: "↓ to manage".to_owned(),
             role: SegmentRole::State,
@@ -364,6 +367,7 @@ mod tests {
             interruptible: false,
             shells: 0,
             agents: 0,
+            jobs_supported: true,
             cost,
             stale: false,
         }
@@ -562,6 +566,34 @@ mod tests {
         let mut one = facts(None, None, None, Some(0.0));
         one.shells = 2;
         assert_eq!(footer_right(&one, 120, 0)[0].text, "2 shells");
+    }
+
+    #[test]
+    fn unsupported_jobs_hide_the_counts_and_the_manage_action() {
+        use super::footer_right;
+
+        let mut input = facts(Some("build"), None, None, Some(0.38));
+        input.interruptible = true;
+        input.shells = 1;
+        input.agents = 2;
+        input.jobs_supported = false;
+        let right = footer_right(&input, 120, 0);
+        let texts: Vec<&str> = right.iter().map(|p| p.text.as_str()).collect();
+        assert_eq!(
+            texts,
+            ["esc to interrupt"],
+            "no job counts and no manage hint without the Jobs feature: {texts:?}"
+        );
+        assert!(
+            right.iter().all(|p| p.action != Some(FooterAction::Jobs)),
+            "no hidden segment may carry the jobs action"
+        );
+        input.jobs_supported = true;
+        let right = footer_right(&input, 120, 0);
+        assert!(
+            right.iter().any(|p| p.action == Some(FooterAction::Jobs)),
+            "supported jobs keep their action"
+        );
     }
 
     #[test]
