@@ -218,6 +218,24 @@ impl CatalogPicker {
         }
     }
 
+    /// Whether the selected model has any variant rows at all. A model
+    /// with none (the common Amaretto and Codex shape) has no variant
+    /// picker to open and nothing for effort cycling to cycle.
+    #[must_use]
+    pub fn selected_model_has_variants(&self) -> bool {
+        let Some(CatalogChoice::Model(current)) =
+            self.entries.get(self.selected).map(|entry| &entry.choice)
+        else {
+            return false;
+        };
+        self.entries.iter().any(|entry| {
+            matches!(&entry.choice, CatalogChoice::Model(model)
+                if model.variant.is_some()
+                    && model.id == current.id
+                    && model.provider_id == current.provider_id)
+        })
+    }
+
     /// The current filter query. Exposed for the route handler's tests.
     #[cfg(test)]
     #[must_use]
@@ -810,6 +828,33 @@ mod tests {
         assert_eq!(chosen(&picker), ("a".into(), Some("low".into())));
         picker.handle_key(key(crossterm::event::KeyCode::Left));
         assert_eq!(chosen(&picker), ("a".into(), None));
+    }
+
+    #[test]
+    fn only_a_model_with_variants_reports_variants_to_choose() {
+        let wire: Vec<protocol_v2::ModelInfo> = serde_json::from_str(
+            r#"[
+                {"modelID": "plain", "providerID": "p", "name": "Plain", "type": "chat"},
+                {"modelID": "rich", "providerID": "p", "name": "Rich", "type": "chat",
+                 "variants": [{"id": "high"}]}
+            ]"#,
+        )
+        .expect("models");
+        let mut picker = test_picker(&wire);
+        // Sorted by name: Plain before Rich.
+        assert_eq!(chosen(&picker).0, "plain");
+        assert!(
+            !picker.selected_model_has_variants(),
+            "a model without variants has no variant picker to open"
+        );
+        picker.handle_key(crossterm::event::KeyEvent::from(
+            crossterm::event::KeyCode::Down,
+        ));
+        assert_eq!(chosen(&picker).0, "rich");
+        assert!(
+            picker.selected_model_has_variants(),
+            "a model with variants keeps its picker"
+        );
     }
 
     #[test]

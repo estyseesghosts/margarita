@@ -31,7 +31,34 @@ use crate::queues::QueueProjection;
 use crate::service::ClientService;
 
 impl App {
+    /// Whether a queue projection may be shown for this snapshot.
+    ///
+    /// The server inbox is shown only under `Feature::Inbox`. A durable
+    /// local queue publication (Codex) is a different authority with its
+    /// own evidence in the snapshot, so it stays visible; Amaretto
+    /// publishes neither and gets no queue panel, preview or actions.
+    pub(super) fn queue_shown(snapshot: &ServerSnapshot, projection: &QueueProjection) -> bool {
+        projection.authority == Some(QueueAuthority::Local)
+            || snapshot
+                .capabilities
+                .state(harness_api::Feature::Inbox)
+                .reason()
+                .is_none()
+    }
+
     pub(super) fn open_queue(&mut self) {
+        let shown = self.queue_projection().is_some_and(|(_, projection)| {
+            self.snapshot
+                .as_ref()
+                .is_some_and(|snapshot| Self::queue_shown(snapshot, &projection))
+        });
+        if !shown {
+            let reason = self
+                .feature_reason(harness_api::Feature::Inbox)
+                .unwrap_or("no queue is published for this session");
+            self.notice_error(format!("Queue is not available on this harness · {reason}"));
+            return;
+        }
         self.queue_selection = self.queue_projection().and_then(|(_, projection)| {
             projection
                 .entries
@@ -79,6 +106,13 @@ impl App {
         let Some(projection) = QueueProjection::for_session(&snapshot, &session) else {
             return Ok(());
         };
+        if !Self::queue_shown(&snapshot, &projection) {
+            self.close_overlay();
+            self.notice_error(
+                "Queue is not available on this harness · this harness does not support the action",
+            );
+            return Ok(());
+        }
         if self.queue_confirm.is_none() && matches!(key.code, KeyCode::Up | KeyCode::Down) {
             let current = self
                 .queue_selection
@@ -159,6 +193,9 @@ impl App {
         let Some(projection) = QueueProjection::for_session(&snapshot, &session) else {
             return Ok(false);
         };
+        if !Self::queue_shown(&snapshot, &projection) {
+            return Ok(false);
+        }
         let Some(next) = projection.next() else {
             return Ok(false);
         };
@@ -204,6 +241,9 @@ impl App {
         let Some(projection) = QueueProjection::for_session(&snapshot, &session) else {
             return Ok(false);
         };
+        if !Self::queue_shown(&snapshot, &projection) {
+            return Ok(false);
+        }
         let Some(entry) = projection
             .entries
             .iter()

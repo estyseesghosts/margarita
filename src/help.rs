@@ -65,18 +65,34 @@ const KEY_ROWS: &[(&str, &str)] = &[
     ),
 ];
 
+/// Commands and key prefixes the visible harness does not offer.
+///
+/// A hidden command stays in the list with a one-line reason instead of
+/// its usual description, and a hidden key row is replaced by that same
+/// one line. Nothing is advertised as working when it would only refuse.
+pub struct Unavailable<'a> {
+    /// Local command names (without the slash) the harness lacks.
+    pub commands: &'a [&'a str],
+    /// Key-row label prefixes the harness lacks.
+    pub keys: &'a [&'a str],
+}
+
+const UNAVAILABLE: &str = "Unavailable on this harness";
+
 /// `(label, description)` rows for the help screen: every
 /// `LocalCommand::ALL` as `/name`, then the server commands (same
 /// filter as `completion::items`), the syntax rows, then the keys.
 #[must_use]
-pub fn rows(server: &[CommandInfo]) -> Vec<(String, String)> {
+pub fn rows(server: &[CommandInfo], unavailable: &Unavailable<'_>) -> Vec<(String, String)> {
     let mut rows: Vec<(String, String)> = LocalCommand::ALL
         .into_iter()
         .map(|command| {
-            (
-                format!("/{}", command.name()),
-                command.description().to_owned(),
-            )
+            let description = if unavailable.commands.contains(&command.name()) {
+                UNAVAILABLE.to_owned()
+            } else {
+                command.description().to_owned()
+            };
+            (format!("/{}", command.name()), description)
         })
         .collect();
     for command in server {
@@ -97,7 +113,13 @@ pub fn rows(server: &[CommandInfo]) -> Vec<(String, String)> {
     rows.push(("//<text>".to_owned(), "Send a literal slash".to_owned()));
     rows.push(("Keys".to_owned(), String::new()));
     for (label, description) in KEY_ROWS {
+        if unavailable.keys.iter().any(|key| label.starts_with(key)) {
+            continue;
+        }
         rows.push(((*label).to_owned(), (*description).to_owned()));
+    }
+    for key in unavailable.keys {
+        rows.push(((*key).to_owned(), UNAVAILABLE.to_owned()));
     }
     rows
 }
@@ -122,7 +144,13 @@ mod tests {
             name: "goal".to_owned(),
             description: Some("keep working until an objective is met".to_owned()),
         }];
-        let rows = rows(&server);
+        let rows = rows(
+            &server,
+            &super::Unavailable {
+                commands: &[],
+                keys: &[],
+            },
+        );
         for command in LocalCommand::ALL {
             let label = format!("/{}", command.name());
             assert!(
@@ -140,6 +168,45 @@ mod tests {
         assert!(
             rows.iter().any(|(label, _)| label == "? or F1"),
             "the B14 help alternative is listed"
+        );
+    }
+
+    #[test]
+    fn unavailable_commands_and_keys_carry_a_one_line_reason() {
+        let rows = rows(
+            &[],
+            &super::Unavailable {
+                commands: &["queue", "rewind"],
+                keys: &["F12", "Alt+E"],
+            },
+        );
+        for label in ["/queue", "/rewind"] {
+            let (_, description) = rows
+                .iter()
+                .find(|(row_label, _)| row_label == label)
+                .expect("the hidden command stays listed with its reason");
+            assert_eq!(description, "Unavailable on this harness", "{label}");
+        }
+        assert!(
+            !rows.iter().any(|(label, description)| label == "F12"
+                && description == "Review jobs and shell output"),
+            "the advertised jobs key is hidden: {rows:?}"
+        );
+        assert!(
+            rows.iter().any(|(label, description)| label == "F12"
+                && description == "Unavailable on this harness"),
+            "the jobs key carries its reason: {rows:?}"
+        );
+        assert!(
+            rows.iter().any(|(label, description)| label == "Alt+E"
+                && description == "Unavailable on this harness"),
+            "the effort key carries its reason: {rows:?}"
+        );
+        // Supported rows keep their ordinary descriptions.
+        assert!(
+            rows.iter()
+                .any(|(label, description)| label == "/model" && !description.is_empty()),
+            "/model is untouched: {rows:?}"
         );
     }
 }

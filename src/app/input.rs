@@ -437,11 +437,7 @@ impl App {
             KeyCode::F(12) if modifiers.contains(KeyModifiers::SHIFT) => {
                 self.background_tools(service, effects)?;
             }
-            KeyCode::F(12) => {
-                self.refresh_jobs();
-                self.base_for_overlay();
-                self.route = Route::Jobs;
-            }
+            KeyCode::F(12) => self.open_jobs(),
             KeyCode::F(4)
                 if self
                     .session
