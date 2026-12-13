@@ -24,8 +24,13 @@ configures the daemon, and the ephemeral attachment persists nothing.
 
 The queue panel, preview, footer count and steer, recall and remove
 actions appear only under the server inbox feature, or from a
-published durable local queue (Codex). Amaretto publishes neither, so
-`/queue` refuses in one line and nothing queue-shaped is painted.
+published durable local queue. Amaretto advertises no server inbox,
+but the local queue is not Codex-specific: the runtime queues locally
+for every harness without an inbox (`queues_locally()` is exactly
+`!supports(Feature::Inbox)`), so a prompt sent while busy on Amaretto
+can land in the durable local queue and the panel then correctly
+appears for it. Until a prompt has queued that way, `/queue` refuses
+in one line and nothing queue-shaped is painted.
 
 `/rewind` is staged file rewind and needs the rewind feature.
 `/revert` is history-only turn removal and needs that operation:
@@ -63,7 +68,14 @@ beside them: `unsupported_queue_jobs_and_rewind_stay_hidden_with_a_reason`,
 `a_bare_effort_on_a_model_without_variants_opens_no_picker`,
 `only_a_model_with_variants_reports_variants_to_choose`,
 `unsupported_jobs_hide_the_counts_and_the_manage_action`,
-`permission_policy_is_shown_as_reported_never_guessed` and
-`unavailable_commands_and_keys_carry_a_one_line_reason`.
+`permission_policy_is_shown_as_reported_never_guessed`,
+`unavailable_commands_and_keys_carry_a_one_line_reason`,
+`queue_shown_covers_the_local_authority_branch`,
+`hidden_queue_refuses_keys_steer_and_recall`,
+`cycle_effort_refuses_a_model_without_variants`,
+`turn_removal_opens_only_under_history_revert` (the gate itself, both
+directions: no fake Codex harness exists in this repo to drive a full
+positive `/revert` through the supervisor, and Codex history rollback
+was already verified live) and `help_unavailable_names_the_hidden_surface`.
 Daemon discovery was already covered by the startup tests named in
 the parity matrix.

@@ -40,9 +40,12 @@ Known gaps:
 - `/plan propose` sends an ordinary visible prompt; it never starts work by
   itself.
 - Amaretto advertises no server inbox, no rewind or history revert and no
-  jobs, so the queue panel, `/rewind`, `/revert` and the jobs panel stay
-  hidden there. Help says so in one line instead of opening a panel that
-  could only refuse. The variant picker and effort keys likewise appear
+  jobs. `/rewind`, `/revert` and the jobs panel therefore stay hidden
+  there, and help says so in one line instead of opening a panel that
+  could only refuse. The queue is different: the client-side durable
+  local queue serves every harness without a server inbox, so a prompt
+  sent while busy on Amaretto can land there and the queue panel then
+  appears for it. The variant picker and effort keys likewise appear
   only for a model that actually has variants.
 - The [progress record](docs/ui-migration-progress.md) lists open migration
   tasks, and the [regression ledger](tests/fixtures/defects.md) lists open

@@ -61,6 +61,15 @@ use super::RevertStep;
 
 use super::Route;
 
+/// Why turn removal cannot open under one reported history-revert
+/// capability state, when it cannot. Ready and unproven both pass: the
+/// feature is offered, and evidence is recorded only after use.
+pub(super) fn remove_turns_refusal(history_revert: runtime::Capability) -> Option<&'static str> {
+    history_revert
+        .reason()
+        .map(|_| "/revert is not available on this server.")
+}
+
 impl App {
     pub(super) fn action(&self, steer: bool) -> client_core::ComposerAction {
         let busy = self.snapshot.as_ref().is_some_and(|snapshot| {
@@ -927,8 +936,8 @@ impl App {
             .context("this session has no model yet")?;
         let mut picker = CatalogPicker::from_snapshot(snapshot, &session, CatalogKind::Model)?;
         picker.select_effort(&current);
-        if !picker.selected_model_has_variants() {
-            self.notice_info("This model has no variants to choose.");
+        if let Some(reason) = picker.variants_refusal() {
+            self.notice_info(reason);
             return Ok(());
         }
         self.overlay_base = Some(super::OverlayBase::Conversation);
@@ -1049,8 +1058,8 @@ impl App {
         if let Some(pending) = self.pending_models.get(&session) {
             picker.select_model(pending);
         }
-        if !picker.selected_model_has_variants() {
-            self.notice_info("This model has no variants to cycle.");
+        if let Some(reason) = picker.variants_refusal() {
+            self.notice_info(reason);
             return Ok(());
         }
         picker.step_variant(delta);
@@ -1962,10 +1971,10 @@ impl App {
     /// Opens the staged rewind or turn-removal picker at the loaded history.
     ///
     /// The two modes are different operations with different gates.
-    /// Staged rewind needs `Feature::Rewind`; turn removal needs the
-    /// history-only operation (`Feature::HistoryRevert`, as Codex
-    /// advertises, or `Feature::Rewind` where a harness offers removal
-    /// through it). Amaretto advertises neither, so both pickers stay
+    /// Staged rewind needs `Feature::Rewind`; turn removal needs
+    /// `Feature::HistoryRevert` alone. No harness offers turn removal
+    /// through rewind alone, and help hides `/revert` on exactly that
+    /// rule. Amaretto advertises neither feature, so both pickers stay
     /// hidden there and the refusal names the missing feature.
     pub(super) fn open_rewind(
         &mut self,
@@ -1989,12 +1998,11 @@ impl App {
                 }
             }
             RewindMode::RemoveTurns => {
-                let rewind = snapshot.capabilities.state(harness_api::Feature::Rewind);
                 let history = snapshot
                     .capabilities
                     .state(harness_api::Feature::HistoryRevert);
-                if rewind.reason().is_some() && history.reason().is_some() {
-                    anyhow::bail!("/revert is not available on this server.");
+                if let Some(reason) = remove_turns_refusal(history) {
+                    anyhow::bail!("{reason}");
                 }
             }
         }

@@ -34,9 +34,12 @@ impl App {
     /// Whether a queue projection may be shown for this snapshot.
     ///
     /// The server inbox is shown only under `Feature::Inbox`. A durable
-    /// local queue publication (Codex) is a different authority with its
-    /// own evidence in the snapshot, so it stays visible; Amaretto
-    /// publishes neither and gets no queue panel, preview or actions.
+    /// local queue publication is a different authority with its own
+    /// evidence in the snapshot, so it stays visible. That local queue
+    /// is generic to every harness without an inbox (the runtime queues
+    /// locally exactly when the connection does not support the inbox
+    /// feature), so Amaretto gets one too once a prompt sent while busy
+    /// lands in it; before that there is nothing to show.
     pub(super) fn queue_shown(snapshot: &ServerSnapshot, projection: &QueueProjection) -> bool {
         projection.authority == Some(QueueAuthority::Local)
             || snapshot
@@ -44,6 +47,18 @@ impl App {
                 .state(harness_api::Feature::Inbox)
                 .reason()
                 .is_none()
+    }
+
+    /// Whether a queue action may run: shown in the freshly read
+    /// snapshot and in the visible one the reader acted on. The second
+    /// check keeps a hidden queue unactionable through keys or mouse
+    /// even between refreshes.
+    fn queue_visible(&self, snapshot: &ServerSnapshot, projection: &QueueProjection) -> bool {
+        Self::queue_shown(snapshot, projection)
+            && self
+                .snapshot
+                .as_ref()
+                .is_none_or(|visible| Self::queue_shown(visible, projection))
     }
 
     pub(super) fn open_queue(&mut self) {
@@ -106,7 +121,7 @@ impl App {
         let Some(projection) = QueueProjection::for_session(&snapshot, &session) else {
             return Ok(());
         };
-        if !Self::queue_shown(&snapshot, &projection) {
+        if !self.queue_visible(&snapshot, &projection) {
             self.close_overlay();
             self.notice_error(
                 "Queue is not available on this harness · this harness does not support the action",
@@ -193,7 +208,7 @@ impl App {
         let Some(projection) = QueueProjection::for_session(&snapshot, &session) else {
             return Ok(false);
         };
-        if !Self::queue_shown(&snapshot, &projection) {
+        if !self.queue_visible(&snapshot, &projection) {
             return Ok(false);
         }
         let Some(next) = projection.next() else {
@@ -241,7 +256,7 @@ impl App {
         let Some(projection) = QueueProjection::for_session(&snapshot, &session) else {
             return Ok(false);
         };
-        if !Self::queue_shown(&snapshot, &projection) {
+        if !self.queue_visible(&snapshot, &projection) {
             return Ok(false);
         }
         let Some(entry) = projection

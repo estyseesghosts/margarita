@@ -197,9 +197,13 @@ exact reasons.
 
 The terminal only shows what the connected harness advertises. The queue
 panel and its steer, recall and remove actions appear under the server
-inbox feature, or from Codex's durable local queue when that is what is
-published; Amaretto has neither, so `/queue` explains itself in one line
-and no queue preview or footer count is painted. `/rewind` appears only
+inbox feature, or from the client-side durable local queue when that is
+what is published. Amaretto advertises no server inbox, but the durable
+local queue is generic to every harness without one: on Amaretto, as on
+Codex, a prompt sent while the session is busy can land in that local
+queue, and the panel then appears for what is actually there. Until a
+prompt has queued that way, `/queue` explains itself in one line and no
+queue preview or footer count is painted. `/rewind` appears only
 under staged rewind and `/revert` only under history-only turn removal, so
 neither opens on Amaretto. The jobs panel behind F12 and the footer counts
 appears only under the jobs feature. The effort keys and a bare `/effort`

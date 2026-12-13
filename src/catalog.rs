@@ -236,6 +236,22 @@ impl CatalogPicker {
         })
     }
 
+    /// Why no variant choice can be offered for the selected model,
+    /// when that is so. An empty catalog has no model loaded at all,
+    /// which is a different reason from a loaded model that simply
+    /// has no variants, and the refusal says which one it is.
+    #[must_use]
+    pub fn variants_refusal(&self) -> Option<&'static str> {
+        if self.entries.is_empty() {
+            return Some("No model is loaded yet, so there are no variants to choose.");
+        }
+        if self.selected_model_has_variants() {
+            None
+        } else {
+            Some("This model has no variants.")
+        }
+    }
+
     /// The current filter query. Exposed for the route handler's tests.
     #[cfg(test)]
     #[must_use]
@@ -854,6 +870,28 @@ mod tests {
         assert!(
             picker.selected_model_has_variants(),
             "a model with variants keeps its picker"
+        );
+    }
+
+    #[test]
+    fn variants_refusal_distinguishes_an_empty_catalog_from_a_plain_model() {
+        let plain: Vec<protocol_v2::ModelInfo> = serde_json::from_str(
+            r#"[{"modelID": "plain", "providerID": "p", "name": "Plain", "type": "chat"}]"#,
+        )
+        .expect("models");
+        let picker = test_picker(&plain);
+        assert_eq!(
+            picker.variants_refusal(),
+            Some("This model has no variants."),
+            "a loaded model without variants says exactly that"
+        );
+
+        let empty: Vec<protocol_v2::ModelInfo> = Vec::new();
+        let picker = test_picker(&empty);
+        assert_eq!(
+            picker.variants_refusal(),
+            Some("No model is loaded yet, so there are no variants to choose."),
+            "an empty catalog must not claim the model has no variants"
         );
     }
 
