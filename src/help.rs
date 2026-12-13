@@ -106,10 +106,12 @@ pub fn rows(server: &[CommandInfo], unavailable: &Unavailable<'_>) -> Vec<(Strin
             .unwrap_or_else(|| "server command".to_owned());
         rows.push((format!("/{}", command.name), plain(&detail)));
     }
-    rows.push((
-        "!<command>".to_owned(),
-        "Run a shell command through OpenCode".to_owned(),
-    ));
+    if !unavailable.keys.contains(&"!<command>") {
+        rows.push((
+            "!<command>".to_owned(),
+            "Run a shell command through OpenCode".to_owned(),
+        ));
+    }
     rows.push(("//<text>".to_owned(), "Send a literal slash".to_owned()));
     rows.push(("Keys".to_owned(), String::new()));
     for (label, description) in KEY_ROWS {
