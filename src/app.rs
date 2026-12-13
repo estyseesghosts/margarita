@@ -1,3 +1,5 @@
+#[cfg(all(test, unix))]
+mod amaretto_defer_tests;
 mod compaction;
 pub(crate) mod draw;
 mod input;
