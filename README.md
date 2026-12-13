@@ -1,8 +1,8 @@
 # Margarita
 
 Margarita is a terminal client written in Rust with Ratatui. It consumes the
-OpenCode and Codex clients from OpenClient and is its own Cargo workspace. It
-never depends on Sandcat.
+OpenCode, Codex and Amaretto clients from OpenClient and is its own Cargo
+workspace. It never depends on Sandcat.
 
 From your working directory, attach to the registered local OpenCode service
 and start an interactive conversation with a specific model and variant.
@@ -10,6 +10,7 @@ and start an interactive conversation with a specific model and variant.
 ```sh
 marg -m opencode/deepseek-4.1#high "my prompt here"
 marg --harness codex
+marg --harness amaretto
 marg --profile Work --cwd C:\src\project
 ```
 
@@ -20,8 +21,10 @@ searchable model and agent pickers, usage and status popups, request inbox,
 both queue authorities, native goals and review, prompt history, staged
 rewind/revert, local criteria and plan, completion, background jobs and
 clipboard support work and are covered by tests that use a fake server and
-in-memory terminal buffers. Saved profiles select an OpenCode or Codex service
-before the terminal opens.
+in-memory terminal buffers. Saved profiles select an OpenCode, Codex or
+Amaretto service before the terminal opens. With `--harness amaretto` and no
+saved Amaretto profile, Margarita attaches to the Amaretto daemon that is
+already running at its default socket. It never starts that daemon.
 
 Known gaps:
 
@@ -36,6 +39,11 @@ Known gaps:
   picker says so before confirmation.
 - `/plan propose` sends an ordinary visible prompt; it never starts work by
   itself.
+- Amaretto advertises no server inbox, no rewind or history revert and no
+  jobs, so the queue panel, `/rewind`, `/revert` and the jobs panel stay
+  hidden there. Help says so in one line instead of opening a panel that
+  could only refuse. The variant picker and effort keys likewise appear
+  only for a model that actually has variants.
 - The [progress record](docs/ui-migration-progress.md) lists open migration
   tasks, and the [regression ledger](tests/fixtures/defects.md) lists open
   defects.
@@ -49,7 +57,7 @@ Known gaps:
 | [PROJECT-RULES.md](PROJECT-RULES.md) | Runtime and persistence invariants |
 | [Verification](docs/opencode-verification.md) | Commands, evidence and unverified host limits |
 | [Performance](docs/opencode-performance.md) | Measured draw and input latency |
-| [Parity matrix](docs/opencode-parity.md) | Feature-by-feature OpenCode coverage |
+| [Parity matrix](docs/opencode-parity.md) | Feature-by-feature coverage for OpenCode, Codex and Amaretto |
 | [Controller map](docs/controller-responsibilities.md) | State ownership, captured targets and dependency boundary |
 | [Migration plan](docs/marg-rs-ui-migration-plan.md) | Task plan for the UI rewrite |
 | [Implementation package](docs/margarita-implementation-package/) | Workstreams A, B and C (including C1 UI foundations) |
