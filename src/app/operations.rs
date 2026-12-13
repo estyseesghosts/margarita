@@ -210,8 +210,12 @@ impl App {
                 self.mark_pending(&session);
             }
             ComposerIntent::ServerCommand { name, arguments } => {
+                // A server command takes the composer's delivery like a
+                // prompt: steer into the running turn, queue behind it, or
+                // run now when idle. The core decides which, by the same rule.
                 let args = PromptDraft {
                     text: arguments,
+                    delivery: Some(self.action(steer).delivery()),
                     ..PromptDraft::default()
                 };
                 let prepared = service

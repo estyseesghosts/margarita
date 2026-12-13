@@ -4222,6 +4222,114 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn busy_server_command_takes_the_composer_delivery_and_client_commands_run_now() {
+        let mut config = FakeConfig::long(1);
+        config.commands = vec![serde_json::json!({
+            "name": "review",
+            "description": "Review the change"
+        })];
+        let fake = FakeServer::start(config).await.expect("fake OpenCode");
+        let (_state, mut service, session) = connect_fake(&fake);
+        let server = session.server();
+        let location = LocationKey::try_new("/srv/long").expect("fixture directory");
+        let mut updates = service.subscribe();
+        service
+            .ready_snapshot(server)
+            .await
+            .expect("fake server ready");
+        service
+            .load_catalogs(server, location)
+            .await
+            .expect("request precise location catalog");
+        let snapshot = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(snapshot) = service.snapshot(server) {
+                    if snapshot
+                        .catalog_for(&session)
+                        .is_some_and(|catalog| catalog.commands.loaded().is_some())
+                    {
+                        break snapshot;
+                    }
+                }
+                updates.recv().await.expect("next fake server snapshot");
+            }
+        })
+        .await
+        .expect("location catalog publishes");
+        let mut snapshot = (*snapshot).clone();
+        let summary = Arc::make_mut(&mut snapshot.sessions)
+            .iter_mut()
+            .find(|summary| summary.key == session)
+            .expect("fixture session summary");
+        summary.activity = SessionActivity::Busy;
+
+        let mut app = App::new(None, None);
+        app.session = Some(session.clone());
+        app.snapshot = Some(Arc::new(snapshot));
+        app.drafts.insert(session.clone(), Draft::default());
+        let mut effects = JoinSet::new();
+
+        // A busy Enter on a server command queues it behind the turn.
+        submit_text(&mut app, &mut service, &mut effects, "/review now").await;
+        let completion = tokio::time::timeout(Duration::from_secs(5), effects.join_next())
+            .await
+            .expect("the queued command settles")
+            .expect("one command task")
+            .expect("command completion");
+        app.complete(&mut service, completion).await;
+
+        // The explicit steer key steers the same command into the turn.
+        if let Some(draft) = app.drafts.get_mut(&session) {
+            draft.editor.set_text("/review later".to_owned());
+            draft.pending = false;
+        }
+        app.submit(&mut service, &mut effects, true)
+            .await
+            .expect("submit explicit steer of a command");
+        let completion = tokio::time::timeout(Duration::from_secs(5), effects.join_next())
+            .await
+            .expect("the steered command settles")
+            .expect("one command task")
+            .expect("command completion");
+        app.complete(&mut service, completion).await;
+
+        // A client-side command never reaches the server, busy or not.
+        let detailed_before = app.detailed;
+        if let Some(draft) = app.drafts.get_mut(&session) {
+            draft.editor.set_text("/transcript".to_owned());
+            draft.pending = false;
+        }
+        app.submit(&mut service, &mut effects, false)
+            .await
+            .expect("submit a client-side command while busy");
+        assert_ne!(app.detailed, detailed_before, "/transcript toggles at once");
+
+        let state = fake.state();
+        let state = state.lock().await;
+        let runs: Vec<(&str, &str)> = state
+            .command_runs
+            .iter()
+            .map(|body| {
+                (
+                    body["delivery"].as_str().unwrap_or("none"),
+                    body["name"].as_str().unwrap_or(""),
+                )
+            })
+            .collect();
+        assert_eq!(
+            runs,
+            [("queue", "review"), ("steer", "review")],
+            "a busy Enter queues the command and the steer key steers it"
+        );
+        assert!(
+            state.admitted_prompts.is_empty(),
+            "client-side and server commands are not prompts"
+        );
+        drop(state);
+        service.shutdown().await.expect("shut down fixture client");
+    }
+
+    #[tokio::test]
     async fn pending_permission_never_replaces_a_typed_draft() {
         let fake = FakeServer::start(FakeConfig::acceptance(1_700_000_000_000))
             .await
