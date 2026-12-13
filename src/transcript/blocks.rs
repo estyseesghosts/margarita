@@ -79,6 +79,9 @@ fn elapsed_label(seen: Option<std::time::Instant>) -> String {
 
 /// Live tail rows for a running tool-call shell seen for at least 2 s:
 /// last five non-empty body lines, a status row, and the background hint.
+/// Live tail rows for a running tool-call shell seen for at least 2 s:
+/// last five non-empty body lines, a status row, and the background hint.
+/// Only the budgeted tail lines are sanitized; the count walks raw lines.
 fn shell_tail_lines(lines: &mut Vec<LayoutLine>, child: &ToolChild, context: &Context<'_>) {
     if projection::classify(&child.name) != ToolCategory::Shell {
         return;
@@ -89,13 +92,13 @@ fn shell_tail_lines(lines: &mut Vec<LayoutLine>, child: &ToolChild, context: &Co
         return;
     }
     let dim = Style::default().fg(theme::DIM);
-    let body = super::sanitize(&child.body);
-    let filled: Vec<&str> = body
-        .lines()
+    let raw_lines: Vec<&str> = child.body.lines().collect();
+    let filled_count = raw_lines
+        .iter()
         .filter(|line| !line.trim().is_empty())
-        .collect();
+        .count();
     let elapsed = elapsed_label(Some(seen));
-    if filled.is_empty() {
+    if filled_count == 0 {
         push(
             lines,
             super::clip(&format!("      Running… {elapsed}"), context.width),
@@ -103,7 +106,22 @@ fn shell_tail_lines(lines: &mut Vec<LayoutLine>, child: &ToolChild, context: &Co
             None,
         );
     } else {
-        for line in filled.iter().rev().take(5).rev() {
+        let mut tail: Vec<String> = Vec::new();
+        for line in raw_lines.iter().rev() {
+            if tail.len() >= 5 {
+                break;
+            }
+            if line.trim().is_empty() {
+                continue;
+            }
+            let sanitized = super::sanitize(line);
+            if sanitized.trim().is_empty() {
+                continue;
+            }
+            tail.push(sanitized);
+        }
+        tail.reverse();
+        for line in &tail {
             push(
                 lines,
                 super::clip(&format!("      {line}"), context.width),
@@ -111,11 +129,10 @@ fn shell_tail_lines(lines: &mut Vec<LayoutLine>, child: &ToolChild, context: &Co
                 None,
             );
         }
-        let count = filled.len();
         let status = if child.truncated {
-            format!("      ~{count} lines · {elapsed}")
+            format!("      ~{filled_count} lines · {elapsed}")
         } else {
-            format!("      +{count} lines · {elapsed}")
+            format!("      +{filled_count} lines · {elapsed}")
         };
         push(lines, super::clip(&status, context.width), dim, None);
     }
@@ -126,7 +143,6 @@ fn shell_tail_lines(lines: &mut Vec<LayoutLine>, child: &ToolChild, context: &Co
         None,
     );
 }
-
 /// Splits a core tool label into (name, arguments, counts).
 /// "Shell cargo test" -> ("Shell", Some("cargo test"), None)
 /// "Edit src/a.rs  +3 -1" -> ("Edit", Some("src/a.rs"), Some("+3 -1"))
@@ -273,29 +289,6 @@ fn is_foldable(child: &ToolChild) -> bool {
         && projection::classify(&child.name) != ToolCategory::Delegate
 }
 
-/// Plain-text done-tense summary, kept for tests and callers that need a
-/// string; the painted line uses [`summary_spans`].
-/// `summarizeTools`: buckets in first-appearance order, later ones lowercase.
-#[must_use]
-#[allow(dead_code)]
-fn summarize(children: &[&ToolChild]) -> String {
-    let phrases = phrases(children, false);
-    let mut summary = String::new();
-    for (index, phrase) in phrases.iter().enumerate() {
-        if index > 0 {
-            summary.push_str(", ");
-        }
-        let verb = if index == 0 {
-            phrase.verb.to_owned()
-        } else {
-            phrase.verb.to_lowercase()
-        };
-        summary.push_str(&verb);
-        summary.push_str(&format!(" {} {}", phrase.count, phrase.noun));
-    }
-    summary
-}
-
 fn phrases(children: &[&ToolChild], running: bool) -> Vec<Phrase> {
     let mut buckets: Vec<(ToolCategory, usize)> = Vec::new();
     for child in children {
@@ -375,7 +368,7 @@ fn summary_spans(children: &[&ToolChild], running: bool, width: usize) -> Vec<Sp
         }
         let room = width - used;
         let content = span.content.as_ref();
-        let cells = unicode_width::UnicodeWidthStr::width(content);
+        let cells = super::display_width(content);
         if cells <= room {
             used += cells;
             fitted.push(span);
@@ -495,24 +488,22 @@ fn agents_block(lines: &mut Vec<LayoutLine>, children: &[&ToolChild], context: &
             Style::default().fg(theme::DIM)
         };
         let prefix = format!("     {branch}");
-        let used = unicode_width::UnicodeWidthStr::width(prefix.as_str());
-        let fitted = crate::ui::truncate_end(
-            subject,
-            context
-                .width
-                .saturating_sub(used + 3 + unicode_width::UnicodeWidthStr::width(status))
-                .max(1),
-        );
-        push_spans(
-            lines,
-            vec![
-                Span::styled(prefix, Style::default().fg(theme::DIM)),
-                Span::styled(fitted, Style::default().fg(theme::TEXT)),
-                Span::styled("   ", Style::default().fg(theme::DIM)),
-                Span::styled(status.to_owned(), status_style),
-            ],
-            None,
-        );
+        let used = super::display_width(&prefix);
+        // Reserve the separator and status suffix before clipping the
+        // subject; when they cannot fit, the subject takes the whole row
+        // and the suffix is omitted instead of overflowing.
+        let suffix_width = 3 + super::display_width(status);
+        let mut row_spans = vec![Span::styled(prefix, Style::default().fg(theme::DIM))];
+        if context.width >= used + suffix_width {
+            let fitted = super::clip(subject, context.width - used - suffix_width);
+            row_spans.push(Span::styled(fitted, Style::default().fg(theme::TEXT)));
+            row_spans.push(Span::styled("   ", Style::default().fg(theme::DIM)));
+            row_spans.push(Span::styled(status.to_owned(), status_style));
+        } else {
+            let fitted = super::clip(subject, context.width.saturating_sub(used));
+            row_spans.push(Span::styled(fitted, Style::default().fg(theme::TEXT)));
+        }
+        push_spans(lines, super::fit_spans(row_spans, context.width), None);
     }
 }
 
@@ -575,7 +566,10 @@ fn live_text(child: &ToolChild) -> String {
 
 /// The `● Name(args)` title spans for one call, fitted to `width` cells.
 /// `prefix` is prepended untouched (three spaces in an expanded group), so a
-/// focusable line still begins with exactly that prefix.
+/// focusable line still begins with exactly that prefix. Argument text is
+/// clipped against a budget that reserves the closing paren and any counts
+/// suffix; when even the suffix cannot fit, it is dropped rather than
+/// overflowing the row.
 fn title_spans(
     child: &ToolChild,
     width: usize,
@@ -586,6 +580,7 @@ fn title_spans(
         format!("{prefix}● "),
         Style::default().fg(dot_color(child.status, reduced_motion)),
     );
+    let bullet_width = super::display_width(&format!("{prefix}● "));
     // Edits with a diff keep the Write/Update title.
     if let Some(diff) = &child.diff {
         if projection::classify(&child.name) == ToolCategory::Edit {
@@ -605,8 +600,7 @@ fn title_spans(
                     .to_owned()
             });
             let title = format!("{verb}({})", super::sanitize(&path));
-            let used = unicode_width::UnicodeWidthStr::width(prefix) + 2;
-            let fitted = crate::ui::truncate_end(&title, width.saturating_sub(used).max(1));
+            let fitted = super::clip(&title, width.saturating_sub(bullet_width));
             return vec![
                 bullet,
                 Span::styled(
@@ -620,35 +614,53 @@ fn title_spans(
     }
     let label = super::sanitize(child.label.lines().next().unwrap_or_default());
     let (name, args, counts) = split_label(&label);
+    let text_style = Style::default().fg(theme::TEXT);
     let mut spans = vec![
         bullet,
         Span::styled(
-            name.to_owned(),
+            super::clip(name, width.saturating_sub(bullet_width)),
             Style::default()
                 .fg(theme::TEXT_STRONG)
                 .add_modifier(Modifier::BOLD),
         ),
     ];
-    let base = unicode_width::UnicodeWidthStr::width(prefix)
-        + 2
-        + unicode_width::UnicodeWidthStr::width(name);
+    let base =
+        bullet_width + super::display_width(&super::clip(name, width.saturating_sub(bullet_width)));
     if let Some(args) = args {
-        let suffix = counts.map_or(0, |c| 2 + unicode_width::UnicodeWidthStr::width(c));
-        let budget = width.saturating_sub(base + 2 + suffix).max(1);
-        let fitted = crate::ui::truncate_end(args, budget);
-        spans.push(Span::styled("(", Style::default().fg(theme::TEXT)));
-        spans.push(Span::styled(fitted, Style::default().fg(theme::TEXT)));
-        spans.push(Span::styled(")", Style::default().fg(theme::TEXT)));
-    }
-    if let Some(counts) = counts {
-        spans.push(Span::styled(
-            format!("  {counts}"),
-            Style::default().fg(theme::DIM),
-        ));
+        let suffix = counts.map_or(0, |c| 2 + super::display_width(c));
+        let after_name = width.saturating_sub(base);
+        if after_name > 2 + suffix {
+            let budget = after_name - 2 - suffix;
+            spans.push(Span::styled("(", text_style));
+            spans.push(Span::styled(super::clip(args, budget), text_style));
+            spans.push(Span::styled(")", text_style));
+            if let Some(counts) = counts {
+                spans.push(Span::styled(
+                    format!("  {counts}"),
+                    Style::default().fg(theme::DIM),
+                ));
+            }
+        } else if after_name > 2 {
+            // No room for the counts suffix: keep balanced parens around a
+            // clipped argument and drop the counts.
+            let budget = after_name - 2;
+            spans.push(Span::styled("(", text_style));
+            spans.push(Span::styled(super::clip(args, budget), text_style));
+            spans.push(Span::styled(")", text_style));
+        } else if after_name == 2 {
+            spans.push(Span::styled("()", text_style));
+        }
+    } else if let Some(counts) = counts {
+        let room = width.saturating_sub(base);
+        if room > 2 {
+            spans.push(Span::styled(
+                super::clip(&format!("  {counts}"), room),
+                Style::default().fg(theme::DIM),
+            ));
+        }
     }
     spans
 }
-
 fn tool_block(lines: &mut Vec<LayoutLine>, child: &ToolChild, context: &Context<'_>) {
     blank(lines);
     push_spans(
@@ -683,12 +695,12 @@ fn tool_body(lines: &mut Vec<LayoutLine>, child: &ToolChild, context: &Context<'
     } else {
         COMPACT_OUTPUT_ROWS
     };
-    let body = super::sanitize(&child.body);
+    // Preview sanitizes only the lines it actually shows.
     if child.status == ItemStatus::Failed {
-        if !body.trim().is_empty() {
+        if !child.body.trim().is_empty() {
             preview(
                 lines,
-                &body,
+                &child.body,
                 output_rows,
                 true,
                 theme::ERROR,
@@ -702,10 +714,10 @@ fn tool_body(lines: &mut Vec<LayoutLine>, child: &ToolChild, context: &Context<'
         .filter(|_| projection::classify(&child.name) == ToolCategory::Edit)
     {
         diff_body(lines, child, diff, context);
-    } else if open && !body.trim().is_empty() {
+    } else if open && !child.body.trim().is_empty() {
         preview(
             lines,
-            &body,
+            &child.body,
             output_rows,
             false,
             theme::DIM,
@@ -767,7 +779,7 @@ fn preview(
         let gutter = if index == 0 { "  ⎿  " } else { "     " };
         push(
             lines,
-            super::clip(&format!("{gutter}{line}"), width),
+            super::clip(&format!("{gutter}{}", super::sanitize(line)), width),
             style,
             None,
         );
@@ -800,7 +812,8 @@ fn diff_body(
     {
         let bold = Style::default().fg(theme::DIM).add_modifier(Modifier::BOLD);
         let dim = Style::default().fg(theme::DIM);
-        // "  ⎿  Added N lines, removed M lines" with the numbers bold.
+        // "  ⎿  Added N lines, removed M lines" with the numbers bold,
+        // fitted cumulatively so no span paints past the row width.
         let spans = vec![
             Span::styled("  ⎿  Added ", dim),
             Span::styled(diff.additions.to_string(), bold),
@@ -822,19 +835,7 @@ fn diff_body(
                 dim,
             ),
         ];
-        let used: usize = spans
-            .iter()
-            .map(|span| unicode_width::UnicodeWidthStr::width(span.content.as_ref()))
-            .sum();
-        let _ = used;
-        push_spans(
-            lines,
-            spans
-                .into_iter()
-                .map(|span| Span::styled(super::clip(&span.content, context.width), span.style))
-                .collect(),
-            None,
-        );
+        push_spans(lines, super::fit_spans(spans, context.width), None);
     }
     let user_expanded = context.tools.contains(&child.id);
     let budget = if user_expanded {
@@ -844,8 +845,6 @@ fn diff_body(
     } else {
         COMPACT_DIFF_ROWS
     };
-    // Word highlights for remove/add pairs (see word_ranges_for).
-    let highlights = word_ranges_for(&diff.lines);
     let gutter_digits = if diff.numbered {
         diff.lines
             .iter()
@@ -856,21 +855,28 @@ fn diff_body(
         0
     };
     let width = context.width;
+    // Hidden count is computed directly: every non-header source line
+    // minus the non-header source lines actually painted, plus the
+    // server-hidden lines the preview never carried.
+    let total_non_header = diff
+        .lines
+        .iter()
+        .filter(|line| line.kind != DiffLineKind::Header)
+        .count();
+    let mut painted_source = 0usize;
     let mut painted_rows = 0usize;
-    let mut consumed_lines = 0usize;
     let mut header_seen = false;
+    // Word highlights are computed lazily, only for remove/add pairs that
+    // reach the screen within the row budget.
+    let mut pair_cache: WordPairCache = std::collections::HashMap::new();
     for (index, line) in diff.lines.iter().enumerate() {
         let raw = line.text.as_str();
         // Header lines: skip ---/+++ and the first @@; later @@ paints "   ..."
         if line.kind == DiffLineKind::Header {
-            let trimmed = raw.trim_start_matches(['+', '-', ' ']);
-            let _ = trimmed;
             if raw.starts_with("---") || raw.starts_with("+++") {
-                consumed_lines += 1;
                 continue;
             }
             if raw.starts_with("@@") {
-                consumed_lines += 1;
                 if header_seen {
                     if painted_rows < budget {
                         push(
@@ -886,34 +892,23 @@ fn diff_body(
                 }
                 continue;
             }
-            consumed_lines += 1;
             continue;
         }
         if painted_rows >= budget {
             break;
         }
-        let text_full = super::sanitize(raw);
-        let text_owned = match line.kind {
-            DiffLineKind::Add | DiffLineKind::Remove => text_full
-                .strip_prefix(['+', '-'])
-                .map_or(text_full.as_str(), |rest| {
-                    rest.strip_prefix(' ').unwrap_or(rest)
-                })
-                .to_owned(),
-            DiffLineKind::Context => text_full
-                .strip_prefix(' ')
-                .unwrap_or(text_full.as_str())
-                .to_owned(),
-            DiffLineKind::Header => text_full.clone(),
+        let text_owned = painted_text(line);
+        let ranges = if matches!(line.kind, DiffLineKind::Add | DiffLineKind::Remove) {
+            word_ranges_for_line(&diff.lines, index, &mut pair_cache)
+        } else {
+            Vec::new()
         };
-        let empty: &[std::ops::Range<usize>] = &[];
-        let ranges: &[std::ops::Range<usize>] = highlights.get(index).map_or(empty, Vec::as_slice);
         let row = crate::diff_view::DiffRow {
             kind: line.kind,
             text: &text_owned,
             old_line: line.old_line,
             new_line: line.new_line,
-            word_ranges: ranges,
+            word_ranges: &ranges,
         };
         let painted = crate::diff_view::paint(&row, gutter_digits, width);
         let take = painted.len().min(budget - painted_rows);
@@ -930,9 +925,13 @@ fn diff_body(
             });
             painted_rows += 1;
         }
-        consumed_lines += 1;
+        if take > 0 {
+            painted_source += 1;
+        }
     }
-    let hidden = diff.lines.len().saturating_sub(consumed_lines) + diff.hidden;
+    let hidden = total_non_header
+        .saturating_sub(painted_source)
+        .saturating_add(diff.hidden);
     if hidden > 0 {
         let (text, hit) = if context.mode == Mode::Detailed || user_expanded {
             (
@@ -957,82 +956,148 @@ fn diff_body(
     }
 }
 
-/// Word-level emphasis: for each removed line paired by index with the
-/// following added line of an equal-length run, mark the words outside the
-/// longest common subsequence when under 40% of the pair changed. Pairs with
-/// more than 200 words on either side get nothing.
-fn word_ranges_for(lines: &[projection::DiffLine]) -> Vec<Vec<std::ops::Range<usize>>> {
-    let mut out: Vec<Vec<std::ops::Range<usize>>> = vec![Vec::new(); lines.len()];
-    let mut i = 0usize;
-    while i < lines.len() {
-        if lines[i].kind != DiffLineKind::Remove {
-            i += 1;
-            continue;
-        }
-        let run_start = i;
-        while i < lines.len() && lines[i].kind == DiffLineKind::Remove {
-            i += 1;
-        }
-        let removed_end = i;
-        let adds_start = i;
-        while i < lines.len() && lines[i].kind == DiffLineKind::Add {
-            i += 1;
-        }
-        let adds_end = i;
-        if removed_end - run_start != adds_end - adds_start || removed_end == run_start {
-            continue;
-        }
-        for offset in 0..(removed_end - run_start) {
-            let rem = &lines[run_start + offset];
-            let add = &lines[adds_start + offset];
-            let rem_text = strip_marker(&rem.text);
-            let add_text = strip_marker(&add.text);
-            let (rem_ranges, add_ranges) = pair_word_ranges(rem_text, add_text);
-            out[run_start + offset] = rem_ranges;
-            out[adds_start + offset] = add_ranges;
-        }
+type WordPairCache =
+    std::collections::HashMap<usize, (Vec<std::ops::Range<usize>>, Vec<std::ops::Range<usize>>)>;
+
+/// The exact string the diff painter paints for one source line: the
+/// sanitized text with its marker (and the one separator space after an
+/// add/remove marker) removed. Word ranges are computed on this string,
+/// so they land on the painted bytes.
+fn painted_text(line: &projection::DiffLine) -> String {
+    let text_full = super::sanitize(&line.text);
+    match line.kind {
+        DiffLineKind::Add | DiffLineKind::Remove => text_full
+            .strip_prefix(['+', '-'])
+            .map_or(text_full.as_str(), |rest| {
+                rest.strip_prefix(' ').unwrap_or(rest)
+            })
+            .to_owned(),
+        DiffLineKind::Context => text_full
+            .strip_prefix(' ')
+            .unwrap_or(text_full.as_str())
+            .to_owned(),
+        DiffLineKind::Header => text_full,
     }
-    out
 }
 
-fn strip_marker(text: &str) -> &str {
-    text.strip_prefix(['+', '-', ' ']).unwrap_or(text)
+/// Ranges for one painted remove/add line, computed once per pair and only
+/// when that pair is actually painted. The cache is keyed by the remove
+/// line's index; ranges are byte ranges into `painted_text` for each line.
+fn word_ranges_for_line(
+    lines: &[projection::DiffLine],
+    index: usize,
+    cache: &mut WordPairCache,
+) -> Vec<std::ops::Range<usize>> {
+    // Locate the equal-length remove run and add run this line belongs to.
+    let (rem_start, rem_end, adds_start, adds_end, offset) = match lines[index].kind {
+        DiffLineKind::Remove => {
+            let mut start = index;
+            while start > 0 && lines[start - 1].kind == DiffLineKind::Remove {
+                start -= 1;
+            }
+            let mut end = index + 1;
+            while end < lines.len() && lines[end].kind == DiffLineKind::Remove {
+                end += 1;
+            }
+            let mut add_end = end;
+            while add_end < lines.len() && lines[add_end].kind == DiffLineKind::Add {
+                add_end += 1;
+            }
+            (start, end, end, add_end, index - start)
+        }
+        DiffLineKind::Add => {
+            let mut start = index;
+            while start > 0 && lines[start - 1].kind == DiffLineKind::Add {
+                start -= 1;
+            }
+            let mut rem_start = start;
+            while rem_start > 0 && lines[rem_start - 1].kind == DiffLineKind::Remove {
+                rem_start -= 1;
+            }
+            let mut add_end = index + 1;
+            while add_end < lines.len() && lines[add_end].kind == DiffLineKind::Add {
+                add_end += 1;
+            }
+            (rem_start, start, start, add_end, index - start)
+        }
+        _ => return Vec::new(),
+    };
+    if rem_end - rem_start != adds_end - adds_start || rem_end == rem_start {
+        return Vec::new();
+    }
+    let partner_rem = rem_start + offset;
+    cache.entry(partner_rem).or_insert_with(|| {
+        let old_text = painted_text(&lines[partner_rem]);
+        let new_text = painted_text(&lines[adds_start + offset]);
+        pair_word_ranges(&old_text, &new_text)
+    });
+    cache.get(&partner_rem).map_or_else(Vec::new, |(rem, add)| {
+        if lines[index].kind == DiffLineKind::Remove {
+            rem.clone()
+        } else {
+            add.clone()
+        }
+    })
 }
-
 fn pair_word_ranges(
     old: &str,
     new: &str,
 ) -> (Vec<std::ops::Range<usize>>, Vec<std::ops::Range<usize>>) {
     let old_words: Vec<(usize, &str)> = old.split_word_bound_indices().collect();
     let new_words: Vec<(usize, &str)> = new.split_word_bound_indices().collect();
-    if old_words.len() > 200 || new_words.len() > 200 {
-        return (Vec::new(), Vec::new());
-    }
-    // LCS over words.
     let (n, m) = (old_words.len(), new_words.len());
-    let mut dp = vec![vec![0usize; m + 1]; n + 1];
-    for i in (0..n).rev() {
-        for j in (0..m).rev() {
-            dp[i][j] = if old_words[i].1 == new_words[j].1 {
-                dp[i + 1][j + 1] + 1
-            } else {
-                dp[i + 1][j].max(dp[i][j + 1])
-            };
-        }
-    }
     let mut old_keep = vec![false; n];
     let mut new_keep = vec![false; m];
-    let (mut i, mut j) = (0usize, 0usize);
-    while i < n && j < m {
-        if old_words[i].1 == new_words[j].1 {
-            old_keep[i] = true;
-            new_keep[j] = true;
-            i += 1;
-            j += 1;
-        } else if dp[i + 1][j] >= dp[i][j + 1] {
-            i += 1;
-        } else {
-            j += 1;
+    // LCS over words, capped: past the cap, common prefix/suffix words are
+    // kept and everything between them counts as changed, which keeps the
+    // 40% rule honest without quadratic work on huge lines.
+    const LCS_CAP: usize = 40_000;
+    if n.saturating_mul(m) > LCS_CAP {
+        let mut prefix = 0usize;
+        while prefix < n.min(m) && old_words[prefix].1 == new_words[prefix].1 {
+            prefix += 1;
+        }
+        let mut suffix = 0usize;
+        while suffix < n.min(m) - prefix
+            && old_words[n - 1 - suffix].1 == new_words[m - 1 - suffix].1
+        {
+            suffix += 1;
+        }
+        for keep in old_keep.iter_mut().take(prefix) {
+            *keep = true;
+        }
+        for keep in old_keep.iter_mut().skip(n - suffix) {
+            *keep = true;
+        }
+        for keep in new_keep.iter_mut().take(prefix) {
+            *keep = true;
+        }
+        for keep in new_keep.iter_mut().skip(m - suffix) {
+            *keep = true;
+        }
+    } else {
+        let mut dp = vec![vec![0usize; m + 1]; n + 1];
+        for i in (0..n).rev() {
+            for j in (0..m).rev() {
+                dp[i][j] = if old_words[i].1 == new_words[j].1 {
+                    dp[i + 1][j + 1] + 1
+                } else {
+                    dp[i + 1][j].max(dp[i][j + 1])
+                };
+            }
+        }
+        let (mut i, mut j) = (0usize, 0usize);
+        while i < n && j < m {
+            if old_words[i].1 == new_words[j].1 {
+                old_keep[i] = true;
+                new_keep[j] = true;
+                i += 1;
+                j += 1;
+            } else if dp[i + 1][j] >= dp[i][j + 1] {
+                i += 1;
+            } else {
+                j += 1;
+            }
         }
     }
     let changed_bytes: usize = old_words
@@ -1065,7 +1130,6 @@ fn pair_word_ranges(
         .collect();
     (old_ranges, new_ranges)
 }
-
 /// The reference shell node: `! command`, `  └ status (exit N)`, then output.
 #[must_use]
 pub(super) fn shell(
@@ -1086,7 +1150,7 @@ pub(super) fn shell(
             Span::styled(
                 super::clip(
                     &super::sanitize(&row.heading),
-                    context.width.saturating_sub(3).max(8),
+                    context.width.saturating_sub(3),
                 ),
                 Style::default().fg(theme::TEXT).bg(theme::SHELL_BG),
             ),
@@ -1117,24 +1181,47 @@ pub(super) fn shell(
         COMPACT_SHELL_ROWS
     };
     // The retained canonical body is the evidence; core's three-line live
-    // tail is only the fallback when nothing has been retained yet.
-    let output: Vec<String> = match full_body.filter(|body| !body.trim().is_empty()) {
-        Some(body) => body.trim_end().lines().map(super::sanitize).collect(),
-        None => row
-            .shell_tail
-            .iter()
-            .map(|line| super::sanitize(line))
-            .collect(),
-    };
-    // A running shell shows its newest rows; a finished one reads from the top.
-    let skip = if row.status == ItemStatus::Running {
-        output.len().saturating_sub(budget)
-    } else {
-        0
-    };
-    let hidden = output.len().saturating_sub(budget);
+    // tail is only the fallback when nothing has been retained yet. Only
+    // the budgeted lines are sanitized and collected; the hidden count
+    // walks raw line boundaries.
     let dim = Style::default().fg(theme::DIM);
-    for line in output.iter().skip(skip).take(budget) {
+    let running = row.status == ItemStatus::Running;
+    let (shown, hidden): (Vec<String>, usize) =
+        match full_body.filter(|body| !body.trim().is_empty()) {
+            Some(body) => {
+                let trimmed = body.trim_end();
+                let total = trimmed.lines().count();
+                let hidden = total.saturating_sub(budget);
+                let shown: Vec<String> = if running {
+                    let mut tail: Vec<String> = trimmed
+                        .lines()
+                        .rev()
+                        .take(budget)
+                        .map(super::sanitize)
+                        .collect();
+                    tail.reverse();
+                    tail
+                } else {
+                    trimmed.lines().take(budget).map(super::sanitize).collect()
+                };
+                (shown, hidden)
+            }
+            None => {
+                let tail: Vec<String> = row
+                    .shell_tail
+                    .iter()
+                    .map(|line| super::sanitize(line))
+                    .collect();
+                let hidden = tail.len().saturating_sub(budget);
+                let skip = if running {
+                    tail.len().saturating_sub(budget)
+                } else {
+                    0
+                };
+                (tail.into_iter().skip(skip).take(budget).collect(), hidden)
+            }
+        };
+    for line in &shown {
         push(
             &mut lines,
             super::clip(&format!("    {line}"), context.width),
@@ -1194,7 +1281,6 @@ mod tests {
     use super::pair_word_ranges;
     use super::preview;
     use super::split_label;
-    use super::summarize;
     use super::title_spans;
     use super::Mode;
     use super::Node;
@@ -1226,8 +1312,12 @@ mod tests {
         let Node::Group(group) = &nodes[0] else {
             panic!("expected a group");
         };
+        let summary_text: String = super::summary_spans(group, false, 200)
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect();
         assert_eq!(
-            summarize(group),
+            summary_text.trim(),
             "Ran 2 shell commands, read 1 file, edited 2 files"
         );
     }
@@ -1385,10 +1475,14 @@ mod tests {
         assert_eq!(bold, vec!["2".to_owned(), "1".to_owned()]);
         let lowered = spans.iter().find(|span| span.content.contains("reading"));
         assert!(lowered.is_some(), "later verbs are lowercased");
+        let done_text: String = super::summary_spans(&calls.iter().collect::<Vec<_>>(), false, 80)
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect();
         assert_eq!(
-            super::summarize(&calls.iter().collect::<Vec<_>>()),
+            done_text.trim(),
             "Ran 2 shell commands, read 1 file",
-            "the done-tense string stays for callers that need plain text"
+            "the done-tense summary stays available to callers that need plain text"
         );
     }
     #[test]
@@ -1420,5 +1514,66 @@ mod tests {
         let new: String = (0..201).map(|i| format!("x{i} ")).collect();
         let (o, n) = pair_word_ranges(&old, &new);
         assert!(o.is_empty() && n.is_empty());
+    }
+    #[test]
+    fn word_ranges_land_on_the_painted_multibyte_text() {
+        use projection::DiffLine;
+        use projection::DiffLineKind;
+        let old = DiffLine {
+            kind: DiffLineKind::Remove,
+            text: "-café au lait ☕".to_owned(),
+            old_line: Some(1),
+            new_line: None,
+        };
+        let new = DiffLine {
+            kind: DiffLineKind::Add,
+            text: "+café du lait ☕".to_owned(),
+            old_line: None,
+            new_line: Some(1),
+        };
+        let old_painted = super::painted_text(&old);
+        let new_painted = super::painted_text(&new);
+        assert_eq!(old_painted, "café au lait ☕");
+        assert_eq!(new_painted, "café du lait ☕");
+        let (old_ranges, new_ranges) = pair_word_ranges(&old_painted, &new_painted);
+        assert_eq!(
+            old_ranges
+                .iter()
+                .map(|range| old_painted[range.clone()].to_owned())
+                .collect::<Vec<_>>(),
+            vec!["au"]
+        );
+        assert_eq!(
+            new_ranges
+                .iter()
+                .map(|range| new_painted[range.clone()].to_owned())
+                .collect::<Vec<_>>(),
+            vec!["du"]
+        );
+    }
+
+    #[test]
+    fn title_at_narrow_width_reserves_suffix_or_drops_it() {
+        let mut child = call("n", "edit");
+        child.label = format!("Edit {}  +12 -3", "x".repeat(80));
+        child.status = ItemStatus::Completed;
+        for width in [12usize, 18, 24, 40] {
+            let spans = title_spans(&child, width, true, "");
+            let total: usize = spans
+                .iter()
+                .map(|span| super::super::display_width(span.content.as_ref()))
+                .sum();
+            assert!(total <= width, "width {width}: total {total} for {spans:?}");
+        }
+        let spans = title_spans(&child, 40, true, "");
+        let joined: String = spans.iter().map(|s| s.content.as_ref()).collect();
+        assert!(
+            joined.contains("+12 -3"),
+            "suffix kept when it fits: {joined}"
+        );
+        assert!(
+            joined.contains(")  +12 -3"),
+            "paren closes before the counts: {joined}"
+        );
     }
 }

@@ -450,6 +450,25 @@ mod tests {
                     for row in &cells {
                         assert_eq!(row.len(), usize::from(width));
                     }
+                    // The cell after a wide grapheme is its continuation.
+                    // Ratatui paints it blank, so a nonblank symbol there
+                    // would mean a glyph was split across cells.
+                    for row in &cells {
+                        let mut previous_wide = false;
+                        for cell in row {
+                            if previous_wide {
+                                assert!(
+                                    cell.symbol.trim().is_empty(),
+                                    "{} at {width}x{height} (detailed={detailed}) \
+                                     painted {:?} in a wide continuation cell",
+                                    fixture.id(),
+                                    cell.symbol
+                                );
+                            }
+                            previous_wide =
+                                unicode_width::UnicodeWidthStr::width(cell.symbol.as_str()) == 2;
+                        }
+                    }
                     assert_eq!(
                         captured_text(&cells),
                         capture(&conversation, detailed, width, height),
@@ -474,9 +493,53 @@ mod tests {
                 .expect("fixture");
             let conversation = fixture.conversation();
             let rows = capture(&conversation, true, width, height);
+            assert_eq!(
+                rows.len(),
+                usize::from(height),
+                "{id} at {width}x{height} must paint exactly one row per line"
+            );
+            let joined = rows.join("\n");
+            for marker in fixture.detailed_expectations() {
+                assert!(
+                    joined.contains(marker),
+                    "{id} at {width}x{height} detailed mode is missing `{marker}`:\n{joined}"
+                );
+            }
             println!("==== {id} {width}x{height} Detailed ====");
             for (index, row) in rows.iter().enumerate() {
                 println!("{index:02}|{}|", row.trim_end());
+            }
+        }
+    }
+
+    #[test]
+    fn small_sizes_render_without_panicking_and_keep_exact_cell_dimensions() {
+        for fixture in Fixture::all() {
+            let conversation = fixture.conversation();
+            for (width, height) in [(20_u16, 5_u16), (12, 3)] {
+                for detailed in [false, true] {
+                    let cells = capture_cells(&conversation, detailed, width, height);
+                    assert_eq!(
+                        cells.len(),
+                        usize::from(height),
+                        "{} at {width}x{height} (detailed={detailed})",
+                        fixture.id()
+                    );
+                    for row in &cells {
+                        assert_eq!(
+                            row.len(),
+                            usize::from(width),
+                            "{} at {width}x{height} (detailed={detailed})",
+                            fixture.id()
+                        );
+                    }
+                    assert_eq!(
+                        captured_text(&cells).len(),
+                        usize::from(height),
+                        "{} at {width}x{height} (detailed={detailed})",
+                        fixture.id()
+                    );
+                }
             }
         }
     }

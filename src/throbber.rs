@@ -262,11 +262,20 @@ pub fn stall_weight(since_ms: u128, reduced_motion: bool) -> u64 {
     ((since_ms - 3_000) * 1000 / 2_000).min(1000) as u64
 }
 
-/// Moves `previous` 10% of the way toward `target` (the painted smoothing).
+/// Time-based smoothing: the classic 10%-per-step approach, but the
+/// step count scales with `elapsed_ms` at a
+/// 150 ms frame cadence, so the fade runs at the same speed however
+/// often frames actually paint. Zero elapsed never moves the weight.
 #[must_use]
-pub fn smooth_stall(previous: u64, target: u64) -> u64 {
-    let delta = target as i64 - previous as i64;
-    (previous as i64 + delta / 10).clamp(0, 1000) as u64
+pub fn smooth_stall_elapsed(previous: u64, target: u64, elapsed_ms: u128) -> u64 {
+    if elapsed_ms == 0 || previous == target {
+        return previous.clamp(0, 1000);
+    }
+    let steps = elapsed_ms as f64 / 150.0;
+    let fraction = 1.0 - 0.9_f64.powf(steps);
+    let delta = (target as f64 - previous as f64) * fraction;
+    let moved = (previous as f64 + delta).round();
+    (moved as i64).clamp(0, 1000) as u64
 }
 
 /// Local 12-hour clock, e.g. `2:40 PM` (the `[hour repr:12 padding:none]:
@@ -535,8 +544,30 @@ mod tests {
             1000,
             "reduced motion jumps"
         );
-        assert_eq!(super::smooth_stall(0, 1000), 100);
-        assert_eq!(super::smooth_stall(1000, 0), 900);
+        assert_eq!(super::smooth_stall_elapsed(0, 1000, 150), 100);
+        assert_eq!(super::smooth_stall_elapsed(1000, 0, 150), 900);
+    }
+
+    #[test]
+    fn stall_smoothing_scales_with_elapsed_time() {
+        // Zero elapsed never moves the weight, however large the target.
+        assert_eq!(super::smooth_stall_elapsed(0, 1000, 0), 0);
+        assert_eq!(super::smooth_stall_elapsed(1000, 0, 0), 1000);
+        // One 150 ms frame matches the per-frame step (within rounding).
+        let stepped = super::smooth_stall_elapsed(0, 1000, 150);
+        assert!((100..=101).contains(&stepped), "one frame: {stepped}");
+        // Ten frames of elapsed time move most of the way in one step,
+        // and long gaps land on the target instead of crawling.
+        let ten = super::smooth_stall_elapsed(0, 1000, 1500);
+        assert!((600..=700).contains(&ten), "ten frames: {ten}");
+        assert_eq!(super::smooth_stall_elapsed(0, 1000, 60_000), 1000);
+        assert_eq!(super::smooth_stall_elapsed(1000, 0, 60_000), 0);
+        // Splitting the same elapsed time into steps converges too.
+        let mut value = 0;
+        for _ in 0..10 {
+            value = super::smooth_stall_elapsed(value, 1000, 150);
+        }
+        assert!((600..=700).contains(&value), "stepped value: {value}");
     }
 
     #[test]

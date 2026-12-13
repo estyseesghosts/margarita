@@ -129,6 +129,14 @@ pub(crate) fn detect_color_mode(env: &std::collections::HashMap<String, String>)
     }
 }
 
+thread_local! {
+    // Memoised `downsample` results: the frame loop downsamples every
+    // cell, and the palette is small, so each distinct colour pays the
+    // nearest-index search once per thread.
+    static DOWNSAMPLE_CACHE: std::cell::RefCell<std::collections::HashMap<Color, Color>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
 /// Maps one colour for the active mode: RGB roles stay as they are in
 /// truecolour, become the nearest xterm-256 index in 256 mode (cube vs
 /// grey ramp by squared distance), and become `Color::Reset` under
@@ -137,11 +145,25 @@ pub(crate) fn detect_color_mode(env: &std::collections::HashMap<String, String>)
 /// (modifiers are kept by the caller, on the cell).
 #[must_use]
 pub(crate) fn downsample(color: Color) -> Color {
-    match color_mode() {
-        ColorMode::Rgb => color,
-        ColorMode::Reset => Color::Reset,
-        ColorMode::Indexed256 => nearest_256(color),
-    }
+    DOWNSAMPLE_CACHE.with(|cache| {
+        if let Some(mapped) = cache.borrow().get(&color) {
+            return *mapped;
+        }
+        let mapped = match color_mode() {
+            ColorMode::Rgb => color,
+            ColorMode::Reset => Color::Reset,
+            ColorMode::Indexed256 => nearest_256(color),
+        };
+        let mut cache = cache.borrow_mut();
+        // Bounded memo: the palette is small, so a cache this large
+        // means colours are coming from content; clear rather than
+        // grow without limit for the process lifetime.
+        if cache.len() >= 512 {
+            cache.clear();
+        }
+        cache.insert(color, mapped);
+        mapped
+    })
 }
 
 /// The nearest xterm-256 index for an RGB colour; other colours pass
@@ -192,9 +214,11 @@ mod tests {
     use std::collections::HashMap;
 
     use super::detect_color_mode;
+    use super::downsample;
     use super::nearest_256;
     use super::Color;
     use super::ColorMode;
+    use super::DOWNSAMPLE_CACHE;
 
     fn env(pairs: &[(&str, &str)]) -> HashMap<String, String> {
         pairs
@@ -210,6 +234,21 @@ mod tests {
         assert_eq!(nearest_256(Color::Rgb(128, 128, 128)), Color::Indexed(244));
         assert_eq!(nearest_256(Color::Reset), Color::Reset);
         assert_eq!(nearest_256(Color::Indexed(59)), Color::Indexed(59));
+    }
+
+    #[test]
+    fn downsample_memoises_per_colour() {
+        let colour = Color::Rgb(12, 34, 56);
+        let first = downsample(colour);
+        let cached = DOWNSAMPLE_CACHE.with(|cache| cache.borrow().get(&colour).copied());
+        assert_eq!(cached, Some(first), "the first call populates the cache");
+        let size = DOWNSAMPLE_CACHE.with(|cache| cache.borrow().len());
+        assert_eq!(downsample(colour), first);
+        assert_eq!(
+            DOWNSAMPLE_CACHE.with(|cache| cache.borrow().len()),
+            size,
+            "the second call is served from the cache"
+        );
     }
 
     #[test]

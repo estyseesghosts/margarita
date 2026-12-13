@@ -397,7 +397,7 @@ struct RuntimeCounters {
 
 struct WelcomeCache {
     key: (String, String, String, usize),
-    lines: Vec<ratatui::text::Line<'static>>,
+    lines: std::sync::Arc<[ratatui::text::Line<'static>]>,
 }
 
 struct ParentConversation {
@@ -492,8 +492,29 @@ struct App {
     welcome_cache: Option<WelcomeCache>,
     /// Last server progress (changed snapshot or usage change); drives the stall fade.
     last_progress: Option<Instant>,
-    /// Last painted stall weight, smoothed 10% per frame toward the target.
+    /// Last painted stall weight, smoothed toward the target over time.
     painted_stall: u64,
+    /// When the stall weight was last painted, so smoothing is time-based
+    /// rather than per-frame.
+    last_stall_paint: Option<Instant>,
+    /// Set by `refresh` when a painted-relevant snapshot field changed;
+    /// the update arm consumes it instead of redrawing unconditionally.
+    refresh_dirty: bool,
+    /// Whether the terminal is focused; activity redraws pause unfocused.
+    focused: bool,
+    /// Whether the last painted frame showed the changes pane covering
+    /// the conversation (recorded in `draw` from the painted geometry).
+    changes_covering: bool,
+    /// Cache for the draw path's slash-command list: the snapshot key it
+    /// was built from and the commands themselves.
+    slash_cache_key: u64,
+    slash_cache: Vec<String>,
+    /// Per-frame queued projection computed by the conversation paint,
+    /// reused by the footer segment in the same frame.
+    frame_queued: Option<crate::queues::QueueProjection>,
+    /// Per-frame goal badge computed by the conversation paint, reused
+    /// by the notice row in the same frame.
+    frame_goal_badge: Option<Option<(String, bool)>>,
     /// `(server_now_ms, local Instant)` captured on every refresh, for busy_ms elapsed.
     server_clock: Option<(i64, Instant)>,
     /// Done-line facts kept after the turn ends until the next prompt/session.
@@ -597,6 +618,67 @@ struct App {
     composer_width: usize,
 }
 
+fn arc_ptr_eq<T: ?Sized>(left: &Arc<T>, right: &Arc<T>) -> bool {
+    Arc::ptr_eq(left, right)
+}
+
+fn arc_opt_ptr_eq<T: ?Sized>(left: &Option<Arc<T>>, right: &Option<Arc<T>>) -> bool {
+    match (left, right) {
+        (None, None) => true,
+        (Some(left), Some(right)) => Arc::ptr_eq(left, right),
+        _ => false,
+    }
+}
+
+/// Whether two snapshots differ in any field the draw path paints.
+/// `server_now_ms` and `publication_revision` move on every publish
+/// without changing a cell, so they are excluded; everything else that
+/// reaches the screen (revisions, catalogues, jobs, notices inputs)
+/// counts. Arc fields compare by identity: a republished allocation is
+/// conservatively a change, a cloned Arc is not.
+fn snapshot_painted_changed(
+    previous: &Option<Arc<ServerSnapshot>>,
+    next: &Option<Arc<ServerSnapshot>>,
+) -> bool {
+    let (Some(previous), Some(next)) = (previous, next) else {
+        return previous.is_some() != next.is_some();
+    };
+    previous.epoch != next.epoch
+        || previous.status != next.status
+        || previous.version != next.version
+        || previous.last_error != next.last_error
+        || previous.transcript_revision != next.transcript_revision
+        || previous.sessions_revision != next.sessions_revision
+        || previous.resources_revision != next.resources_revision
+        || previous.interactions_revision != next.interactions_revision
+        || previous.inbox_revision != next.inbox_revision
+        || previous.catalog_revision != next.catalog_revision
+        || previous.shell_output_revision != next.shell_output_revision
+        || previous.connection_revision != next.connection_revision
+        || !arc_ptr_eq(&previous.sessions, &next.sessions)
+        || !arc_ptr_eq(&previous.resources, &next.resources)
+        || !arc_ptr_eq(&previous.models, &next.models)
+        || !arc_ptr_eq(&previous.agents, &next.agents)
+        || !arc_ptr_eq(&previous.commands, &next.commands)
+        || !arc_ptr_eq(&previous.mcp_servers, &next.mcp_servers)
+        || !arc_ptr_eq(&previous.location_catalogs, &next.location_catalogs)
+        || !arc_ptr_eq(&previous.inbox, &next.inbox)
+        || !arc_ptr_eq(&previous.permissions, &next.permissions)
+        || !arc_ptr_eq(&previous.forms, &next.forms)
+        || !arc_ptr_eq(&previous.location_forms, &next.location_forms)
+        || !arc_ptr_eq(&previous.shell_outputs, &next.shell_outputs)
+        || !arc_ptr_eq(&previous.diagnostics, &next.diagnostics)
+        || !arc_opt_ptr_eq(&previous.active, &next.active)
+        || !arc_opt_ptr_eq(&previous.turn_work, &next.turn_work)
+        || previous.queue != next.queue
+        || previous.revert_phase != next.revert_phase
+        || previous.jobs != next.jobs
+        || previous.goal != next.goal
+        || previous.compaction != next.compaction
+        || previous.capabilities != next.capabilities
+        || previous.child_activity != next.child_activity
+}
+
 /// Whether a terminal event can change what is painted. Pointer motion
 /// alone must not redraw (any-motion tracking would burn CPU on every
 /// move); presses, drags, wheel, keys, resizes and pastes do.
@@ -604,7 +686,8 @@ fn event_needs_draw(event: &Event) -> bool {
     match event {
         Event::Mouse(mouse) => mouse.kind != MouseEventKind::Moved,
         Event::Key(key) => key.kind != KeyEventKind::Release,
-        Event::FocusGained | Event::FocusLost => false,
+        Event::FocusGained => true,
+        Event::FocusLost => false,
         _ => true,
     }
 }
@@ -701,6 +784,10 @@ pub(crate) async fn run(
             () = live_redraw(app.next_wakeup()) => {
                 needs_draw = true;
             }
+            () = draft_deadline(app.next_draft_deadline()) => {
+                // The loop top flushes due drafts; a draft deadline is
+                // storage work, never a reason to repaint by itself.
+            }
             event = events.next() => {
                 let Some(event) = event else {
                     loop_reason = "input stream ended";
@@ -730,6 +817,16 @@ pub(crate) async fn run(
                         app.mouse(service, &mut effects, mouse).await;
                     }
                     Event::Paste(text) => app.paste(service, &text).await,
+                    Event::FocusGained => {
+                        app.focused = true;
+                        needs_draw = true;
+                    }
+                    Event::FocusLost => {
+                        app.focused = false;
+                    }
+                    Event::Resize(..) => {
+                        app.selection = None;
+                    }
                     _ => {}
                 }
             }
@@ -755,7 +852,9 @@ pub(crate) async fn run(
                             return Err(service_stopped_error());
                         }
                         app.refresh(service, server).await;
-                        needs_draw = true;
+                        if std::mem::take(&mut app.refresh_dirty) {
+                            needs_draw = true;
+                        }
                     }
                     Err(RecvError::Closed) => {
                         return Err(service_stopped_error());
@@ -768,7 +867,12 @@ pub(crate) async fn run(
                         app.complete(service, completion).await;
                         needs_draw = true;
                     }
-                    Err(error) => app.task_failed(error),
+                    Err(error) => {
+                        app.task_failed(error);
+                        // A failed effect may only have changed the notice,
+                        // but that notice must reach the screen.
+                        needs_draw = true;
+                    }
                 }
                 app.refresh(service, server).await;
             }
@@ -862,7 +966,12 @@ fn draw(terminal: &mut DefaultTerminal, app: &mut App) -> Result<()> {
     // The terminal cursor stays hidden: some terminals show it travelling
     // over every rewritten cell (the throbber repaints each frame) and
     // blink it on every redraw. The prompt cursor is painted as a cell.
-    crossterm::queue!(std::io::stdout(), BeginSynchronizedUpdate, Hide)?;
+    // Through the terminal backend itself (one stdout owner, per
+    // docs/ratatui.md section 4.2), never a fresh stdout handle.
+    {
+        let backend = terminal.backend_mut();
+        crossterm::queue!(backend, BeginSynchronizedUpdate, Hide)?;
+    }
     app.soft_cursor = None;
     let drawn = terminal
         .draw(|frame| {
@@ -891,11 +1000,31 @@ fn draw(terminal: &mut DefaultTerminal, app: &mut App) -> Result<()> {
                 }
             }
         })
-        .map(|frame| frame.buffer.clone());
-    crossterm::execute!(std::io::stdout(), EndSynchronizedUpdate)?;
+        .map(|frame| {
+            // The full-buffer clone only happens while a selection exists
+            // to read back from it; a mouse-down frame recaptures it, so
+            // dragging and copy stay correct without cloning every frame.
+            app.selection.is_some().then(|| frame.buffer.clone())
+        });
+    {
+        let backend = terminal.backend_mut();
+        crossterm::execute!(backend, EndSynchronizedUpdate)?;
+    }
+    let captured = drawn?;
+    app.changes_covering = app.changes_open && app.transcript_area.is_empty();
     // Selected text is read back from exactly what was painted.
-    app.last_frame = Some(drawn?);
+    app.last_frame = captured;
     Ok(())
+}
+
+/// Waits for the next draft-save deadline, or forever when none is due.
+/// Kept separate from `live_redraw` so a storage deadline never forces
+/// a repaint the way a visual wakeup does.
+async fn draft_deadline(deadline: Option<Instant>) {
+    match deadline {
+        Some(deadline) => tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await,
+        None => std::future::pending().await,
+    }
 }
 
 async fn live_redraw(interval: Option<Duration>) {
@@ -946,6 +1075,14 @@ impl App {
             welcome_cache: None,
             last_progress: None,
             painted_stall: 0,
+            last_stall_paint: None,
+            refresh_dirty: false,
+            focused: true,
+            changes_covering: false,
+            slash_cache_key: 0,
+            slash_cache: Vec::new(),
+            frame_queued: None,
+            frame_goal_badge: None,
             server_clock: None,
             done_line: None,
             reduced_motion: std::env::var_os("MARGARITA_REDUCED_MOTION").is_some(),
@@ -1011,7 +1148,8 @@ impl App {
         {
             self.counters.refreshes = self.counters.refreshes.saturating_add(1);
         }
-        if service.coordinator_mut().refresh_overview() {
+        let overview_changed = service.coordinator_mut().refresh_overview();
+        if overview_changed {
             self.overview.sync(service.coordinator().overview());
         }
         let display_server = self.session.as_ref().map_or(server, SessionKey::server);
@@ -1025,6 +1163,13 @@ impl App {
             (None, None) => false,
             _ => true,
         };
+        let painted_changed = overview_changed || snapshot_painted_changed(&self.snapshot, &next);
+        if painted_changed {
+            self.refresh_dirty = true;
+            // Painted cells move under a live selection; drop it rather
+            // than copy from a frame that no longer matches the screen.
+            self.selection = None;
+        }
         if self
             .snapshot
             .as_ref()
@@ -1039,6 +1184,9 @@ impl App {
         if let Some(session) = &self.session {
             let previous = compaction::phase(self.snapshot.as_deref(), session);
             let current = compaction::phase(next.as_deref(), session);
+            if previous != current {
+                self.refresh_dirty = true;
+            }
             if previous != current && matches!(self.route, Route::Conversation) {
                 if let Some(notice) = current.and_then(compaction::notice) {
                     if matches!(
@@ -1076,6 +1224,9 @@ impl App {
                 self.session.as_ref(),
             ),
         };
+        if resolved {
+            self.refresh_dirty = true;
+        }
         if resolved && matches!(self.route, Route::Question(_) | Route::Permission(_)) {
             self.close_overlay();
         }
@@ -1162,6 +1313,7 @@ impl App {
             }) {
                 let initial = self.initial.take();
                 if let Some(initial) = initial {
+                    self.refresh_dirty = true;
                     if let Err(error) = self.open(service, initial).await {
                         self.notice_error(error.to_string());
                     }
@@ -1293,14 +1445,79 @@ impl App {
     }
 
     /// The sooner of the next spinner frame and the current notice's expiry.
+    /// Visual only: draft-save deadlines live in `next_draft_deadline` so
+    /// storage work never forces a repaint.
     fn next_wakeup(&self) -> Option<Duration> {
-        let draft = self
-            .draft_saves
-            .values()
-            .min()
-            .map(|due| due.saturating_duration_since(Instant::now()));
-        let wakeups = [self.activity_redraw(), self.notice_remaining(), draft];
+        let wakeups = [self.activity_redraw(), self.notice_remaining()];
         wakeups.into_iter().flatten().min()
+    }
+
+    /// The next draft-save deadline, if any draft is waiting to be written.
+    fn next_draft_deadline(&self) -> Option<Instant> {
+        self.draft_saves.values().min().copied()
+    }
+
+    /// Rows the overlay body can show this frame (five fixed chrome rows
+    /// around it); one before the first paint, so clamps stay safe.
+    fn overlay_body_rows(&self) -> usize {
+        usize::from(self.overlay_area.height.saturating_sub(5)).max(1)
+    }
+
+    /// Highest useful Help scroll offset: last line at the body's bottom.
+    fn help_scroll_max(&self) -> usize {
+        let commands = self
+            .snapshot
+            .as_ref()
+            .filter(|snapshot| snapshot.status == runtime::ConnectionStatus::Ready)
+            .zip(self.session.as_ref())
+            .and_then(|(snapshot, session)| snapshot.catalog_for(session))
+            .and_then(|catalog| catalog.commands.loaded())
+            .unwrap_or_default();
+        let rows = crate::help::rows(commands);
+        let width = if self.overlay_area.width > 0 {
+            self.overlay_area.width
+        } else {
+            self.transcript_area.width
+        };
+        let lines = if width >= 80 {
+            rows.len().div_ceil(3).max(1)
+        } else {
+            rows.len()
+        };
+        lines.saturating_sub(self.overlay_body_rows())
+    }
+
+    /// Highest useful Status scroll offset, from the same rows the
+    /// status overlay paints (an upper bound for the MCP section).
+    fn status_scroll_max(&self) -> usize {
+        let Some(snapshot) = &self.snapshot else {
+            return 0;
+        };
+        let Some(summary) = snapshot
+            .sessions
+            .iter()
+            .find(|summary| Some(&summary.key) == self.session.as_ref())
+        else {
+            return 0;
+        };
+        let mut lines = 5
+            + usize::from(summary.archived)
+            + usize::from(!snapshot.children_of(&summary.key).is_empty())
+            + usize::from(self.pending_models.contains_key(&summary.key))
+            + usize::from(
+                self.permission_policy
+                    .as_ref()
+                    .is_some_and(|policy| policy.session == summary.key),
+            )
+            + 2;
+        lines += snapshot
+            .catalog_for(&summary.key)
+            .map_or(1, |catalog| catalog.mcp_servers.items.len() + 2)
+            .max(1);
+        if !snapshot.diagnostics.is_empty() {
+            lines += 2 + snapshot.diagnostics.len();
+        }
+        lines.saturating_sub(self.overlay_body_rows())
     }
 
     /// Sets an informational notice.
@@ -1402,9 +1619,13 @@ impl App {
             // C1-05: no row clicks yet (C3 adds them). Wheel inside the
             // overlay scrolls Help, the proving content.
             if let Some(rows) = wheel_rows(mouse.kind) {
+                self.selection = None;
                 if matches!(self.route, Route::Help) {
                     if rows > 0 {
-                        self.help_scroll = self.help_scroll.saturating_add(rows as usize);
+                        self.help_scroll = self
+                            .help_scroll
+                            .saturating_add(rows as usize)
+                            .min(self.help_scroll_max());
                     } else {
                         self.help_scroll = self
                             .help_scroll
@@ -1421,6 +1642,7 @@ impl App {
                 let in_transcript =
                     !self.transcript_area.is_empty() && self.transcript_area.contains(at);
                 if in_transcript && !self.changes_focused {
+                    self.selection = None;
                     self.transcript.scroll(
                         rows,
                         self.transcript_area.width,
@@ -1454,6 +1676,7 @@ impl App {
                             self.notice_info(message);
                         }
                     }
+                    self.selection = None;
                 }
                 _ => {
                     self.selection = None;
@@ -1475,11 +1698,13 @@ impl App {
                     } else {
                         self.notice_info(message);
                     }
+                    self.selection = None;
                 }
             }
             kind => {
                 if let Some(rows) = wheel_rows(kind) {
                     if matches!(self.route, Route::Conversation) && !self.changes_focused {
+                        self.selection = None;
                         self.transcript.scroll(
                             rows,
                             self.transcript_area.width,
@@ -1898,18 +2123,29 @@ impl App {
         crate::throbber::now_ms().saturating_sub(instant.elapsed().as_millis())
     }
 
-    /// Current stall target and smoothed painted value (C2-07).
+    /// Current stall target and smoothed painted value (C2-07). The
+    /// smoothing step scales with the time since the last stall paint,
+    /// so a stalled frame rate cannot stall the fade itself.
     fn stall_now(&mut self) -> u64 {
         let target = self.last_progress.map_or(0, |since| {
             crate::throbber::stall_weight(since.elapsed().as_millis(), self.reduced_motion)
         });
-        self.painted_stall = crate::throbber::smooth_stall(self.painted_stall, target);
+        let now = Instant::now();
+        let elapsed_ms = self
+            .last_stall_paint
+            .map_or(u128::from(SPINNER_FRAME_MS), |paint| {
+                now.duration_since(paint).as_millis()
+            });
+        self.last_stall_paint = Some(now);
+        self.painted_stall =
+            crate::throbber::smooth_stall_elapsed(self.painted_stall, target, elapsed_ms);
         self.painted_stall
     }
 
     fn activity_redraw(&self) -> Option<Duration> {
         if !matches!(self.route, Route::Conversation)
-            || (self.changes_open && self.transcript_area.is_empty())
+            || !self.focused
+            || self.changes_covering
             || self.permission().is_some()
             || self.form().is_some()
         {
@@ -4706,8 +4942,14 @@ mod tests {
         for _ in 0..5 {
             terminal.draw(|frame| app.render(frame)).expect("warmup");
         }
+        // Streaming samples: mutate the scroll position between draws so
+        // every sample paints changed rows instead of re-presenting the
+        // identical frame through warm caches.
         let mut samples = Vec::with_capacity(100);
-        for _ in 0..100 {
+        for index in 0..100 {
+            let shift = if index % 2 == 0 { 3 } else { -3 };
+            app.transcript
+                .scroll(shift, app.transcript_area.width, app.transcript_area.height);
             let started = std::time::Instant::now();
             terminal
                 .draw(|frame| app.render(frame))
@@ -4716,20 +4958,37 @@ mod tests {
         }
         samples.sort_unstable();
         let at = |percent: usize| samples[samples.len() * percent / 100];
+        // Cold samples: a fresh backend per draw, first paint included.
+        let mut cold_samples = Vec::with_capacity(20);
+        for index in 0..20 {
+            let shift = if index % 2 == 0 { -3 } else { 3 };
+            app.transcript
+                .scroll(shift, app.transcript_area.width, app.transcript_area.height);
+            let mut fresh = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 36))
+                .expect("cold benchmark backend");
+            let started = std::time::Instant::now();
+            fresh.draw(|frame| app.render(frame)).expect("cold draw");
+            cold_samples.push(started.elapsed());
+        }
+        cold_samples.sort_unstable();
+        let cold_at = |percent: usize| cold_samples[cold_samples.len() * percent / 100];
         let row_count = app
             .snapshot
             .as_ref()
             .and_then(|snapshot| snapshot.active.as_ref())
             .map_or(0, |active| active.items.len());
-        let mut input_samples = Vec::with_capacity(30);
+        // Key+draw together: the latency a keystroke actually costs,
+        // repaint included.
+        let mut input_samples = Vec::with_capacity(80);
         let mut effects = JoinSet::new();
+        let location = LocationKey::try_new("/srv/long").expect("location");
         for _ in 0..80 {
             let started = std::time::Instant::now();
             app.key(
                 &mut service,
                 &mut effects,
                 server,
-                &LocationKey::try_new("/srv/long").expect("location"),
+                &location,
                 KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE),
             )
             .await
@@ -4738,22 +4997,30 @@ mod tests {
                 &mut service,
                 &mut effects,
                 server,
-                &LocationKey::try_new("/srv/long").expect("location"),
+                &location,
                 KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE),
             )
             .await
             .expect("benchmark backspace");
+            terminal
+                .draw(|frame| app.render(frame))
+                .expect("benchmark key draw");
             input_samples.push(started.elapsed());
         }
         input_samples.sort_unstable();
         let input_at = |percent: usize| input_samples[input_samples.len() * percent / 100];
         println!(
-            "margarita long-session draw ({row_count} rows, 120x36): p50={:?} p95={:?}",
+            "margarita long-session streaming draw ({row_count} rows, 120x36): p50={:?} p95={:?}",
             at(50),
             at(95)
         );
         println!(
-            "margarita long-session key edit latency: p50={:?} p95={:?}",
+            "margarita long-session cold draw ({row_count} rows, 120x36): p50={:?} p95={:?}",
+            cold_at(50),
+            cold_at(95)
+        );
+        println!(
+            "margarita long-session key+draw latency: p50={:?} p95={:?}",
             input_at(50),
             input_at(95)
         );
@@ -5672,6 +5939,25 @@ mod tests {
             .expect("scroll help");
         }
         assert!(app.help_scroll > 0);
+        assert_eq!(
+            app.help_scroll,
+            app.help_scroll_max(),
+            "down keys clamp at the last useful offset"
+        );
+        let wheel = crossterm::event::MouseEvent {
+            // ScrollUp moves toward older content, i.e. down the help
+            // list, so it clamps at the same maximum as the Down key.
+            kind: MouseEventKind::ScrollUp,
+            column: 5,
+            row: 5,
+            modifiers: KeyModifiers::NONE,
+        };
+        app.mouse(&mut service, &mut effects, wheel).await;
+        assert_eq!(
+            app.help_scroll,
+            app.help_scroll_max(),
+            "wheel scrolling clamps at the same offset"
+        );
         terminal
             .draw(|frame| app.render(frame))
             .expect("draw scrolled help");
@@ -6137,6 +6423,15 @@ mod tests {
             .await
             .expect("benchmark key");
             samples.push(started.elapsed());
+            app.key(
+                &mut service,
+                &mut effects,
+                server,
+                &location,
+                KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE),
+            )
+            .await
+            .expect("benchmark reset key");
         }
         samples.sort_unstable();
         let at = |percent: usize| samples[samples.len() * percent / 100];
@@ -7717,5 +8012,136 @@ mod tests {
         assert_eq!(wheel_rows(MouseEventKind::ScrollUp), Some(3));
         assert_eq!(wheel_rows(MouseEventKind::ScrollDown), Some(-3));
         assert_eq!(wheel_rows(MouseEventKind::Down(MouseButton::Left)), None);
+    }
+
+    #[test]
+    fn focus_events_and_draft_deadlines_stay_out_of_the_visual_wakeup() {
+        assert!(event_needs_draw(&crossterm::event::Event::FocusGained));
+        assert!(!event_needs_draw(&crossterm::event::Event::FocusLost));
+        let mut app = App::new(None, None);
+        app.route = Route::Conversation;
+        app.activity_started = Some(Instant::now());
+        assert!(app.activity_redraw().is_some());
+        assert!(app.next_wakeup().is_some());
+        app.focused = false;
+        assert!(
+            app.activity_redraw().is_none(),
+            "an unfocused window spends no frames on the spinner"
+        );
+        let due = Instant::now() + Duration::from_secs(60);
+        let session = SessionKey::new(
+            ServerId::new(),
+            SessionId::try_new("ses_focus").expect("session id"),
+        );
+        app.draft_saves.insert(session, due);
+        assert_eq!(app.next_draft_deadline(), Some(due));
+        assert!(
+            app.next_wakeup().is_none(),
+            "a draft deadline alone never forces a repaint"
+        );
+    }
+
+    #[tokio::test]
+    async fn refresh_flags_only_painted_changes_and_drops_the_selection() {
+        let fake = FakeServer::start(FakeConfig::long(1))
+            .await
+            .expect("fake OpenCode");
+        let (_state, mut service, session) = connect_fake(&fake);
+        let server = session.server();
+        let mut updates = service.subscribe();
+        service
+            .ready_snapshot(server)
+            .await
+            .expect("fake server ready");
+        let mut app = App::new(None, None);
+        app.open(&mut service, session.clone())
+            .await
+            .expect("open fixture conversation");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                app.refresh(&mut service, server).await;
+                if app.snapshot.is_some() {
+                    break;
+                }
+                updates.recv().await.expect("fixture snapshot");
+            }
+        })
+        .await
+        .expect("fixture snapshot loads");
+        let begin = ratatui::layout::Position::new(0, 0);
+        app.refresh_dirty = false;
+        app.selection = Some(crate::selection::Selection::begin(begin));
+        app.refresh(&mut service, server).await;
+        assert!(
+            !app.refresh_dirty,
+            "an unchanged snapshot must not flag a repaint"
+        );
+        assert!(
+            app.selection.is_some(),
+            "an unchanged refresh keeps the selection"
+        );
+        let mut changed: runtime::ServerSnapshot =
+            (**app.snapshot.as_ref().expect("loaded snapshot")).clone();
+        changed.transcript_revision = changed.transcript_revision.saturating_add(1);
+        app.snapshot = Some(Arc::new(changed));
+        app.refresh(&mut service, server).await;
+        assert!(
+            app.refresh_dirty,
+            "a painted-relevant change flags the repaint"
+        );
+        assert!(
+            app.selection.is_none(),
+            "a painted change drops the stale selection"
+        );
+        service.shutdown().await.expect("shut down fixture client");
+    }
+
+    #[tokio::test]
+    async fn wheel_scroll_and_completed_copy_clear_the_selection() {
+        let fake = FakeServer::start(FakeConfig::long(1))
+            .await
+            .expect("fake OpenCode");
+        let (_state, mut service, session) = connect_fake(&fake);
+        let server = session.server();
+        service
+            .ready_snapshot(server)
+            .await
+            .expect("fake server ready");
+        let mut app = App::new(None, None);
+        app.open(&mut service, session.clone())
+            .await
+            .expect("open fixture conversation");
+        let mut effects = JoinSet::new();
+        app.transcript_area = ratatui::layout::Rect::new(0, 0, 80, 20);
+        let begin = ratatui::layout::Position::new(0, 0);
+        app.selection = Some(crate::selection::Selection::begin(begin));
+        let wheel = crossterm::event::MouseEvent {
+            kind: MouseEventKind::ScrollDown,
+            column: 1,
+            row: 1,
+            modifiers: KeyModifiers::NONE,
+        };
+        app.mouse(&mut service, &mut effects, wheel).await;
+        assert!(app.selection.is_none(), "scrolling drops the selection");
+        // A completed copy (even an unavailable clipboard) clears too.
+        let mut buffer = ratatui::buffer::Buffer::empty(ratatui::layout::Rect::new(0, 0, 80, 25));
+        buffer.set_string(0, 0, "hello world", ratatui::style::Style::default());
+        app.last_frame = Some(buffer);
+        let mut selection = crate::selection::Selection::begin(begin);
+        selection.drag(ratatui::layout::Position::new(5, 0));
+        assert!(selection.dragged());
+        app.selection = Some(selection);
+        let release = crossterm::event::MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            column: 5,
+            row: 0,
+            modifiers: KeyModifiers::NONE,
+        };
+        app.mouse(&mut service, &mut effects, release).await;
+        assert!(
+            app.selection.is_none(),
+            "a completed copy drops the selection"
+        );
+        service.shutdown().await.expect("shut down fixture client");
     }
 }

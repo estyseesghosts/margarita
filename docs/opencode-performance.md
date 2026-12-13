@@ -142,6 +142,24 @@ Post-B1 (debounced background saves, same host): with storage p50 771 ns,
 p95 1.282 µs, max 8.256 µs — within 2× of the no-storage figure (p50 210 ns,
 p95 391 ns), satisfying the B0 verify criterion.
 
+## 2026-12-12 renderer repair baseline
+
+Re-run on Linux (Fedora, kernel 7.3.6, Rust 1.98.1), release and debug
+profiles, after the frame-planning, text-fitting, and render-path repair. The
+benchmark methodology changed with the repair: earlier "full frame render"
+samples drew the same warm frame repeatedly, and the keystroke samples timed
+the key handler without the draw it triggers. The figures below supersede
+those interpretations (the older tables remain as historical record).
+`measure_long_session_draw_latency` now reports a streaming frame (scroll
+mutated between draws), a cold frame (fresh backend per draw), and key plus
+draw together.
+
+| Path | Debug p50 | Debug p95 | Release p50 | Release p95 |
+|---|---|---|---|---|
+| Streaming draw (200 rows, 120x36) | 778.6 µs | 1.026 ms | 111.0 µs | 160.6 µs |
+| Cold draw (200 rows, 120x36) | 737.2 µs | 852.3 µs | 108.3 µs | 110.9 µs |
+| Key + draw latency | 685.0 µs | 886.2 µs | 83.0 µs | 90.2 µs |
+
 ## Still not measured
 
 - Live-service frame cadence and network delay.

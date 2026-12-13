@@ -1,5 +1,5 @@
 //! Shared drawing primitives: text fitting, rules, bylines, list rows,
-//! key-value rows, a centred scrolling window and a height ratchet.
+//! key-value rows and a centred scrolling window.
 //!
 //! These draw lines only; callers place them. All widths are display
 //! cells (`unicode_width`), never bytes, and a wide character is never
@@ -19,6 +19,9 @@ fn char_width(character: char) -> usize {
 
 /// The prefix of `text` fitting in `cells`, by display cells.
 fn take_cells(text: &str, cells: usize) -> String {
+    if text.width() <= cells {
+        return text.to_owned();
+    }
     let mut out = String::new();
     let mut used = 0usize;
     for character in text.chars() {
@@ -34,6 +37,9 @@ fn take_cells(text: &str, cells: usize) -> String {
 
 /// The suffix of `text` fitting in `cells`, by display cells.
 fn take_last_cells(text: &str, cells: usize) -> String {
+    if text.width() <= cells {
+        return text.to_owned();
+    }
     let mut reversed = String::new();
     let mut used = 0usize;
     for character in text.chars().rev() {
@@ -64,7 +70,6 @@ pub fn truncate_end(text: &str, cells: usize) -> String {
 
 /// Keeps the end, starting with `…` when cut. For paths: the file name stays.
 #[must_use]
-#[allow(dead_code)] // C1-05/C1-06 (or later C2/C3) consumer
 pub fn truncate_start(text: &str, cells: usize) -> String {
     if text.width() <= cells {
         return text.to_owned();
@@ -78,44 +83,25 @@ pub fn truncate_start(text: &str, cells: usize) -> String {
     format!("…{}", take_last_cells(text, cells - 1))
 }
 
-/// Keeps both ends with `…` in the middle.
-#[must_use]
-#[allow(dead_code)] // C1-05/C1-06 (or later C2/C3) consumer
-pub fn truncate_middle(text: &str, cells: usize) -> String {
-    if text.width() <= cells {
-        return text.to_owned();
-    }
-    if cells == 0 {
-        return String::new();
-    }
-    if cells == 1 {
-        return "…".to_owned();
-    }
-    let budget = cells - 1;
-    let head = budget.div_ceil(2);
-    let tail = budget - head;
-    format!("{}…{}", take_cells(text, head), take_last_cells(text, tail))
-}
-
 /// A full-width line of one repeated character.
 #[must_use]
-#[allow(dead_code)] // C1-05/C1-06 (or later C2/C3) consumer
 pub fn rule(width: u16, glyph: char, color: Color) -> Line<'static> {
     let cells = usize::from(width);
     let glyph_width = char_width(glyph);
-    let repeated = if glyph_width == 0 {
-        glyph.to_string().repeat(cells)
+    // A zero-width (or unknown-width) glyph paints nothing: repeating
+    // it could only build a long invisible string. A wide glyph
+    // repeats floor(cells / glyph_width) times, never split, so the
+    // line is at most `cells` wide and may end a cell short.
+    let repeated = if cells == 0 || glyph_width == 0 {
+        String::new()
     } else {
-        glyph
-            .to_string()
-            .repeat(cells.checked_div(glyph_width).unwrap_or(0))
+        glyph.to_string().repeat(cells / glyph_width)
     };
     Line::from(Span::styled(repeated, Style::default().fg(color)))
 }
 
 /// Joins the non-empty parts with " · ", all in DIM.
 #[must_use]
-#[allow(dead_code)] // C1-05/C1-06 (or later C2/C3) consumer
 pub fn byline(parts: &[&str]) -> Line<'static> {
     let style = Style::default().fg(crate::theme::DIM);
     let mut spans = Vec::new();
@@ -129,7 +115,6 @@ pub fn byline(parts: &[&str]) -> Line<'static> {
 }
 
 /// One selectable list row.
-#[allow(dead_code)] // C1-05/C1-06 (or later C2/C3) consumer
 pub struct Row<'a> {
     /// The row's main text.
     pub label: &'a str,
@@ -145,7 +130,6 @@ pub struct Row<'a> {
 /// The label column is `label_width` cells wide; the detail is DIM.
 /// Selected: label in SELECTION and bold. Disabled: everything DIM.
 #[must_use]
-#[allow(dead_code)] // C1-05/C1-06 (or later C2/C3) consumer
 pub fn list_row(row: &Row<'_>, label_width: usize, width: usize) -> Line<'static> {
     let prefix = if row.selected { "❯ " } else { "  " };
     let label = if row.label.width() > label_width {
@@ -186,11 +170,30 @@ pub fn list_row(row: &Row<'_>, label_width: usize, width: usize) -> Line<'static
 /// Clips styled spans to `width` display cells without splitting a wide
 /// character.
 fn clip_spans(spans: Vec<Span<'static>>, width: usize) -> Vec<Span<'static>> {
+    // Fast path: everything already fits, so the spans pass through
+    // untouched instead of being rebuilt character by character.
+    let total: usize = spans
+        .iter()
+        .map(|span| UnicodeWidthStr::width(span.content.as_ref()))
+        .sum();
+    if total <= width {
+        return spans;
+    }
     let mut out = Vec::new();
     let mut used = 0usize;
     for span in spans {
         if used >= width {
             break;
+        }
+        // Fast path per span: a span that fits whole keeps its
+        // original string instead of a rebuilt copy.
+        let span_width = UnicodeWidthStr::width(span.content.as_ref());
+        if used + span_width <= width {
+            used += span_width;
+            if !span.content.is_empty() {
+                out.push(span);
+            }
+            continue;
         }
         let mut text = String::new();
         for character in span.content.chars() {
@@ -210,7 +213,6 @@ fn clip_spans(spans: Vec<Span<'static>>, width: usize) -> Vec<Span<'static>> {
 
 /// First index to show so `selected` is centred in `rows`, clamped to the list.
 #[must_use]
-#[allow(dead_code)] // C1-05/C1-06 (or later C2/C3) consumer
 pub fn centred_window(selected: usize, len: usize, rows: usize) -> usize {
     if len == 0 || rows == 0 || len <= rows {
         return 0;
@@ -222,7 +224,6 @@ pub fn centred_window(selected: usize, len: usize, rows: usize) -> usize {
 
 /// Two columns: key in DIM padded to `key_width`, value in TEXT.
 #[must_use]
-#[allow(dead_code)] // C1-05/C1-06 (or later C2/C3) consumer
 pub fn key_value(key: &str, value: &str, key_width: usize) -> Line<'static> {
     let key_column = if key.width() > key_width {
         truncate_end(key, key_width)
@@ -233,27 +234,6 @@ pub fn key_value(key: &str, value: &str, key_width: usize) -> Line<'static> {
         Span::styled(key_column, Style::default().fg(crate::theme::DIM)),
         Span::styled(value.to_owned(), Style::default().fg(crate::theme::TEXT)),
     ])
-}
-
-/// A height that never shrinks while something is visible.
-#[derive(Default)]
-#[allow(dead_code)] // C1-05/C1-06 (or later C2/C3) consumer
-pub struct Ratchet {
-    max: u16,
-}
-
-#[allow(dead_code)] // consumed by later layout work
-impl Ratchet {
-    /// Returns max(height, every height seen since the last reset).
-    pub fn hold(&mut self, height: u16) -> u16 {
-        self.max = self.max.max(height);
-        self.max
-    }
-
-    /// Forgets every held height.
-    pub fn reset(&mut self) {
-        self.max = 0;
-    }
 }
 
 #[cfg(test)]
@@ -268,9 +248,7 @@ mod tests {
     use super::list_row;
     use super::rule;
     use super::truncate_end;
-    use super::truncate_middle;
     use super::truncate_start;
-    use super::Ratchet;
     use super::Row;
 
     fn text(line: &ratatui::text::Line<'_>) -> String {
@@ -290,10 +268,6 @@ mod tests {
         assert_eq!(truncate_start("abc", 0), "");
         assert_eq!(truncate_start("abc", 1), "…");
         assert_eq!(truncate_start("abc", 2), "…c");
-        assert_eq!(truncate_middle("abcdef", 0), "");
-        assert_eq!(truncate_middle("abcdef", 1), "…");
-        assert_eq!(truncate_middle("abcdef", 4), "ab…f");
-        assert_eq!(truncate_middle("abcdef", 6), "abcdef");
     }
 
     #[test]
@@ -305,10 +279,8 @@ mod tests {
         assert_eq!(truncate_start("a界b", 4), "a界b");
         assert_eq!(truncate_start("a界b", 5), "a界b");
         assert_eq!(truncate_start("x界b界", 4), "…b界");
-        assert_eq!(truncate_middle("a界b界c", 5), "a…c");
         assert_eq!(truncate_end("😀x", 2), "…");
         assert_eq!(truncate_end("😀x", 3), "😀x");
-        assert_eq!(truncate_middle("", 5), "");
         assert_eq!(truncate_end("", 0), "");
     }
 
@@ -319,6 +291,13 @@ mod tests {
         assert_eq!(line.spans[0].style.fg, Some(crate::theme::PERMISSION));
         assert_eq!(text(&rule(0, '─', crate::theme::DIM)), "");
         assert_eq!(text(&rule(3, '─', crate::theme::DIM)), "───");
+        // Wide glyphs are never split: floor(5/2) copies, 4 cells.
+        let wide = rule(5, '界', crate::theme::DIM);
+        assert_eq!(text(&wide), "界界");
+        assert_eq!(text(&wide).width(), 4);
+        assert_eq!(text(&rule(1, '界', crate::theme::DIM)), "");
+        // Zero-width glyphs paint nothing instead of a long invisible string.
+        assert_eq!(text(&rule(5, '\u{200b}', crate::theme::DIM)), "");
     }
 
     #[test]
@@ -399,17 +378,6 @@ mod tests {
         assert_eq!(line.spans[1].style.fg, Some(crate::theme::TEXT));
         assert_eq!(text(&key_value("LongerKey", "v", 4)), "Lon…v");
         assert_eq!(text(&key_value("界", "v", 4)), "界  v");
-    }
-
-    #[test]
-    fn ratchet_holds_until_reset() {
-        let mut ratchet = Ratchet::default();
-        assert_eq!(ratchet.hold(3), 3);
-        assert_eq!(ratchet.hold(1), 3);
-        assert_eq!(ratchet.hold(5), 5);
-        assert_eq!(ratchet.hold(2), 5);
-        ratchet.reset();
-        assert_eq!(ratchet.hold(2), 2);
     }
 
     #[test]

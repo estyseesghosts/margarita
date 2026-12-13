@@ -7,7 +7,6 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::collections::HashMap;
-use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::Duration;
 use std::time::Instant;
@@ -32,12 +31,10 @@ use ratatui::text::Line;
 use ratatui::text::Span;
 use ratatui::widgets::Block;
 use ratatui::widgets::Borders;
-use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 use runtime::ActiveConversation;
 use runtime::ShellOutputView;
 use unicode_segmentation::UnicodeSegmentation;
-use unicode_width::UnicodeWidthChar;
 use unicode_width::UnicodeWidthStr;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -128,14 +125,64 @@ struct StreamPrefix {
     lines: Arc<[LayoutLine]>,
 }
 
-#[derive(Debug)]
-struct CachedLayout {
+type StickyCacheKey = (PresentationId, usize, usize, usize, u64);
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct LayoutCacheKey {
     id: PresentationId,
     revision: u64,
     width: u16,
     detailed: bool,
     child_page: usize,
-    lines: Arc<[LayoutLine]>,
+    shell_size: Option<u64>,
+    background_hint: bool,
+    reduced_motion: bool,
+}
+
+#[derive(Debug, Default)]
+struct LayoutCache {
+    /// Lines plus the tick of last use. Hits promote an entry by
+    /// restamping its tick; eviction removes the smallest tick, so
+    /// the hit path stays a plain hash lookup.
+    map: HashMap<LayoutCacheKey, (Arc<[LayoutLine]>, u64)>,
+    tick: u64,
+}
+
+impl LayoutCache {
+    fn clear(&mut self) {
+        self.map.clear();
+        self.tick = 0;
+    }
+
+    fn get(&mut self, key: &LayoutCacheKey) -> Option<Arc<[LayoutLine]>> {
+        self.tick = self.tick.saturating_add(1);
+        let tick = self.tick;
+        self.map.get_mut(key).map(|(lines, last_used)| {
+            *last_used = tick;
+            Arc::clone(lines)
+        })
+    }
+
+    fn insert(&mut self, key: LayoutCacheKey, lines: Arc<[LayoutLine]>) {
+        self.tick = self.tick.saturating_add(1);
+        let tick = self.tick;
+        if let Some(existing) = self.map.get_mut(&key) {
+            *existing = (lines, tick);
+            return;
+        }
+        while self.map.len() >= LAYOUT_CACHE_ROWS {
+            let Some(oldest) = self
+                .map
+                .iter()
+                .min_by_key(|(_, (_, last_used))| *last_used)
+                .map(|(key, _)| key.clone())
+            else {
+                break;
+            };
+            self.map.remove(&oldest);
+        }
+        self.map.insert(key, (lines, tick));
+    }
 }
 
 /// Semantic transcript state plus a terminal-local reading position.
@@ -151,7 +198,15 @@ pub struct TranscriptView {
     anchor: Option<Anchor>,
     follow_tail: bool,
     /// The session header painted above the first row (`WelcomePanel`).
-    header: Vec<Line<'static>>,
+    header: Arc<[Line<'static>]>,
+    /// Message-row total maintained in apply, so the new-message pill is
+    /// an O(1) read instead of a full-history scan on every frame.
+    message_total: usize,
+    /// Bumped on every applied snapshot; part of the sticky-prompt cache key.
+    snapshot_rev: u64,
+    /// Cached sticky-prompt row keyed by anchor identity, reading position
+    /// and snapshot revision.
+    sticky_cache: RefCell<Option<(StickyCacheKey, Option<usize>)>>,
     /// How many header lines are scrolled into view above row 0.
     header_shown: usize,
     /// Message-row count when the reader left the live tail.
@@ -183,7 +238,7 @@ pub struct TranscriptView {
     /// row. It is never a notice and never reserves composer space.
     activity: Option<crate::throbber::Facts>,
     reduced_motion: bool,
-    layout_cache: RefCell<VecDeque<CachedLayout>>,
+    layout_cache: RefCell<LayoutCache>,
     stream_prefix: RefCell<Option<StreamPrefix>>,
 }
 
@@ -204,7 +259,10 @@ impl TranscriptView {
             session: None,
             anchor: None,
             follow_tail: true,
-            header: Vec::new(),
+            header: Arc::from(Vec::new()),
+            message_total: 0,
+            snapshot_rev: 0,
+            sticky_cache: RefCell::new(None),
             header_shown: 0,
             messages_when_left: None,
             pill: None,
@@ -220,7 +278,7 @@ impl TranscriptView {
             child_pages: BTreeMap::new(),
             activity: None,
             reduced_motion: std::env::var_os("MARGARITA_REDUCED_MOTION").is_some(),
-            layout_cache: RefCell::new(VecDeque::new()),
+            layout_cache: RefCell::new(LayoutCache::default()),
             stream_prefix: RefCell::new(None),
         }
     }
@@ -256,6 +314,8 @@ impl TranscriptView {
             conversation.items.clone()
         });
         self.reindex();
+        self.snapshot_rev = self.snapshot_rev.wrapping_add(1);
+        self.message_total = self.compute_message_total();
         self.session = active.map(|conversation| conversation.key.clone());
 
         if old_session != self.session {
@@ -273,7 +333,7 @@ impl TranscriptView {
 
     /// Sets the session header for the current width. It only appears once
     /// the oldest history is loaded, scrolling away with the conversation.
-    pub fn set_header(&mut self, header: Vec<Line<'static>>) {
+    pub fn set_header(&mut self, header: Arc<[Line<'static>]>) {
         self.header_shown = self.header_shown.min(header.len());
         self.header = header;
     }
@@ -287,6 +347,9 @@ impl TranscriptView {
         let detailed = self.detailed;
         let _ = self.state.apply(None, detailed, &[]);
         self.items = TranscriptRows::new();
+        self.message_total = 0;
+        self.snapshot_rev = self.snapshot_rev.wrapping_add(1);
+        *self.sticky_cache.get_mut() = None;
         self.source_index.clear();
         self.session = None;
         self.anchor = None;
@@ -722,6 +785,12 @@ impl TranscriptView {
     /// Ctrl+End) returns to the tail.
     /// Count of Content rows whose source is user/assistant text.
     fn message_count(&self) -> usize {
+        self.message_total
+    }
+
+    /// The one full-history count, run on snapshot apply; the pill reads
+    /// the maintained total thereafter.
+    fn compute_message_total(&self) -> usize {
         (0..self.state.ids().len())
             .filter(|&index| {
                 self.state
@@ -918,7 +987,7 @@ impl TranscriptView {
         let sticky = if self.header_shown > 0 {
             None
         } else {
-            self.sticky_prompt(row_index, line_index)
+            self.sticky_prompt(&anchor, row_index, line_index)
         };
         let mut y = area.y;
         if self.header_shown > 0 {
@@ -952,21 +1021,37 @@ impl TranscriptView {
 
     /// The newest user prompt the reader has scrolled past, if any. Only the
     /// reading position pins it: a followed tail lets the prompt scroll away.
-    fn sticky_prompt(&self, top_row: usize, top_line: usize) -> Option<usize> {
+    fn sticky_prompt(&self, anchor: &Anchor, top_row: usize, top_line: usize) -> Option<usize> {
+        let key = (
+            anchor.id.clone(),
+            anchor.byte_offset,
+            top_row,
+            top_line,
+            self.snapshot_rev,
+        );
+        if let Some((cached_key, value)) = self.sticky_cache.borrow().as_ref() {
+            if *cached_key == key {
+                return *value;
+            }
+        }
         // Line 0 is the block's blank row and line 1 its `> ` line; once that
         // line is above the viewport the prompt itself has been passed.
-        let first = if top_line > 1 {
-            top_row
-        } else {
-            top_row.checked_sub(1)?
-        };
-        (0..=first).rev().find(|&index| {
-            self.state
-                .row(index)
-                .filter(|row| row.kind == PresentationKind::Content)
-                .and_then(|row| self.source_item(row))
-                .is_some_and(|item| item.kind == ItemKind::UserText)
-        })
+        let value = (|| {
+            let first = if top_line > 1 {
+                top_row
+            } else {
+                top_row.checked_sub(1)?
+            };
+            (0..=first).rev().find(|&index| {
+                self.state
+                    .row(index)
+                    .filter(|row| row.kind == PresentationKind::Content)
+                    .and_then(|row| self.source_item(row))
+                    .is_some_and(|item| item.kind == ItemKind::UserText)
+            })
+        })();
+        *self.sticky_cache.borrow_mut() = Some((key, value));
+        value
     }
 
     /// Paints the prompt's first line over the top row, clipped to one row.
@@ -1000,7 +1085,10 @@ impl TranscriptView {
             return;
         };
         // The selected item's first painted line takes the reference focus
-        // treatment: accent text, `▸` in the focus slot and an `(Enter)` hint.
+        // treatment: accent text, a marker in the focus slot and an (Enter)
+        // hint. The hint is appended only when the whole line plus hint
+        // fits the row; otherwise the title is truncated cumulatively to
+        // the row width and the hint is omitted.
         let focused = line.hit.is_some()
             && line.hit == self.focused
             && !self
@@ -1010,20 +1098,46 @@ impl TranscriptView {
         if let Some(hit) = &line.hit {
             self.line_hits.push((y, hit.clone()));
         }
+        let width_limit = usize::from(area.width);
+        let rect = Rect::new(area.x, y, area.width, 1);
         if focused {
             let accent = Style::default().fg(crate::theme::ACCENT);
-            let mut spans: Vec<Span<'_>> = line
+            let mut spans: Vec<Span<'static>> = line
                 .spans
                 .iter()
-                .map(|span| Span::styled(span.content.as_ref(), span.style.patch(accent)))
+                .map(|span| {
+                    Span::styled(span.content.as_ref().to_owned(), span.style.patch(accent))
+                })
                 .collect();
             if let Some(first) = spans.first_mut() {
                 if let Some(rest) = first.content.strip_prefix("   ") {
+                    let rest = rest.to_owned();
                     first.content = format!("▸  {rest}").into();
                 }
             }
-            spans.push(Span::styled("  (Enter)", accent));
-            frame.render_widget(Line::from(spans), Rect::new(area.x, y, area.width, 1));
+            let used: usize = spans
+                .iter()
+                .map(|span| display_width(span.content.as_ref()))
+                .sum();
+            const HINT: &str = "  (Enter)";
+            if used + HINT.width() <= width_limit {
+                spans.push(Span::styled(HINT, accent));
+            } else {
+                spans = fit_spans(spans, width_limit);
+            }
+            frame.buffer_mut().set_style(rect, accent);
+            let mut x = area.x;
+            for span in &spans {
+                if x >= area.x.saturating_add(area.width) {
+                    break;
+                }
+                let room = usize::from(area.x.saturating_add(area.width).saturating_sub(x));
+                let (next, _) =
+                    frame
+                        .buffer_mut()
+                        .set_stringn(x, y, span.content.as_ref(), room, span.style);
+                x = next;
+            }
             return;
         }
         // Block separators stay unstyled so a user prompt's background never
@@ -1034,16 +1148,25 @@ impl TranscriptView {
         } else {
             self.row_style(row)
         };
-        let text = Line::from(
-            line.spans
-                .iter()
-                .map(|span| Span::styled(span.content.as_ref(), span.style))
-                .collect::<Vec<_>>(),
-        );
-        frame.render_widget(
-            Paragraph::new(text).style(style),
-            Rect::new(area.x, y, area.width, 1),
-        );
+        // Paint spans directly into the buffer: no per-row Vec or Paragraph
+        // allocation for the unfocused path.
+        frame.buffer_mut().set_style(rect, style);
+        let mut x = area.x;
+        let right = area.x.saturating_add(area.width);
+        for span in &line.spans {
+            if x >= right {
+                break;
+            }
+            let room = usize::from(right.saturating_sub(x));
+            let (next, _) = frame.buffer_mut().set_stringn(
+                x,
+                y,
+                span.content.as_ref(),
+                room,
+                style.patch(span.style),
+            );
+            x = next;
+        }
     }
 
     fn row_lines(&self, row_index: usize, width: u16) -> Arc<[LayoutLine]> {
@@ -1087,20 +1210,22 @@ impl TranscriptView {
                     && projection::classify(&child.name) == ToolCategory::Shell
             });
         let child_page = self.child_pages.get(&row.id).copied().unwrap_or(0);
-        let mut cache = self.layout_cache.borrow_mut();
+        // The complete cache key covers every Context input that can change
+        // the layout. The lookup runs before any content work (including
+        // sanitize) for cacheable rows.
+        let cache_key = LayoutCacheKey {
+            id: row.id.clone(),
+            revision: row.content_rev,
+            width,
+            detailed: self.detailed,
+            child_page,
+            shell_size,
+            background_hint: context.background_hint,
+            reduced_motion: self.reduced_motion,
+        };
         if cacheable {
-            if let Some(index) = cache.iter().position(|entry| {
-                entry.id == row.id
-                    && entry.revision == row.content_rev
-                    && entry.width == width
-                    && entry.detailed == self.detailed
-                    && entry.child_page == child_page
-            }) {
-                if let Some(entry) = cache.remove(index) {
-                    let lines = Arc::clone(&entry.lines);
-                    cache.push_front(entry);
-                    return lines;
-                }
+            if let Some(lines) = self.layout_cache.borrow_mut().get(&cache_key) {
+                return lines;
             }
         }
         let (lines, length) = match row.kind {
@@ -1126,19 +1251,26 @@ impl TranscriptView {
             }
             _ => self.content_lines(row, item, context.width),
         };
+        // Shell/routine rows report no source length; measure the
+        // laid-out lines so the per-row byte bound covers them too.
+        let length = if length == 0 {
+            lines
+                .iter()
+                .map(|line| {
+                    line.spans
+                        .iter()
+                        .map(|span| span.content.len())
+                        .sum::<usize>()
+                })
+                .sum()
+        } else {
+            length
+        };
         let lines = Arc::from(lines);
         if cacheable && length <= MAX_CACHED_ROW_BYTES {
-            if cache.len() == LAYOUT_CACHE_ROWS {
-                cache.pop_back();
-            }
-            cache.push_front(CachedLayout {
-                id: row.id.clone(),
-                revision: row.content_rev,
-                width,
-                detailed: self.detailed,
-                child_page,
-                lines: Arc::clone(&lines),
-            });
+            self.layout_cache
+                .borrow_mut()
+                .insert(cache_key, Arc::clone(&lines));
         }
         lines
     }
@@ -1559,34 +1691,109 @@ fn byte_of_char(source: &str, index: usize) -> usize {
         .map_or(source.len(), |(offset, _)| offset)
 }
 
+/// Display width of one extended grapheme cluster. A tab is handled by
+/// callers, which know the current column.
+fn grapheme_width(grapheme: &str) -> usize {
+    if grapheme == "\t" {
+        return 0;
+    }
+    UnicodeWidthStr::width(grapheme)
+}
+
+/// Display width of a whole string, expanding tabs to the next multiple
+/// of four columns from column zero.
+pub(super) fn display_width(text: &str) -> usize {
+    display_width_at(text, 0)
+}
+
+/// Like [`display_width`], but tab stops are measured from `start_column`,
+/// matching where the text will actually be painted.
+fn display_width_at(text: &str, start_column: usize) -> usize {
+    let mut column = start_column;
+    for grapheme in text.graphemes(true) {
+        if grapheme == "\t" {
+            column += 4 - (column % 4);
+        } else {
+            column += grapheme_width(grapheme);
+        }
+    }
+    column - start_column
+}
+
+/// Fits spans cumulatively into `width` cells: each span is clipped to the
+/// room left by the spans before it, and spans past the budget drop out.
+/// The result never exceeds `width` unless a single span's first grapheme
+/// cannot fit at all, in which case it clips to the ellipsis.
+pub(super) fn fit_spans(spans: Vec<Span<'static>>, width: usize) -> Vec<Span<'static>> {
+    let mut fitted: Vec<Span<'static>> = Vec::with_capacity(spans.len());
+    let mut used = 0usize;
+    for span in spans {
+        if used >= width {
+            break;
+        }
+        let room = width - used;
+        let cells = display_width(span.content.as_ref());
+        if cells <= room {
+            used += cells;
+            fitted.push(span);
+        } else {
+            let clipped = clip(span.content.as_ref(), room);
+            fitted.push(Span::styled(clipped, span.style));
+            break;
+        }
+    }
+    fitted
+}
+
 fn clip(text: &str, cells: usize) -> String {
+    if cells == 0 {
+        return String::new();
+    }
     let mut clipped = String::new();
-    let mut width = 0;
+    let mut width = 0usize;
     // Reserve one cell for the ellipsis so a clipped row never paints past
     // its allocated rectangle.
     let limit = cells.saturating_sub(1);
     let mut omitted = false;
-    for character in text.chars() {
-        let cells_used = character.width().unwrap_or(0);
+    for grapheme in text.graphemes(true) {
+        if grapheme == "\t" {
+            let padding = 4 - (width % 4);
+            if width + padding > limit {
+                omitted = true;
+                break;
+            }
+            for _ in 0..padding {
+                clipped.push(' ');
+            }
+            width += padding;
+            continue;
+        }
+        let cells_used = grapheme_width(grapheme);
         if width + cells_used > limit {
             omitted = true;
             break;
         }
-        clipped.push(character);
+        clipped.push_str(grapheme);
         width += cells_used;
     }
     if omitted {
         clipped.push('…');
+        // A grapheme wider than the limit in a one-cell budget yields just
+        // the ellipsis, which always fits a nonzero budget.
     }
     clipped
 }
 
 fn sanitize(text: &str) -> String {
     let mut safe = String::with_capacity(text.len());
-    for character in text.chars() {
+    let mut chars = text.chars().peekable();
+    while let Some(character) = chars.next() {
         match character {
             '\n' | '\t' => safe.push(character),
-            '\u{1b}' => safe.push('␛'),
+            '\u{1b}' => {
+                consume_escape_sequence(&mut chars);
+                safe.push('␛');
+            }
             '\u{7f}' => safe.push('␡'),
             character if character.is_control() => {
                 let visible = char::from_u32(0x2400 + u32::from(character)).unwrap_or('�');
@@ -1601,6 +1808,49 @@ fn sanitize(text: &str) -> String {
     safe
 }
 
+/// Consumes the rest of one ANSI escape sequence after the ESC, so the
+/// whole sequence is replaced by a single visible marker and a parameter
+/// byte can never leak into painted text as its own character.
+fn consume_escape_sequence(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
+    let Some(next) = chars.next() else {
+        return;
+    };
+    match next {
+        '[' => {
+            // CSI: parameter/intermediate bytes until a final byte.
+            for character in chars.by_ref() {
+                if ('\u{40}'..='\u{7e}').contains(&character) {
+                    break;
+                }
+            }
+        }
+        ']' => {
+            // OSC: until BEL, or ESC backslash (ST).
+            let mut previous = '\0';
+            for character in chars.by_ref() {
+                if character == '\u{7}' || (previous == '\u{1b}' && character == '\\') {
+                    break;
+                }
+                previous = character;
+            }
+        }
+        _ => {
+            // Character-set designations and other sequences: intermediate
+            // bytes (0x20-0x2F) then one final byte (0x30-0x7E). A lone
+            // final byte is consumed as the whole sequence.
+            if ('\u{30}'..='\u{7e}').contains(&next) {
+                return;
+            }
+            if ('\u{20}'..='\u{2f}').contains(&next) {
+                for character in chars.by_ref() {
+                    if ('\u{30}'..='\u{7e}').contains(&character) {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+}
 fn is_bidi_control(character: char) -> bool {
     matches!(
         character,
@@ -1610,6 +1860,45 @@ fn is_bidi_control(character: char) -> bool {
             | '\u{202A}'..='\u{202E}'
             | '\u{2066}'..='\u{2069}'
     )
+}
+
+/// Continuation prefix for one logical line: the base gutter, plus any
+/// blockquote markers and list hanging indent the line itself carries, so
+/// wrapped sublines keep the quote gutter and align under the item text.
+fn logical_continuation(text: &str, start: usize, base: &str) -> (String, usize) {
+    let mut rest = &text[start..];
+    let mut quote = String::new();
+    while let Some(after) = rest.strip_prefix("│ ") {
+        quote.push_str("│ ");
+        rest = after;
+    }
+    let spaces = rest.bytes().take_while(|byte| *byte == b' ').count();
+    let after_spaces = &rest[spaces..];
+    let marker_width = list_marker_width(after_spaces);
+    if quote.is_empty() && marker_width == 0 {
+        return (base.to_owned(), display_width(base));
+    }
+    let hanging = spaces + marker_width;
+    let continuation = format!("{base}{quote}{}", " ".repeat(hanging));
+    let width = display_width(&continuation);
+    (continuation, width)
+}
+
+fn list_marker_width(rest: &str) -> usize {
+    if rest.starts_with("- ") || rest.starts_with("* ") {
+        return 2;
+    }
+    let digits = rest
+        .bytes()
+        .take_while(|byte| byte.is_ascii_digit())
+        .count();
+    if digits > 0 {
+        let after = &rest[digits..];
+        if after.starts_with(". ") || after.starts_with(") ") {
+            return digits + 2;
+        }
+    }
+    0
 }
 
 fn wrap_text(
@@ -1627,46 +1916,71 @@ fn wrap_text(
     let mut active_style = Style::default();
     let mut styles = styles.iter().peekable();
     let mut column = gutter;
-    let mut line_start = 0;
+    let mut line_start = 0usize;
+    let mut logical_start = 0usize;
+    let mut cont: (String, usize) = (continuation.clone(), gutter);
     let mut words = text.split_word_bound_indices().peekable();
     for (offset, grapheme) in text.grapheme_indices(true) {
+        if offset == logical_start {
+            cont = logical_continuation(text, offset, &continuation);
+        }
         while words
             .peek()
             .is_some_and(|(start, word)| *start + word.len() <= offset)
         {
             words.next();
         }
-        let wraps_word = (marker == Some("● ") || marker == Some("  "))
-            && words.peek().is_some_and(|(start, word)| {
-                *start == offset && !word.starts_with(char::is_whitespace) && {
-                    let cells = word.width();
-                    cells <= width.saturating_sub(gutter) && column + cells > width
-                }
-            });
-        if grapheme == "\n" || column > gutter && (wraps_word || column + grapheme.width() > width)
+        // Word-boundary wrap for every marker: when the word at the cursor
+        // fits a fresh (continuation) line whole, break before it instead
+        // of splitting it. Only a word longer than a fresh line is broken
+        // at grapheme boundaries.
+        let wraps_word = words.peek().is_some_and(|(start, word)| {
+            *start == offset && !word.starts_with(char::is_whitespace) && {
+                // Tab stops depend on where the word starts: measure
+                // it at the fresh-line column for the fits-whole
+                // check and at the current column for the overflow.
+                let fresh_cells = display_width_at(word, cont.1);
+                let cells = display_width_at(word, column);
+                fresh_cells <= width.saturating_sub(cont.1) && column + cells > width
+            }
+        });
+        if grapheme == "\n"
+            || column > cont.1 && (wraps_word || column + grapheme_width(grapheme) > width)
         {
             push_run(&mut spans, &mut run, active_style);
+            let newline = grapheme == "\n";
             lines.push(LayoutLine {
                 spans: std::mem::take(&mut spans),
                 start: line_start,
                 hit: None,
             });
-            line_start = offset + usize::from(grapheme == "\n");
-            if gutter != 0 {
-                spans.push(Span::raw(continuation.clone()));
-            }
-            column = gutter;
-            if grapheme == "\n" {
+            line_start = offset + usize::from(newline);
+            if newline {
+                logical_start = line_start;
+                cont = (continuation.clone(), gutter);
+                if gutter != 0 {
+                    spans.push(Span::raw(continuation.clone()));
+                }
+                column = gutter;
                 continue;
             }
+            spans.push(Span::raw(cont.0.clone()));
+            column = cont.1;
         }
         while styles.peek().is_some_and(|(range, _)| range.end <= offset) {
             styles.next();
         }
-        let style = styles
-            .peek()
-            .filter(|(range, _)| range.contains(&offset))
-            .map_or(Style::default(), |(_, style)| *style);
+        // Compose every style range covering this grapheme, in order, so
+        // nested bold/italic/link/code survive the wrap.
+        let mut style = Style::default();
+        for (range, range_style) in styles.clone() {
+            if range.start > offset {
+                break;
+            }
+            if range.contains(&offset) {
+                style = style.patch(*range_style);
+            }
+        }
         if style != active_style {
             push_run(&mut spans, &mut run, active_style);
             active_style = style;
@@ -1677,7 +1991,7 @@ fn wrap_text(
             column += padding;
         } else {
             run.push_str(grapheme);
-            column += grapheme.width();
+            column += grapheme_width(grapheme);
         }
     }
     push_run(&mut spans, &mut run, active_style);
@@ -1688,7 +2002,6 @@ fn wrap_text(
     });
     lines
 }
-
 fn push_run(spans: &mut Vec<Span<'static>>, run: &mut String, style: Style) {
     if !run.is_empty() {
         spans.push(Span::styled(std::mem::take(run), style));
@@ -2341,10 +2654,10 @@ line two"
         let full = conversation(key.clone(), &borrowed);
         let mut view = TranscriptView::new();
         view.apply(Some(&full), false, &[]);
-        view.set_header(vec![
+        view.set_header(Arc::from(vec![
             ratatui::text::Line::from("HEADER A"),
             ratatui::text::Line::from("HEADER B"),
-        ]);
+        ]));
         let mut terminal = Terminal::new(TestBackend::new(40, 6)).expect("terminal");
         let screen = |terminal: &mut Terminal<TestBackend>, view: &mut TranscriptView| {
             terminal
@@ -2760,14 +3073,14 @@ line two"
         for index in 0..1_000 {
             assert!(!view.row_lines(index, 80).is_empty());
         }
-        assert!(view.layout_cache.borrow().len() <= super::LAYOUT_CACHE_ROWS);
-        assert!(!view.layout_cache.borrow().is_empty());
-        let cached = view.layout_cache.borrow().len();
+        assert!(view.layout_cache.borrow().map.len() <= super::LAYOUT_CACHE_ROWS);
+        assert!(!view.layout_cache.borrow().map.is_empty());
+        let cached = view.layout_cache.borrow().map.len();
         for index in 0..1_000 {
             let _ = view.row_lines(index, 80);
         }
         assert_eq!(
-            view.layout_cache.borrow().len(),
+            view.layout_cache.borrow().map.len(),
             cached,
             "re-measuring the same rows cannot grow the cache"
         );
@@ -3587,5 +3900,148 @@ line two"
             }
         }
         assert!(found, "the marker row reaches Compact");
+    }
+    #[test]
+    fn clip_never_splits_grapheme_clusters() {
+        let family = "👨‍👩‍👧‍👦";
+        let clipped = super::clip(&format!("ab{family}cd"), 4);
+        assert!(super::display_width(&clipped) <= 4, "{clipped:?}");
+        assert!(
+            clipped.contains(family) || !clipped.contains('👨'),
+            "family emoji is kept whole or dropped whole: {clipped:?}"
+        );
+        let combined = "e\u{301}clair";
+        let clipped = super::clip(combined, 3);
+        assert_eq!(clipped, "e\u{301}c…", "{clipped:?}");
+        assert_eq!(super::display_width(&clipped), 3);
+    }
+
+    #[test]
+    fn clip_expands_tabs_to_next_multiple_of_four() {
+        assert_eq!(super::clip("a\tb", 12), "a   b");
+        assert_eq!(super::clip("abcd\tb", 12), "abcd    b");
+        assert_eq!(super::clip("\tb", 12), "    b");
+    }
+
+    #[test]
+    fn sanitize_consumes_whole_ansi_sequences() {
+        assert_eq!(super::sanitize("a\u{1b}[38;5;196mb\u{1b}[0mc"), "a␛b␛c");
+        assert_eq!(super::sanitize("x\u{1b}]8;;http://e\u{7}y"), "x␛y");
+        assert_eq!(super::sanitize("x\u{1b}(By"), "x␛y");
+        assert_eq!(super::sanitize("plain"), "plain");
+    }
+
+    #[test]
+    fn wrap_breaks_at_word_boundaries_for_every_marker() {
+        let text = "alpha beta gamma delta epsilon";
+        for marker in [Some("> "), Some("● "), Some("  "), None] {
+            let lines = super::wrap_text(text, &[], 14, marker);
+            let joined: Vec<String> = lines.iter().map(line_text).collect();
+            for line in &joined {
+                assert!(
+                    super::display_width(line.trim_end()) <= 14,
+                    "marker {marker:?} line fits: {line:?} in {joined:?}"
+                );
+            }
+            // No word is split across lines.
+            for word in ["alpha", "beta", "gamma", "delta", "epsilon"] {
+                assert!(
+                    joined.iter().any(|line| line.contains(word)),
+                    "word {word} whole under marker {marker:?}: {joined:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn wrap_composes_nested_styles() {
+        let text = "plain bolditalic tail";
+        let bold = ratatui::style::Style::new().add_modifier(ratatui::style::Modifier::BOLD);
+        let italic = ratatui::style::Style::new().add_modifier(ratatui::style::Modifier::ITALIC);
+        let styles = vec![(6..16, bold), (10..16, italic)];
+        let lines = super::wrap_text(text, &styles, 40, None);
+        let span = lines[0]
+            .spans
+            .iter()
+            .find(|span| span.content.contains("italic"))
+            .expect("italic span");
+        assert!(span
+            .style
+            .add_modifier
+            .contains(ratatui::style::Modifier::BOLD));
+        assert!(span
+            .style
+            .add_modifier
+            .contains(ratatui::style::Modifier::ITALIC));
+    }
+
+    #[test]
+    fn blockquote_and_list_continuations_keep_their_prefix() {
+        let rendered_md = super::markdown::render(
+            "> quoted alpha beta gamma delta epsilon zeta\n\n- first item alpha beta gamma delta epsilon",
+            20,
+        );
+        let lines = super::wrap_text(&rendered_md.text, &rendered_md.styles, 20, Some("● "));
+        let texts: Vec<String> = lines.iter().map(line_text).collect();
+        let quote_lines: Vec<&String> = texts.iter().filter(|line| line.contains("│")).collect();
+        assert!(
+            quote_lines.len() >= 2,
+            "blockquote wraps to more than one line: {texts:?}"
+        );
+        assert!(
+            texts
+                .iter()
+                .filter(|line| line.contains("gamma")
+                    || line.contains("delta")
+                    || line.contains("epsilon"))
+                .any(|line| line.contains("│")),
+            "wrapped quote continuation keeps the gutter: {texts:?}"
+        );
+    }
+
+    #[test]
+    fn focused_hint_is_omitted_when_it_cannot_fit() {
+        let key = session("ses_focus_hint");
+        let calls: Vec<ToolChild> = (0..6)
+            .map(|index| {
+                child(
+                    &format!("c{index}"),
+                    "Shell verylongcommand",
+                    ItemStatus::Completed,
+                )
+            })
+            .collect();
+        let group = group_item("ghint", calls);
+        let full = conversation_items(key, vec![group]);
+        let mut view = TranscriptView::new();
+        view.apply(Some(&full), false, &[]);
+        let mut terminal = Terminal::new(TestBackend::new(80, 8)).expect("terminal");
+        terminal
+            .draw(|frame| view.render(frame, frame.area()))
+            .expect("draw wide");
+        // The group summary is the first hit line under the blank separator.
+        assert!(view.toggle_at(1), "summary line toggles focus");
+        let mut narrow = Terminal::new(TestBackend::new(18, 8)).expect("narrow terminal");
+        narrow
+            .draw(|frame| view.render(frame, frame.area()))
+            .expect("draw narrow");
+        let buffer = narrow.backend().buffer();
+        let rows: Vec<String> = (0..8)
+            .map(|row| {
+                (0..18)
+                    .filter_map(|column| buffer.cell((column, row)))
+                    .map(|cell| cell.symbol().to_owned())
+                    .collect::<String>()
+            })
+            .collect();
+        assert!(
+            rows.iter().all(|row| !row.contains("Enter")),
+            "hint omitted at narrow width: {rows:?}"
+        );
+        assert!(
+            rows.iter()
+                .all(|row| super::display_width(row.trim_end()) <= 18),
+            "rows fit the narrow width: {rows:?}"
+        );
     }
 }

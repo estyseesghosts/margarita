@@ -9,6 +9,8 @@ use ratatui::text::Line;
 use ratatui::text::Span;
 use ratatui::widgets::Paragraph;
 use ratatui::Frame;
+use std::sync::Arc;
+
 use runtime::ConnectionStatus;
 use runtime::SessionActivity;
 use runtime::SessionSummary;
@@ -40,79 +42,120 @@ pub(super) enum AgentRowData {
     Overflow(usize),
 }
 
+/// Desired agent-list rows for `count` computed rows at a frame
+/// height (0 when hidden). Pure count arithmetic over the rows
+/// computed once per frame in `render`; it never recomputes them.
+fn agent_rows_wanted(count: usize, height: u16) -> u16 {
+    if count == 0 {
+        return 0;
+    }
+    let capped = (count as u16).min((height / 4).max(1)).min(7);
+    // Keep transcript>=2, composer>=3, footer 1: shrink like layout shrink order.
+    let mut agents = capped;
+    while agents > 0 && height < 2 + 1 + 3 + 1 + agents {
+        agents -= 1;
+    }
+    agents
+}
+
+/// Which route the base paint in `render` belongs to. Named
+/// explicitly instead of swapping `App::route`, which has no
+/// `Clone` and must keep naming the foreground route.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum BaseKind {
+    Overview,
+    Conversation,
+    Other,
+}
+
 impl App {
     pub(super) fn render(&mut self, frame: &mut Frame<'_>) {
         #[cfg(test)]
         {
             self.counters.renders = self.counters.renders.saturating_add(1);
         }
+        self.frame_queued = None;
+        self.frame_goal_badge = None;
         let area = frame.area();
         self.overlay_area = Rect::default();
-        if let Some(base) = self.overlay_base {
-            // Paint the ordinary route first, then the bounded popup over it.
-            let saved = std::mem::replace(&mut self.route, base.route());
-            let foreground_is_overlay = matches!(
-                saved,
-                Route::Help
-                    | Route::Usage
-                    | Route::Status
-                    | Route::Catalog(_)
-                    | Route::History(_)
-                    | Route::Plan(_)
-                    | Route::Rewind(_)
-                    | Route::Review(_)
-                    | Route::Queue
-                    | Route::Requests
-                    | Route::Question(_)
-                    | Route::Permission(_)
-                    | Route::Jobs
-                    | Route::Search(_)
-                    | Route::Export(_)
+        // Build the overlay body once, before any base paint, and
+        // compute its height from that body. The base route then
+        // paints its transcript into the rect the pure layout leaves
+        // above the pane, and the pane paints last over the bottom.
+        // The permission height hint is always the height the layout
+        // will clamp to (height - 2): sizing the body from the
+        // previous frame's painted height would freeze the pane at
+        // its first size across resizes.
+        let overlay_content = if self.route_is_overlay() {
+            let hint = area.height.saturating_sub(2);
+            self.overlay_content(area.width, hint)
+        } else {
+            None
+        };
+        let overlay_rows = overlay_content
+            .as_ref()
+            .map(|content| super::overlay::total_height(content.body_rows()).max(6));
+        if let Some(rows) = overlay_rows {
+            let areas = super::layout::conversation_layout(
+                area,
+                &super::layout::ScreenFacts {
+                    composer_rows: 1,
+                    queued_rows: 0,
+                    notice_row: false,
+                    agent_rows: 0,
+                    overlay_rows: Some(rows),
+                },
             );
-            if foreground_is_overlay {
-                self.overlay_area = Rect::new(
-                    area.x,
-                    area.y + 2,
-                    area.width,
-                    area.height.saturating_sub(2),
-                );
-            }
-            self.render_base(frame, area);
-            self.route = saved;
-            if self.route_is_overlay() {
-                self.render_overlay_route(frame, area);
-            }
-            let _ = foreground_is_overlay;
-            // Footer clicks must not fire through a foreground popup.
-            self.footer_hits.clear();
-            return;
+            self.overlay_area = areas.overlay;
         }
-        self.render_base(frame, area);
-        if self.route_is_overlay() && self.overlay_base.is_none() {
-            // Migrated full-screen route opened without a base: paint the
-            // overlay over the (blank) base transcript area.
-            self.overlay_area = Rect::new(
-                area.x,
-                area.y + 2,
-                area.width,
-                area.height.saturating_sub(2),
-            );
-            self.render_overlay_route(frame, area);
+        // The base route is named explicitly instead of swapping
+        // `self.route` for the duration of the base paint: the
+        // foreground route stays put, so nothing downstream has to
+        // guess which route is really on screen.
+        let base_kind = match self.overlay_base {
+            Some(super::OverlayBase::Conversation) => BaseKind::Conversation,
+            Some(super::OverlayBase::Overview | super::OverlayBase::Blank) => BaseKind::Overview,
+            None => match self.route {
+                Route::Overview => BaseKind::Overview,
+                Route::Conversation => BaseKind::Conversation,
+                _ => BaseKind::Other,
+            },
+        };
+        // Agent rows are computed once per frame and threaded to
+        // sizing, paint, notice and activity below.
+        let agent_rows = if matches!(base_kind, BaseKind::Conversation) {
+            self.agent_rows()
+        } else {
+            Vec::new()
+        };
+        self.render_base(frame, area, base_kind, &agent_rows, overlay_rows);
+        if let Some(content) = &overlay_content {
+            super::overlay::paint_overlay(frame, self.overlay_area, content);
+        }
+        if overlay_rows.is_some() {
+            // Footer clicks must not fire through a foreground popup.
             self.footer_hits.clear();
         }
     }
 
-    fn render_base(&mut self, frame: &mut Frame<'_>, area: Rect) {
-        if self.overlay_area.height > 0 && matches!(self.route, Route::Conversation) {
+    fn render_base(
+        &mut self,
+        frame: &mut Frame<'_>,
+        area: Rect,
+        base_kind: BaseKind,
+        agent_rows: &[AgentRowData],
+        overlay_rows: Option<u16>,
+    ) {
+        if overlay_rows.is_some() && matches!(base_kind, BaseKind::Conversation) {
             // Overlay open: transcript takes the top via the pure layout,
             // the overlay pane takes the bottom; no composer/footer.
-            self.render_conversation(frame, area);
+            self.render_conversation(frame, area, agent_rows, overlay_rows);
             return;
         }
-        if matches!(self.route, Route::Overview | Route::Conversation) {
+        if matches!(base_kind, BaseKind::Overview | BaseKind::Conversation) {
             // Agent list (C3-04) sits below the footer; overview has none.
-            let agent_wanted = if matches!(self.route, Route::Conversation) {
-                self.desired_agent_rows(area.height)
+            let agent_wanted = if matches!(base_kind, BaseKind::Conversation) {
+                agent_rows_wanted(agent_rows.len(), area.height)
             } else {
                 0
             };
@@ -120,13 +163,12 @@ impl App {
             let [body, footer] =
                 Layout::vertical([Constraint::Min(0), Constraint::Length(footer_height)])
                     .areas(area);
-            if matches!(self.route, Route::Overview) {
-                self.render_overview(frame, body);
-            } else {
-                self.render_session(frame, body);
+            match base_kind {
+                BaseKind::Overview => self.render_overview(frame, body),
+                _ => self.render_session(frame, body, agent_rows, overlay_rows),
             }
-            if self.overlay_active() && (self.overlay_area.height > 0) {
-                // Help overlay: base route paints no footer row.
+            if overlay_rows.is_some() {
+                // Overlay over this base: no footer row paints.
                 self.footer_hits.clear();
             } else {
                 let footer_row = Rect::new(footer.x, footer.y, footer.width, 1);
@@ -134,32 +176,15 @@ impl App {
                 if footer.height > 1 {
                     let agents_area =
                         Rect::new(footer.x, footer.y + 1, footer.width, footer.height - 1);
-                    self.render_agent_list(frame, agents_area);
+                    self.render_agent_list(frame, agents_area, agent_rows);
                 } else {
                     self.agent_hits.clear();
                 }
             }
-            return;
         }
-        let body = area;
-        match &self.route {
-            Route::Overview => self.render_overview(frame, body),
-            Route::Conversation => self.render_session(frame, body),
-            // Help paints through the bottom overlay slot (C1-05); with
-            // no base route it still owns the screen via render_help_overlay.
-            Route::Help => {}
-            Route::Queue => {}     // overlay slot (C1-06)
-            Route::Review(_) => {} // overlay slot (C1-06)
-            Route::Status => {}    // overlay slot (C1-06)
-            Route::Usage => {}
-            Route::History(_) | Route::Plan(_) | Route::Rewind(_) => {}
-            Route::Jobs => {}                         // overlay slot (C1-06)
-            Route::Search(_) | Route::Export(_) => {} // overlay slot (C1-06)
-            Route::Question(_) => {}                  // overlay slot (C1-06)
-            Route::Catalog(_) => {}                   // overlay slot (C1-06)
-            Route::Permission(_) => {}                // overlay slot (C1-06)
-            Route::Requests => {}                     // overlay slot (C1-06)
-        }
+        // Every other base route is a foreground overlay route with
+        // no base of its own: it paints only through the overlay
+        // slot in `render`, so there is nothing to do here.
     }
 
     fn render_overview(&mut self, frame: &mut Frame<'_>, area: Rect) {
@@ -190,11 +215,11 @@ impl App {
                 list.width.saturating_sub(2),
                 list.height,
             );
-            frame.render_widget(Paragraph::new(header), inset);
+            super::overlay::paint_lines(frame, inset, &header, 0);
         } else {
             self.overview.render(frame, list, !self.overview_focused);
         }
-        self.render_notice(frame, notice);
+        self.render_notice(frame, notice, self.agent_list_visible());
         let inner = prompt_box(frame, composer, None, None);
         let location = self
             .overview_project
@@ -251,13 +276,7 @@ impl App {
             frame.render_widget(Paragraph::new(visible), input);
         }
         if self.overview_focused && !self.creating {
-            self.soft_cursor = Some(ratatui::layout::Position::from((
-                input.x
-                    + u16::try_from(column)
-                        .unwrap_or(u16::MAX)
-                        .min(input.width - 1),
-                input.y + (row - offset) as u16,
-            )));
+            self.soft_cursor = cursor_pos(input, column, row.saturating_sub(offset));
         }
     }
 
@@ -331,27 +350,82 @@ impl App {
             .find(|summary| Some(&summary.key) == self.session.as_ref())
     }
 
-    /// Local command names plus the open session's server command names.
-    pub(super) fn known_slash_commands(&self) -> Vec<String> {
-        let mut names: Vec<String> = client_core::LocalCommand::ALL
-            .iter()
-            .map(|c| c.name().to_owned())
-            .collect();
-        if let Some(server) = self
-            .snapshot
-            .as_ref()
-            .filter(|s| s.status == runtime::ConnectionStatus::Ready)
-            .zip(self.session.as_ref())
-            .and_then(|(s, session)| s.catalog_for(session))
-            .and_then(|c| c.commands.loaded())
-        {
-            for command in server {
-                if !names.contains(&command.name) {
-                    names.push(command.name.clone());
+    /// Cache key for the slash-command names: snapshot epoch and
+    /// revisions plus the open session identity. `0` is the
+    /// empty-cache sentinel, so a computed `0` maps to `1`.
+    fn slash_cache_key_for(&self) -> u64 {
+        use std::hash::Hash;
+        use std::hash::Hasher;
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        match self.snapshot.as_deref() {
+            Some(snapshot) => {
+                snapshot.epoch.get().hash(&mut hasher);
+                snapshot.catalog_revision.hash(&mut hasher);
+                format!("{:?}", snapshot.status).hash(&mut hasher);
+                // The loaded server command list itself: its slice
+                // identity and length change when commands finish
+                // loading, which is exactly when the cached names
+                // must be rebuilt. Transcript revisions deliberately
+                // do not participate (they move on every message).
+                match self
+                    .session
+                    .as_ref()
+                    .and_then(|session| snapshot.catalog_for(session))
+                    .and_then(|catalog| catalog.commands.loaded())
+                {
+                    Some(commands) => {
+                        1u8.hash(&mut hasher);
+                        (commands.as_ptr() as usize).hash(&mut hasher);
+                        commands.len().hash(&mut hasher);
+                    }
+                    None => 0u8.hash(&mut hasher),
                 }
             }
+            None => 0u64.hash(&mut hasher),
         }
-        names
+        match self.session.as_ref() {
+            Some(key) => {
+                format!("{:?}", key.server()).hash(&mut hasher);
+                format!("{:?}", key.session()).hash(&mut hasher);
+            }
+            None => 0u64.hash(&mut hasher),
+        }
+        let key = hasher.finish();
+        if key == 0 {
+            1
+        } else {
+            key
+        }
+    }
+
+    /// Local command names plus the open session server command
+    /// names, cached in `slash_cache` and rebuilt only when the
+    /// key above changes (epoch/revisions/session identity).
+    pub(super) fn known_slash_commands(&mut self) -> &[String] {
+        let key = self.slash_cache_key_for();
+        if self.slash_cache_key != key {
+            let mut names: Vec<String> = client_core::LocalCommand::ALL
+                .iter()
+                .map(|c| c.name().to_owned())
+                .collect();
+            if let Some(server) = self
+                .snapshot
+                .as_ref()
+                .filter(|s| s.status == runtime::ConnectionStatus::Ready)
+                .zip(self.session.as_ref())
+                .and_then(|(s, session)| s.catalog_for(session))
+                .and_then(|c| c.commands.loaded())
+            {
+                for command in server {
+                    if !names.contains(&command.name) {
+                        names.push(command.name.clone());
+                    }
+                }
+            }
+            self.slash_cache = names;
+            self.slash_cache_key = key;
+        }
+        &self.slash_cache
     }
 
     /// Display rows for the agent list (C3-04).
@@ -407,28 +481,12 @@ impl App {
         }
     }
 
-    /// Desired agent-list rows (0 when hidden/under overlay handled by layout).
-    pub(super) fn desired_agent_rows(&self, height: u16) -> u16 {
-        let rows = self.agent_rows().len();
-        if rows == 0 {
-            return 0;
-        }
-        let capped = (rows as u16).min((height / 4).max(1)).min(7);
-        // Keep transcript>=2, composer>=3, footer 1: shrink like layout shrink order.
-        let mut agents = capped;
-        while agents > 0 && height < 2 + 1 + 3 + 1 + agents {
-            agents -= 1;
-        }
-        agents
-    }
-
     /// Paints agent rows into `area` (below footer) and records hits.
-    fn render_agent_list(&mut self, frame: &mut Frame<'_>, area: Rect) {
+    fn render_agent_list(&mut self, frame: &mut Frame<'_>, area: Rect, rows: &[AgentRowData]) {
         self.agent_hits.clear();
         if area.is_empty() {
             return;
         }
-        let rows = self.agent_rows();
         let viewing_root = self.parent.is_none();
         let width = usize::from(area.width);
         for (index, row) in rows.iter().enumerate().take(usize::from(area.height)) {
@@ -615,9 +673,12 @@ impl App {
                 .or_else(|| summary.and_then(|item| item.model.as_ref()))
                 .or_else(|| choosing.then_some(self.new_choice.model.as_ref()).flatten()),
             state,
-            queued: self
-                .queued_projection()
-                .map_or(0, |queue| queue.pending_count()),
+            queued: match &self.frame_queued {
+                Some(queue) => queue.pending_count(),
+                None => self
+                    .queued_projection()
+                    .map_or(0, |queue| queue.pending_count()),
+            },
             interruptible: matches!(state, ExecutionState::Working | ExecutionState::Retrying),
             shells: running_shells,
             agents: running_agents,
@@ -654,10 +715,13 @@ impl App {
             parts.push(Span::styled(safe_text(&segment.text), style));
             column += width;
         }
-        // Right side (C3-02): right-aligned ending one cell before the edge.
-        let left_cells = usize::from(column.saturating_sub(area.x));
+        // Right side (C3-02): right-aligned ending one cell before
+        // the edge. `footer_right` already dropped segments that do
+        // not fit after the left side plus its gap (measured by
+        // `left_cells_est` above); the guard here re-checks against
+        // the painted left end (`column`) so the two sides can
+        // never overlap, whatever the estimates assumed.
         let right = &right_segments;
-        let _ = left_cells;
         if !right.is_empty() {
             let total: usize =
                 right.iter().map(|p| p.text.width()).sum::<usize>() + (right.len() - 1) * 3;
@@ -666,35 +730,37 @@ impl App {
                     .width
                     .saturating_sub(1)
                     .saturating_sub(u16::try_from(total).unwrap_or(u16::MAX));
-            let mut rparts: Vec<Span<'static>> = vec![Span::raw(
-                " ".repeat(usize::from(rx.saturating_sub(area.x))),
-            )];
-            for (i, seg) in right.iter().enumerate() {
-                if i > 0 {
-                    rparts.push(Span::raw(" · ").fg(crate::theme::DIM));
-                    rx += 3;
-                }
-                let w = u16::try_from(seg.text.width()).unwrap_or(u16::MAX);
-                let style = match seg.role {
-                    crate::footer::SegmentRole::Background => {
-                        Style::default().fg(crate::theme::BACKGROUND_WORK)
+            if rx >= column.saturating_add(2) {
+                let mut rparts: Vec<Span<'static>> = vec![Span::raw(
+                    " ".repeat(usize::from(rx.saturating_sub(area.x))),
+                )];
+                for (i, seg) in right.iter().enumerate() {
+                    if i > 0 {
+                        rparts.push(Span::raw(" · ").fg(crate::theme::DIM));
+                        rx += 3;
                     }
-                    _ => Style::default().fg(crate::theme::DIM),
-                };
-                if let Some(action) = seg.action {
-                    self.footer_hits.push((Rect::new(rx, area.y, w, 1), action));
+                    let w = u16::try_from(seg.text.width()).unwrap_or(u16::MAX);
+                    let style = match seg.role {
+                        crate::footer::SegmentRole::Background => {
+                            Style::default().fg(crate::theme::BACKGROUND_WORK)
+                        }
+                        _ => Style::default().fg(crate::theme::DIM),
+                    };
+                    if let Some(action) = seg.action {
+                        self.footer_hits.push((Rect::new(rx, area.y, w, 1), action));
+                    }
+                    rparts.push(Span::styled(safe_text(&seg.text), style));
+                    rx += w;
                 }
-                rparts.push(Span::styled(safe_text(&seg.text), style));
-                rx += w;
+                frame.render_widget(Line::from(rparts), area);
             }
-            frame.render_widget(Line::from(rparts), area);
         }
         frame.render_widget(Line::from(parts), area);
     }
 
     /// The reference session header for the open session, or for a new
     /// session in the launch directory when none is open yet.
-    pub(super) fn welcome_lines(&mut self, width: usize) -> Vec<Line<'static>> {
+    pub(super) fn welcome_lines(&mut self, width: usize) -> Arc<[Line<'static>]> {
         let greeting = match self.session.clone() {
             Some(key) => {
                 if !self.greetings.contains_key(&key) {
@@ -766,13 +832,16 @@ impl App {
         {
             self.counters.welcome_rebuilds = self.counters.welcome_rebuilds.saturating_add(1);
         }
-        let built = crate::welcome::lines(
-            &crate::welcome::Facts {
-                greeting: &greeting,
-                detail: detail.clone(),
-                directory: &directory,
-            },
-            width,
+        let built: Arc<[Line<'static>]> = Arc::from(
+            crate::welcome::lines(
+                &crate::welcome::Facts {
+                    greeting: &greeting,
+                    detail: detail.clone(),
+                    directory: &directory,
+                },
+                width,
+            )
+            .as_slice(),
         );
         self.welcome_cache = Some(super::WelcomeCache {
             key,
@@ -821,30 +890,15 @@ impl App {
         )
     }
 
-    /// Paints the current route as overlay content into the bottom slot:
-    /// computes the exact rect via the pure layout, then the chrome.
-    fn render_overlay_route(&mut self, frame: &mut Frame<'_>, area: Rect) {
-        use super::overlay::OverlayContent as _;
-        let Some(content) = self.overlay_content(area.width) else {
-            return;
-        };
-        let total = super::overlay::total_height(content.body_rows(area.width)).max(6);
-        let areas = super::layout::conversation_layout(
-            area,
-            &super::layout::ScreenFacts {
-                composer_rows: 1,
-                queued_rows: 0,
-                notice_row: false,
-                agent_rows: 0,
-                overlay_rows: Some(total),
-            },
-        );
-        self.overlay_area = areas.overlay;
-        super::overlay::paint_overlay(frame, areas.overlay, &content);
-    }
-
-    /// Builds the overlay content for the current route (C1-06).
-    fn overlay_content(&self, width: u16) -> Option<super::overlay::LinesContent> {
+    /// Builds the overlay content for the current route (C1-06),
+    /// once per frame in `render`. `overlay_height_hint` is the
+    /// pane height the permission body should plan for (see
+    /// `render`); it is not read back from `self.overlay_area`.
+    fn overlay_content(
+        &self,
+        width: u16,
+        overlay_height_hint: u16,
+    ) -> Option<super::overlay::LinesContent> {
         use super::overlay::LinesContent;
         let make = |title: &str,
                     subtitle: Option<String>,
@@ -906,7 +960,7 @@ impl App {
             Route::Requests => Some(self.requests_overlay_lines()),
             Route::Question(question) => Some(question.overlay_lines()),
             Route::Permission(screen) => {
-                Some(self.permission_overlay_lines(screen, width, self.overlay_height_hint(width)))
+                Some(self.permission_overlay_lines(screen, width, overlay_height_hint))
             }
             Route::Jobs => Some(self.jobs_overlay_lines()),
             Route::Search(editor) => Some(self.editor_overlay_lines(
@@ -1047,11 +1101,6 @@ impl App {
             lines,
             scroll: selected,
         }
-    }
-
-    /// Last painted overlay height, for tiny-size scroll estimates.
-    fn overlay_height_hint(&self, _width: u16) -> u16 {
-        self.overlay_area.height
     }
 
     /// Permission body: today's text plus choices (slot only; C3-08 restyles).
@@ -1571,16 +1620,22 @@ impl App {
         }
     }
 
-    fn render_session(&mut self, frame: &mut Frame<'_>, area: Rect) {
+    fn render_session(
+        &mut self,
+        frame: &mut Frame<'_>,
+        area: Rect,
+        agent_rows: &[AgentRowData],
+        overlay_rows: Option<u16>,
+    ) {
         if !self.changes_open {
-            self.render_conversation(frame, area);
+            self.render_conversation(frame, area, agent_rows, overlay_rows);
         } else if area.width >= 112 {
             let [conversation, changes] = Layout::horizontal([
                 Constraint::Min(72),
                 Constraint::Length((area.width / 3).max(36)),
             ])
             .areas(area);
-            self.render_conversation(frame, conversation);
+            self.render_conversation(frame, conversation, agent_rows, overlay_rows);
             self.changes.render(frame, changes);
         } else {
             self.transcript_area = Rect::default();
@@ -1589,8 +1644,14 @@ impl App {
         }
     }
 
-    fn render_conversation(&mut self, frame: &mut Frame<'_>, area: Rect) {
-        let activity = self.activity_facts();
+    fn render_conversation(
+        &mut self,
+        frame: &mut Frame<'_>,
+        area: Rect,
+        agent_rows: &[AgentRowData],
+        overlay_rows: Option<u16>,
+    ) {
+        let activity = self.activity_facts_with(agent_rows);
         // Transcript content is inset one column on each side.
         let header = self.welcome_lines(usize::from(area.width.saturating_sub(2)));
         let draft = self
@@ -1606,18 +1667,33 @@ impl App {
             cursor_row,
             cursor_column: cursor_col,
         } = composer_lines(draft_text, cursor, width);
-        let has_notice = self.has_notice() || self.goal_badge().is_some();
-        let queued = self.queued_projection();
-        let queued_lines = queued_lines(&queued);
-        let queued_count = queued.as_ref().map_or(0, QueueProjection::pending_count);
-        let completions = self.completion_items();
+        // Overlay-open frames skip the queued/completion/goal prep:
+        // the layout's overlay branch ignores those facts and the
+        // composer they feed is not painted.
+        let overlay_open = overlay_rows.is_some();
+        let goal_badge = if overlay_open {
+            None
+        } else {
+            self.goal_badge()
+        };
+        self.frame_goal_badge = Some(goal_badge.clone());
+        let has_notice = !overlay_open && (self.has_notice() || goal_badge.is_some());
+        let (queued_lines, queued_count, completions) = if overlay_open {
+            (Vec::new(), 0, Vec::new())
+        } else {
+            let queued = self.queued_projection();
+            self.frame_queued = queued.clone();
+            let queued_lines = queued_lines(&queued);
+            let queued_count = queued.as_ref().map_or(0, QueueProjection::pending_count);
+            (queued_lines, queued_count, self.completion_items())
+        };
         let completion_rows = completions.len().min(crate::completion::VISIBLE) as u16;
         // C1-04: one pure layout. `render_base` owns the footer row below
         // `area`, so the layout sees the full conversation height (area
         // plus that footer row); its footer rect is painted by
         // `render_base`, everything else is painted here. The B18 notice
         // rule is evaluated on the body height, exactly as before.
-        let agent_wanted = self.desired_agent_rows(area.height.saturating_add(1));
+        let agent_wanted = agent_rows_wanted(agent_rows.len(), area.height.saturating_add(1));
         let layout_area = Rect::new(
             area.x,
             area.y,
@@ -1631,9 +1707,10 @@ impl App {
                 queued_rows: queued_lines.len().min(u16::MAX as usize) as u16,
                 notice_row: area.height >= 8 || has_notice,
                 agent_rows: agent_wanted,
-                // C1-05: when an overlay is open the base route only
+                // C1-05: when an overlay is open (height computed in
+                // `render` before this paint) the base route only
                 // paints the transcript into the shrunken rect.
-                overlay_rows: (self.overlay_area.height > 0).then_some(self.overlay_area.height),
+                overlay_rows,
             },
         );
         let document = areas.transcript;
@@ -1660,14 +1737,16 @@ impl App {
         self.transcript_area = transcript;
         self.transcript.set_activity(activity);
         self.transcript.render(frame, transcript);
-        if self.overlay_area.height > 0 {
-            // The overlay owns the bottom rows: repaint the transcript
-            // above it (already done via the shrunken rect) and paint
-            // the pane below. Composer/footer stay hidden.
-            self.render_notice(frame, notice);
+        if overlay_open {
+            // The overlay owns the bottom rows: the transcript above
+            // it is already painted (via the shrunken rect) and the
+            // pane paints below in `render`. Composer/footer hidden,
+            // and the notice rect is zero-height, so this returns
+            // without goal-badge prep.
+            self.render_notice(frame, notice, !agent_rows.is_empty());
             return;
         }
-        self.render_notice(frame, notice);
+        self.render_notice(frame, notice, !agent_rows.is_empty());
         if queued_count > 0 && !queued_area.is_empty() {
             frame.render_widget(Paragraph::new(queued_lines), queued_area);
         }
@@ -1723,8 +1802,12 @@ impl App {
                 );
             }
         } else {
+            // Own the draft text first: the cached command list
+            // needs `&mut self`, which cannot overlap the borrow of
+            // `self.drafts` behind `draft_text`.
+            let draft_owned = draft_text.to_owned();
             let highlight_ranges =
-                composer_highlight_ranges(draft_text, &self.known_slash_commands());
+                composer_highlight_ranges(&draft_owned, self.known_slash_commands());
             let mut visible = Vec::new();
             for (row_index, line) in lines
                 .into_iter()
@@ -1737,22 +1820,18 @@ impl App {
             }
             frame.render_widget(Paragraph::new(visible), input);
             // C3-05 argument hint: draft exactly "/name " for a local command.
-            if let Some(hint) = slash_argument_hint(draft_text) {
-                frame.render_widget(
-                    Line::from(hint).fg(crate::theme::DIM),
-                    Rect::new(
-                        input.x + cursor_col as u16,
-                        input.y + (cursor_row - offset) as u16,
-                        input.width.saturating_sub(cursor_col as u16),
-                        1,
-                    ),
-                );
+            if let Some(hint) = slash_argument_hint(&draft_owned) {
+                if let Some(at) = cursor_pos(input, cursor_col, cursor_row.saturating_sub(offset)) {
+                    let remaining = input.x.saturating_add(input.width).saturating_sub(at.x);
+                    frame.render_widget(
+                        Line::from(hint).fg(crate::theme::DIM),
+                        Rect::new(at.x, at.y, remaining, 1),
+                    );
+                }
             }
         }
         if !self.changes_focused {
-            let x = input.x + (cursor_col as u16).min(input.width - 1);
-            let y = input.y + (cursor_row - offset) as u16;
-            self.soft_cursor = Some(ratatui::layout::Position::from((x, y)));
+            self.soft_cursor = cursor_pos(input, cursor_col, cursor_row.saturating_sub(offset));
         }
     }
 
@@ -1768,8 +1847,13 @@ impl App {
     }
 
     /// Facts for the waiting slot when root is idle but children run (C3-04).
+    #[cfg(test)]
     pub(super) fn waiting_children_facts(&self) -> Option<crate::throbber::Facts> {
         let rows = self.agent_rows();
+        self.waiting_children_facts_with(&rows)
+    }
+
+    fn waiting_children_facts_with(&self, rows: &[AgentRowData]) -> Option<crate::throbber::Facts> {
         let child_count = rows
             .iter()
             .filter(|r| matches!(r, AgentRowData::Child { .. }))
@@ -1811,7 +1895,16 @@ impl App {
         })
     }
 
+    #[cfg(test)]
     pub(super) fn activity_facts(&mut self) -> Option<crate::throbber::Facts> {
+        let rows = self.agent_rows();
+        self.activity_facts_with(&rows)
+    }
+
+    fn activity_facts_with(
+        &mut self,
+        agent_rows: &[AgentRowData],
+    ) -> Option<crate::throbber::Facts> {
         if self.requests.needs_input(self.session.as_ref()) {
             return None;
         }
@@ -1822,9 +1915,8 @@ impl App {
         if !busy {
             // C3-04 waiting line slot: root idle but children run -> keep the
             // orbit alive in the live-turn slot. Exact "Waiting for N..."
-            // wording needs throbber::Facts.label_override (C2 file, not ours);
-            // chrome side supplies started/activity facts only (see progress).
-            if let Some(waiting) = self.waiting_children_facts() {
+            // wording rides throbber::Facts.label_override.
+            if let Some(waiting) = self.waiting_children_facts_with(agent_rows) {
                 return Some(waiting);
             }
             // Brief idle between agent steps keeps the same throbber row
@@ -1936,7 +2028,12 @@ impl App {
     /// The row above the prompt: the current notice on the left, toned like
     /// the reference (errors red, everything else dim), and the goal badge
     /// on the right.
-    fn render_notice(&self, frame: &mut Frame<'_>, area: Rect) {
+    fn render_notice(&self, frame: &mut Frame<'_>, area: Rect, agent_list_visible: bool) {
+        if area.is_empty() {
+            // Nothing paints here (e.g. under an open overlay), so
+            // skip the goal-badge and notice prep entirely.
+            return;
+        }
         let compaction_pending = self.session.as_ref().and_then(|session| {
             match super::compaction::phase(self.snapshot.as_deref(), session) {
                 Some(runtime::CompactionPhase::Requested) => Some("Compaction pending"),
@@ -1944,7 +2041,9 @@ impl App {
                 _ => None,
             }
         });
-        let agent_list_visible = self.agent_list_visible();
+        // `agent_list_visible` comes from the caller: the
+        // conversation passes the once-per-frame agent rows, the
+        // overview its preview check.
         let viewing = self
             .parent
             .as_ref()
@@ -2000,7 +2099,10 @@ impl App {
             area.height,
         );
         let badge = if matches!(self.route, Route::Conversation) {
-            self.goal_badge()
+            match &self.frame_goal_badge {
+                Some(badge) => badge.clone(),
+                None => self.goal_badge(),
+            }
         } else {
             None
         };
@@ -2255,6 +2357,27 @@ fn help_lines(rows: &[(String, String)], frame_width: u16) -> Vec<Line<'static>>
         lines.push(Line::from(spans));
     }
     lines
+}
+
+/// The cursor cell for a wrapped composer position inside `input`:
+/// column/row clamped to the rect and added with `checked_add`, so
+/// an out-of-range position lands on the last cell instead of
+/// wrapping past the edge. `None` only for an empty rect (or an
+/// origin the addition cannot represent).
+fn cursor_pos(input: Rect, column: usize, row: usize) -> Option<ratatui::layout::Position> {
+    if input.is_empty() {
+        return None;
+    }
+    let dx = u16::try_from(column)
+        .unwrap_or(u16::MAX)
+        .min(input.width.saturating_sub(1));
+    let dy = u16::try_from(row)
+        .unwrap_or(u16::MAX)
+        .min(input.height.saturating_sub(1));
+    Some(ratatui::layout::Position::from((
+        input.x.checked_add(dx)?,
+        input.y.checked_add(dy)?,
+    )))
 }
 
 fn prompt_box(frame: &mut Frame<'_>, area: Rect, title: Option<&str>, bash: Option<bool>) -> Rect {
@@ -3130,13 +3253,15 @@ mod tests {
         let screen = permission_screen();
         for (w, h) in [(80u16, 24u16), (40, 12)] {
             let content = app.permission_overlay_lines(&screen, w, h);
-            use super::super::overlay::OverlayContent as _;
-            assert_eq!(content.title(), "Permission request");
+            assert_eq!(content.title, "Permission request");
             // overlay title PERMISSION bold is painted by paint_overlay (C1); subtitle keeps action end
             assert!(
-                content.subtitle().is_some_and(|t| t.contains("workspace")),
+                content
+                    .subtitle
+                    .as_deref()
+                    .is_some_and(|t| t.contains("workspace")),
                 "{:?}",
-                content.subtitle()
+                content.subtitle
             );
             let body: Vec<String> = content
                 .lines
@@ -3150,7 +3275,7 @@ mod tests {
                 .collect();
             assert!(body.iter().any(|l| l.contains("1. Yes")), "{body:?}");
             assert!(body.iter().any(|l| l.contains("3. No")), "{body:?}");
-            assert!(content.hints().iter().any(|h| h.contains("esc to dismiss")));
+            assert!(content.hints.iter().any(|h| h.contains("esc to dismiss")));
             assert!(body.iter().any(|l| l.contains("Allow this?")), "{body:?}");
         }
     }

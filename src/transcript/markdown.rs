@@ -14,8 +14,7 @@ use pulldown_cmark::HeadingLevel;
 use pulldown_cmark::TagEnd;
 use ratatui::style::Modifier;
 use ratatui::style::Style;
-use unicode_width::UnicodeWidthChar;
-use unicode_width::UnicodeWidthStr;
+use unicode_segmentation::UnicodeSegmentation;
 
 #[derive(Default)]
 pub(super) struct Markdown {
@@ -48,6 +47,42 @@ impl Markdown {
     }
 }
 
+/// One buffered table cell: raw text plus its inline style ranges,
+/// relative to the cell text.
+#[derive(Default)]
+struct Cell {
+    text: String,
+    styles: Vec<(Range<usize>, Style)>,
+}
+
+impl Cell {
+    fn append(&mut self, text: &str, style: Style) {
+        let start = self.text.len();
+        self.text.push_str(text);
+        if self.text.len() > start && style != Style::default() {
+            self.styles.push((start..self.text.len(), style));
+        }
+    }
+}
+
+fn grapheme_width(grapheme: &str) -> usize {
+    if grapheme == "\t" {
+        return 0;
+    }
+    unicode_width::UnicodeWidthStr::width(grapheme)
+}
+
+fn display_width(text: &str) -> usize {
+    let mut column = 0usize;
+    for grapheme in text.graphemes(true) {
+        if grapheme == "\t" {
+            column += 4 - (column % 4);
+        } else {
+            column += grapheme_width(grapheme);
+        }
+    }
+    column
+}
 fn inline_style(tag: &Tag<'_>) -> Option<Style> {
     let style = match tag {
         Tag::Heading { level, .. } => {
@@ -78,7 +113,8 @@ pub(super) fn render(source: &str, width: usize) -> Markdown {
     let mut style = Style::default();
     // Tables are buffered and laid out once at TagEnd::Table: emitting ` │ `
     // into the prose stream lets the word wrapper scramble whole columns.
-    let mut table: Option<Vec<Vec<String>>> = None;
+    let mut table: Option<Vec<Vec<Cell>>> = None;
+    let mut quote_depth = 0usize;
     for event in parser {
         match event {
             Event::Start(tag) => {
@@ -93,8 +129,32 @@ pub(super) fn render(source: &str, width: usize) -> Markdown {
                     }
                     Tag::Heading { .. } | Tag::CodeBlock(_) => output.break_with(2),
                     Tag::BlockQuote(_) => {
+                        quote_depth += 1;
                         output.break_with(2);
                         output.append("│ ", Style::new().fg(crate::theme::DIM));
+                    }
+                    Tag::Paragraph => {
+                        // Paragraphs inside a quote top the current line up
+                        // to one gutter per quote depth: the first paragraph
+                        // already carries the outer gutter from the quote
+                        // start, later paragraphs re-earn the whole set, and
+                        // a nested quote adds its own gutter on top.
+                        if quote_depth > 0 && table.is_none() {
+                            let line_start = output.text.rfind('\n').map_or(0, |index| index + 1);
+                            let mut existing = 0usize;
+                            let mut rest = &output.text[line_start..];
+                            while let Some(after) = rest.strip_prefix("│ ") {
+                                existing += 1;
+                                rest = after;
+                            }
+                            let missing = quote_depth.saturating_sub(existing);
+                            if missing > 0 && rest.is_empty() {
+                                output.append(
+                                    &"│ ".repeat(missing),
+                                    Style::new().fg(crate::theme::DIM),
+                                );
+                            }
+                        }
                     }
                     Tag::List(start) => lists.push(start),
                     Tag::Item => {
@@ -115,7 +175,7 @@ pub(super) fn render(source: &str, width: usize) -> Markdown {
                     Tag::TableCell => {
                         if let Some(rows) = &mut table {
                             if let Some(row) = rows.last_mut() {
-                                row.push(String::new());
+                                row.push(Cell::default());
                             }
                         }
                     }
@@ -133,10 +193,13 @@ pub(super) fn render(source: &str, width: usize) -> Markdown {
                     TagEnd::Paragraph if !lists.is_empty() => output.break_with(1),
                     TagEnd::Item => output.break_with(1),
                     TagEnd::TableRow | TagEnd::TableHead | TagEnd::Table => {}
-                    TagEnd::Paragraph
-                    | TagEnd::Heading(_)
-                    | TagEnd::BlockQuote(_)
-                    | TagEnd::CodeBlock => output.break_with(2),
+                    TagEnd::BlockQuote(_) => {
+                        quote_depth = quote_depth.saturating_sub(1);
+                        output.break_with(2);
+                    }
+                    TagEnd::Paragraph | TagEnd::Heading(_) | TagEnd::CodeBlock => {
+                        output.break_with(2)
+                    }
                     TagEnd::List(_) => {
                         lists.pop();
                         output.break_with(if lists.is_empty() { 2 } else { 1 });
@@ -147,7 +210,7 @@ pub(super) fn render(source: &str, width: usize) -> Markdown {
             Event::Text(text) if table.is_some() => {
                 if let Some(rows) = &mut table {
                     if let Some(cell) = rows.last_mut().and_then(|row| row.last_mut()) {
-                        cell.push_str(&text);
+                        cell.append(&text, style);
                     }
                 }
             }
@@ -157,7 +220,10 @@ pub(super) fn render(source: &str, width: usize) -> Markdown {
             Event::Code(text) if table.is_some() => {
                 if let Some(rows) = &mut table {
                     if let Some(cell) = rows.last_mut().and_then(|row| row.last_mut()) {
-                        cell.push_str(&text);
+                        cell.append(
+                            &text,
+                            style.patch(Style::new().fg(crate::theme::PERMISSION)),
+                        );
                     }
                 }
             }
@@ -170,7 +236,15 @@ pub(super) fn render(source: &str, width: usize) -> Markdown {
                     output.append(" ", style);
                 }
             }
-            Event::HardBreak => output.text.push('\n'),
+            Event::HardBreak => {
+                output.text.push('\n');
+                if quote_depth > 0 && table.is_none() {
+                    output.append(
+                        &"│ ".repeat(quote_depth),
+                        Style::new().fg(crate::theme::DIM),
+                    );
+                }
+            }
             Event::Rule => {
                 output.break_with(2);
                 output.append("───", Style::new().fg(crate::theme::DIM));
@@ -188,34 +262,69 @@ pub(super) fn render(source: &str, width: usize) -> Markdown {
 /// Lays a buffered table out in display cells. Column widths are measured from
 /// the actual cell text and shrunk to the available width; every emitted row
 /// fits on one physical line, so the prose wrapper cannot break columns apart.
-fn append_table(output: &mut Markdown, rows: &[Vec<String>], width: usize) {
+/// Tables wider than six columns show the first five plus an ellipsis
+/// indicator column instead of silently dropping the rest. Cell inline
+/// styles survive clipping wherever a grapheme carries one.
+fn append_table(output: &mut Markdown, rows: &[Vec<Cell>], width: usize) {
     if rows.is_empty() {
         return;
     }
-    let columns = rows.iter().map(Vec::len).max().unwrap_or(0).min(6);
-    if columns == 0 {
+    let actual_columns = rows.iter().map(Vec::len).max().unwrap_or(0);
+    if actual_columns == 0 {
         return;
     }
+    let truncated = actual_columns > 6;
+    let columns = if truncated { 6 } else { actual_columns };
+    let real_columns = if truncated { 5 } else { actual_columns };
     // One leading and trailing border plus a space on each side of a cell.
-    let budget = width.saturating_sub(columns * 3 + 1).max(1);
+    let budget = width.saturating_sub(columns * 3 + 1);
     let mut widths = vec![1usize; columns];
     for row in rows {
-        for (index, cell) in row.iter().take(columns).enumerate() {
-            widths[index] = widths[index].max(cell.width());
+        for (index, cell) in row.iter().take(real_columns).enumerate() {
+            widths[index] = widths[index].max(display_width(&cell.text));
         }
     }
-    let total = widths.iter().sum::<usize>();
+    let mut total = widths.iter().sum::<usize>();
     if total > budget {
         for column in &mut widths {
-            *column = (*column * budget / total).max(1);
+            *column = (*column * budget / total.max(1)).max(1);
+        }
+        total = widths.iter().sum();
+        // The per-column floor of 1 can still overshoot a tiny budget;
+        // shave the widest columns until the row fits its rectangle.
+        while total > budget {
+            let widest = widths
+                .iter()
+                .enumerate()
+                .filter(|(_, column)| **column > 1)
+                .max_by_key(|(_, column)| **column)
+                .map(|(index, _)| index);
+            let Some(index) = widest else { break };
+            widths[index] -= 1;
+            total -= 1;
         }
     }
     for (row_index, row) in rows.iter().enumerate() {
+        let line_start = output.text.len();
         let mut line = String::from("│");
         for (index, column_width) in widths.iter().enumerate().take(columns) {
-            let cell = row.get(index).map_or("", String::as_str);
             line.push(' ');
-            line.push_str(&clip_cell(cell, *column_width));
+            let (cell_text, cell_styles) = if truncated && index == columns - 1 {
+                ("…".to_owned(), Vec::new())
+            } else {
+                match row.get(index) {
+                    Some(cell) => clip_cell_styled(&cell.text, &cell.styles, *column_width),
+                    None => clip_cell_styled("", &[], *column_width),
+                }
+            };
+            let cell_offset = line_start + line.len();
+            line.push_str(&cell_text);
+            for (range, style) in cell_styles {
+                output.styles.push((
+                    (cell_offset + range.start)..(cell_offset + range.end),
+                    style,
+                ));
+            }
             line.push(' ');
             line.push('│');
         }
@@ -231,28 +340,71 @@ fn append_table(output: &mut Markdown, rows: &[Vec<String>], width: usize) {
     }
 }
 
-fn clip_cell(text: &str, cells: usize) -> String {
-    if text.width() <= cells {
-        let mut out = text.to_owned();
-        out.push_str(&" ".repeat(cells.saturating_sub(text.width())));
-        return out;
+/// Clips one cell to `cells` display cells by grapheme cluster, expanding
+/// tabs and carrying the composed inline style of each surviving grapheme
+/// onto the clipped text. The result is padded to exactly `cells` cells
+/// when the budget allows.
+fn clip_cell_styled(
+    text: &str,
+    styles: &[(Range<usize>, Style)],
+    cells: usize,
+) -> (String, Vec<(Range<usize>, Style)>) {
+    if cells == 0 {
+        return (String::new(), Vec::new());
     }
+    let fits = display_width(text) <= cells;
+    let limit = if fits { cells } else { cells.saturating_sub(1) };
     let mut out = String::new();
-    let mut used = 0;
-    let limit = cells.saturating_sub(1);
-    for character in text.chars() {
-        let width = character.width().unwrap_or(0);
-        if used + width > limit {
+    let mut segments: Vec<(Range<usize>, Style)> = Vec::new();
+    let mut column = 0usize;
+    let mut omitted = false;
+    let push_segment =
+        |segments: &mut Vec<(Range<usize>, Style)>, out_len: usize, from: usize, style: Style| {
+            if out_len > from {
+                match segments.last_mut() {
+                    Some((range, last_style)) if range.end == from && *last_style == style => {
+                        range.end = out_len;
+                    }
+                    _ => segments.push((from..out_len, style)),
+                }
+            }
+        };
+    for (offset, grapheme) in text.grapheme_indices(true) {
+        let token_width = if grapheme == "\t" {
+            4 - (column % 4)
+        } else {
+            grapheme_width(grapheme)
+        };
+        if column + token_width > limit {
+            omitted = true;
             break;
         }
-        out.push(character);
-        used += width;
+        let mut style = Style::default();
+        for (range, range_style) in styles {
+            if range.contains(&offset) {
+                style = style.patch(*range_style);
+            }
+        }
+        let segment_start = out.len();
+        if grapheme == "\t" {
+            out.push_str(&" ".repeat(token_width));
+        } else {
+            out.push_str(grapheme);
+        }
+        column += token_width;
+        push_segment(&mut segments, out.len(), segment_start, style);
     }
-    out.push('…');
-    out.push_str(&" ".repeat(cells.saturating_sub(out.width())));
-    out
+    if omitted {
+        let segment_start = out.len();
+        out.push('…');
+        push_segment(&mut segments, out.len(), segment_start, Style::default());
+    }
+    let used = display_width(&out);
+    if used < cells {
+        out.push_str(&" ".repeat(cells - used));
+    }
+    (out, segments)
 }
-
 #[cfg(test)]
 mod tests {
     use unicode_width::UnicodeWidthStr;
@@ -386,6 +538,60 @@ mod tests {
         assert_eq!(
             style_of(&rendered, "───"),
             Some(Style::new().fg(crate::theme::DIM))
+        );
+    }
+    #[test]
+    fn tables_wider_than_six_columns_show_an_ellipsis_indicator() {
+        let source = "| a | b | c | d | e | f | g |\n|---|---|---|---|---|---|---|\n| 1 | 2 | 3 | 4 | 5 | 6 | 7 |";
+        let rendered = render(source, 60);
+        assert!(
+            rendered.text.contains('…'),
+            "indicator present: {}",
+            rendered.text
+        );
+        assert!(
+            rendered.text.contains("│ 1 │") || rendered.text.contains("1"),
+            "early columns survive: {}",
+            rendered.text
+        );
+        for line in rendered.text.lines() {
+            assert!(line.width() <= 60, "row fits: {line:?}");
+        }
+    }
+
+    #[test]
+    fn table_cells_keep_inline_styles() {
+        let source = "| name |\n| --- |\n| **boldcell** |";
+        let rendered = render(source, 40);
+        let style = style_of(&rendered, "boldcell").expect("cell text styled");
+        assert!(
+            style.add_modifier.contains(Modifier::BOLD),
+            "bold survives the table layout: {style:?}"
+        );
+    }
+
+    #[test]
+    fn nested_blockquote_paragraphs_reearn_the_gutter() {
+        let rendered = render("> outer words\n\n> > deep words", 80);
+        assert!(
+            rendered.text.contains("│ │ deep words"),
+            "nested gutter painted: {}",
+            rendered.text
+        );
+    }
+
+    #[test]
+    fn emoji_table_cells_clip_by_grapheme() {
+        let family = "👨‍👩‍👧‍👦";
+        let source = format!("| name | value |\n| --- | --- |\n| {family}{family}{family} | x |");
+        let rendered = render(&source, 24);
+        for line in rendered.text.lines() {
+            assert!(line.width() <= 24, "row fits its rectangle: {line:?}");
+        }
+        assert!(
+            !rendered.text.contains('👨') || rendered.text.contains(family),
+            "zwj sequence never split: {}",
+            rendered.text
         );
     }
 }

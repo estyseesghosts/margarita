@@ -139,9 +139,19 @@ impl App {
                     self.close_overlay();
                 }
                 KeyCode::Up => self.help_scroll = self.help_scroll.saturating_sub(1),
-                KeyCode::Down => self.help_scroll = self.help_scroll.saturating_add(1),
+                KeyCode::Down => {
+                    self.help_scroll = self
+                        .help_scroll
+                        .saturating_add(1)
+                        .min(self.help_scroll_max());
+                }
                 KeyCode::PageUp => self.help_scroll = self.help_scroll.saturating_sub(10),
-                KeyCode::PageDown => self.help_scroll = self.help_scroll.saturating_add(10),
+                KeyCode::PageDown => {
+                    self.help_scroll = self
+                        .help_scroll
+                        .saturating_add(10)
+                        .min(self.help_scroll_max());
+                }
                 _ => {}
             }
             return Ok(());
@@ -150,9 +160,19 @@ impl App {
             match key.code {
                 KeyCode::Esc => self.close_overlay(),
                 KeyCode::Up => self.status_scroll = self.status_scroll.saturating_sub(1),
-                KeyCode::Down => self.status_scroll = self.status_scroll.saturating_add(1),
+                KeyCode::Down => {
+                    self.status_scroll = self
+                        .status_scroll
+                        .saturating_add(1)
+                        .min(self.status_scroll_max());
+                }
                 KeyCode::PageUp => self.status_scroll = self.status_scroll.saturating_sub(10),
-                KeyCode::PageDown => self.status_scroll = self.status_scroll.saturating_add(10),
+                KeyCode::PageDown => {
+                    self.status_scroll = self
+                        .status_scroll
+                        .saturating_add(10)
+                        .min(self.status_scroll_max());
+                }
                 _ => {}
             }
             return Ok(());
@@ -462,6 +482,7 @@ impl App {
                 } else {
                     -page
                 };
+                self.selection = None;
                 self.transcript.scroll(rows, area.width, area.height);
                 self.maybe_load_older(service, effects)?;
             }

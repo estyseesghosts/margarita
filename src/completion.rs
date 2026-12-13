@@ -172,8 +172,6 @@ fn plain(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use unicode_width::UnicodeWidthStr as _;
-
     use super::*;
 
     fn command(name: &str, description: Option<&str>) -> CommandInfo {
@@ -269,13 +267,9 @@ mod tests {
         assert!(items[0].label.starts_with("+ "), "{:?}", items[0].label);
         assert!(items[0].is_path);
         assert!(items[1].label.ends_with('/'), "{:?}", items[1].label);
-        // truncate_middle keeps filename at 80-col column budget
-        let budget = 60usize;
-        let truncated = crate::ui::truncate_middle(&items[0].label, budget);
-        assert!(
-            truncated.ends_with(".rs") && truncated.contains("ffff"),
-            "{truncated}"
-        );
-        assert!(truncated.width() <= budget, "{}", truncated.width());
+        // The long path label keeps its filename end intact; width
+        // fitting happens at paint time, not in the label.
+        assert!(items[0].label.ends_with(".rs"), "{}", items[0].label);
+        assert!(items[0].label.contains("ffff"), "{}", items[0].label);
     }
 }
