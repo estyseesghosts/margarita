@@ -76,7 +76,9 @@ Usage: marg [options] [<prompt>]
       --also <url>                      Add a server to the overview
       --profile <name|id>               Open a saved profile (repeatable)
       --harness <opencode|codex|amaretto>
-                                      Select the saved profile family
+                                      Select the saved profile family. With amaretto
+                                      and no --profile, attach to the running daemon
+                                      at its default socket if no saved profile exists
       --pair <link-or-url>              Pair an OpenCode server, then exit
       --unpair <name|id>                Forget a saved profile, then exit
       --allow-plaintext                 Permit non-TLS remote connections
@@ -87,12 +89,17 @@ marg -m opencode/deepseek-4.1#high \"my prompt here\"
 marg --profile Work \"continue where we stopped\"
 marg --harness codex --cwd C:\\src\\project
 marg --harness amaretto --profile X
+marg --harness amaretto
 
 Without --server, --profile or --harness, attach to the registered local
 OpenCode service and use the current directory.
 Saved profiles are shared with Sandcat; set MARGARITA_PROFILE_DB to use another
 profile database. The backend family comes from the saved profile, never from a
 model or provider name.
+With --harness amaretto and no --profile, marg uses the running Amaretto daemon
+when no saved Amaretto profile exists. It never starts the daemon: when none is
+running, it names the default socket it checked and explains how to start the
+daemon or create/pair a saved profile.
 Set MARGARITA_PASSWORD and optionally MARGARITA_USERNAME for Basic authentication.
 Set MARGARITA_STATE_DIR to override the local state directory.";
 
@@ -169,7 +176,9 @@ async fn main() -> Result<()> {
         let profiles = startup::SavedProfiles::open()?;
         let mut resolved = profiles.resolve(&launch.profiles, launch.harness)?;
         let primary = resolved.remove(0);
-        profiles.select(primary.server)?;
+        if !primary.ephemeral {
+            profiles.select(primary.server)?;
+        }
         Selection::Saved {
             primary,
             extras: resolved,

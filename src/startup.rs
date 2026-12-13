@@ -189,6 +189,9 @@ pub(crate) struct SavedProfile {
     pub(crate) harness: HarnessKind,
     pub(crate) connector: Arc<dyn Connector>,
     pub(crate) locality: ServerLocality,
+    /// True when discovered from the running Amaretto daemon rather than
+    /// read from the profile database. Nothing is persisted for it.
+    pub(crate) ephemeral: bool,
 }
 
 /// The shared profile database and the platform credential store.
@@ -237,10 +240,26 @@ impl SavedProfiles {
     /// several is an error that lists them, because choosing one silently
     /// would be guessing. A `--profile` name fixes the family when combined
     /// with `--harness` and otherwise accepts any saved family.
+    ///
+    /// The one exception is Amaretto with no saved profile at all: the
+    /// running daemon at its default socket is attached instead, and when
+    /// none is running the refusal names the socket that was checked. A
+    /// daemon is never started.
     pub(crate) fn resolve(
         &self,
         names: &[String],
         harness: Option<crate::cli::Harness>,
+    ) -> Result<Vec<SavedProfile>> {
+        self.resolve_with_amaretto_socket(names, harness, &|| {
+            profiles::amaretto_default_socket().map_err(|error| anyhow::anyhow!("{error}"))
+        })
+    }
+
+    fn resolve_with_amaretto_socket(
+        &self,
+        names: &[String],
+        harness: Option<crate::cli::Harness>,
+        amaretto_socket: &dyn Fn() -> Result<PathBuf>,
     ) -> Result<Vec<SavedProfile>> {
         let stored = self.stored()?;
         let wanted = harness.map(harness_kind);
@@ -251,6 +270,9 @@ impl SavedProfiles {
                 .filter(|server| server.profile().harness == wanted)
                 .collect();
             match matching.as_slice() {
+                [] if wanted == HarnessKind::Amaretto => {
+                    return Ok(vec![discovered_amaretto(amaretto_socket)?]);
+                }
                 [] => anyhow::bail!(
                     "no saved {} profile exists; add one in Sandcat first",
                     harness_label(wanted)
@@ -313,6 +335,7 @@ impl SavedProfiles {
                 } else {
                     ServerLocality::Remote
                 },
+                ephemeral: false,
             });
         }
         Ok(resolved)
@@ -356,6 +379,44 @@ impl SavedProfiles {
     /// Records the selected server for the next launch.
     pub(crate) fn select(&self, server: ServerId) -> Result<()> {
         profiles::select_server(&self.store, server).context("save the selected profile")
+    }
+}
+
+/// Builds the ephemeral Amaretto attachment for the daemon already running
+/// at the default socket, or refuses with guidance naming that socket.
+///
+/// Nothing is persisted and nothing is started: a socket that is absent, is
+/// not a socket, or cannot be resolved by the proto path rules is an error.
+fn discovered_amaretto(amaretto_socket: &dyn Fn() -> Result<PathBuf>) -> Result<SavedProfile> {
+    let path = amaretto_socket().map_err(|error| {
+        anyhow::anyhow!(
+            "no saved Amaretto profile exists and the default Amaretto socket could not be resolved ({error}); start the amaretto daemon, or create/pair a saved Amaretto profile first"
+        )
+    })?;
+    if !is_socket(&path) {
+        anyhow::bail!(
+            "no saved Amaretto profile exists and no running Amaretto daemon was found at {}; start the amaretto daemon, or create/pair a saved Amaretto profile first",
+            path.display()
+        );
+    }
+    Ok(SavedProfile {
+        server: ServerId::new(),
+        harness: HarnessKind::Amaretto,
+        connector: profiles::amaretto_socket_connector(&path),
+        locality: ServerLocality::Local,
+        ephemeral: true,
+    })
+}
+
+fn is_socket(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileTypeExt;
+        std::fs::metadata(path).is_ok_and(|metadata| metadata.file_type().is_socket())
+    }
+    #[cfg(not(unix))]
+    {
+        path.exists()
     }
 }
 
@@ -557,6 +618,118 @@ mod saved_profile_tests {
         assert!(
             wrong_family.to_string().contains("not Codex"),
             "family conflict names both sides: {wrong_family}"
+        );
+    }
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn amaretto_without_a_profile_attaches_to_the_running_daemon() {
+        let directory = tempfile::tempdir().expect("temporary profile directory");
+        let (store, secrets) = open(directory.path());
+        let saved = SavedProfiles::with(store, secrets);
+        let socket = directory.path().join("amaretto-daemon.sock");
+        let _listener = tokio::net::UnixListener::bind(&socket).expect("bind daemon socket");
+        let found = socket.clone();
+        let resolved = saved
+            .resolve_with_amaretto_socket(&[], Some(Harness::Amaretto), &|| Ok(found.clone()))
+            .expect("the running daemon attaches");
+        assert_eq!(resolved.len(), 1);
+        assert_eq!(resolved[0].harness, storage_redb::HarnessKind::Amaretto);
+        assert_eq!(resolved[0].locality, client_core::ServerLocality::Local);
+        assert!(resolved[0].ephemeral, "discovery persists nothing");
+        assert!(
+            saved.stored().expect("stored profiles").is_empty(),
+            "no profile was written for the discovered daemon"
+        );
+    }
+
+    #[test]
+    fn amaretto_without_a_profile_or_daemon_names_the_checked_socket() {
+        let directory = tempfile::tempdir().expect("temporary profile directory");
+        let (store, secrets) = open(directory.path());
+        let saved = SavedProfiles::with(store, secrets);
+        let missing = directory.path().join("amaretto-daemon.sock");
+        let checked = missing.clone();
+        let Err(error) = saved
+            .resolve_with_amaretto_socket(&[], Some(Harness::Amaretto), &|| Ok(checked.clone()))
+        else {
+            panic!("a missing daemon must be refused");
+        };
+        let message = error.to_string();
+        assert!(
+            message.contains(&missing.display().to_string()),
+            "names the checked path: {message}"
+        );
+        assert!(
+            message.contains("start the amaretto daemon"),
+            "guidance: {message}"
+        );
+        assert!(message.contains("create/pair"), "guidance: {message}");
+
+        let regular = directory.path().join("not-a-socket");
+        std::fs::write(&regular, b"not a daemon").expect("regular file");
+        let checked = regular.clone();
+        let Err(error) = saved
+            .resolve_with_amaretto_socket(&[], Some(Harness::Amaretto), &|| Ok(checked.clone()))
+        else {
+            panic!("a non-socket file must not be attached to");
+        };
+        assert!(
+            error.to_string().contains(&regular.display().to_string()),
+            "names the checked path: {error}"
+        );
+    }
+
+    #[test]
+    fn amaretto_socket_resolution_failure_keeps_the_guidance() {
+        let directory = tempfile::tempdir().expect("temporary profile directory");
+        let (store, secrets) = open(directory.path());
+        let saved = SavedProfiles::with(store, secrets);
+        let Err(error) = saved.resolve_with_amaretto_socket(&[], Some(Harness::Amaretto), &|| {
+            Err(anyhow::anyhow!(
+                "socket path is 120 bytes (limit 100): /too/long"
+            ))
+        }) else {
+            panic!("an unresolvable socket path must be refused");
+        };
+        let message = error.to_string();
+        assert!(message.contains("120 bytes"), "keeps the cause: {message}");
+        assert!(
+            message.contains("start the amaretto daemon"),
+            "guidance: {message}"
+        );
+        assert!(message.contains("create/pair"), "guidance: {message}");
+    }
+
+    #[test]
+    fn a_saved_amaretto_profile_wins_over_daemon_discovery() {
+        let directory = tempfile::tempdir().expect("temporary profile directory");
+        let (store, secrets) = open(directory.path());
+        let socket = directory.path().join("saved.sock");
+        let amaretto = profiles::add_amaretto_profile(&store, &socket, directory.path())
+            .expect("saved Amaretto profile");
+        let saved = SavedProfiles::with(store, secrets);
+        let resolved = saved
+            .resolve_with_amaretto_socket(&[], Some(Harness::Amaretto), &|| {
+                panic!("a saved profile must not consult daemon discovery")
+            })
+            .expect("the saved profile");
+        assert_eq!(resolved[0].server, amaretto);
+        assert!(!resolved[0].ephemeral);
+    }
+
+    #[test]
+    fn codex_without_a_profile_does_not_discover_anything() {
+        let directory = tempfile::tempdir().expect("temporary profile directory");
+        let (store, secrets) = open(directory.path());
+        let saved = SavedProfiles::with(store, secrets);
+        let Err(error) = saved.resolve_with_amaretto_socket(&[], Some(Harness::Codex), &|| {
+            panic!("Codex must not consult daemon discovery")
+        }) else {
+            panic!("Codex without a profile must be refused");
+        };
+        assert!(
+            error.to_string().contains("no saved Codex profile exists"),
+            "{error}"
         );
     }
     #[tokio::test]
