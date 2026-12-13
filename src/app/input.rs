@@ -444,15 +444,10 @@ impl App {
                     .as_ref()
                     .is_none_or(|session| !self.interaction_pending.contains(session)) =>
             {
-                if self.requests.pending().is_empty() {
-                    self.notice_info("No request is waiting for input.");
-                } else {
-                    // The picker lists every actionable request, including a
-                    // dismissed one, a child's and one owned by another
-                    // directory.
-                    self.base_for_overlay();
-                    self.route = Route::Requests;
-                }
+                // The picker lists every actionable request, including a
+                // dismissed one, a child's and one owned by another
+                // directory.
+                self.open_requests();
             }
             KeyCode::PageUp if modifiers.contains(KeyModifiers::CONTROL) => {
                 if let Some(session) = self.session.clone() {

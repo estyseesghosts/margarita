@@ -1838,6 +1838,14 @@ impl App {
     }
 
     /// The open slash-command list for the current draft, if any.
+    /// Whether typed `@` file references may search files on the
+    /// visible harness. Agent mentions are a catalog surface, not file
+    /// search, so they stay listed without it.
+    fn file_search_supported(&self) -> bool {
+        self.feature_reason(harness_api::Feature::FileSearch)
+            .is_none()
+    }
+
     pub(super) fn completion_items(&self) -> Vec<crate::completion::Item> {
         let Some(text) = self
             .session
@@ -1872,16 +1880,18 @@ impl App {
                 .and_then(|catalog| catalog.agents.loaded())
                 .map_or(&[][..], |agents| agents);
             let mention = client_core::file_reference::active_mention(text, cursor);
-            let files = if mention
-                .as_ref()
-                .is_some_and(|mention| mention.path == self.mention_files.0)
+            let search_supported = self.file_search_supported();
+            let files = if search_supported
+                && mention
+                    .as_ref()
+                    .is_some_and(|mention| mention.path == self.mention_files.0)
             {
                 &self.mention_files.2[..]
             } else {
                 &[]
             };
             let mut items = crate::completion::mention_items(text, cursor, agents, files);
-            if let Some(mention) = &mention {
+            if let Some(mention) = mention.as_ref().filter(|_| search_supported) {
                 if mention.path == self.mention_files.1 && mention.path != self.mention_files.0 {
                     match &self.mention_error {
                         Some((query, message)) if *query == mention.path => {
@@ -1932,6 +1942,9 @@ impl App {
         else {
             return;
         };
+        if !self.file_search_supported() {
+            return;
+        }
         if mention.path.is_empty() || mention.path == self.mention_files.1 {
             return;
         }
@@ -2972,11 +2985,17 @@ impl App {
     }
 
     fn background_tools(
-        &self,
+        &mut self,
         service: &ClientService,
         effects: &mut JoinSet<Completion>,
     ) -> Result<()> {
         let session = self.session.clone().context("select a session first")?;
+        if let Some(reason) = self.feature_reason(harness_api::Feature::BackgroundTools) {
+            self.notice_error(format!(
+                "Background tools are not available on this harness · {reason}"
+            ));
+            return Ok(());
+        }
         let access = service.coordinator().session_access(&session)?;
         effects.spawn(async move {
             let text = match access.background_tools().await {
@@ -4853,9 +4872,10 @@ mod tests {
         let mut effects = JoinSet::new();
         app.open_usage(&service, &mut effects)
             .expect("open usage popup");
-        if let Some(completion) = tokio::time::timeout(Duration::from_secs(5), effects.join_next())
-            .await
-            .expect("usage limits settle")
+        while let Some(completion) =
+            tokio::time::timeout(Duration::from_secs(5), effects.join_next())
+                .await
+                .expect("usage limits settle")
         {
             app.complete(&mut service, completion.expect("usage limit task"))
                 .await;
@@ -7905,8 +7925,46 @@ mod tests {
         let (_state, service, session) = connect_fake(&fake);
         let hidden = app_without_capabilities(&service, session.clone()).await;
         let (commands, keys) = hidden.help_unavailable();
-        assert_eq!(commands, ["queue", "rewind", "revert"], "{commands:?}");
-        assert_eq!(keys, ["F12"], "{keys:?}");
+        assert_eq!(
+            commands,
+            [
+                "queue", "rewind", "revert", "compact", "fork", "rename", "diff", "agent", "model",
+                "effort"
+            ],
+            "{commands:?}"
+        );
+        assert_eq!(
+            keys,
+            [
+                "F9",
+                "F11",
+                "Shift+Tab",
+                "Alt+P",
+                "F12",
+                "Alt+E",
+                "Shift+F12",
+                "F4",
+                "!<command>"
+            ],
+            "{keys:?}"
+        );
+        let rows = crate::help::rows(
+            &[],
+            &crate::help::Unavailable {
+                commands: &commands,
+                keys: &keys,
+            },
+        );
+        assert!(
+            rows.iter().any(|(label, description)| label == "!<command>"
+                && description == "Unavailable on this harness"),
+            "the shell row carries its reason instead of advertising: {rows:?}"
+        );
+        assert!(
+            !rows.iter().any(|(label, description)| label == "!<command>"
+                && description.contains("through OpenCode")),
+            "no advertised shell row survives: {rows:?}"
+        );
 
         let ready = service
             .ready_snapshot(session.server())
@@ -7923,6 +7981,410 @@ mod tests {
         assert!(
             !keys.contains(&"F12"),
             "supported keys stay listed: {keys:?}"
+        );
+        service.shutdown().await.expect("shut down fixture client");
+    }
+
+    /// Opens the fixture conversation on the fake server, whose
+    /// advertised capabilities the supported-state halves assert on.
+    async fn opened_fake_app(service: &mut ClientService, session: SessionKey) -> App {
+        let server = session.server();
+        let mut updates = service.subscribe();
+        service
+            .ready_snapshot(server)
+            .await
+            .expect("fake server ready");
+        let mut app = App::new(None, None);
+        app.open(service, session.clone())
+            .await
+            .expect("open fixture conversation");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                app.refresh(service, server).await;
+                if app
+                    .snapshot
+                    .as_ref()
+                    .and_then(|snapshot| snapshot.active.as_ref())
+                    .is_some_and(|active| active.key == session)
+                {
+                    break;
+                }
+                updates.recv().await.expect("next fake snapshot");
+            }
+        })
+        .await
+        .expect("the conversation becomes active");
+        app
+    }
+
+    #[tokio::test]
+    async fn unsupported_diff_background_and_compaction_stay_hidden() {
+        let fake = FakeServer::start(FakeConfig::long(1))
+            .await
+            .expect("fake OpenCode");
+        let (_state, mut service, session) = connect_fake(&fake);
+        let mut hidden = app_without_capabilities(&service, session.clone()).await;
+        let mut effects = JoinSet::new();
+
+        let diff = hidden.request_changes(&service, &mut effects, None);
+        assert!(
+            diff.expect_err("unsupported diff is refused")
+                .to_string()
+                .contains("unavailable on this harness"),
+            "the diff refusal names the missing feature"
+        );
+        assert!(!hidden.changes_open, "no changes panel opens");
+        assert!(effects.is_empty(), "a hidden diff dispatches nothing");
+
+        hidden
+            .background_tools(&service, &mut effects)
+            .expect("background refusal is a notice, not an error");
+        assert!(
+            hidden
+                .notice
+                .text
+                .contains("Background tools are not available"),
+            "the background refusal is one visible line: {}",
+            hidden.notice.text
+        );
+        assert!(
+            effects.is_empty(),
+            "a hidden background request sends nothing"
+        );
+
+        let compaction = hidden.request_compaction(&mut service, &mut effects, &session, 0);
+        assert!(
+            compaction
+                .expect_err("unsupported compaction is refused")
+                .to_string()
+                .contains("compaction is unavailable"),
+            "the compaction refusal names the missing feature"
+        );
+        assert!(effects.is_empty(), "a hidden compaction dispatches nothing");
+
+        let mut shown = opened_fake_app(&mut service, session.clone()).await;
+        shown
+            .request_changes(&service, &mut effects, None)
+            .expect("the diff feature keeps the changes panel");
+        assert!(shown.changes_open, "the changes panel opens when supported");
+        assert!(!effects.is_empty(), "a supported diff dispatches its read");
+
+        shown
+            .background_tools(&service, &mut effects)
+            .expect("supported background tools dispatch");
+        shown
+            .request_compaction(&mut service, &mut effects, &session, 0)
+            .expect("the compaction feature keeps /compact working");
+        assert!(
+            shown.notice.text.contains("Requesting compaction"),
+            "supported compaction announces itself: {}",
+            shown.notice.text
+        );
+        service.shutdown().await.expect("shut down fixture client");
+    }
+
+    #[tokio::test]
+    async fn unsupported_fork_and_rename_stay_hidden() {
+        let fake = FakeServer::start(FakeConfig::long(1))
+            .await
+            .expect("fake OpenCode");
+        let (_state, mut service, session) = connect_fake(&fake);
+        let mut hidden = app_without_capabilities(&service, session.clone()).await;
+        hidden.drafts.insert(
+            session.clone(),
+            Draft {
+                editor: Editor::with_text("/fork".to_owned()),
+                ..Draft::default()
+            },
+        );
+        let mut effects = JoinSet::new();
+        let fork = hidden.submit(&mut service, &mut effects, false).await;
+        assert!(
+            fork.expect_err("unsupported fork is refused")
+                .to_string()
+                .contains("fork is unavailable"),
+            "the fork refusal names the missing feature"
+        );
+        assert!(effects.is_empty(), "a hidden fork dispatches nothing");
+
+        hidden
+            .drafts
+            .get_mut(&session)
+            .expect("draft")
+            .editor
+            .set_text("/rename New title".to_owned());
+        let rename = hidden.submit(&mut service, &mut effects, false).await;
+        assert!(
+            rename
+                .expect_err("unsupported rename is refused")
+                .to_string()
+                .contains("session editing is unavailable"),
+            "the rename refusal names the missing feature"
+        );
+        assert!(effects.is_empty(), "a hidden rename dispatches nothing");
+
+        let mut shown = opened_fake_app(&mut service, session.clone()).await;
+        submit_text(&mut shown, &mut service, &mut effects, "/fork").await;
+        assert!(
+            !effects.is_empty(),
+            "the fork feature keeps /fork dispatching"
+        );
+        submit_text(&mut shown, &mut service, &mut effects, "/rename New title").await;
+        assert!(
+            !effects.is_empty(),
+            "session editing keeps /rename dispatching"
+        );
+        service.shutdown().await.expect("shut down fixture client");
+    }
+
+    #[tokio::test]
+    async fn unsupported_agent_and_model_cycling_stay_hidden() {
+        let fake = FakeServer::start(FakeConfig::long(1))
+            .await
+            .expect("fake OpenCode");
+        let (_state, mut service, session) = connect_fake(&fake);
+        let mut hidden = app_without_capabilities(&service, session.clone()).await;
+        let mut effects = JoinSet::new();
+
+        let agent = hidden.cycle_agent(&mut service, &mut effects, 1);
+        assert!(
+            agent
+                .expect_err("unsupported agent cycling is refused")
+                .to_string()
+                .contains("does not offer agent selection"),
+            "the agent cycle refusal names the missing feature"
+        );
+        assert!(
+            effects.is_empty(),
+            "a hidden agent cycle dispatches nothing"
+        );
+
+        hidden
+            .cycle_effort(&mut service, 1)
+            .expect("effort refusal is a notice, not an error");
+        assert!(
+            hidden
+                .notice
+                .text
+                .contains("Model selection is not available"),
+            "the effort cycle refusal is one visible line: {}",
+            hidden.notice.text
+        );
+        hidden.open_effort().expect("effort refusal is a notice");
+        assert!(
+            hidden
+                .notice
+                .text
+                .contains("Model selection is not available"),
+            "the effort picker refusal is one visible line: {}",
+            hidden.notice.text
+        );
+        assert!(
+            !matches!(hidden.route, Route::Catalog(_)),
+            "no picker opens without model selection"
+        );
+        assert!(
+            !hidden.pending_models.contains_key(&session),
+            "no model change is deferred"
+        );
+
+        let mut shown = opened_fake_app(&mut service, session.clone()).await;
+        // Supported half: the gate must not refuse. Downstream picker
+        // availability on the fake (an empty agents catalog in this
+        // flow) is covered by the catalog popup tests, not this gate.
+        if let Err(error) = shown.cycle_agent(&mut service, &mut effects, 1) {
+            assert!(
+                !error.to_string().contains("does not offer agent selection"),
+                "supported cycling passes the gate: {error}"
+            );
+        }
+        shown.open_effort().expect("open the effort picker");
+        assert!(
+            !shown
+                .notice
+                .text
+                .contains("Model selection is not available"),
+            "the model feature keeps the effort surface: {}",
+            shown.notice.text
+        );
+        shown
+            .cycle_effort(&mut service, 1)
+            .expect("supported effort cycling runs");
+        assert!(
+            !shown
+                .notice
+                .text
+                .contains("Model selection is not available"),
+            "supported cycling does not refuse: {}",
+            shown.notice.text
+        );
+        service.shutdown().await.expect("shut down fixture client");
+    }
+
+    #[tokio::test]
+    async fn unsupported_requests_and_file_search_stay_hidden() {
+        let fake = FakeServer::start(FakeConfig::long(1))
+            .await
+            .expect("fake OpenCode");
+        let (_state, mut service, session) = connect_fake(&fake);
+        let mut hidden = app_without_capabilities(&service, session.clone()).await;
+        hidden.open_requests();
+        assert!(
+            hidden.notice.text.contains("Requests are not available"),
+            "the requests refusal is one visible line: {}",
+            hidden.notice.text
+        );
+        assert!(
+            !matches!(hidden.route, Route::Requests),
+            "no request inbox opens without interactions"
+        );
+
+        hidden.drafts.insert(
+            session.clone(),
+            Draft {
+                editor: Editor::with_text("see @sr".to_owned()),
+                ..Draft::default()
+            },
+        );
+        hidden.mention_files = (
+            "sr".to_owned(),
+            String::new(),
+            vec![harness_api::FsEntry {
+                path: "src/main.rs".to_owned(),
+                kind: "file".to_owned(),
+            }],
+        );
+        let items = hidden.completion_items();
+        assert!(
+            !items.iter().any(|item| item.label.contains("src/main.rs")),
+            "a hidden file search shows no file rows: {items:?}"
+        );
+        assert!(
+            !items
+                .iter()
+                .any(|item| item.label.contains("Searching files")),
+            "a hidden file search shows no searching row: {items:?}"
+        );
+        let mut effects = JoinSet::new();
+        hidden.request_mention_files(&service, &mut effects);
+        assert!(
+            effects.is_empty(),
+            "a hidden file search dispatches no lookup"
+        );
+
+        let mut shown = opened_fake_app(&mut service, session.clone()).await;
+        shown.open_requests();
+        assert_eq!(
+            shown.notice.text, "No request is waiting for input.",
+            "the interactions feature keeps the empty-inbox notice"
+        );
+        shown.edit(&mut service, |editor| {
+            editor.set_text("see @sr".to_owned());
+            true
+        });
+        shown.mention_files = (
+            "sr".to_owned(),
+            String::new(),
+            vec![harness_api::FsEntry {
+                path: "src/main.rs".to_owned(),
+                kind: "file".to_owned(),
+            }],
+        );
+        let items = shown.completion_items();
+        assert!(
+            items.iter().any(|item| item.label.contains("src/main.rs")),
+            "the file search feature keeps file rows: {items:?}"
+        );
+        shown.request_mention_files(&service, &mut effects);
+        assert!(
+            !effects.is_empty(),
+            "a supported file search dispatches its lookup"
+        );
+        service.shutdown().await.expect("shut down fixture client");
+    }
+
+    #[tokio::test]
+    async fn unsupported_usage_limits_explain_without_dispatching() {
+        let fake = FakeServer::start(FakeConfig::long(1))
+            .await
+            .expect("fake OpenCode");
+        let (_state, service, session) = connect_fake(&fake);
+        let mut hidden = app_without_capabilities(&service, session.clone()).await;
+        let mut effects = JoinSet::new();
+        hidden
+            .open_usage(&service, &mut effects)
+            .expect("the usage panel still opens for local token figures");
+        assert!(matches!(hidden.route, Route::Usage));
+        match hidden.usage_limits_now() {
+            Some(Err(reason)) => assert!(
+                reason.contains("does not support"),
+                "the limits line names the missing feature: {reason}"
+            ),
+            other => panic!("expected the unavailable limits line, got {other:?}"),
+        }
+        assert!(
+            effects.is_empty(),
+            "a hidden limits read dispatches nothing"
+        );
+        service.shutdown().await.expect("shut down fixture client");
+    }
+
+    #[tokio::test]
+    async fn unsupported_new_session_catalogs_stay_hidden() {
+        let fake = FakeServer::start(FakeConfig::long(1))
+            .await
+            .expect("fake OpenCode");
+        let (_state, mut service, session) = connect_fake(&fake);
+        let server = session.server();
+        let location = LocationKey::try_new("/srv/long").expect("fixture directory");
+        let mut hidden = app_without_capabilities(&service, session.clone()).await;
+        let ready = service
+            .ready_snapshot(server)
+            .await
+            .expect("ready fake session");
+        let mut snapshot = (*ready).clone();
+        snapshot.capabilities = runtime::Capabilities::default();
+        hidden.new_snapshot = Some(Arc::new(snapshot));
+        hidden.home = Some((location.clone(), server));
+
+        let model = hidden.open_new_catalog(crate::catalog::CatalogKind::Model);
+        assert!(
+            model
+                .expect_err("an unsupported new-session model picker is refused")
+                .to_string()
+                .contains("does not offer model selection"),
+            "the new-session refusal names the missing feature"
+        );
+        let agent = hidden.open_new_catalog(crate::catalog::CatalogKind::Agent);
+        assert!(
+            agent
+                .expect_err("an unsupported new-session agent picker is refused")
+                .to_string()
+                .contains("does not offer agent selection"),
+            "the new-session refusal names the missing feature"
+        );
+        let cycle = hidden.cycle_new_agent(1);
+        assert!(
+            cycle
+                .expect_err("unsupported new-session agent cycling is refused")
+                .to_string()
+                .contains("does not offer agent selection"),
+            "the new-session cycle refusal names the missing feature"
+        );
+        assert!(
+            !matches!(hidden.route, Route::Catalog(_)),
+            "no new-session picker opens without its feature"
+        );
+
+        let mut shown = opened_fake_app(&mut service, session.clone()).await;
+        shown.new_snapshot = shown.snapshot.clone();
+        shown.home = Some((location, server));
+        shown
+            .open_new_catalog(crate::catalog::CatalogKind::Model)
+            .expect("the model feature keeps the new-session picker");
+        assert!(
+            matches!(shown.route, Route::Catalog(_)),
+            "the new-session model picker opens when supported"
         );
         service.shutdown().await.expect("shut down fixture client");
     }

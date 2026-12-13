@@ -6,7 +6,6 @@
 use client_core::Boundary;
 use client_core::RewindPreview;
 use client_core::RewindReview;
-use client_core::StageConfirmation;
 use identity::MessageId;
 use identity::SessionKey;
 use projection::ItemKind;
@@ -107,10 +106,17 @@ impl RewindView {
         &mut self.review
     }
 
-    /// What to confirm for the current selection, once its diff was shown.
+    /// The boundary that may be staged for the current selection, once
+    /// its file preview was shown. Preparation re-checks this against
+    /// the review, so a boundary captured here is only a candidate.
     #[must_use]
-    pub fn confirmation(&self) -> Option<StageConfirmation> {
-        self.review.confirm()
+    pub fn stageable_boundary(&self) -> Option<MessageId> {
+        if !self.review.preview_shown() {
+            return None;
+        }
+        self.review
+            .selected()
+            .map(|boundary| boundary.message.clone())
     }
 
     /// The staged boundary, once the server accepted a stage.

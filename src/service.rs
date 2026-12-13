@@ -1005,6 +1005,7 @@ mod tests {
                 prompt_caching: true,
                 vision: true,
                 pdf: false,
+                variants: Vec::new(),
             })
             .with_provider(ProviderStatus {
                 name: "fake".to_owned(),

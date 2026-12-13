@@ -136,12 +136,7 @@ impl App {
             }
             // `/requests` is the typed alias for F4 (the request inbox).
             if input.trim() == "/requests" {
-                if self.requests.pending().is_empty() {
-                    self.notice_info("No request is waiting for input.");
-                } else {
-                    self.base_for_overlay();
-                    self.route = Route::Requests;
-                }
+                self.open_requests();
                 return Ok(());
             }
         }
@@ -578,11 +573,15 @@ impl App {
                 .and_then(|catalog| catalog.agents.loaded())
                 .map(|agents| agents.iter().map(|agent| agent.id.clone()).collect())
                 .unwrap_or_default();
-            client_core::file_reference::draft_references(&text, &directory, &agents).map_err(
-                |refused| {
-                    anyhow::anyhow!("{} can't be sent: {}", refused.mention.text, refused.error)
-                },
-            )?
+            client_core::file_reference::draft_references_with_policy(
+                &text,
+                &directory,
+                &agents,
+                harness_api::PromptPolicy::new(0, &[], harness_api::MentionDialect::OpenCodeUri),
+            )
+            .map_err(|refused| {
+                anyhow::anyhow!("{} can't be sent: {}", refused.mention.text, refused.error)
+            })?
         };
         let draft = PromptDraft {
             text,
@@ -873,6 +872,9 @@ impl App {
             .session
             .clone()
             .context("open a session to read its changes")?;
+        if let Some(reason) = self.feature_reason(harness_api::Feature::Diff) {
+            anyhow::bail!("changes are unavailable on this harness: {reason}");
+        }
         let coordinator = service.coordinator();
         let target = coordinator.action_target(&session)?;
         let handle = coordinator
@@ -922,6 +924,12 @@ impl App {
             .snapshot
             .as_ref()
             .context("waiting for the server snapshot")?;
+        if let Some(reason) = self.feature_reason(harness_api::Feature::ModelSelection) {
+            self.notice_info(format!(
+                "Model selection is not available on this harness · {reason}"
+            ));
+            return Ok(());
+        }
         let current = self
             .pending_models
             .get(&session)
@@ -1024,6 +1032,9 @@ impl App {
         delta: isize,
     ) -> Result<()> {
         let session = self.session.clone().context("select a session first")?;
+        if let Some(reason) = self.feature_reason(harness_api::Feature::AgentSelection) {
+            anyhow::bail!("the selected harness does not offer agent selection: {reason}");
+        }
         let snapshot = service
             .snapshot(session.server())
             .context("waiting for the server snapshot")?;
@@ -1051,6 +1062,12 @@ impl App {
     /// already waiting for the next message). Nothing is sent until then.
     pub(super) fn cycle_effort(&mut self, service: &mut ClientService, delta: isize) -> Result<()> {
         let session = self.session.clone().context("select a session first")?;
+        if let Some(reason) = self.feature_reason(harness_api::Feature::ModelSelection) {
+            self.notice_info(format!(
+                "Model selection is not available on this harness · {reason}"
+            ));
+            return Ok(());
+        }
         let snapshot = service
             .snapshot(session.server())
             .context("waiting for the server snapshot")?;
@@ -1117,6 +1134,15 @@ impl App {
         session: &SessionKey,
         mutation: SessionMutation,
     ) -> Result<()> {
+        let (feature, action) = match &mutation {
+            SessionMutation::Fork { .. } => (harness_api::Feature::Fork, "fork"),
+            SessionMutation::Rename { .. }
+            | SessionMutation::Archive { .. }
+            | SessionMutation::Delete => (harness_api::Feature::SessionEditing, "session editing"),
+        };
+        if let Some(reason) = self.feature_reason(feature) {
+            anyhow::bail!("{action} is unavailable on this harness: {reason}");
+        }
         let prepared = service
             .coordinator_mut()
             .prepare_session_mutation(session, mutation)?;
@@ -1378,6 +1404,24 @@ impl App {
             .as_ref()
             .filter(|snapshot| snapshot.server == server)
             .context("waiting for the server snapshot")?;
+        let (feature, catalog_feature, label) = match kind {
+            CatalogKind::Model => (
+                harness_api::Feature::ModelSelection,
+                harness_api::Feature::Models,
+                "model",
+            ),
+            CatalogKind::Agent => (
+                harness_api::Feature::AgentSelection,
+                harness_api::Feature::Agents,
+                "agent",
+            ),
+        };
+        if let Some(reason) = snapshot.capabilities.state(feature).reason() {
+            anyhow::bail!("the selected harness does not offer {label} selection: {reason}");
+        }
+        if let Some(reason) = snapshot.capabilities.state(catalog_feature).reason() {
+            anyhow::bail!("the selected harness does not offer the {label} catalog: {reason}");
+        }
         Ok(CatalogPicker::for_new_session(
             snapshot,
             &location,
@@ -1551,8 +1595,12 @@ impl App {
     }
 
     /// The commands and key prefixes help must mark unavailable for
-    /// the visible harness: no inbox (and no local queue), no rewind or
-    /// history revert, no jobs, and no variants on the current model.
+    /// the visible harness. Every gated surface names its feature here
+    /// so help never advertises a key or command that would only
+    /// refuse at dispatch: no inbox (and no local queue), no rewind or
+    /// history revert, no jobs, no compaction, fork, session editing,
+    /// diff, agent or model selection, background tools, interactions,
+    /// shell, and no variants on the current model.
     pub(super) fn help_unavailable(&self) -> (Vec<&'static str>, Vec<&'static str>) {
         let mut commands: Vec<&'static str> = Vec::new();
         let mut keys: Vec<&'static str> = Vec::new();
@@ -1573,11 +1621,61 @@ impl App {
         {
             commands.push("revert");
         }
+        if self
+            .feature_reason(harness_api::Feature::Compaction)
+            .is_some()
+        {
+            commands.push("compact");
+        }
+        if self.feature_reason(harness_api::Feature::Fork).is_some() {
+            commands.push("fork");
+        }
+        if self
+            .feature_reason(harness_api::Feature::SessionEditing)
+            .is_some()
+        {
+            commands.push("rename");
+        }
+        if self.feature_reason(harness_api::Feature::Diff).is_some() {
+            commands.push("diff");
+            keys.push("F9");
+        }
+        if self
+            .feature_reason(harness_api::Feature::AgentSelection)
+            .is_some()
+        {
+            commands.push("agent");
+            keys.push("F11");
+            keys.push("Shift+Tab");
+        }
+        let model_selection = self
+            .feature_reason(harness_api::Feature::ModelSelection)
+            .is_some();
+        if model_selection {
+            commands.push("model");
+            commands.push("effort");
+            keys.push("Alt+P");
+        }
         if self.feature_reason(harness_api::Feature::Jobs).is_some() {
             keys.push("F12");
         }
-        if !self.current_model_has_variants() {
+        if model_selection || !self.current_model_has_variants() {
             keys.push("Alt+E");
+        }
+        if self
+            .feature_reason(harness_api::Feature::BackgroundTools)
+            .is_some()
+        {
+            keys.push("Shift+F12");
+        }
+        if self
+            .feature_reason(harness_api::Feature::Interactions)
+            .is_some()
+        {
+            keys.push("F4");
+        }
+        if self.feature_reason(harness_api::Feature::Shell).is_some() {
+            keys.push("!<command>");
         }
         (commands, keys)
     }
@@ -1603,24 +1701,48 @@ impl App {
         self.route = Route::Jobs;
     }
 
+    /// Opens the request inbox (F4, `/requests`), or explains in one
+    /// line why it is hidden on a harness without interactions. A
+    /// foreground permission or question dialog is unaffected: this
+    /// gates only the picker the reader opens.
+    pub(super) fn open_requests(&mut self) {
+        if let Some(reason) = self.feature_reason(harness_api::Feature::Interactions) {
+            self.notice_error(format!(
+                "Requests are not available on this harness · {reason}"
+            ));
+            return;
+        }
+        if self.requests.pending().is_empty() {
+            self.notice_info("No request is waiting for input.");
+        } else {
+            self.base_for_overlay();
+            self.route = Route::Requests;
+        }
+    }
+
     pub(super) fn open_catalog(&mut self, kind: CatalogKind) -> Result<()> {
         let session = self.session.as_ref().context("select a session first")?;
         let snapshot = self
             .snapshot
             .as_ref()
             .context("waiting for the server snapshot")?;
-        let feature = match kind {
-            CatalogKind::Model => harness_api::Feature::ModelSelection,
-            CatalogKind::Agent => harness_api::Feature::AgentSelection,
+        let (feature, catalog_feature, label) = match kind {
+            CatalogKind::Model => (
+                harness_api::Feature::ModelSelection,
+                harness_api::Feature::Models,
+                "model",
+            ),
+            CatalogKind::Agent => (
+                harness_api::Feature::AgentSelection,
+                harness_api::Feature::Agents,
+                "agent",
+            ),
         };
         if let Some(reason) = snapshot.capabilities.state(feature).reason() {
-            anyhow::bail!(
-                "the selected harness does not offer {} selection: {reason}",
-                match kind {
-                    CatalogKind::Model => "model",
-                    CatalogKind::Agent => "agent",
-                }
-            );
+            anyhow::bail!("the selected harness does not offer {label} selection: {reason}");
+        }
+        if let Some(reason) = snapshot.capabilities.state(catalog_feature).reason() {
+            anyhow::bail!("the selected harness does not offer the {label} catalog: {reason}");
         }
         let mut picker = CatalogPicker::from_snapshot(snapshot, session, kind)?;
         if let Some(pending) = self.pending_models.get(session) {
@@ -1888,6 +2010,13 @@ impl App {
         self.overlay_base = Some(super::OverlayBase::Conversation);
         self.route = Route::Usage;
         self.usage_limits = None;
+        if let Some(reason) = self.feature_reason(harness_api::Feature::UsageLimits) {
+            self.usage_limits = Some(super::UsageLimitView {
+                session,
+                result: Err(reason.to_owned()),
+            });
+            return Ok(());
+        }
         let Some(handle) = service
             .coordinator()
             .servers()
@@ -2073,13 +2202,13 @@ impl App {
         match action {
             RewindAction::Moved => self.start_rewind_preview(service, effects)?,
             RewindAction::Stage => {
-                let confirmation = {
+                let boundary = {
                     let Route::Rewind(view) = &self.route else {
                         return Ok(());
                     };
-                    view.confirmation()
+                    view.stageable_boundary()
                 };
-                let Some(confirmation) = confirmation else {
+                let Some(boundary) = boundary else {
                     if let Route::Rewind(view) = &mut self.route {
                         view.set_status(
                             "The file preview must be shown before staging.".to_owned(),
@@ -2092,10 +2221,11 @@ impl App {
                     let Route::Rewind(view) = &mut self.route else {
                         return Ok(());
                     };
-                    match service
-                        .coordinator_mut()
-                        .prepare_revert_stage(view.review(), &confirmation)
-                    {
+                    match service.coordinator_mut().prepare_revert_stage(
+                        view.review(),
+                        boundary.clone(),
+                        harness_api::RewindModel::StagedFiles,
+                    ) {
                         Some(Ok(prepared)) => Some(prepared),
                         Some(Err(error)) => {
                             view.set_status(error.to_string(), None);
@@ -2111,8 +2241,10 @@ impl App {
                     }
                 };
                 if let Some(prepared) = prepared {
-                    let session = confirmation.session.clone();
-                    let boundary = confirmation.boundary.clone();
+                    let Route::Rewind(view) = &self.route else {
+                        return Ok(());
+                    };
+                    let session = view.review().session().clone();
                     if let Route::Rewind(view) = &mut self.route {
                         view.set_status("Staging the selected revert…".to_owned(), None);
                     }
@@ -2136,9 +2268,11 @@ impl App {
                     return Ok(());
                 };
                 let session = self.session.clone().context("open a session first")?;
-                let prepared = service
-                    .coordinator_mut()
-                    .prepare_revert_commit(&session, boundary.clone())?;
+                let prepared = service.coordinator_mut().prepare_revert_commit(
+                    &session,
+                    boundary.clone(),
+                    harness_api::RewindModel::StagedFiles,
+                )?;
                 if let Route::Rewind(view) = &mut self.route {
                     view.set_status(
                         "Committing the staged revert…".to_owned(),
@@ -2155,7 +2289,9 @@ impl App {
             }
             RewindAction::Clear => {
                 let session = self.session.clone().context("open a session first")?;
-                let prepared = service.coordinator_mut().prepare_revert_clear(&session)?;
+                let prepared = service
+                    .coordinator_mut()
+                    .prepare_revert_clear(&session, harness_api::RewindModel::StagedFiles)?;
                 effects.spawn(async move {
                     Completion::Revert {
                         session,
@@ -2216,7 +2352,10 @@ impl App {
                 };
                 if staged.is_some() {
                     let session = self.session.clone().context("open a session first")?;
-                    if let Ok(prepared) = service.coordinator_mut().prepare_revert_clear(&session) {
+                    if let Ok(prepared) = service
+                        .coordinator_mut()
+                        .prepare_revert_clear(&session, harness_api::RewindModel::StagedFiles)
+                    {
                         effects.spawn(async move {
                             Completion::Revert {
                                 session,
