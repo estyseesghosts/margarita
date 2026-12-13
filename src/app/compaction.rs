@@ -31,14 +31,15 @@ impl App {
         );
         let prepared = service.coordinator_mut().prepare_compaction(session)?;
         self.compaction_requests.insert(session.clone());
-        self.mark_pending(session);
-        self.notice_info("Requesting compaction…");
-        effects.spawn(async move {
+        let task = effects.spawn(async move {
             Completion::Compaction {
                 result: prepared.dispatch().await,
                 revision,
             }
         });
+        // `track_settling` clears the notice, so the progress text follows it.
+        self.track_settling(task.id(), session, true);
+        self.notice_info("Requesting compaction…");
         Ok(())
     }
 

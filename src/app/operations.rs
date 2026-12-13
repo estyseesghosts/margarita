@@ -60,6 +60,7 @@ use super::Completion;
 use super::RevertStep;
 
 use super::Route;
+use super::Settling;
 
 /// Why turn removal cannot open under one reported history-revert
 /// capability state, when it cannot. Ready and unproven both pass: the
@@ -201,13 +202,13 @@ impl App {
             ComposerIntent::Invalid(error) => return Err(error.into()),
             ComposerIntent::ShellCommand(command) => {
                 let prepared = service.coordinator_mut().prepare_shell(&session, command)?;
-                effects.spawn(async move {
+                let task = effects.spawn(async move {
                     Completion::Command {
                         result: prepared.dispatch().await,
                         revision,
                     }
                 });
-                self.mark_pending(&session);
+                self.track_settling(task.id(), &session, false);
             }
             ComposerIntent::ServerCommand { name, arguments } => {
                 let args = PromptDraft {
@@ -217,13 +218,13 @@ impl App {
                 let prepared = service
                     .coordinator_mut()
                     .prepare_named_command(&session, name, args)?;
-                effects.spawn(async move {
+                let task = effects.spawn(async move {
                     Completion::Command {
                         result: prepared.dispatch().await,
                         revision,
                     }
                 });
-                self.mark_pending(&session);
+                self.track_settling(task.id(), &session, false);
             }
             ComposerIntent::LocalCommand(LocalInvocation::Compact) => {
                 self.request_compaction(service, effects, &session, revision)?;
@@ -644,13 +645,13 @@ impl App {
             );
         }
         let dispatch = prepared.dispatch();
-        effects.spawn(async move {
+        let task = effects.spawn(async move {
             Completion::Prompt {
                 result: Box::new(dispatch.await),
                 revision,
             }
         });
-        self.mark_pending(session);
+        self.track_settling(task.id(), session, false);
         Ok(())
     }
 
@@ -735,6 +736,24 @@ impl App {
             draft.pending = true;
         }
         self.notice.clear();
+    }
+
+    /// Holds `session`'s draft pending for one spawned dispatch and remembers
+    /// the task, so a task that dies without a completion can release it.
+    pub(super) fn track_settling(
+        &mut self,
+        task: tokio::task::Id,
+        session: &SessionKey,
+        compaction: bool,
+    ) {
+        self.settling.insert(
+            task,
+            Settling {
+                session: session.clone(),
+                compaction,
+            },
+        );
+        self.mark_pending(session);
     }
 
     async fn finish_command_draft(

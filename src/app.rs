@@ -359,6 +359,13 @@ struct Draft {
     history: Option<client_core::PromptHistory>,
 }
 
+/// The session a settling dispatch holds pending, and whether it is a
+/// compaction request (which also holds `compaction_requests`).
+struct Settling {
+    session: SessionKey,
+    compaction: bool,
+}
+
 struct NewDraft {
     target: (LocationKey, ServerId),
     text: String,
@@ -541,6 +548,10 @@ struct App {
     /// admission has not been settled yet.
     submitted: BTreeMap<client_core::OperationId, StoredSubmission>,
     compaction_requests: BTreeSet<SessionKey>,
+    /// Dispatches that hold a draft pending, by task. A task that fails
+    /// without a completion cannot name its session, so this is the only way
+    /// to release the draft it holds.
+    settling: BTreeMap<tokio::task::Id, Settling>,
     #[cfg(test)]
     counters: RuntimeCounters,
     storage: Option<storage_redb::StorageHandle>,
@@ -861,9 +872,10 @@ pub(crate) async fn run(
                     }
                 }
             }
-            Some(result) = effects.join_next(), if !effects.is_empty() => {
+            Some(result) = effects.join_next_with_id(), if !effects.is_empty() => {
                 match result {
-                    Ok(completion) => {
+                    Ok((task, completion)) => {
+                        app.settling.remove(&task);
                         app.complete(service, completion).await;
                         needs_draw = true;
                     }
@@ -1089,6 +1101,7 @@ impl App {
             drafts: BTreeMap::new(),
             submitted: BTreeMap::new(),
             compaction_requests: BTreeSet::new(),
+            settling: BTreeMap::new(),
             #[cfg(test)]
             counters: RuntimeCounters::default(),
             storage,
@@ -1541,11 +1554,31 @@ impl App {
     /// (aborted effects), anything else is logged and surfaced without
     /// closing the UI.
     fn task_failed(&mut self, error: tokio::task::JoinError) {
+        // A dead dispatch never sends its completion, so release the draft
+        // here; otherwise Enter stays silent until restart.
+        if let Some(Settling {
+            session,
+            compaction,
+        }) = self.settling.remove(&error.id())
+        {
+            self.release_settling(&session, compaction);
+        }
         if error.is_cancelled() {
             return;
         }
         crate::log::append(&format!("operation task failed: {error}"));
         self.notice_error("An operation failed unexpectedly · details in margarita.log");
+    }
+
+    /// Clears what a failed dispatch held: its pending draft and, for a
+    /// compaction, its request. The unsent text stays in the draft.
+    fn release_settling(&mut self, session: &SessionKey, compaction: bool) {
+        if compaction {
+            self.compaction_requests.remove(session);
+        }
+        if let Some(draft) = self.drafts.get_mut(session) {
+            draft.pending = false;
+        }
     }
 
     /// Schedules a background draft save, taking the storage revision only
@@ -4218,6 +4251,62 @@ mod tests {
             ["queue", "steer"],
             "a busy Enter queues while the explicit steer key steers"
         );
+        service.shutdown().await.expect("shut down fixture client");
+    }
+
+    #[tokio::test]
+    async fn a_dead_dispatch_releases_its_draft_so_enter_sends_again() {
+        let fake = FakeServer::start(FakeConfig::long(1))
+            .await
+            .expect("fake OpenCode");
+        let (_state, mut service, session) = connect_fake(&fake);
+        let snapshot = service
+            .ready_snapshot(session.server())
+            .await
+            .expect("ready fake session");
+
+        let mut app = App::new(None, None);
+        app.session = Some(session.clone());
+        app.snapshot = Some(snapshot);
+        app.drafts.insert(session.clone(), Draft::default());
+        let mut effects: JoinSet<Completion> = JoinSet::new();
+
+        // A dispatch that dies never sends its completion.
+        let task = effects.spawn(async move { panic!("dispatch died before settling") });
+        app.track_settling(task.id(), &session, false);
+        assert!(app.drafts[&session].pending, "the dispatch holds the draft");
+
+        let Some(Err(error)) = effects.join_next_with_id().await else {
+            panic!("the panicking dispatch fails its join");
+        };
+        app.task_failed(error);
+        assert!(
+            !app.drafts[&session].pending,
+            "a dead dispatch must not hold the draft pending"
+        );
+        assert!(app.settling.is_empty(), "the failed task is forgotten");
+        assert_eq!(
+            app.notice.text, "An operation failed unexpectedly · details in margarita.log",
+            "the failure surfaces through the existing notice"
+        );
+
+        if let Some(draft) = app.drafts.get_mut(&session) {
+            draft.editor.set_text("send after the failure".to_owned());
+        }
+        app.submit(&mut service, &mut effects, false)
+            .await
+            .expect("submit after the failure");
+        assert_eq!(
+            effects.len(),
+            1,
+            "Enter dispatches again instead of silently doing nothing"
+        );
+        let completion = tokio::time::timeout(Duration::from_secs(5), effects.join_next())
+            .await
+            .expect("the retried prompt settles")
+            .expect("one prompt task")
+            .expect("prompt completion");
+        app.complete(&mut service, completion).await;
         service.shutdown().await.expect("shut down fixture client");
     }
 
