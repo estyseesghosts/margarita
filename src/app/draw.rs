@@ -2988,6 +2988,7 @@ mod tests {
             mcp_servers: Arc::from(Vec::new()),
             location_catalogs: Arc::from(Vec::new()),
             capabilities: runtime::Capabilities::default(),
+            prompt_policy: harness_api::PromptPolicy::default(),
             inbox: Arc::from(Vec::new()),
             compaction: None,
             goal: Default::default(),
