@@ -401,6 +401,7 @@ fn harness_kind(harness: crate::cli::Harness) -> HarnessKind {
     match harness {
         crate::cli::Harness::OpenCode => HarnessKind::OpenCode,
         crate::cli::Harness::Codex => HarnessKind::Codex,
+        crate::cli::Harness::Amaretto => HarnessKind::Amaretto,
     }
 }
 
@@ -408,12 +409,22 @@ pub(crate) fn harness_label(harness: HarnessKind) -> &'static str {
     match harness {
         HarnessKind::OpenCode => "OpenCode",
         HarnessKind::Codex => "Codex",
+        HarnessKind::Amaretto => "Amaretto",
     }
 }
 
 fn setup_reason(server: &profiles::StoredServer) -> String {
-    debug_assert_eq!(server.profile().harness, HarnessKind::Codex);
-    "Codex needs external setup: make sure the Codex app-server is running for this profile's CODEX_HOME, then reconnect. Margarita never starts or configures Codex.".to_owned()
+    match server.profile().harness {
+        HarnessKind::Codex => {
+            "Codex needs external setup: make sure the Codex app-server is running for this profile's CODEX_HOME, then reconnect. Margarita never starts or configures Codex.".to_owned()
+        }
+        HarnessKind::Amaretto => {
+            "Amaretto needs an already-running Amaretto daemon socket: point this profile at a live daemon socket, then reconnect. Margarita never starts Amaretto.".to_owned()
+        }
+        HarnessKind::OpenCode => {
+            "This OpenCode profile needs external setup before it can connect.".to_owned()
+        }
+    }
 }
 
 /// The profile database shared with Sandcat on this machine.
@@ -518,6 +529,36 @@ mod saved_profile_tests {
         );
     }
 
+    #[tokio::test]
+    async fn amaretto_profile_resolves_by_harness_and_name() {
+        let directory = tempfile::tempdir().expect("temporary profile directory");
+        let (store, secrets) = open(directory.path());
+        let socket = directory.path().join("amaretto.sock");
+        let amaretto = profiles::add_amaretto_profile(&store, &socket, directory.path())
+            .expect("saved Amaretto profile");
+        let saved = SavedProfiles::with(store, secrets);
+
+        let by_harness = saved
+            .resolve(&[], Some(Harness::Amaretto))
+            .expect("the one Amaretto profile");
+        assert_eq!(by_harness.len(), 1);
+        assert_eq!(by_harness[0].server, amaretto);
+        assert_eq!(by_harness[0].harness, storage_redb::HarnessKind::Amaretto);
+
+        let by_name = saved
+            .resolve(&["Amaretto".to_owned()], Some(Harness::Amaretto))
+            .expect("the Amaretto profile by name");
+        assert_eq!(by_name[0].server, amaretto);
+
+        let Err(wrong_family) = saved.resolve(&["Amaretto".to_owned()], Some(Harness::Codex))
+        else {
+            panic!("an Amaretto profile must not resolve as Codex");
+        };
+        assert!(
+            wrong_family.to_string().contains("not Codex"),
+            "family conflict names both sides: {wrong_family}"
+        );
+    }
     #[tokio::test]
     async fn several_profiles_of_one_harness_are_not_chosen_silently() {
         let directory = tempfile::tempdir().expect("temporary profile directory");

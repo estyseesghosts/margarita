@@ -27,6 +27,7 @@ pub(crate) enum Command {
 pub(crate) enum Harness {
     OpenCode,
     Codex,
+    Amaretto,
 }
 
 impl Harness {
@@ -34,7 +35,8 @@ impl Harness {
         match value.trim().to_ascii_lowercase().as_str() {
             "opencode" => Ok(Self::OpenCode),
             "codex" => Ok(Self::Codex),
-            _ => bail!("--harness must be opencode or codex, got {value:?}"),
+            "amaretto" => Ok(Self::Amaretto),
+            _ => bail!("--harness must be opencode, codex or amaretto, got {value:?}"),
         }
     }
 }
@@ -438,6 +440,11 @@ mod tests {
             by_harness.uses_saved_profiles(),
             "harness selects saved profiles"
         );
+
+        let amaretto = launch(&["--harness", "amaretto", "--profile", "Daily"]);
+        assert_eq!(amaretto.harness, Some(super::Harness::Amaretto));
+        assert_eq!(amaretto.profiles, vec!["Daily".to_owned()]);
+        assert!(amaretto.uses_saved_profiles());
     }
 
     #[test]

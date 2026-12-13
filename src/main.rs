@@ -75,7 +75,8 @@ Usage: marg [options] [<prompt>]
       --server <url> --cwd <directory>   Attach to an explicit OpenCode server and path
       --also <url>                      Add a server to the overview
       --profile <name|id>               Open a saved profile (repeatable)
-      --harness <opencode|codex>        Select the saved profile family
+      --harness <opencode|codex|amaretto>
+                                      Select the saved profile family
       --pair <link-or-url>              Pair an OpenCode server, then exit
       --unpair <name|id>                Forget a saved profile, then exit
       --allow-plaintext                 Permit non-TLS remote connections
@@ -85,6 +86,7 @@ Usage: marg [options] [<prompt>]
 marg -m opencode/deepseek-4.1#high \"my prompt here\"
 marg --profile Work \"continue where we stopped\"
 marg --harness codex --cwd C:\\src\\project
+marg --harness amaretto --profile X
 
 Without --server, --profile or --harness, attach to the registered local
 OpenCode service and use the current directory.
@@ -116,15 +118,19 @@ impl Selection {
         }
     }
 
-    fn includes_codex(&self) -> bool {
+    /// Whether print mode may run for this selection.
+    ///
+    /// Only OpenCode supports it for now. Codex and Amaretto profiles are
+    /// interactive-only, whatever else they can do in the terminal.
+    fn supports_print(&self) -> bool {
         match self {
             Self::Saved { primary, extras } => {
-                primary.harness == storage_redb::HarnessKind::Codex
-                    || extras
+                primary.harness == storage_redb::HarnessKind::OpenCode
+                    && extras
                         .iter()
-                        .any(|extra| extra.harness == storage_redb::HarnessKind::Codex)
+                        .all(|extra| extra.harness == storage_redb::HarnessKind::OpenCode)
             }
-            Self::Explicit { .. } => false,
+            Self::Explicit { .. } => true,
         }
     }
 }
@@ -184,8 +190,8 @@ async fn main() -> Result<()> {
         Selection::Explicit { primary, extras }
     };
     anyhow::ensure!(
-        launch.mode == cli::Mode::Interactive || !selection.includes_codex(),
-        "--print and --json are OpenCode-only for now; Codex profiles open the interactive terminal"
+        launch.mode == cli::Mode::Interactive || selection.supports_print(),
+        "--print and --json are OpenCode-only for now; Codex and Amaretto profiles open the interactive terminal"
     );
 
     let remote = match &selection {

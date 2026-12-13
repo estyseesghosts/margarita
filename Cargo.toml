@@ -60,3 +60,24 @@ all = "deny"
 
 [profile.dev]
 debug = "line-tables-only"
+
+# Local development wiring: build against the local OpenClient checkout at
+# /home/terezi/workdir/opencode-stuff/openclient (which carries Amaretto)
+# instead of the pinned git revision. Remove or repoint when Amaretto lands
+# in a pinned OpenClient revision.
+[patch."https://github.com/estyseesghosts/openclient"]
+client-core = { path = "/home/terezi/workdir/opencode-stuff/openclient/crates/client-core" }
+harness-api = { path = "/home/terezi/workdir/opencode-stuff/openclient/crates/harness-api" }
+identity = { path = "/home/terezi/workdir/opencode-stuff/openclient/crates/identity" }
+interactions = { path = "/home/terezi/workdir/opencode-stuff/openclient/crates/interactions" }
+platform-api = { path = "/home/terezi/workdir/opencode-stuff/openclient/crates/platform-api" }
+presentation = { path = "/home/terezi/workdir/opencode-stuff/openclient/crates/presentation" }
+projection = { path = "/home/terezi/workdir/opencode-stuff/openclient/crates/projection" }
+profiles = { path = "/home/terezi/workdir/opencode-stuff/openclient/crates/profiles" }
+runtime = { path = "/home/terezi/workdir/opencode-stuff/openclient/crates/runtime" }
+storage-redb = { path = "/home/terezi/workdir/opencode-stuff/openclient/crates/storage-redb" }
+protocol-v2 = { path = "/home/terezi/workdir/opencode-stuff/openclient/crates/protocol-v2" }
+backend-opencode = { path = "/home/terezi/workdir/opencode-stuff/openclient/crates/backend-opencode" }
+backend-codex = { path = "/home/terezi/workdir/opencode-stuff/openclient/crates/backend-codex" }
+fake-opencode = { path = "/home/terezi/workdir/opencode-stuff/openclient/tools/fake-server" }
+

@@ -39,7 +39,7 @@ impl ClientService {
         runtime: tokio::runtime::Handle,
     ) -> Result<Self> {
         let registry = ServerRegistry::new(database, storage, runtime)
-            .context("create shared OpenCode server registry")?;
+            .context("create shared server registry")?;
         Ok(Self {
             registry,
             coordinator: ClientCoordinator::new(),
@@ -147,11 +147,11 @@ impl ClientService {
                 match snapshot.status {
                     runtime::ConnectionStatus::Ready => return Ok(snapshot),
                     runtime::ConnectionStatus::Unauthorized => {
-                        anyhow::bail!("OpenCode rejected the credentials")
+                        anyhow::bail!("the selected server rejected the credentials")
                     }
                     runtime::ConnectionStatus::Incompatible
                     | runtime::ConnectionStatus::Stopped => {
-                        anyhow::bail!("OpenCode cannot connect: {:?}", snapshot.status);
+                        anyhow::bail!("the selected server cannot connect: {:?}", snapshot.status);
                     }
                     _ => {}
                 }
@@ -162,7 +162,7 @@ impl ClientService {
             }
         })
         .await
-        .context("timed out connecting to the selected OpenCode server")?
+        .context("timed out connecting to the selected server")?
     }
 
     pub(crate) async fn validate_launch_model(
@@ -192,11 +192,11 @@ impl ClientService {
                 }
                 match snapshot.status {
                     runtime::ConnectionStatus::Unauthorized => {
-                        anyhow::bail!("OpenCode rejected the credentials")
+                        anyhow::bail!("the selected server rejected the credentials")
                     }
                     runtime::ConnectionStatus::Incompatible
                     | runtime::ConnectionStatus::Stopped => {
-                        anyhow::bail!("OpenCode cannot connect: {:?}", snapshot.status);
+                        anyhow::bail!("the selected server cannot connect: {:?}", snapshot.status);
                     }
                     _ => {}
                 }
@@ -328,7 +328,7 @@ impl ClientService {
         self.registry
             .shutdown()
             .await
-            .context("shut down OpenCode server registry")?;
+            .context("shut down server registry")?;
         Ok(retired_prompts)
     }
 }

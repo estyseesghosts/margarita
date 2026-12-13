@@ -2543,7 +2543,7 @@ impl App {
                 self.new_snapshot.as_ref().is_some_and(|snapshot| {
                     snapshot.server == server && snapshot.status == runtime::ConnectionStatus::Ready
                 }),
-                "The selected OpenCode server is not ready"
+                "The selected server is not ready"
             );
             let model = self.new_model_for_create(location)?;
             let agent = self.new_choice.agent.clone();

@@ -41,7 +41,7 @@ pub async fn run(
         .coordinator()
         .servers()
         .handle(server)
-        .context("OpenCode server is not registered")?
+        .context("the selected server is not registered")?
         .clone();
     let mut updates = handle.subscribe();
     let session = tokio::time::timeout(SETUP_TIMEOUT, async {
@@ -83,7 +83,7 @@ pub async fn run(
         Ok::<_, anyhow::Error>(session)
     })
     .await
-    .context("timed out opening the OpenCode session")??;
+    .context("timed out opening the session")??;
 
     if let (true, Some(model)) = (existing, model) {
         service
@@ -189,9 +189,11 @@ async fn wait_for(
 
 fn check_connection(status: ConnectionStatus) -> Result<()> {
     match status {
-        ConnectionStatus::Unauthorized => anyhow::bail!("OpenCode rejected the credentials"),
-        ConnectionStatus::Incompatible => anyhow::bail!("the OpenCode server is incompatible"),
-        ConnectionStatus::Stopped => anyhow::bail!("the OpenCode connection stopped"),
+        ConnectionStatus::Unauthorized => {
+            anyhow::bail!("the selected server rejected the credentials")
+        }
+        ConnectionStatus::Incompatible => anyhow::bail!("the selected server is incompatible"),
+        ConnectionStatus::Stopped => anyhow::bail!("the selected server connection stopped"),
         _ => Ok(()),
     }
 }
