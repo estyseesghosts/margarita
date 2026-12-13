@@ -22,6 +22,8 @@ use projection::ToolChild;
 use projection::TranscriptItem;
 use projection::TranscriptItemId;
 use ratatui::backend::TestBackend;
+use ratatui::style::Color;
+use ratatui::style::Modifier;
 use ratatui::Terminal;
 use runtime::ActiveConversation;
 use serde_json::Value;
@@ -320,9 +322,81 @@ pub(crate) fn capture(
         .collect()
 }
 
+/// One painted cell with its style, for cell-level assertions.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct CapturedCell {
+    pub symbol: String,
+    pub fg: Color,
+    pub bg: Color,
+    pub modifier: Modifier,
+}
+
+/// Captures every painted cell at one size and mode.
+#[must_use]
+pub(crate) fn capture_cells(
+    conversation: &ActiveConversation,
+    detailed: bool,
+    width: u16,
+    height: u16,
+) -> Vec<Vec<CapturedCell>> {
+    let mut view = TranscriptView::new();
+    view.apply(Some(conversation), detailed, &[]);
+    let backend = TestBackend::new(width, height);
+    let mut terminal = Terminal::new(backend).expect("test backend");
+    terminal
+        .draw(|frame| view.render(frame, frame.area()))
+        .expect("fixture render");
+    let buffer = terminal.backend().buffer();
+    (0..height)
+        .map(|row| {
+            (0..width)
+                .map(|column| match buffer.cell((column, row)) {
+                    Some(cell) => CapturedCell {
+                        symbol: cell.symbol().to_owned(),
+                        fg: cell.fg,
+                        bg: cell.bg,
+                        modifier: cell.modifier,
+                    },
+                    None => CapturedCell {
+                        symbol: String::new(),
+                        fg: Color::Reset,
+                        bg: Color::Reset,
+                        modifier: Modifier::empty(),
+                    },
+                })
+                .collect()
+        })
+        .collect()
+}
+
+/// Joins captured cells back into row strings, skipping wide continuations.
+#[must_use]
+pub(crate) fn captured_text(rows: &[Vec<CapturedCell>]) -> Vec<String> {
+    rows.iter()
+        .map(|row| {
+            let mut line = String::new();
+            let mut previous_wide = false;
+            for cell in row {
+                if previous_wide && cell.symbol == " " {
+                    previous_wide = false;
+                    continue;
+                }
+                line.push_str(&cell.symbol);
+                previous_wide = cell.symbol.chars().count() == 1
+                    && unicode_width::UnicodeWidthChar::width(
+                        cell.symbol.chars().next().expect("captured symbol"),
+                    ) == Some(2);
+            }
+            line
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::capture;
+    use super::capture_cells;
+    use super::captured_text;
     use super::Fixture;
 
     const SIZES: [(u16, u16); 6] = [
@@ -359,6 +433,28 @@ mod tests {
                         "{} painted {painted} rows, budget {} at {width}x{height} (detailed={detailed})",
                         fixture.id(),
                         fixture.max_rows()
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn captured_cells_match_captured_text_at_every_size() {
+        for fixture in Fixture::all() {
+            let conversation = fixture.conversation();
+            for (width, height) in SIZES {
+                for detailed in [false, true] {
+                    let cells = capture_cells(&conversation, detailed, width, height);
+                    assert_eq!(cells.len(), usize::from(height));
+                    for row in &cells {
+                        assert_eq!(row.len(), usize::from(width));
+                    }
+                    assert_eq!(
+                        captured_text(&cells),
+                        capture(&conversation, detailed, width, height),
+                        "{} at {width}x{height} (detailed={detailed})",
+                        fixture.id()
                     );
                 }
             }
