@@ -194,7 +194,7 @@ enum Completion {
     Revert {
         session: SessionKey,
         step: RevertStep,
-        result: OperationOutcome<runtime::CommandOutcome>,
+        result: OperationOutcome<runtime::RevertOutcome>,
     },
     /// Removing conversation turns finished.
     HistoryRevert {
@@ -4050,6 +4050,109 @@ mod tests {
             "the current epoch still applies the server default"
         );
         service.shutdown().await.expect("shut down fixture client");
+    }
+
+    /// A settled revert that committed and forked into `fork`.
+    fn revert_forking(fork: SessionKey) -> runtime::RevertOutcome {
+        let mut outcome = runtime::RevertOutcome::new(runtime::CommandOutcome::Succeeded);
+        outcome.forked = Some(fork);
+        outcome
+    }
+
+    #[tokio::test]
+    async fn a_committed_fork_rewind_lands_in_the_fork() {
+        let mut config = FakeConfig::long(1);
+        let mut second = config.sessions[0].clone();
+        second["id"] = serde_json::json!("ses_second");
+        second["title"] = serde_json::json!("Second session");
+        config.sessions.push(second);
+        let fake = FakeServer::start(config).await.expect("fake OpenCode");
+        let (_state, mut service, session) = connect_fake(&fake);
+        let server = session.server();
+        service
+            .ready_snapshot(server)
+            .await
+            .expect("fake server ready");
+        let mut app = App::new(None, None);
+        app.open(&mut service, session.clone())
+            .await
+            .expect("open the source");
+        let fork = SessionKey::new(
+            server,
+            SessionId::try_new("ses_second").expect("fork session"),
+        );
+        let boundary = identity::MessageId::try_new("msg_boundary").expect("boundary message");
+
+        app.complete(
+            &mut service,
+            Completion::Revert {
+                session: session.clone(),
+                step: super::RevertStep::Commit(boundary),
+                result: client_core::OperationOutcome::new(
+                    client_core::OperationId::new(1),
+                    client_core::OperationKind::Revert,
+                    Some(session.clone()),
+                    Ok(revert_forking(fork.clone())),
+                ),
+            },
+        )
+        .await;
+        assert_eq!(
+            app.session,
+            Some(fork),
+            "a committed rewind that forked lands in the fork"
+        );
+        assert_eq!(app.notice.text, "Forked into a new session");
+    }
+
+    #[tokio::test]
+    async fn a_revert_fork_does_not_steal_a_newer_navigation() {
+        let mut config = FakeConfig::long(1);
+        let mut second = config.sessions[0].clone();
+        second["id"] = serde_json::json!("ses_second");
+        second["title"] = serde_json::json!("Second session");
+        config.sessions.push(second);
+        let fake = FakeServer::start(config).await.expect("fake OpenCode");
+        let (_state, mut service, session) = connect_fake(&fake);
+        let server = session.server();
+        service
+            .ready_snapshot(server)
+            .await
+            .expect("fake server ready");
+        let mut app = App::new(None, None);
+        app.open(&mut service, session.clone())
+            .await
+            .expect("open the source");
+        let other = SessionKey::new(
+            server,
+            SessionId::try_new("ses_second").expect("other session"),
+        );
+        app.open(&mut service, other.clone())
+            .await
+            .expect("navigate away before the rewind settles");
+        let boundary = identity::MessageId::try_new("msg_boundary").expect("boundary message");
+        let fork = SessionKey::new(server, SessionId::try_new("ses_fork").expect("fork"));
+
+        app.complete(
+            &mut service,
+            Completion::Revert {
+                session: session.clone(),
+                step: super::RevertStep::Commit(boundary),
+                result: client_core::OperationOutcome::new(
+                    client_core::OperationId::new(2),
+                    client_core::OperationKind::Revert,
+                    Some(session),
+                    Ok(revert_forking(fork)),
+                ),
+            },
+        )
+        .await;
+        assert_eq!(
+            app.session,
+            Some(other),
+            "the later navigation keeps the visible session"
+        );
+        assert_ne!(app.notice.text, "Forked into a new session");
     }
 
     #[tokio::test]

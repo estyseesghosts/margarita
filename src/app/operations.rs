@@ -2871,8 +2871,15 @@ Reply with the numbered steps only; do not start working yet.";
                 step,
                 result,
             } => {
-                let succeeded = matches!(result.result, Ok(runtime::CommandOutcome::Succeeded));
-                let reason = match &result.result {
+                let forked = result
+                    .result
+                    .as_ref()
+                    .ok()
+                    .and_then(|outcome| outcome.forked.clone());
+                let result: Result<runtime::CommandOutcome, runtime::RuntimeError> =
+                    result.result.map(|outcome| outcome.command);
+                let succeeded = matches!(result, Ok(runtime::CommandOutcome::Succeeded));
+                let reason = match &result {
                     Ok(runtime::CommandOutcome::Succeeded) => String::new(),
                     Ok(
                         runtime::CommandOutcome::Rejected { reason }
@@ -2908,7 +2915,17 @@ Reply with the numbered steps only; do not start working yet.";
                 if !reason.is_empty() {
                     self.notice_error(reason);
                 }
-                let _ = session;
+                // A committed fork-checkpoint rewind left the source live;
+                // land in the fork the way a fork mutation does.
+                if let Some(fork) = forked {
+                    if self.session.as_ref() == Some(&session) {
+                        if let Err(error) = self.open(service, fork).await {
+                            self.notice_error(error.to_string());
+                        } else {
+                            self.notice_info("Forked into a new session");
+                        }
+                    }
+                }
             }
             Completion::HistoryRevert { session, result } => {
                 if self.session.as_ref() == Some(&session) {
