@@ -2893,6 +2893,7 @@ mod tests {
             "the existing retry key is named: {rows:?}"
         );
     }
+
     #[test]
     fn launching_without_a_session_opens_a_blank_new_session() {
         let mut terminal = Terminal::new(TestBackend::new(100, 24)).expect("test backend");

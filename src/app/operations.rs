@@ -2016,8 +2016,6 @@ impl App {
         client_core::usage_snapshot(snapshot, &detail)
     }
 
-    /// The account usage windows, only while they describe the open session.
-    #[must_use]
     /// The open session's last authoritative permission policy, when
     /// the read for this exact session succeeded. The footer shows
     /// only this reported value, never a guessed mode.
@@ -2031,6 +2029,9 @@ impl App {
                 Err(_) => None,
             })
     }
+
+    /// The account usage windows, only while they describe the open session.
+    #[must_use]
     pub(super) fn usage_limits_now(&self) -> Option<&Result<Vec<harness_api::UsageLimit>, String>> {
         let session = self.session.as_ref()?;
         self.usage_limits
@@ -2904,24 +2905,19 @@ Reply with the numbered steps only; do not start working yet.";
         }
     }
 
-    /// The session an Unknown creation left in the catalog: listed at
-    /// the creation target, absent from the pre-dispatch baseline, and
-    /// not the route the dispatch started from. Without a captured
-    /// baseline there is no candidate, never a guess.
-    pub(super) fn created_after_unknown(
-        &self,
+    /// Sessions listed at `location` that the pre-dispatch baseline did
+    /// not contain and that are not the dispatch route, newest first.
+    /// These are the only sessions an Unknown outcome could have made.
+    pub(super) fn unknown_candidates(
+        baseline: &std::collections::BTreeSet<SessionKey>,
         service: &ClientService,
         intent: &client_core::NavigationIntent,
-        draft: Option<&super::NewDraft>,
-    ) -> Option<SessionKey> {
-        let baseline = self.create_baseline.as_ref()?;
-        let location = draft.map(|draft| draft.target.0.clone()).or_else(|| {
-            self.new_choice_target
-                .as_ref()
-                .map(|(location, _)| location.clone())
-        })?;
-        let snapshot = service.snapshot(intent.server)?;
-        snapshot
+        location: &LocationKey,
+    ) -> Vec<SessionKey> {
+        let Some(snapshot) = service.snapshot(intent.server) else {
+            return Vec::new();
+        };
+        let mut candidates: Vec<&runtime::SessionSummary> = snapshot
             .sessions
             .iter()
             .filter(|summary| {
@@ -2929,8 +2925,74 @@ Reply with the numbered steps only; do not start working yet.";
                     && !baseline.contains(&summary.key)
                     && intent.route.as_ref() != Some(&summary.key)
             })
-            .max_by_key(|summary| summary.updated_ms)
+            .collect();
+        candidates.sort_by_key(|summary| std::cmp::Reverse(summary.updated_ms));
+        candidates
+            .into_iter()
             .map(|summary| summary.key.clone())
+            .collect()
+    }
+
+    /// Resolves a parked Unknown creation against the latest reconciled
+    /// listing, on each refresh. One candidate opens -- but the initial
+    /// prompt is never staged into it, because candidate identity is
+    /// not proof. Several candidates open none. None keeps waiting
+    /// until two further listings landed without one.
+    pub(super) async fn land_pending_unknown_create(&mut self, service: &mut ClientService) {
+        let Some(mut pending) = self.pending_unknown_create.take() else {
+            return;
+        };
+        if !service
+            .coordinator()
+            .navigation_eligible(&pending.intent, pending.intent.server)
+        {
+            self.notice_error(format!(
+                "{} · no new session could be confirmed; initial draft kept",
+                pending.reason
+            ));
+            return;
+        }
+        let candidates = Self::unknown_candidates(
+            &pending.baseline,
+            service,
+            &pending.intent,
+            &pending.location,
+        );
+        match candidates.len() {
+            1 => {
+                let session = candidates.into_iter().next().expect("one candidate");
+                self.land_created(service, session, &pending.intent, None)
+                    .await;
+                self.notice_error(format!(
+                    "{} · opened the new session; initial prompt kept, not sent, because creation was unconfirmed",
+                    pending.reason
+                ));
+            }
+            0 => {
+                let revision = service
+                    .snapshot(pending.intent.server)
+                    .map(|snapshot| snapshot.sessions_revision);
+                if revision != Some(pending.sessions_revision) {
+                    pending.listings_without_candidate =
+                        pending.listings_without_candidate.saturating_add(1);
+                    pending.sessions_revision = revision.unwrap_or(pending.sessions_revision);
+                }
+                if pending.listings_without_candidate >= 2 {
+                    self.notice_error(format!(
+                        "{} · no new session could be confirmed; initial draft kept",
+                        pending.reason
+                    ));
+                } else {
+                    self.pending_unknown_create = Some(pending);
+                }
+            }
+            count => {
+                self.notice_error(format!(
+                    "{} · {count} new sessions appeared at this location, so none was opened and the draft was kept",
+                    pending.reason
+                ));
+            }
+        }
     }
 
     pub(super) async fn complete(&mut self, service: &mut ClientService, completion: Completion) {
@@ -2979,21 +3041,67 @@ Reply with the numbered steps only; do not start working yet.";
                     Ok(CreateSessionOutcome::Unknown { reason }) => {
                         // The daemon may have created the session even
                         // though the outcome is unknown (for example an
-                        // agent-set failure after creation). Land on that
-                        // session when the reconciled catalog shows it:
-                        // never strand it, and never guess without the
-                        // pre-dispatch baseline.
-                        let candidate =
-                            self.created_after_unknown(service, &intent, draft.as_ref());
-                        self.create_baseline = None;
-                        match candidate {
-                            Some(session)
-                                if service
-                                    .coordinator()
-                                    .navigation_eligible(&intent, session.server()) =>
-                            {
-                                self.land_created(service, session, &intent, draft).await;
-                                self.notice_error(reason);
+                        // agent-set failure after creation). The listing
+                        // that proves it reconciles asynchronously, so
+                        // act on this snapshot only when it already
+                        // shows the candidate; otherwise park the
+                        // outcome and let each refresh re-check. The
+                        // initial prompt is never staged into a merely
+                        // candidate session: identity is not proven.
+                        let baseline = self.create_baseline.take();
+                        let location =
+                            draft
+                                .as_ref()
+                                .map(|draft| draft.target.0.clone())
+                                .or_else(|| {
+                                    self.new_choice_target
+                                        .as_ref()
+                                        .map(|(location, _)| location.clone())
+                                });
+                        match (baseline, location) {
+                            (Some(baseline), Some(location)) => {
+                                let candidates = Self::unknown_candidates(
+                                    &baseline, service, &intent, &location,
+                                );
+                                match candidates.len() {
+                                    1 => {
+                                        let session =
+                                            candidates.into_iter().next().expect("one candidate");
+                                        if service
+                                            .coordinator()
+                                            .navigation_eligible(&intent, session.server())
+                                        {
+                                            self.land_created(service, session, &intent, None)
+                                                .await;
+                                            self.notice_error(format!(
+                                                "{reason} · opened the new session; initial prompt kept, not sent, because creation was unconfirmed"
+                                            ));
+                                        } else {
+                                            self.notice_error(reason);
+                                        }
+                                    }
+                                    0 => {
+                                        let sessions_revision = service
+                                            .snapshot(intent.server)
+                                            .map(|snapshot| snapshot.sessions_revision)
+                                            .unwrap_or(0);
+                                        self.pending_unknown_create =
+                                            Some(super::PendingUnknownCreate {
+                                                baseline,
+                                                intent,
+                                                location,
+                                                reason: reason.clone(),
+                                                sessions_revision,
+                                                listings_without_candidate: 0,
+                                            });
+                                        self.notice_error(reason);
+                                    }
+                                    count => {
+                                        self.notice_error(format!(
+                                            "{reason} · {count} new sessions appeared at this location, so none was opened and the draft was kept"
+                                        ));
+                                    }
+                                }
                             }
                             _ => self.notice_error(reason),
                         }

@@ -475,6 +475,11 @@ impl App {
                         let target = handle
                             .as_ref()
                             .and_then(|handle| handle.action_target(&session));
+                        if handle.is_none() || target.is_none() {
+                            self.notice_error(
+                                "History retry unavailable \u{b7} could not resolve the current session target",
+                            );
+                        }
                         if let (Some(handle), Some(target)) = (handle, target) {
                             effects.spawn(async move {
                                 let text = match handle.refresh_session(target).await {

@@ -382,6 +382,18 @@ struct NewDraft {
     literal: bool,
 }
 
+/// An Unknown creation outcome whose reconciled session listing has
+/// not landed yet. Parked instead of guessed at: each refresh checks
+/// the listing again and lands (or gives up) when it can.
+struct PendingUnknownCreate {
+    baseline: BTreeSet<SessionKey>,
+    intent: client_core::NavigationIntent,
+    location: LocationKey,
+    reason: String,
+    sessions_revision: u64,
+    listings_without_candidate: u8,
+}
+
 struct InitialPrompt {
     session: SessionKey,
     epoch: identity::ConnectionEpoch,
@@ -500,6 +512,8 @@ struct App {
     /// create was dispatched. An Unknown outcome may land only on a
     /// session outside this set: the daemon-created one, never a guess.
     create_baseline: Option<BTreeSet<SessionKey>>,
+    /// An Unknown creation waiting for its reconciled listing to land.
+    pending_unknown_create: Option<PendingUnknownCreate>,
     new_editors: BTreeMap<(LocationKey, ServerId), NewEditor>,
     /// Where margarita was launched: the blank new session's home.
     home: Option<(LocationKey, ServerId)>,
@@ -1098,6 +1112,7 @@ impl App {
             was_choosing_new: false,
             last_new_target: None,
             create_baseline: None,
+            pending_unknown_create: None,
             new_editors: BTreeMap::new(),
             home: None,
             send_new_draft: None,
@@ -1354,6 +1369,9 @@ impl App {
                 }
             }
         }
+        // A parked Unknown creation resolves against reconciled
+        // listings as they land here; never at outcome time alone.
+        self.land_pending_unknown_create(service).await;
         if changed {
             self.project();
         }
@@ -2632,6 +2650,7 @@ impl App {
                 .prepare_create_session(server, location.clone(), model, None)?
                 .with_agent(agent);
             let intent = prepared.navigation_intent().clone();
+            self.pending_unknown_create = None;
             // Baseline for an Unknown outcome: sessions already listed
             // at this target are not the one this dispatch may have made.
             self.create_baseline = Some(
@@ -7386,38 +7405,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unknown_create_without_a_baseline_candidate_never_guesses_a_session() {
-        let fake = FakeServer::start(FakeConfig::long(1))
-            .await
-            .expect("fake OpenCode");
-        let (_state, mut service, session) = connect_fake(&fake);
-        let server = session.server();
-        let location = LocationKey::try_new("/srv/long").expect("fixture directory");
-        service
-            .ready_snapshot(server)
-            .await
-            .expect("fake server ready");
-        service
-            .coordinator_mut()
-            .select_server(server)
-            .expect("select the launch server");
-        let prepared = service
-            .coordinator_mut()
-            .prepare_create_session(server, location.clone(), None, None)
-            .expect("prepare a creation intent");
-        let intent = prepared.navigation_intent().clone();
-        let mut app = App::new(None, None);
-        app.new_choice_target = Some((location, server));
-        app.refresh(&mut service, server).await;
-        // No baseline captured: even the listed session is not evidence.
-        assert_eq!(app.created_after_unknown(&service, &intent, None), None);
-        // Baseline naming the only listed session: nothing was created.
-        app.create_baseline = Some(std::collections::BTreeSet::from([session.clone()]));
-        assert_eq!(app.created_after_unknown(&service, &intent, None), None);
-        service.shutdown().await.expect("shut down fixture client");
-    }
-    #[tokio::test]
-    async fn unknown_create_lands_on_the_session_the_daemon_created() {
+    async fn unknown_create_with_a_concurrent_creation_opens_none_and_keeps_the_draft() {
         let mut config = FakeConfig::long(1);
         config.drop_create_response = true;
         let fake = FakeServer::start(config).await.expect("fake OpenCode");
@@ -7451,52 +7439,333 @@ mod tests {
         )
         .await
         .expect("request creation");
-        assert!(app.creating);
         let created = tokio::time::timeout(Duration::from_secs(5), effects.join_next())
             .await
             .expect("creation settles")
             .expect("creation effect")
             .expect("creation task");
-        // The dropped response still created the session server-side; wait
-        // for the reconciled catalog to list it, then land the outcome.
+        // Someone else creates a session at the same location while the
+        // outcome is in flight: two candidates, neither provably ours.
+        {
+            let state = fake.state();
+            let mut state = state.lock().await;
+            let mut other = state.config.sessions[0].clone();
+            other["id"] = serde_json::json!("ses_concurrent");
+            other["title"] = serde_json::json!("someone else");
+            state.config.sessions.insert(0, other);
+        }
+        fake.state()
+            .emit(serde_json::json!({
+                "id": "evt_concurrent",
+                "created": 4_000_000_000_000.0,
+                "type": "session.created",
+                "data": {"sessionID": "ses_concurrent", "projectID": "prj_created", "location": {"directory": "/srv/long"}}
+            }))
+            .await
+            .expect("emit concurrent creation");
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 app.refresh(&mut service, server).await;
-                if app.snapshot.as_ref().is_some_and(|snapshot| {
-                    snapshot
-                        .sessions
-                        .iter()
-                        .any(|summary| summary.key.session().as_str() != "ses_long")
-                }) {
+                let listed = service
+                    .snapshot(server)
+                    .map(|snapshot| {
+                        snapshot
+                            .sessions
+                            .iter()
+                            .filter(|s| s.key.session().as_str() != "ses_long")
+                            .count()
+                    })
+                    .unwrap_or(0);
+                if listed >= 2 {
                     break;
                 }
-                updates.recv().await.expect("created session update");
+                updates.recv().await.expect("listing update");
             }
         })
         .await
-        .expect("created session publishes");
+        .expect("both new sessions publish");
         app.complete(&mut service, created).await;
-        assert!(!app.creating);
-        let created_session = app
-            .session
-            .clone()
-            .expect("the daemon-created session is opened, not stranded");
-        assert_ne!(
-            created_session.session().as_str(),
-            "ses_long",
-            "navigation lands on the new session, not the pre-existing one"
+        assert!(app.session.is_none(), "ambiguous candidates open nothing");
+        assert!(app.pending_unknown_create.is_none());
+        assert!(matches!(app.route, Route::Overview));
+        assert_eq!(
+            app.overview_editor.text(),
+            "my prompt here",
+            "the draft is kept"
         );
         assert!(
-            matches!(app.route, Route::Conversation),
-            "the created session opens: {:?}",
-            app.notice
+            app.notice.text.contains("none was opened"),
+            "the reason is said: {}",
+            app.notice.text
         );
         {
             let state = fake.state();
             let state = state.lock().await;
-            assert!(state.admitted_prompts.is_empty(), "no prompt is sent twice");
+            assert!(
+                state.admitted_prompts.is_empty(),
+                "the prompt reaches no session"
+            );
         }
-        assert!(effects.is_empty(), "an unknown create is never retried");
+        service.shutdown().await.expect("shut down fixture client");
+    }
+    #[tokio::test]
+    async fn ctrl_page_up_retries_a_failed_history_load_and_clears_the_error() {
+        let mut config = FakeConfig::long(1);
+        config.messages_failure = Some(500);
+        let fake = FakeServer::start(config).await.expect("fake OpenCode");
+        let (_state, mut service, session) = connect_fake(&fake);
+        let server = session.server();
+        let location = LocationKey::try_new("/srv/long").expect("fixture directory");
+        let mut updates = service.subscribe();
+        service
+            .ready_snapshot(server)
+            .await
+            .expect("fake server ready");
+        let mut app = App::new(None, None);
+        app.open(&mut service, session.clone())
+            .await
+            .expect("open the conversation");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                app.refresh(&mut service, server).await;
+                if app.session_history_error().is_some() {
+                    break;
+                }
+                updates.recv().await.expect("history failure update");
+            }
+        })
+        .await
+        .expect("the failed tail load retains its error");
+        {
+            let state = fake.state();
+            let mut state = state.lock().await;
+            state.config.messages_failure = None;
+        }
+        assert!(
+            app.session_history_error().is_some(),
+            "still failing before the retry key"
+        );
+        let mut effects = JoinSet::new();
+        app.key(
+            &mut service,
+            &mut effects,
+            server,
+            &location,
+            KeyEvent::new(KeyCode::PageUp, KeyModifiers::CONTROL),
+        )
+        .await
+        .expect("ctrl+page up");
+        assert_eq!(effects.len(), 1, "the retry key dispatches");
+        let done = tokio::time::timeout(Duration::from_secs(5), effects.join_next())
+            .await
+            .expect("retry settles")
+            .expect("retry effect")
+            .expect("retry task");
+        app.complete(&mut service, done).await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                app.refresh(&mut service, server).await;
+                if app.session_history_error().is_none() {
+                    break;
+                }
+                updates.recv().await.expect("retry update");
+            }
+        })
+        .await
+        .expect("a successful tail retry clears the retained error");
+        service.shutdown().await.expect("shut down fixture client");
+    }
+
+    #[tokio::test]
+    async fn history_retry_without_a_resolvable_target_says_why() {
+        let fake = FakeServer::start(FakeConfig::long(1))
+            .await
+            .expect("fake OpenCode");
+        let (_state, mut service, session) = connect_fake(&fake);
+        let server = session.server();
+        service
+            .ready_snapshot(server)
+            .await
+            .expect("fake server ready");
+        let location = LocationKey::try_new("/srv/long").expect("fixture directory");
+        let bogus = SessionKey::new(
+            ServerId::new(),
+            SessionId::try_new("ses_bogus").expect("fixture id"),
+        );
+        let mut app = App::new(None, None);
+        app.route = Route::Conversation;
+        app.session = Some(bogus.clone());
+        app.snapshot = service.snapshot(server);
+        let snapshot = std::sync::Arc::make_mut(app.snapshot.as_mut().expect("snapshot"));
+        let mut resources = snapshot.resources.to_vec();
+        resources.push(runtime::SessionResource {
+            key: bogus.clone(),
+            binding: identity::BindingRevision::INITIAL,
+            activity: runtime::SessionActivity::Idle,
+            transcript: runtime::TranscriptState::Materialized,
+            history_error: Some("tail failed".to_owned()),
+            inbox: runtime::InboxState::Loaded,
+            queued: None,
+            pending_permissions: 0,
+            pending_forms: 0,
+            pending_reads: runtime::PendingReads::default(),
+            unresolved_work: true,
+            readiness: runtime::SessionReadiness::Ready,
+        });
+        snapshot.resources = std::sync::Arc::from(resources);
+        assert!(app.session_history_error().is_some());
+        let mut effects = JoinSet::new();
+        app.key(
+            &mut service,
+            &mut effects,
+            server,
+            &location,
+            KeyEvent::new(KeyCode::PageUp, KeyModifiers::CONTROL),
+        )
+        .await
+        .expect("ctrl+page up");
+        assert!(effects.is_empty(), "nothing dispatched without a target");
+        assert!(
+            app.notice.text.contains("History retry unavailable"),
+            "the dead instruction is replaced by the reason: {}",
+            app.notice.text
+        );
+        let _ = session;
+        service.shutdown().await.expect("shut down fixture client");
+    }
+    #[tokio::test]
+    async fn unknown_candidates_exclude_baseline_and_route_sessions() {
+        let fake = FakeServer::start(FakeConfig::long(1))
+            .await
+            .expect("fake OpenCode");
+        let (_state, mut service, session) = connect_fake(&fake);
+        let server = session.server();
+        let location = LocationKey::try_new("/srv/long").expect("fixture directory");
+        service
+            .ready_snapshot(server)
+            .await
+            .expect("fake server ready");
+        service
+            .coordinator_mut()
+            .select_server(server)
+            .expect("select the launch server");
+        let prepared = service
+            .coordinator_mut()
+            .prepare_create_session(server, location.clone(), None, None)
+            .expect("prepare a creation intent");
+        let intent = prepared.navigation_intent().clone();
+        let baseline = std::collections::BTreeSet::from([session.clone()]);
+        let candidates = App::unknown_candidates(&baseline, &service, &intent, &location);
+        assert!(
+            candidates.is_empty(),
+            "the only listed session is in the baseline: {candidates:?}"
+        );
+        let empty = std::collections::BTreeSet::new();
+        let candidates = App::unknown_candidates(&empty, &service, &intent, &location);
+        assert_eq!(
+            candidates,
+            vec![session.clone()],
+            "outside the baseline the listed session is a candidate"
+        );
+        service.shutdown().await.expect("shut down fixture client");
+    }
+
+    #[tokio::test]
+    async fn unknown_create_lands_when_the_reconciled_listing_arrives() {
+        let mut config = FakeConfig::long(1);
+        config.drop_create_response = true;
+        let fake = FakeServer::start(config).await.expect("fake OpenCode");
+        let (_state, mut service, session) = connect_fake(&fake);
+        let server = session.server();
+        let location = LocationKey::try_new("/srv/long").expect("fixture directory");
+        let mut updates = service.subscribe();
+        service
+            .ready_snapshot(server)
+            .await
+            .expect("fake server ready");
+        // Hold session-list replies from here on: the reconcile the
+        // runtime fires for the Unknown outcome cannot land until the
+        // gate is released, which is the real ordering in production.
+        let gate = MessageGate::default();
+        {
+            let state = fake.state();
+            let mut state = state.lock().await;
+            state.config.sessions_gate = Some(gate.clone());
+        }
+        let mut app = App::new(None, None);
+        app.home = Some((location.clone(), server));
+        app.new_choice_target = app.home.clone();
+        app.overview_project = Some((location.clone(), server));
+        app.overview_focused = true;
+        app.route = Route::Overview;
+        app.refresh(&mut service, server).await;
+        service
+            .coordinator_mut()
+            .select_server(server)
+            .expect("select the launch server");
+        app.edit_overview(|editor| editor.insert("my prompt here"));
+        let mut effects = JoinSet::new();
+        app.overview_key(
+            &mut service,
+            &mut effects,
+            server,
+            &location,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        )
+        .await
+        .expect("request creation");
+        let created = tokio::time::timeout(Duration::from_secs(5), effects.join_next())
+            .await
+            .expect("creation settles")
+            .expect("creation effect")
+            .expect("creation task");
+        // The outcome is handled before the reconciled listing lands:
+        // nothing is guessed yet, the outcome parks.
+        app.complete(&mut service, created).await;
+        assert!(!app.creating);
+        assert!(
+            app.pending_unknown_create.is_some(),
+            "an unreconciled Unknown parks instead of stranding or guessing"
+        );
+        assert!(app.session.is_none(), "nothing opened before the listing");
+        // The listing lands; refresh resolves the parked outcome.
+        gate.release.add_permits(1);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                app.refresh(&mut service, server).await;
+                if app.session.is_some() {
+                    break;
+                }
+                updates.recv().await.expect("reconciled listing update");
+            }
+        })
+        .await
+        .expect("the parked outcome lands when the listing arrives");
+        assert!(app.pending_unknown_create.is_none());
+        let landed = app.session.clone().expect("the created session opened");
+        assert_ne!(
+            landed.session().as_str(),
+            "ses_long",
+            "it opened the daemon-created session, not the baseline one"
+        );
+        assert!(matches!(app.route, Route::Conversation));
+        // Identity from a listing alone is not proof: the prompt was
+        // kept in the draft, never staged into the candidate.
+        assert_eq!(
+            app.overview_editor.text(),
+            "my prompt here",
+            "the initial draft is kept, not sent"
+        );
+        assert!(
+            app.notice.text.contains("kept, not sent"),
+            "the reason is said out loud: {}",
+            app.notice.text
+        );
+        {
+            let state = fake.state();
+            let state = state.lock().await;
+            assert!(state.admitted_prompts.is_empty(), "no prompt was admitted");
+        }
         service.shutdown().await.expect("shut down fixture client");
     }
 
