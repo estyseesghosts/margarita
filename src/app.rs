@@ -2846,6 +2846,40 @@ impl App {
         Ok(true)
     }
 
+    /// Asks the runtime to list subagent jobs whose child the server catalog
+    /// does not hold yet. Some harnesses list children only under their
+    /// parent (Amaretto), and the runtime drops a listing that races a
+    /// catalog refresh, so this asks again on each update until they appear.
+    /// A harness that lists children in its main catalog never triggers it.
+    async fn list_missing_children(&self, service: &ClientService) {
+        let Some(root) = self.watched_root.clone() else {
+            return;
+        };
+        let Some(snapshot) = service.snapshot(root.server()) else {
+            return;
+        };
+        let missing = self.jobs.jobs().iter().any(|job| {
+            job.kind == "subagent"
+                && job.child_session_id.as_deref().is_some_and(|child| {
+                    !snapshot
+                        .sessions
+                        .iter()
+                        .any(|summary| summary.key.session().as_str() == child)
+                })
+        });
+        if !missing {
+            return;
+        }
+        if let Some(handle) = service
+            .coordinator()
+            .servers()
+            .handle(root.server())
+            .cloned()
+        {
+            let _ = handle.list_children(root).await;
+        }
+    }
+
     /// Toggles A8 child watching for the current root (C3-04).
     async fn sync_child_watch(&mut self, service: &mut ClientService) {
         let want = if self.agent_rows_preview().is_some() {
@@ -2854,6 +2888,7 @@ impl App {
             None
         };
         if want == self.watched_root {
+            self.list_missing_children(service).await;
             return;
         }
         let server = want.as_ref().map_or_else(
@@ -5139,6 +5174,338 @@ mod tests {
         service.shutdown().await.expect("shut down fixture client");
         first_fake.shutdown();
         second_fake.shutdown();
+    }
+
+    /// Amaretto subagents over the fake daemon: they appear in the jobs
+    /// panel with their lifecycle word, open as their own session, and
+    /// follow spawn, progress, failure and cancel through the same
+    /// re-read the OpenCode subagents use.
+    #[cfg(unix)]
+    mod amaretto_subagents {
+        use std::time::Duration;
+
+        use amaretto_proto::client::CorePresence;
+        use amaretto_proto::client::SessionMeta;
+        use amaretto_proto::client::SessionState;
+        use amaretto_proto::client::TurnState;
+        use fake_amaretto::assistant_message_event;
+        use fake_amaretto::session_meta;
+        use fake_amaretto::turn_ended_event;
+        use fake_amaretto::user_message_event;
+        use fake_amaretto::FakeDaemon;
+        use fake_amaretto::Scenario;
+        use fake_amaretto::SessionScenario;
+        use identity::{ServerId, SessionId, SessionKey};
+        use serde_json::json;
+        use tokio::task::JoinSet;
+
+        use super::{App, Route};
+        use crate::service::ClientService;
+
+        const PARENT: &str = "ses_amaretto_parent";
+        /// Spawned mid-session, after the parent is already open.
+        const SPAWNED: &str = "ses_child_spawned";
+        const CANCEL: &str = "ses_child_cancel";
+        const DONE: &str = "ses_child_done";
+        const FAILED: &str = "ses_child_failed";
+        const CUT: &str = "ses_child_cut";
+        const FINAL_ANSWER: &str = "The log has three errors.";
+
+        /// The parent and five children, one per lifecycle the panel shows:
+        /// two still running, one completed with a final answer, one failed,
+        /// and one interrupted.
+        fn scenario() -> Scenario {
+            Scenario::default()
+                .with_session(
+                    SessionScenario::new(session_meta(PARENT))
+                        .event(user_message_event(
+                            1,
+                            "index the docs and summarize the log",
+                        ))
+                        .event(assistant_message_event(2, "Two agents are working.")),
+                )
+                .with_session(
+                    SessionScenario::new(child_meta(CANCEL, "scan the cache"))
+                        .state(state(TurnState::Running))
+                        .active_turn("t-cancel"),
+                )
+                .with_session(
+                    SessionScenario::new(child_meta(DONE, "summarize the log"))
+                        .event(user_message_event(1, "summarize the log"))
+                        .event(assistant_message_event(2, FINAL_ANSWER))
+                        .event(turn_ended_event(3, "t-done", "end_turn")),
+                )
+                .with_session(
+                    SessionScenario::new(child_meta(FAILED, "run the migration"))
+                        .event(user_message_event(1, "run the migration"))
+                        .event(turn_ended_event(2, "t-failed", "error")),
+                )
+                .with_session(
+                    SessionScenario::new(child_meta(CUT, "walk the tree"))
+                        .event(user_message_event(1, "walk the tree"))
+                        .event(turn_ended_event(2, "t-cut", "interrupted")),
+                )
+        }
+
+        fn child_meta(id: &str, label: &str) -> SessionMeta {
+            let mut meta = session_meta(id);
+            meta.kind = "subagent".to_owned();
+            meta.parent_id = Some(PARENT.to_owned());
+            meta.label = Some(label.to_owned());
+            meta
+        }
+
+        fn state(turn: TurnState) -> SessionState {
+            SessionState {
+                core: CorePresence::Ready,
+                turn,
+            }
+        }
+
+        /// A parent with a registered Amaretto profile, the same way the
+        /// service tests register one.
+        fn service_for(
+            directory: &std::path::Path,
+            socket: &std::path::Path,
+        ) -> (ClientService, ServerId, SessionKey) {
+            let store =
+                storage_redb::Store::open(&directory.join("profiles.redb")).expect("profile store");
+            let server = profiles::add_amaretto_profile(&store, socket, directory)
+                .expect("saved Amaretto profile");
+            let connector = profiles::amaretto_connector(&store, server)
+                .expect("read the Amaretto connector")
+                .expect("the saved profile has a connector");
+            let parent = SessionKey::new(
+                server,
+                SessionId::try_new(PARENT).expect("valid fake Amaretto session id"),
+            );
+            let mut service = ClientService::try_new(
+                directory.join("margarita.redb"),
+                storage_redb::StorageConfig::default(),
+                tokio::runtime::Handle::current(),
+            )
+            .expect("create Margarita service");
+            service
+                .register_connector(
+                    server,
+                    connector,
+                    Some(parent.clone()),
+                    client_core::ServerLocality::Local,
+                )
+                .expect("register the Amaretto profile");
+            (service, server, parent)
+        }
+
+        fn child_key(server: ServerId, child: &str) -> SessionKey {
+            SessionKey::new(server, SessionId::try_new(child).expect("child session id"))
+        }
+
+        /// Reads the jobs panel until `ready` accepts it, refreshing after
+        /// each snapshot. Fails after five seconds with what was listed.
+        async fn jobs_until(
+            app: &mut App,
+            service: &mut ClientService,
+            server: ServerId,
+            ready: impl Fn(&[runtime::JobInfo]) -> bool,
+        ) {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                app.refresh(service, server).await;
+                if ready(app.jobs.jobs()) {
+                    return;
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "timed out waiting for the jobs panel: {:?}",
+                    app.jobs
+                        .jobs()
+                        .iter()
+                        .map(|job| (job.id.as_str(), job.status.as_str()))
+                        .collect::<Vec<_>>()
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+
+        /// Refreshes the app until the server snapshot lists `key`, as the event
+        /// loop does on each update. Fails after five seconds.
+        async fn wait_for_session(
+            app: &mut App,
+            service: &mut ClientService,
+            server: ServerId,
+            key: &SessionKey,
+        ) {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                app.refresh(service, server).await;
+                let listed = service.snapshot(server).is_some_and(|snapshot| {
+                    snapshot.sessions.iter().any(|summary| summary.key == *key)
+                });
+                if listed {
+                    return;
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "timed out waiting for {key} in the server snapshot"
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+
+        fn lists_status(jobs: &[runtime::JobInfo], id: &str, status: &str) -> bool {
+            jobs.iter()
+                .any(|job| job.id == id && job.kind == "subagent" && job.status == status)
+        }
+
+        /// A child the parent starts while it is open: running from its first read.
+        fn spawned_child() -> SessionScenario {
+            SessionScenario::new(child_meta(SPAWNED, "index the docs"))
+                .state(state(TurnState::Running))
+                .active_turn("t-spawn")
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn subagents_list_as_jobs_and_open_their_child() {
+            let directory = tempfile::tempdir().expect("temporary Margarita state");
+            let daemon = FakeDaemon::start(scenario())
+                .await
+                .expect("bind fake daemon");
+            let (mut service, server, parent) = service_for(directory.path(), daemon.socket_path());
+            service
+                .ready_snapshot(server)
+                .await
+                .expect("the Amaretto profile becomes ready");
+            let mut app = App::new(None, None);
+            app.open(&mut service, parent.clone())
+                .await
+                .expect("open the parent");
+            app.route = Route::Jobs;
+
+            jobs_until(&mut app, &mut service, server, |jobs| {
+                lists_status(jobs, CANCEL, "running")
+                    && lists_status(jobs, DONE, "completed")
+                    && lists_status(jobs, FAILED, "error")
+                    && lists_status(jobs, CUT, "cancelled")
+            })
+            .await;
+            let listed = app.jobs.jobs();
+            let done = listed.iter().find(|job| job.id == DONE).expect("done");
+            assert_eq!(done.title.as_deref(), Some("summarize the log"));
+            assert_eq!(done.child_session_id.as_deref(), Some(DONE));
+            assert_eq!(done.shell_id, None);
+
+            // The child reaches the session catalog through the parent watch,
+            // which is a separate read from the jobs list.
+            wait_for_session(&mut app, &mut service, server, &child_key(server, DONE)).await;
+
+            // Opening the completed child moves into the child's own session,
+            // whose transcript holds its final answer.
+            app.jobs.select(DONE);
+            app.open_child(&mut service)
+                .await
+                .expect("open the completed child");
+            assert_eq!(app.session, Some(child_key(server, DONE)));
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                let answered = service.snapshot(server).is_some_and(|snapshot| {
+                    snapshot.active.as_ref().is_some_and(|active| {
+                        active.key == child_key(server, DONE)
+                            && active.items.iter().any(|item| item.body == FINAL_ANSWER)
+                    })
+                });
+                if answered {
+                    break;
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "the opened child never showed its final answer"
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            service.shutdown().await.expect("shut down fixture client");
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn subagent_spawn_progress_and_cancel_reach_the_jobs_panel() {
+            let directory = tempfile::tempdir().expect("temporary Margarita state");
+            let daemon = FakeDaemon::start(scenario())
+                .await
+                .expect("bind fake daemon");
+            let (mut service, server, parent) = service_for(directory.path(), daemon.socket_path());
+            service
+                .ready_snapshot(server)
+                .await
+                .expect("the Amaretto profile becomes ready");
+            let mut app = App::new(None, None);
+            app.open(&mut service, parent.clone())
+                .await
+                .expect("open the parent");
+            app.route = Route::Jobs;
+            jobs_until(&mut app, &mut service, server, |jobs| {
+                lists_status(jobs, CANCEL, "running")
+            })
+            .await;
+
+            // Spawn: the parent starts a child mid-session. The child exists
+            // only from here on, and the parent's child-start event is what
+            // makes the adapter re-read the parent's jobs.
+            daemon.add_session(&spawned_child());
+            daemon
+                .append_event(
+                    PARENT,
+                    amaretto_proto::events::RESOURCE_STARTED,
+                    json!({"kind": "child", "id": SPAWNED, "name": "index the docs"}),
+                )
+                .expect("child spawn event");
+            jobs_until(&mut app, &mut service, server, |jobs| {
+                lists_status(jobs, SPAWNED, "running")
+            })
+            .await;
+
+            // Progress: the spawned child finishes and the panel follows.
+            daemon
+                .append_event(
+                    SPAWNED,
+                    amaretto_proto::events::TURN_ENDED,
+                    json!({"turn_id": "t-spawn", "reason": "end_turn"}),
+                )
+                .expect("child turn ends");
+            daemon.broadcast_state(SPAWNED, state(TurnState::Idle));
+            daemon
+                .append_event(
+                    PARENT,
+                    amaretto_proto::events::RESOURCE_ENDED,
+                    json!({"kind": "child", "id": SPAWNED}),
+                )
+                .expect("child end event");
+            jobs_until(&mut app, &mut service, server, |jobs| {
+                lists_status(jobs, SPAWNED, "completed")
+            })
+            .await;
+
+            // Cancel: stopping the selected running child interrupts that
+            // child session, and the panel shows it cancelled.
+            wait_for_session(&mut app, &mut service, server, &child_key(server, CANCEL)).await;
+            app.jobs.select(CANCEL);
+            let mut effects = JoinSet::new();
+            app.stop_selected_child(&service, &mut effects)
+                .expect("stop the selected child");
+            effects
+                .join_next()
+                .await
+                .expect("the stop was started")
+                .expect("the stop task finishes");
+            let interrupted = daemon
+                .received_of_type(amaretto_proto::client::SESSION_INTERRUPT)
+                .iter()
+                .any(|frame| frame.sid.as_deref() == Some(CANCEL));
+            assert!(interrupted, "the child received an interrupt");
+            jobs_until(&mut app, &mut service, server, |jobs| {
+                lists_status(jobs, CANCEL, "cancelled")
+            })
+            .await;
+            service.shutdown().await.expect("shut down fixture client");
+        }
     }
 
     #[tokio::test]
