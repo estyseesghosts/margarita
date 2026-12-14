@@ -43,7 +43,7 @@ enum Freshness {
 }
 
 /// A bounded task view for one exact qualified session.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct JobsView {
     session: Option<SessionKey>,
     jobs: Vec<JobInfo>,

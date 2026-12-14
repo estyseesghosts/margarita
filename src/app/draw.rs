@@ -461,7 +461,7 @@ impl App {
         let snapshot = self.snapshot.as_deref();
         let mut rows = vec![AgentRowData::Main];
         let mut child_jobs: Vec<&runtime::JobInfo> = self
-            .jobs
+            .root_jobs()
             .running()
             .iter()
             .filter(|j| j.kind == "subagent" && j.child_session_id.is_some())
@@ -2074,7 +2074,7 @@ impl App {
     pub(super) fn agent_rows_preview(&self) -> Option<()> {
         let root = self.root_session_key()?;
         let has_child = self
-            .jobs
+            .root_jobs()
             .running()
             .iter()
             .any(|job| job.kind == "subagent" && job.child_session_id.is_some());
@@ -2088,6 +2088,25 @@ impl App {
             Some(parent.session.clone())
         } else {
             self.session.clone()
+        }
+    }
+
+    /// Jobs rooted at the parent while a child is displayed: the retained
+    /// parent jobs, not the child's own snapshot jobs.
+    pub(super) fn root_jobs(&self) -> &crate::jobs::JobsView {
+        if let Some(parent) = &self.parent {
+            &parent.jobs
+        } else {
+            &self.jobs
+        }
+    }
+
+    /// Mutable counterpart of [`Self::root_jobs`], for selection.
+    pub(super) fn root_jobs_mut(&mut self) -> &mut crate::jobs::JobsView {
+        if let Some(parent) = &mut self.parent {
+            &mut parent.jobs
+        } else {
+            &mut self.jobs
         }
     }
 
@@ -2119,14 +2138,7 @@ impl App {
                 let title = self
                     .session_summary()
                     .map_or_else(|| "subagent".to_owned(), |summary| summary.title.clone());
-                let escape = if self
-                    .session_activity()
-                    .is_some_and(runtime::SessionActivity::is_working)
-                {
-                    "esc interrupt"
-                } else {
-                    "esc return"
-                };
+                let escape = "esc return";
                 format!("Viewing {title} · {escape}")
             });
         let waiting_permission = if self.overlay_base.is_none()

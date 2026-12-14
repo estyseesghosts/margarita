@@ -334,15 +334,17 @@ impl App {
                 self.find(modifiers.contains(KeyModifiers::SHIFT));
             }
             KeyCode::Esc if key.kind == KeyEventKind::Press && modifiers.is_empty() => {
-                if self
+                if self.parent.is_some() {
+                    // Returning must stay reachable while the child runs,
+                    // or there is no way back to the parent thread.
+                    self.return_to_parent(service).await?;
+                } else if self
                     .session_activity()
                     .is_some_and(SessionActivity::is_working)
                 {
                     if let Some(session) = self.session.clone() {
                         Self::interrupt(service, effects, session)?;
                     }
-                } else if self.parent.is_some() {
-                    self.return_to_parent(service).await?;
                 } else if !self.draft_is_empty() {
                     // Double Esc clears the draft; the first press only arms.
                     let armed = self

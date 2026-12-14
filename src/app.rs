@@ -443,6 +443,10 @@ struct WelcomeCache {
 struct ParentConversation {
     session: SessionKey,
     transcript: TranscriptView,
+    /// The parent session's jobs as they stood when the child was opened.
+    /// The agent list is rooted at the parent, so it reads these while a
+    /// child is displayed instead of the child's own (usually empty) jobs.
+    jobs: JobsView,
 }
 
 /// Clickable agent-list target (C3-04).
@@ -1298,7 +1302,6 @@ impl App {
         if !resolved
             && matches!(self.route, Route::Conversation)
             && self.overlay_base.is_none()
-            && self.parent.is_none()
             && self.draft_is_empty()
         {
             if let Some(session) = self.session.clone() {
@@ -2315,6 +2318,7 @@ impl App {
             self.activity_started = None;
             self.done_line = None;
         }
+        self.agent_focus = None;
         if !self.drafts.contains_key(&session) {
             self.drafts.insert(session.clone(), Draft::default());
         }
@@ -2903,7 +2907,7 @@ impl App {
                     rows.get(focused)
                 {
                     let job_id = job_id.clone();
-                    self.jobs.select(&job_id);
+                    self.root_jobs_mut().select(&job_id);
                     self.stop_selected_child(service, effects)?;
                 }
             }
@@ -2927,7 +2931,7 @@ impl App {
         let Some(snapshot) = service.snapshot(root.server()) else {
             return;
         };
-        let missing = self.jobs.jobs().iter().any(|job| {
+        let missing = self.root_jobs().jobs().iter().any(|job| {
             job.kind == "subagent"
                 && job.child_session_id.as_deref().is_some_and(|child| {
                     !snapshot
@@ -3071,6 +3075,9 @@ impl App {
             "the child is on another server"
         );
         let previous_transcript = std::mem::take(&mut self.transcript);
+        // Retain the root parent's jobs before opening the child switches
+        // the snapshot (and with it the refreshed jobs) to the child.
+        let retained_jobs = self.jobs.clone();
         // Viewing a sibling child: keep the root parent, swap transcript.
         let was_viewing_child = self.parent.is_some();
         if let Err(error) = self.open(service, child.clone()).await {
@@ -3082,6 +3089,7 @@ impl App {
             self.parent = Some(ParentConversation {
                 session: parent,
                 transcript: previous_transcript,
+                jobs: retained_jobs,
             });
         } else if let Some(p) = &mut self.parent {
             // Keep root parent session; discard sibling transcript (root transcript retained).
@@ -4690,6 +4698,119 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn child_permission_auto_presents_while_parent_is_displayed() {
+        let fake = FakeServer::start(FakeConfig::acceptance(1_700_000_000_000))
+            .await
+            .expect("fake OpenCode");
+        let (_state, mut service, session) = connect_fake(&fake);
+        let server = session.server();
+        let mut updates = service.subscribe();
+        service
+            .ready_snapshot(server)
+            .await
+            .expect("fake server ready");
+        let parent = SessionKey::new(
+            server,
+            SessionId::try_new("ses_accept").expect("parent session"),
+        );
+        let child = SessionKey::new(
+            server,
+            SessionId::try_new("ses_child_running").expect("child session"),
+        );
+        let mut app = App::new(None, None);
+        // Seed the child's request into the inbox the way a live
+        // PermissionAsked event would: visit the child with a typed draft
+        // held, so the request is known but not yet presented, then go
+        // back to the parent and let the draft go.
+        app.open(&mut service, child.clone())
+            .await
+            .expect("open the child conversation");
+        if let Some(draft) = app.drafts.get_mut(&child) {
+            draft.editor.set_text("hold the prompt".to_owned());
+        }
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                app.refresh(&mut service, server).await;
+                if app.requests.needs_input(Some(&child)) {
+                    break;
+                }
+                updates.recv().await.expect("permission update");
+            }
+        })
+        .await
+        .expect("the child's permission publishes");
+        assert!(
+            matches!(app.route, Route::Conversation),
+            "a typed draft keeps the request out of the foreground"
+        );
+        if let Some(draft) = app.drafts.get_mut(&child) {
+            draft.editor.set_text(String::new());
+        }
+        app.open(&mut service, parent.clone())
+            .await
+            .expect("open the parent conversation");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                app.refresh(&mut service, server).await;
+                if matches!(app.route, Route::Permission(_)) {
+                    break;
+                }
+                updates.recv().await.expect("permission update");
+            }
+        })
+        .await
+        .expect("the child's permission presents over the parent");
+        assert_eq!(app.session, Some(parent.clone()));
+        assert!(app.requests.needs_input(Some(&parent)));
+        assert!(app.requests.needs_input(Some(&child)));
+        service.shutdown().await.expect("shut down fixture client");
+    }
+
+    #[tokio::test]
+    async fn child_permission_auto_presents_while_child_is_displayed() {
+        let fake = FakeServer::start(FakeConfig::acceptance(1_700_000_000_000))
+            .await
+            .expect("fake OpenCode");
+        let (_state, mut service, session) = connect_fake(&fake);
+        let server = session.server();
+        let mut updates = service.subscribe();
+        service
+            .ready_snapshot(server)
+            .await
+            .expect("fake server ready");
+        let parent = SessionKey::new(
+            server,
+            SessionId::try_new("ses_accept").expect("parent session"),
+        );
+        let child = SessionKey::new(
+            server,
+            SessionId::try_new("ses_child_running").expect("child session"),
+        );
+        let mut app = App::new(None, None);
+        app.open(&mut service, parent)
+            .await
+            .expect("open the parent conversation");
+        app.open_child_session(&mut service, &child)
+            .await
+            .expect("open the child conversation");
+        assert_eq!(app.session, Some(child.clone()));
+        assert!(app.parent.is_some(), "viewing the child keeps its parent");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                app.refresh(&mut service, server).await;
+                if matches!(app.route, Route::Permission(_)) {
+                    break;
+                }
+                updates.recv().await.expect("permission update");
+            }
+        })
+        .await
+        .expect("the child's permission presents over the child");
+        assert_eq!(app.session, Some(child));
+        service.shutdown().await.expect("shut down fixture client");
+    }
+
+    #[tokio::test]
     async fn queue_overlay_cancels_the_exact_second_entry() {
         let fake = FakeServer::start(FakeConfig::acceptance(1_700_000_000_000))
             .await
@@ -5573,6 +5694,142 @@ mod tests {
                 lists_status(jobs, CANCEL, "cancelled")
             })
             .await;
+            service.shutdown().await.expect("shut down fixture client");
+        }
+
+        /// Opens the running CANCEL child from its parent, with the parent
+        /// jobs panel read first, the way the agent list is reached.
+        async fn open_running_child(
+            app: &mut App,
+            service: &mut ClientService,
+            server: ServerId,
+            parent: &SessionKey,
+        ) -> SessionKey {
+            let child = child_key(server, CANCEL);
+            app.open(service, parent.clone())
+                .await
+                .expect("open the parent");
+            app.route = Route::Jobs;
+            jobs_until(app, service, server, |jobs| {
+                lists_status(jobs, CANCEL, "running")
+            })
+            .await;
+            wait_for_session(app, service, server, &child).await;
+            app.open_child_session(service, &child)
+                .await
+                .expect("open the running child");
+            assert_eq!(app.session, Some(child.clone()));
+            child
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn esc_returns_from_a_busy_child_to_its_parent() {
+            let directory = tempfile::tempdir().expect("temporary Margarita state");
+            let daemon = FakeDaemon::start(scenario())
+                .await
+                .expect("bind fake daemon");
+            let (mut service, server, parent) = service_for(directory.path(), daemon.socket_path());
+            service
+                .ready_snapshot(server)
+                .await
+                .expect("the Amaretto profile becomes ready");
+            let mut app = App::new(None, None);
+            open_running_child(&mut app, &mut service, server, &parent).await;
+            // The child must be working, or Esc would return even without
+            // the fix: the busy branch used to swallow the return.
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                app.refresh(&mut service, server).await;
+                if app
+                    .session_activity()
+                    .is_some_and(runtime::SessionActivity::is_working)
+                {
+                    break;
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "timed out waiting for the child to report busy"
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            let location =
+                identity::LocationKey::try_new("/srv/child-esc").expect("fixture directory");
+            let mut effects = JoinSet::new();
+            app.key(
+                &mut service,
+                &mut effects,
+                server,
+                &location,
+                crossterm::event::KeyEvent::new(
+                    crossterm::event::KeyCode::Esc,
+                    crossterm::event::KeyModifiers::NONE,
+                ),
+            )
+            .await
+            .expect("esc in the busy child");
+            assert_eq!(
+                app.session,
+                Some(parent),
+                "esc returns to the parent instead of only interrupting"
+            );
+            assert!(app.parent.is_none(), "no longer viewing a child");
+            service.shutdown().await.expect("shut down fixture client");
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn down_in_a_child_shows_the_agent_menu_with_its_main_row() {
+            let directory = tempfile::tempdir().expect("temporary Margarita state");
+            let daemon = FakeDaemon::start(scenario())
+                .await
+                .expect("bind fake daemon");
+            let (mut service, server, parent) = service_for(directory.path(), daemon.socket_path());
+            service
+                .ready_snapshot(server)
+                .await
+                .expect("the Amaretto profile becomes ready");
+            let mut app = App::new(None, None);
+            let child = open_running_child(&mut app, &mut service, server, &parent).await;
+            let location =
+                identity::LocationKey::try_new("/srv/child-menu").expect("fixture directory");
+            let mut effects = JoinSet::new();
+            app.key(
+                &mut service,
+                &mut effects,
+                server,
+                &location,
+                crossterm::event::KeyEvent::new(
+                    crossterm::event::KeyCode::Down,
+                    crossterm::event::KeyModifiers::NONE,
+                ),
+            )
+            .await
+            .expect("down in the child");
+            assert_eq!(app.agent_focus, Some(0), "down focuses the agent list");
+            let rows = app.agent_rows();
+            assert!(
+                matches!(rows.first(), Some(crate::app::draw::AgentRowData::Main)),
+                "the menu renders with its Main row: {rows:?}"
+            );
+            assert!(
+                rows.iter().any(|row| matches!(
+                    row,
+                    crate::app::draw::AgentRowData::Child { child_key, .. } if *child_key == child
+                )),
+                "the menu still lists the running child: {rows:?}"
+            );
+            app.key(
+                &mut service,
+                &mut effects,
+                server,
+                &location,
+                crossterm::event::KeyEvent::new(
+                    crossterm::event::KeyCode::Enter,
+                    crossterm::event::KeyModifiers::NONE,
+                ),
+            )
+            .await
+            .expect("enter on the Main row");
+            assert_eq!(app.session, Some(parent), "Main returns to the parent");
             service.shutdown().await.expect("shut down fixture client");
         }
     }

@@ -108,6 +108,9 @@ pub(crate) struct RequestInbox {
     forms: BTreeMap<RequestKey, FormView>,
     location_forms: BTreeMap<RequestKey, LocationFormView>,
     dismissed: BTreeSet<RequestKey>,
+    /// Parent of each known session, for ancestry-aware presentation:
+    /// a request owned by a descendant counts for its displayed ancestor.
+    parents: BTreeMap<SessionKey, SessionKey>,
     open: Option<RequestKey>,
     editors: BTreeMap<RequestKey, QuestionView>,
     selected: usize,
@@ -124,6 +127,15 @@ impl RequestInbox {
         self.permissions.clear();
         self.forms.clear();
         self.location_forms.clear();
+        self.parents.clear();
+        for summary in source.sessions {
+            if let Some(parent) = &summary.parent {
+                self.parents.insert(
+                    summary.key.clone(),
+                    SessionKey::new(summary.key.server(), parent.clone()),
+                );
+            }
+        }
 
         let session_summary =
             |key: &SessionKey| source.sessions.iter().find(|item| &item.key == key);
@@ -204,15 +216,35 @@ impl RequestInbox {
         &self.pending
     }
 
-    /// Whether any request waits for the given session. `None` means the
-    /// overview, where any request counts.
+    /// Whether `candidate` is `ancestor` itself or one of its descendants,
+    /// walking the parent chain recorded at sync time. A cycle in that
+    /// chain stops the walk instead of looping.
+    fn is_self_or_descendant(&self, candidate: &SessionKey, ancestor: &SessionKey) -> bool {
+        let mut current = candidate.clone();
+        let mut visited: BTreeSet<SessionKey> = BTreeSet::new();
+        loop {
+            if &current == ancestor {
+                return true;
+            }
+            if !visited.insert(current.clone()) {
+                return false;
+            }
+            match self.parents.get(&current) {
+                Some(parent) => current = parent.clone(),
+                None => return false,
+            }
+        }
+    }
+
+    /// Whether any request waits for the given session or one of its
+    /// descendants. `None` means the overview, where any request counts.
     #[must_use]
     pub(crate) fn needs_input(&self, session: Option<&SessionKey>) -> bool {
         match session {
             Some(session) => self
                 .pending
                 .iter()
-                .any(|request| &request.session == session),
+                .any(|request| self.is_self_or_descendant(&request.session, session)),
             None => !self.pending.is_empty(),
         }
     }
@@ -253,9 +285,10 @@ impl RequestInbox {
     /// request the reader deliberately put away.
     #[must_use]
     pub(crate) fn first_visible_for(&self, session: &SessionKey) -> Option<&PendingRequest> {
-        self.pending
-            .iter()
-            .find(|request| &request.session == session && !self.dismissed.contains(&request.key))
+        self.pending.iter().find(|request| {
+            self.is_self_or_descendant(&request.session, session)
+                && !self.dismissed.contains(&request.key)
+        })
     }
 
     /// Whether this request is currently dismissed.
@@ -542,6 +575,36 @@ mod tests {
             .pending()
             .iter()
             .any(|request| request.session == inactive));
+    }
+
+    #[test]
+    fn descendant_request_counts_for_the_displayed_ancestor() {
+        let server = ServerId::new();
+        let parent = session(server, "ses_parent");
+        let child = session(server, "ses_child");
+        let grandchild = session(server, "ses_grandchild");
+        let unrelated = session(server, "ses_unrelated");
+        let sessions = [
+            summary(&parent, None),
+            summary(&child, Some(parent.session().clone())),
+            summary(&grandchild, Some(child.session().clone())),
+            summary(&unrelated, None),
+        ];
+        let view = form(server, "ses_grandchild", "form_1", "Choose");
+        let forms = [view];
+        let mut inbox = RequestInbox::default();
+        inbox.sync(source(&sessions, &forms, &[], &[]), Some(&parent));
+
+        assert!(inbox.needs_input(Some(&parent)));
+        assert!(inbox.needs_input(Some(&child)));
+        assert!(inbox.needs_input(Some(&grandchild)));
+        assert!(!inbox.needs_input(Some(&unrelated)));
+        let presented = inbox
+            .first_visible_for(&parent)
+            .expect("a descendant request presents for the displayed parent");
+        assert_eq!(presented.session, grandchild);
+        assert!(inbox.first_visible_for(&child).is_some());
+        assert!(inbox.first_visible_for(&unrelated).is_none());
     }
 
     #[test]

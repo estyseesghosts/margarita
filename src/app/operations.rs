@@ -1109,7 +1109,7 @@ impl App {
         service: &ClientService,
         effects: &mut JoinSet<Completion>,
     ) -> Result<()> {
-        let Some(job) = self.jobs.selected_job() else {
+        let Some(job) = self.root_jobs().selected_job() else {
             return Ok(());
         };
         if !crate::jobs::can_stop_child(job) {
