@@ -127,6 +127,20 @@ struct StreamPrefix {
     lines: Arc<[LayoutLine]>,
 }
 
+/// Rendered live lines for one `LiveState` Arc at one width. Spinner
+/// wakeups repaint frames without a new live state; the cache makes
+/// those repaints reuse these lines instead of re-wrapping the stream.
+/// `complete` records that the lines hold everything the source had,
+/// so a taller viewport may reuse them; an incomplete entry is only
+/// reused when it already holds at least the wanted rows.
+#[derive(Debug)]
+struct LiveCache {
+    state: Arc<LiveState>,
+    width: u16,
+    complete: bool,
+    lines: Arc<[Line<'static>]>,
+}
+
 type StickyCacheKey = (PresentationId, usize, usize, usize, u64);
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -242,6 +256,7 @@ pub struct TranscriptView {
     /// Ephemeral live state of the in-flight turn, painted after the
     /// canonical tail. Never transcript rows: cleared when the turn ends.
     live: Option<Arc<LiveState>>,
+    live_cache: Option<LiveCache>,
     reduced_motion: bool,
     layout_cache: RefCell<LayoutCache>,
     stream_prefix: RefCell<Option<StreamPrefix>>,
@@ -283,6 +298,7 @@ impl TranscriptView {
             child_pages: BTreeMap::new(),
             activity: None,
             live: None,
+            live_cache: None,
             reduced_motion: std::env::var_os("MARGARITA_REDUCED_MOTION").is_some(),
             layout_cache: RefCell::new(LayoutCache::default()),
             stream_prefix: RefCell::new(None),
@@ -363,6 +379,7 @@ impl TranscriptView {
         self.older_available = false;
         self.line_hits.clear();
         self.live = None;
+        self.live_cache = None;
         self.child_pages.clear();
         *self.stream_prefix.get_mut() = None;
         self.layout_cache.get_mut().clear();
@@ -770,7 +787,54 @@ impl TranscriptView {
     /// the canonical tail and before the activity row. Passing None
     /// (the turn ended) removes it without touching transcript rows.
     pub fn set_live(&mut self, live: Option<Arc<LiveState>>) {
+        let unchanged = match (&self.live, &live) {
+            (Some(current), Some(next)) => Arc::ptr_eq(current, next),
+            (None, None) => true,
+            _ => false,
+        };
+        if !unchanged {
+            self.live_cache = None;
+        }
         self.live = live;
+    }
+
+    /// The live lines for the current state at `width`, building at
+    /// most the last `wanted` of them. The result is cached by Arc
+    /// identity: a repaint that finds the same state (a spinner tick,
+    /// a resize that grows the viewport past a complete entry) reuses
+    /// the cached lines instead of re-sanitizing and re-wrapping.
+    fn live_lines_for(&mut self, width: u16, wanted: usize) -> Arc<[Line<'static>]> {
+        let Some(state) = self.live.clone() else {
+            self.live_cache = None;
+            return Arc::from(Vec::<Line<'static>>::new());
+        };
+        if let Some(cache) = &self.live_cache {
+            if Arc::ptr_eq(&cache.state, &state)
+                && cache.width == width
+                && (cache.complete || wanted <= cache.lines.len())
+            {
+                return Arc::clone(&cache.lines);
+            }
+        }
+        let lines = live_lines(&state, usize::from(width), wanted);
+        let complete = lines.len() < wanted;
+        let cached: Arc<[Line<'static>]> = Arc::from(lines);
+        self.live_cache = Some(LiveCache {
+            state,
+            width,
+            complete,
+            lines: Arc::clone(&cached),
+        });
+        cached
+    }
+
+    /// The currently cached live lines, for tests asserting that an
+    /// unchanged live state reuses the cache instead of rebuilding.
+    #[cfg(test)]
+    fn live_cache_lines(&self) -> Option<Arc<[Line<'static>]>> {
+        self.live_cache
+            .as_ref()
+            .map(|cache| Arc::clone(&cache.lines))
     }
 
     /// Draws only rows needed for the current viewport.
@@ -870,8 +934,10 @@ impl TranscriptView {
         // The reference view adds one row of space above the indicator. Reserve
         // both rows before selecting visible rows so the live turn cannot push
         // its own latest output off the viewport.
-        let live_lines = live_lines(self.live.as_deref(), usize::from(area.width));
         let activity_rows = 2 * usize::from(self.activity.is_some());
+        // Separator row plus at least one canonical row stay unclaimed.
+        let live_wanted = usize::from(area.height).saturating_sub(activity_rows + 2);
+        let live_lines = self.live_lines_for(area.width, live_wanted);
         let live_separator = usize::from(!live_lines.is_empty());
         // Keep at least one canonical row visible when the area allows.
         let live_take = live_lines
@@ -1933,62 +1999,152 @@ fn list_marker_width(rest: &str) -> usize {
     0
 }
 
-/// Logical lines kept from one streamed text source: the tail, since
-/// only the newest screenful can paint and wrapping a capped 256 KiB
-/// block whole on every frame would dwarf the rows it produces.
-const LIVE_STREAM_LINES: usize = 32;
-/// Logical lines kept from one command-output body: head and tail, so a
-/// long listing shows both its title rows and its end.
-const LIVE_COMMAND_HEAD: usize = 24;
-const LIVE_COMMAND_TAIL: usize = 24;
-
-fn live_tail_lines(text: &str, max_lines: usize) -> Vec<String> {
-    let safe = sanitize(text);
-    let lines: Vec<&str> = safe.lines().collect();
-    let skipped = lines.len().saturating_sub(max_lines);
-    lines
-        .into_iter()
-        .skip(skipped)
-        .map(ToOwned::to_owned)
-        .collect()
-}
-
-fn live_bounded_lines(text: &str) -> Vec<String> {
-    let safe = sanitize(text);
-    let lines: Vec<String> = safe.lines().map(ToOwned::to_owned).collect();
-    let keep = LIVE_COMMAND_HEAD + LIVE_COMMAND_TAIL;
-    if lines.len() <= keep {
-        return lines;
+/// The unsanitized tail of `text` holding at most `max_lines` logical
+/// lines, found by scanning backwards for newlines so a long stream is
+/// never walked in full just to paint its last screenful.
+fn live_tail_slice(text: &str, max_lines: usize) -> &str {
+    if max_lines == 0 {
+        return "";
     }
-    let mut out: Vec<String> = lines.iter().take(LIVE_COMMAND_HEAD).cloned().collect();
-    out.push(format!("  {} more rows", lines.len() - keep));
-    out.extend(lines.iter().skip(lines.len() - LIVE_COMMAND_TAIL).cloned());
-    out
+    let mut rest = text;
+    if let Some(stripped) = rest.strip_suffix('\n') {
+        rest = stripped.strip_suffix('\r').unwrap_or(stripped);
+    }
+    let mut seen = 0usize;
+    for (index, byte) in rest.bytes().enumerate().rev() {
+        if byte == b'\n' {
+            seen += 1;
+            if seen == max_lines {
+                return &text[index + 1..];
+            }
+        }
+    }
+    text
 }
 
-fn live_styled_lines(
-    lines: &[String],
+/// The last `max_bytes` of `text`, snapped forward to a char boundary.
+fn live_tail_bytes(text: &str, max_bytes: usize) -> &str {
+    if text.len() <= max_bytes {
+        return text;
+    }
+    let mut start = text.len() - max_bytes;
+    while start < text.len() && !text.is_char_boundary(start) {
+        start += 1;
+    }
+    &text[start..]
+}
+
+/// Bytes of sanitized source worth formatting for `wanted` visual lines:
+/// a visual line holds `width` cells and a sanitized grapheme costs well
+/// under sixteen bytes per cell, so this tail always contains at least
+/// `wanted` visual lines when the source has them.
+fn live_byte_budget(wanted: usize, width: usize) -> usize {
+    wanted
+        .saturating_mul(width)
+        .saturating_mul(16)
+        .saturating_add(1024)
+}
+
+/// Paints the last `wanted` visual lines of one streamed text source.
+/// Only the tail fragment the viewport can show is sanitized and
+/// wrapped; a single huge logical line is byte-capped the same way.
+fn live_text_lines(
+    text: &str,
     style: Style,
     width: usize,
     indent: &str,
+    wanted: usize,
 ) -> Vec<Line<'static>> {
-    let mut out = Vec::new();
-    for line in lines {
+    if wanted == 0 || width == 0 {
+        return Vec::new();
+    }
+    let logical = live_tail_slice(text, wanted);
+    let fragment = live_tail_bytes(logical, live_byte_budget(wanted, width));
+    let safe = sanitize(fragment);
+    let lines: Vec<&str> = safe.lines().collect();
+    let mut out: Vec<Line<'static>> = Vec::new();
+    for line in lines.iter().skip(lines.len().saturating_sub(wanted)) {
         let text = format!("{indent}{line}");
         let len = text.len();
         for wrapped in wrap_text(&text, &[(0..len, style)], width, None) {
             out.push(Line::from(wrapped.spans));
         }
     }
+    if out.len() > wanted {
+        out.drain(..out.len() - wanted);
+    }
     out
+}
+
+fn live_has_text(text: &str) -> bool {
+    text.bytes()
+        .any(|byte| !matches!(byte, b' ' | b'\t' | b'\n' | b'\r'))
+}
+
+/// The lines one streamed block contributes, at most `wanted` of them
+/// counting from its tail. Reasoning keeps the committed heading style.
+fn live_block_lines(block: &runtime::LiveBlock, width: usize, wanted: usize) -> Vec<Line<'static>> {
+    if wanted == 0 || !live_has_text(&block.text) {
+        return Vec::new();
+    }
+    match block.kind {
+        LiveBlockKind::Text(harness_api::TextKind::Answer) => {
+            let style = Style::default().fg(crate::theme::TEXT);
+            live_text_lines(&block.text, style, width, "", wanted)
+        }
+        LiveBlockKind::Text(harness_api::TextKind::Reasoning) => {
+            let style = Style::default()
+                .fg(crate::theme::DIM)
+                .add_modifier(Modifier::ITALIC);
+            let heading = "∴ Reasoning (model-provided)";
+            let mut out = live_text_lines(heading, style, width, "", wanted);
+            let body_wanted = wanted.saturating_sub(out.len());
+            out.extend(live_text_lines(
+                &block.text,
+                style,
+                width,
+                "  ",
+                body_wanted,
+            ));
+            out
+        }
+        LiveBlockKind::ToolInput => {
+            let mut out = Vec::new();
+            if let Some(tool) = block.tool_name.as_deref().filter(|tool| !tool.is_empty()) {
+                out.push(Line::from(Span::styled(
+                    format!("  {}", sanitize(tool)),
+                    Style::default()
+                        .fg(crate::theme::DIM)
+                        .add_modifier(Modifier::BOLD),
+                )));
+            }
+            let style = Style::default().fg(crate::theme::CODE);
+            out.extend(live_text_lines(
+                &block.text,
+                style,
+                width,
+                "  ",
+                wanted.saturating_sub(out.len()),
+            ));
+            out
+        }
+    }
 }
 
 /// Paints one transient command output in the existing view vocabulary:
 /// the overlay title treatment (PERMISSION bold) over the body, the
 /// title alone when the body is empty. Diff bodies go through the one
 /// shared diff painter; an uninterpreted kind keeps its kind string in
-/// the title row so the body still reads as what it is.
-fn live_command_lines(output: &runtime::CommandOutputView, width: usize) -> Vec<Line<'static>> {
+/// the title row so the body still reads as what it is. At most the
+/// last `wanted` lines are formatted, from the body's tail.
+fn live_command_lines(
+    output: &runtime::CommandOutputView,
+    width: usize,
+    wanted: usize,
+) -> Vec<Line<'static>> {
+    if wanted == 0 {
+        return Vec::new();
+    }
     let mut spans = vec![Span::raw("  ")];
     let title = sanitize(&output.title);
     spans.push(Span::styled(
@@ -2007,99 +2163,104 @@ fn live_command_lines(output: &runtime::CommandOutputView, width: usize) -> Vec<
     if output.body.is_empty() {
         return out;
     }
+    let body_wanted = wanted.saturating_sub(1);
     if output.kind == harness_api::CommandOutputKind::Diff {
-        for line in live_bounded_lines(&output.body) {
-            let kind = crate::diff_view::kind_for_patch_line(&line);
-            let text = match kind {
-                projection::DiffLineKind::Add | projection::DiffLineKind::Remove => {
-                    line.get(1..).unwrap_or("").to_owned()
-                }
-                projection::DiffLineKind::Context => line
-                    .strip_prefix(' ')
-                    .map_or_else(|| line.clone(), str::to_owned),
-                projection::DiffLineKind::Header => line.clone(),
-            };
-            let row = crate::diff_view::DiffRow {
-                kind,
-                text: &text,
-                old_line: None,
-                new_line: None,
-                word_ranges: &[],
-            };
-            out.extend(crate::diff_view::paint(&row, 0, width));
+        if body_wanted > 0 {
+            let logical = live_tail_slice(&output.body, body_wanted);
+            let fragment = live_tail_bytes(logical, live_byte_budget(body_wanted, width));
+            let safe = sanitize(fragment);
+            let body_lines: Vec<&str> = safe.lines().collect();
+            for line in body_lines
+                .iter()
+                .skip(body_lines.len().saturating_sub(body_wanted))
+            {
+                let kind = crate::diff_view::kind_for_patch_line(line);
+                let text = match kind {
+                    projection::DiffLineKind::Add | projection::DiffLineKind::Remove => {
+                        line.get(1..).unwrap_or("").to_owned()
+                    }
+                    projection::DiffLineKind::Context => line
+                        .strip_prefix(' ')
+                        .map_or_else(|| (*line).to_owned(), str::to_owned),
+                    projection::DiffLineKind::Header => (*line).to_owned(),
+                };
+                let row = crate::diff_view::DiffRow {
+                    kind,
+                    text: &text,
+                    old_line: None,
+                    new_line: None,
+                    word_ranges: &[],
+                };
+                out.extend(crate::diff_view::paint(&row, 0, width));
+            }
         }
-        return out;
+    } else {
+        let style = Style::default().fg(crate::theme::TEXT);
+        out.extend(live_text_lines(
+            &output.body,
+            style,
+            width,
+            "  ",
+            body_wanted,
+        ));
     }
-    let style = Style::default().fg(crate::theme::TEXT);
-    out.extend(live_styled_lines(
-        &live_bounded_lines(&output.body),
-        style,
-        width,
-        "  ",
-    ));
+    if out.len() > wanted {
+        out.drain(..out.len() - wanted);
+    }
     out
+}
+
+/// Takes one source group's lines into `groups` (newest first), keeping
+/// only the last `remaining` of them, and reports whether the budget
+/// is now spent so earlier sources are never formatted at all.
+fn live_take_group(
+    groups: &mut Vec<Vec<Line<'static>>>,
+    remaining: &mut usize,
+    mut lines: Vec<Line<'static>>,
+) {
+    if lines.len() > *remaining {
+        lines.drain(..lines.len() - *remaining);
+    }
+    *remaining -= lines.len();
+    groups.push(lines);
 }
 
 /// The ephemeral live surface of one in-flight turn as paintable lines,
 /// in a fixed reading order: streamed blocks (answer in TEXT, reasoning
 /// dim italic like a committed reasoning row, tool input in CODE under
 /// its tool name), running tool tails, background task lines, the
-/// server activity line, then transient command outputs. Empty when
-/// nothing is streaming. Server text is sanitized before it paints.
-fn live_lines(live: Option<&LiveState>, width: usize) -> Vec<Line<'static>> {
-    let Some(live) = live else { return Vec::new() };
-    if width == 0 {
+/// server activity line, then transient command outputs. At most the
+/// last `wanted` lines are produced: sources are visited newest first
+/// and formatting stops once the budget is spent, so per-frame cost is
+/// bounded by the viewport, not by the stream. Server text is
+/// sanitized before it paints.
+fn live_lines(live: &LiveState, width: usize, wanted: usize) -> Vec<Line<'static>> {
+    if wanted == 0 || width == 0 {
         return Vec::new();
-    };
-    let mut out: Vec<Line<'static>> = Vec::new();
-    for block in &live.blocks {
-        if block.text.trim().is_empty() {
-            continue;
+    }
+    let mut groups: Vec<Vec<Line<'static>>> = Vec::new();
+    let mut remaining = wanted;
+    for output in live.command_outputs.iter().rev() {
+        if remaining == 0 {
+            break;
         }
-        let lines = live_tail_lines(&block.text, LIVE_STREAM_LINES);
-        if lines.is_empty() {
-            continue;
-        }
-        match block.kind {
-            LiveBlockKind::Text(harness_api::TextKind::Answer) => {
-                let style = Style::default().fg(crate::theme::TEXT);
-                out.extend(live_styled_lines(&lines, style, width, ""));
-            }
-            LiveBlockKind::Text(harness_api::TextKind::Reasoning) => {
-                let style = Style::default()
-                    .fg(crate::theme::DIM)
-                    .add_modifier(Modifier::ITALIC);
-                let heading = "∴ Reasoning (model-provided)";
-                out.extend(live_styled_lines(&[heading.to_owned()], style, width, ""));
-                out.extend(live_styled_lines(&lines, style, width, "  "));
-            }
-            LiveBlockKind::ToolInput => {
-                if let Some(tool) = block.tool_name.as_deref().filter(|tool| !tool.is_empty()) {
-                    out.push(Line::from(Span::styled(
-                        format!("  {}", sanitize(tool)),
-                        Style::default()
-                            .fg(crate::theme::DIM)
-                            .add_modifier(Modifier::BOLD),
-                    )));
-                }
-                let style = Style::default().fg(crate::theme::CODE);
-                out.extend(live_styled_lines(&lines, style, width, "  "));
-            }
+        let lines = live_command_lines(output, width, remaining);
+        live_take_group(&mut groups, &mut remaining, lines);
+    }
+    if remaining > 0 {
+        if let Some(activity) = live.activity.as_deref().filter(|text| !text.is_empty()) {
+            let lines = vec![Line::from(vec![
+                Span::raw("  "),
+                Span::styled(sanitize(activity), Style::default().fg(crate::theme::DIM)),
+            ])];
+            live_take_group(&mut groups, &mut remaining, lines);
         }
     }
-    for tail in &live.tool_tails {
-        if tail.tail.trim().is_empty() {
+    for task in live.task_activities.iter().rev() {
+        if remaining == 0 || task.text.is_empty() {
             continue;
         }
-        let lines = live_tail_lines(&tail.tail, LIVE_STREAM_LINES);
-        let style = Style::default().fg(crate::theme::DIM);
-        out.extend(live_styled_lines(&lines, style, width, "  "));
-    }
-    for task in &live.task_activities {
-        if task.text.is_empty() {
-            continue;
-        }
-        out.push(Line::from(vec![
+        let lines = vec![Line::from(vec![
             Span::raw("  "),
             Span::styled(
                 sanitize(&task.task),
@@ -2107,16 +2268,31 @@ fn live_lines(live: Option<&LiveState>, width: usize) -> Vec<Line<'static>> {
             ),
             Span::styled(" · ", Style::default().fg(crate::theme::DIM)),
             Span::styled(sanitize(&task.text), Style::default().fg(crate::theme::DIM)),
-        ]));
+        ])];
+        live_take_group(&mut groups, &mut remaining, lines);
     }
-    if let Some(activity) = live.activity.as_deref().filter(|text| !text.is_empty()) {
-        out.push(Line::from(vec![
-            Span::raw("  "),
-            Span::styled(sanitize(activity), Style::default().fg(crate::theme::DIM)),
-        ]));
+    for tail in live.tool_tails.iter().rev() {
+        if remaining == 0 {
+            break;
+        }
+        if !live_has_text(&tail.tail) {
+            continue;
+        }
+        let style = Style::default().fg(crate::theme::DIM);
+        let lines = live_text_lines(&tail.tail, style, width, "  ", remaining);
+        live_take_group(&mut groups, &mut remaining, lines);
     }
-    for output in &live.command_outputs {
-        out.extend(live_command_lines(output, width));
+    for block in live.blocks.iter().rev() {
+        if remaining == 0 {
+            break;
+        }
+        let lines = live_block_lines(block, width, remaining);
+        live_take_group(&mut groups, &mut remaining, lines);
+    }
+    groups.reverse();
+    let mut out: Vec<Line<'static>> = Vec::new();
+    for group in groups {
+        out.extend(group);
     }
     out
 }
@@ -2651,8 +2827,9 @@ line two"
             text: "why it works".to_owned(),
         };
         let lines = live_lines(
-            Some(&live_state(vec![live_answer("the answer"), reasoning])),
+            &live_state(vec![live_answer("the answer"), reasoning]),
             40,
+            100,
         );
         let text: Vec<String> = lines
             .iter()
@@ -2709,7 +2886,7 @@ line two"
             text: "running tests".to_owned(),
         });
         state.activity = Some("reading files".to_owned());
-        let lines = live_lines(Some(&state), 60);
+        let lines = live_lines(&state, 60, 100);
         let text: String = lines
             .iter()
             .flat_map(|line| line.spans.iter().map(|span| span.content.to_string()))
@@ -2748,7 +2925,7 @@ line two"
             body: "<p>hi</p>".to_owned(),
             meta: harness_api::DataValue::Null,
         });
-        let lines = live_lines(Some(&state), 60);
+        let lines = live_lines(&state, 60, 100);
         let text: String = lines
             .iter()
             .map(|line| {
@@ -2825,6 +3002,88 @@ line two"
             "turn end clears the live surface: {cleared}"
         );
         assert!(cleared.contains("committed"), "{cleared}");
+    }
+    #[test]
+    fn live_lines_only_formats_the_viewport_tail() {
+        let long: String = (0..500).map(|index| format!("line{index}\n")).collect();
+        let text = format!("{long}tail end");
+        let state = live_state(vec![live_answer(&text)]);
+        let lines = live_lines(&state, 40, 3);
+        assert!(
+            lines.len() <= 3,
+            "bounded by the wanted rows: {}",
+            lines.len()
+        );
+        let joined: String = lines
+            .iter()
+            .flat_map(|line| line.spans.iter().map(|span| span.content.to_string()))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(joined.contains("tail end"), "{joined}");
+        assert!(
+            !joined.contains("line0"),
+            "the head of the stream is not formatted: {joined}"
+        );
+        // A single huge logical line is byte-capped to the same budget.
+        let one_line = "x".repeat(100_000);
+        let state = live_state(vec![live_answer(&one_line)]);
+        let lines = live_lines(&state, 40, 2);
+        assert!(
+            lines.len() <= 2,
+            "one huge line still bounds to the viewport: {}",
+            lines.len()
+        );
+    }
+
+    #[test]
+    fn repeated_paints_with_unchanged_live_state_reuse_the_cache() {
+        let key = session("ses_a");
+        let mut view = TranscriptView::new();
+        let full = conversation_items(key, vec![item("a1", "committed")]);
+        view.apply(Some(&full), false, &[]);
+        view.set_live(Some(live_state(vec![live_answer("streaming words")])));
+        let mut terminal = Terminal::new(TestBackend::new(80, 10)).expect("test backend");
+        let paint = |view: &mut TranscriptView, terminal: &mut Terminal<TestBackend>| {
+            terminal
+                .draw(|frame| view.render(frame, frame.area()))
+                .expect("draw");
+        };
+        paint(&mut view, &mut terminal);
+        let first = view.live_cache_lines().expect("live lines cached");
+        assert!(!first.is_empty(), "the live surface painted");
+        // Spinner-shaped repaints find the same Arc state: no rebuild.
+        paint(&mut view, &mut terminal);
+        paint(&mut view, &mut terminal);
+        let again = view.live_cache_lines().expect("live lines still cached");
+        assert!(
+            Arc::ptr_eq(&first, &again),
+            "unchanged live state reuses the cached lines"
+        );
+        // A new live state Arc is a new stream position: rebuild once.
+        view.set_live(Some(live_state(vec![live_answer("different words")])));
+        paint(&mut view, &mut terminal);
+        let rebuilt = view.live_cache_lines().expect("live lines rebuilt");
+        assert!(
+            !Arc::ptr_eq(&first, &rebuilt),
+            "a changed live state does not reuse stale lines"
+        );
+        let buffer = terminal.backend().buffer();
+        let shown: String = (0..buffer.area.height)
+            .map(|row| {
+                (0..buffer.area.width)
+                    .filter_map(|column| buffer.cell((column, row)))
+                    .map(|cell| cell.symbol().to_owned())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(shown.contains("different words"), "{shown}");
+        view.set_live(None);
+        paint(&mut view, &mut terminal);
+        assert!(
+            view.live_cache_lines().is_none(),
+            "turn end drops the cache with the state"
+        );
     }
     #[test]
     fn running_turn_marker_is_painted_inside_the_transcript_viewport() {
