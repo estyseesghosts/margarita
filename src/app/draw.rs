@@ -3037,6 +3037,8 @@ mod tests {
             parent: None,
             updated_ms: 1,
             agent: Some("build".to_owned()),
+            pending_agent: None,
+            pending_model: None,
             model: None,
             cost: 0.0,
             tokens: harness_api::Usage::default(),
@@ -3366,6 +3368,7 @@ mod tests {
                 harness_api::PermissionReply::Always,
                 harness_api::PermissionReply::Reject,
             ],
+            remember_scope: None,
         };
         let target = identity::OperationTarget::new(
             session.clone(),

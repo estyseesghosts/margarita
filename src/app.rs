@@ -237,6 +237,8 @@ fn permission_choices(request: &harness_api::PermissionRequest) -> Vec<Permissio
     for reply in [
         PermissionReply::Once,
         PermissionReply::Always,
+        PermissionReply::ApproveAuto,
+        PermissionReply::ApproveAsk,
         PermissionReply::Reject,
     ] {
         if !request.decisions.contains(&reply) {
@@ -252,6 +254,14 @@ fn permission_choices(request: &harness_api::PermissionRequest) -> Vec<Permissio
                 }
                 (label, 'a')
             }
+            PermissionReply::ApproveAuto => (
+                "Yes, approve and build with automatic permissions".to_owned(),
+                'u',
+            ),
+            PermissionReply::ApproveAsk => (
+                "Yes, approve and build, asking before changes".to_owned(),
+                'k',
+            ),
             PermissionReply::Reject => ("No".to_owned(), 'n'),
         };
         choices.push(PermissionChoice { reply, label, key });
@@ -6392,6 +6402,7 @@ mod tests {
                 PermissionReply::Always,
                 PermissionReply::Reject,
             ],
+            remember_scope: None,
         };
         let choices = super::permission_choices(&request);
         assert_eq!(choices.len(), 3);
@@ -8103,6 +8114,338 @@ mod tests {
             assert_eq!(state.config.revert_steps, ["stage", "commit"]);
             assert!(state.admitted_prompts.is_empty());
         }
+        service.shutdown().await.expect("shut down fixture client");
+    }
+
+    /// Opens the long fixture conversation and waits until its history
+    /// is loaded and the session reports idle.
+    async fn open_loaded_idle(
+        fake: &FakeServer,
+        app: &mut App,
+        service: &mut ClientService,
+        server: ServerId,
+    ) {
+        let mut updates = service.subscribe();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                app.refresh(service, server).await;
+                if app
+                    .snapshot
+                    .as_ref()
+                    .and_then(|snapshot| snapshot.active.as_ref())
+                    .is_some_and(|active| !active.items.is_empty())
+                {
+                    break;
+                }
+                updates.recv().await.expect("detail update");
+            }
+        })
+        .await
+        .expect("loaded history");
+        fake.state()
+            .emit(serde_json::json!({
+                "id": "evt_rewind_idle", "created": 80.0,
+                "type": "session.status",
+                "data": {"sessionID": "ses_long", "status": {"type": "idle"}}
+            }))
+            .await
+            .expect("emit idle status");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                app.refresh(service, server).await;
+                if app.session_activity() == Some(&SessionActivity::Idle) {
+                    break;
+                }
+                updates.recv().await.expect("idle update");
+            }
+        })
+        .await
+        .expect("idle state publishes");
+    }
+
+    /// Drains every pending fixture effect into the app under test.
+    async fn drain_effects(
+        app: &mut App,
+        service: &mut ClientService,
+        effects: &mut JoinSet<Completion>,
+    ) {
+        while let Ok(Some(done)) =
+            tokio::time::timeout(Duration::from_secs(5), effects.join_next()).await
+        {
+            app.complete(service, done.expect("effect task")).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn conversation_only_rewind_forks_without_staging_files() {
+        let fake = FakeServer::start(FakeConfig::long(2))
+            .await
+            .expect("fake OpenCode");
+        let (_state, mut service, session) = connect_fake(&fake);
+        let server = session.server();
+        service
+            .ready_snapshot(server)
+            .await
+            .expect("fake server ready");
+        let mut app = App::new(None, Some(service.storage()));
+        app.open(&mut service, session.clone())
+            .await
+            .expect("open fixture conversation");
+        open_loaded_idle(&fake, &mut app, &mut service, server).await;
+        let sessions_before = fake.state().lock().await.config.sessions.len();
+
+        let mut effects = JoinSet::new();
+        submit_text(&mut app, &mut service, &mut effects, "/rewind").await;
+        assert!(matches!(app.route, Route::Rewind(_)));
+        drain_effects(&mut app, &mut service, &mut effects).await;
+        let location = LocationKey::try_new("/srv/long").expect("fixture directory");
+        let key = |character| KeyEvent::new(KeyCode::Char(character), KeyModifiers::NONE);
+        app.key(&mut service, &mut effects, server, &location, key('o'))
+            .await
+            .expect("toggle conversation-only scope");
+        drain_effects(&mut app, &mut service, &mut effects).await;
+        let conversation_only = match &app.route {
+            Route::Rewind(view) => view.conversation_only(),
+            Route::Conversation
+            | Route::Overview
+            | Route::Help
+            | Route::Status
+            | Route::Catalog(_)
+            | Route::History(_)
+            | Route::Plan(_)
+            | Route::Review(_)
+            | Route::Usage
+            | Route::Queue
+            | Route::Requests
+            | Route::Export(_)
+            | Route::Search(_)
+            | Route::Question(_)
+            | Route::Permission(_)
+            | Route::Jobs => false,
+        };
+        assert!(conversation_only, "the o key selects conversation-only");
+        app.key(&mut service, &mut effects, server, &location, key('s'))
+            .await
+            .expect("fork the conversation");
+        drain_effects(&mut app, &mut service, &mut effects).await;
+        {
+            let state = fake.state();
+            let state = state.lock().await;
+            assert!(
+                state.config.revert_steps.is_empty(),
+                "conversation-only never stages or commits files: {:?}",
+                state.config.revert_steps
+            );
+            assert!(state.admitted_prompts.is_empty());
+            assert_eq!(
+                state.config.sessions.len(),
+                sessions_before + 1,
+                "the fork created exactly one new session"
+            );
+        }
+        assert_ne!(
+            app.session.as_ref(),
+            Some(&session),
+            "a conversation-only rewind lands in the fork (notice: {:?})",
+            app.notice.text
+        );
+        service.shutdown().await.expect("shut down fixture client");
+    }
+
+    #[tokio::test]
+    async fn conflict_then_force_retry_redispatches_the_commit() {
+        let fake = FakeServer::start(FakeConfig::long(2))
+            .await
+            .expect("fake OpenCode");
+        let (_state, mut service, session) = connect_fake(&fake);
+        let server = session.server();
+        service
+            .ready_snapshot(server)
+            .await
+            .expect("fake server ready");
+        let mut app = App::new(None, Some(service.storage()));
+        app.open(&mut service, session.clone())
+            .await
+            .expect("open fixture conversation");
+        open_loaded_idle(&fake, &mut app, &mut service, server).await;
+
+        let mut effects = JoinSet::new();
+        submit_text(&mut app, &mut service, &mut effects, "/rewind").await;
+        drain_effects(&mut app, &mut service, &mut effects).await;
+        let location = LocationKey::try_new("/srv/long").expect("fixture directory");
+        let key = |character| KeyEvent::new(KeyCode::Char(character), KeyModifiers::NONE);
+        app.key(&mut service, &mut effects, server, &location, key('s'))
+            .await
+            .expect("stage rewind");
+        drain_effects(&mut app, &mut service, &mut effects).await;
+        let boundary = match &app.route {
+            Route::Rewind(view) => view.staged().cloned(),
+            _ => None,
+        }
+        .expect("the stage is confirmed before the conflict");
+        // The commit stops on changed files; the refusal names them.
+        app.complete(
+            &mut service,
+            Completion::Revert {
+                session: session.clone(),
+                step: super::RevertStep::Commit(boundary),
+                result: client_core::OperationOutcome::new(
+                    client_core::OperationId::new(41),
+                    client_core::OperationKind::Revert,
+                    Some(session.clone()),
+                    Ok(runtime::RevertOutcome::new(
+                        runtime::CommandOutcome::Rejected {
+                            reason: "rewind conflicts with changed files: src/a.rs, src/b.rs"
+                                .to_owned(),
+                        },
+                    )),
+                ),
+            },
+        )
+        .await;
+        let conflict = match &app.route {
+            Route::Rewind(view) => view.conflict().map(<[String]>::to_vec),
+            _ => None,
+        };
+        assert_eq!(
+            conflict,
+            Some(vec!["src/a.rs".to_owned(), "src/b.rs".to_owned()]),
+            "the blocking files are kept for the retry"
+        );
+        app.key(&mut service, &mut effects, server, &location, key('f'))
+            .await
+            .expect("retry the commit with force");
+        drain_effects(&mut app, &mut service, &mut effects).await;
+        {
+            let state = fake.state();
+            let state = state.lock().await;
+            assert_eq!(
+                state.config.revert_steps,
+                ["stage", "commit"],
+                "the force retry redispatches exactly one commit"
+            );
+            assert!(state.admitted_prompts.is_empty());
+        }
+        let conflict = match &app.route {
+            Route::Rewind(view) => view.conflict().map(<[String]>::to_vec),
+            _ => None,
+        };
+        assert_eq!(conflict, None, "a settled retry clears the conflict");
+        service.shutdown().await.expect("shut down fixture client");
+    }
+
+    #[tokio::test]
+    async fn undo_and_redo_dispatch_as_server_commands() {
+        let fake = FakeServer::start(FakeConfig::long(1))
+            .await
+            .expect("fake OpenCode");
+        let (_state, mut service, session) = connect_fake(&fake);
+        let server = session.server();
+        service
+            .ready_snapshot(server)
+            .await
+            .expect("fake server ready");
+        let mut app = App::new(None, Some(service.storage()));
+        app.open(&mut service, session.clone())
+            .await
+            .expect("open fixture conversation");
+        open_loaded_idle(&fake, &mut app, &mut service, server).await;
+
+        let mut effects = JoinSet::new();
+        submit_text(&mut app, &mut service, &mut effects, "/undo 2").await;
+        drain_effects(&mut app, &mut service, &mut effects).await;
+        submit_text(&mut app, &mut service, &mut effects, "/redo").await;
+        drain_effects(&mut app, &mut service, &mut effects).await;
+        let state = fake.state();
+        let state = state.lock().await;
+        assert!(state.admitted_prompts.is_empty());
+        let names: Vec<&str> = state
+            .command_runs
+            .iter()
+            .filter_map(|run| run["name"].as_str())
+            .collect();
+        assert_eq!(
+            names,
+            ["undo", "redo"],
+            "each command dispatched once, as a server command"
+        );
+        drop(state);
+        service.shutdown().await.expect("shut down fixture client");
+    }
+
+    #[tokio::test]
+    async fn esc_esc_opens_rewind_when_idle_but_not_when_busy() {
+        let fake = FakeServer::start(FakeConfig::long(2))
+            .await
+            .expect("fake OpenCode");
+        let (_state, mut service, session) = connect_fake(&fake);
+        let server = session.server();
+        service
+            .ready_snapshot(server)
+            .await
+            .expect("fake server ready");
+        let mut app = App::new(None, Some(service.storage()));
+        app.open(&mut service, session.clone())
+            .await
+            .expect("open fixture conversation");
+        open_loaded_idle(&fake, &mut app, &mut service, server).await;
+        let location = LocationKey::try_new("/srv/long").expect("fixture directory");
+        let esc = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
+        let mut effects = JoinSet::new();
+
+        // Idle, empty draft: the second Esc opens the rewind picker.
+        app.key(&mut service, &mut effects, server, &location, esc)
+            .await
+            .expect("first esc arms");
+        assert!(matches!(app.route, Route::Conversation));
+        app.key(&mut service, &mut effects, server, &location, esc)
+            .await
+            .expect("second esc opens rewind");
+        assert!(
+            matches!(app.route, Route::Rewind(_)),
+            "Esc Esc while idle opens the rewind picker"
+        );
+        drain_effects(&mut app, &mut service, &mut effects).await;
+        app.key(&mut service, &mut effects, server, &location, esc)
+            .await
+            .expect("close rewind");
+        assert!(matches!(app.route, Route::Conversation));
+
+        // Busy: Esc interrupts instead, and Esc Esc opens nothing.
+        let mut updates = service.subscribe();
+        fake.state()
+            .emit(serde_json::json!({
+                "id": "evt_rewind_busy", "created": 90.0,
+                "type": "session.status",
+                "data": {"sessionID": "ses_long", "status": {"type": "busy"}}
+            }))
+            .await
+            .expect("emit busy status");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                app.refresh(&mut service, server).await;
+                if app
+                    .session_activity()
+                    .is_some_and(SessionActivity::is_working)
+                {
+                    break;
+                }
+                updates.recv().await.expect("busy update");
+            }
+        })
+        .await
+        .expect("busy state publishes");
+        app.key(&mut service, &mut effects, server, &location, esc)
+            .await
+            .expect("first esc interrupts");
+        app.key(&mut service, &mut effects, server, &location, esc)
+            .await
+            .expect("second esc interrupts again");
+        assert!(
+            matches!(app.route, Route::Conversation),
+            "Esc Esc while busy never opens the rewind picker"
+        );
+        drain_effects(&mut app, &mut service, &mut effects).await;
         service.shutdown().await.expect("shut down fixture client");
     }
 

@@ -64,7 +64,7 @@ const KEY_ROWS: &[(&str, &str)] = &[
     ("Alt+D / Ctrl+Delete", "Delete the word after the caret"),
     ("Alt+B / Alt+F / Ctrl+Left / Ctrl+Right", "Move by word"),
     ("Esc", "Close a panel, interrupt, or return to the parent"),
-    ("Esc Esc", "Clear the draft"),
+    ("Esc Esc", "Clear the draft, or open rewind when idle"),
     ("? or F1", "Show command help"),
     (
         "Ctrl+C",

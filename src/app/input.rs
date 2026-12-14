@@ -18,6 +18,7 @@ use tokio::task::JoinSet;
 
 use crate::catalog::CatalogKind;
 use crate::editor::Editor;
+use crate::rewind::RewindMode;
 use crate::service::ClientService;
 use crate::transcript::FocusStep;
 
@@ -356,6 +357,21 @@ impl App {
                     } else {
                         self.esc_armed = Some(Instant::now());
                         self.notice_info("Esc again to clear the draft");
+                    }
+                } else {
+                    // Double Esc while idle opens the rewind picker,
+                    // matching the native TUI. The first press only arms;
+                    // a working session never reaches this branch, so
+                    // Esc Esc there interrupts twice and opens nothing.
+                    let armed = self
+                        .esc_armed
+                        .is_some_and(|at| at.elapsed() <= Duration::from_millis(800));
+                    if armed {
+                        self.esc_armed = None;
+                        self.open_rewind(service, effects, RewindMode::Staged)?;
+                    } else {
+                        self.esc_armed = Some(Instant::now());
+                        self.notice_info("Esc again to open rewind");
                     }
                 }
             }

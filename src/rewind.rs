@@ -22,6 +22,21 @@ pub enum RewindMode {
     RemoveTurns,
 }
 
+/// What a staged-mode rewind does to files: restore them to the
+/// boundary, or fork the conversation there and leave files alone.
+/// The conversation-only choice mirrors harness_api::RewindFiles in
+/// the picker; confirming it forks (see the app's rewind key
+/// handling), which is the operation every backend-staged harness
+/// already offers without touching the tree.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum FilesChoice {
+    /// Restore the checkpoint's files on commit.
+    #[default]
+    Restore,
+    /// Fork the conversation at the boundary; files stay as they are.
+    ConversationOnly,
+}
+
 /// One consumed key.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RewindAction {
@@ -31,21 +46,32 @@ pub enum RewindAction {
     Moved,
     /// Stage the shown boundary after the preview.
     Stage,
+    /// Fork the conversation at the selected boundary, files untouched.
+    StageConversation,
     /// Make the staged rewind permanent.
     Commit,
+    /// Retry a commit that stopped on changed files, with force.
+    ForceRetry,
     /// Discard the staged rewind.
     Clear,
     /// Remove the selected and later turns after confirmation.
     Remove,
     /// Close without changing anything.
     Cancel,
+    /// The files/conversation-only scope toggled.
+    ScopeToggled,
 }
 
 /// The session's user turns plus the read-only file preview.
 pub struct RewindView {
     review: RewindReview,
     mode: RewindMode,
+    files_choice: FilesChoice,
     staged: Option<MessageId>,
+    /// Files a failed commit named as blocking, when the last commit
+    /// stopped on a rewind conflict. Kept with the staged boundary so
+    /// the reader can retry the same commit with force.
+    conflict: Option<Vec<String>>,
     status: String,
 }
 
@@ -56,7 +82,9 @@ impl RewindView {
         Self {
             review,
             mode,
+            files_choice: FilesChoice::Restore,
             staged: None,
+            conflict: None,
             status: String::new(),
         }
     }
@@ -129,11 +157,42 @@ impl RewindView {
     pub fn set_status(&mut self, status: String, staged: Option<MessageId>) {
         self.status = status;
         self.staged = staged;
+        self.conflict = None;
     }
 
     /// Records that the server confirmed the staged boundary.
     pub fn confirm_staged(&mut self, boundary: MessageId) {
         self.staged = Some(boundary);
+        self.conflict = None;
+    }
+
+    /// The files scope this picker will rewind with.
+    #[must_use]
+    pub const fn files_choice(&self) -> FilesChoice {
+        self.files_choice
+    }
+
+    /// Whether this picker forks the conversation only.
+    #[must_use]
+    pub const fn conversation_only(&self) -> bool {
+        matches!(self.files_choice, FilesChoice::ConversationOnly)
+    }
+
+    /// Files a failed commit named as blocking, when it stopped on a
+    /// rewind conflict and can be retried with force.
+    #[must_use]
+    pub fn conflict(&self) -> Option<&[String]> {
+        self.conflict.as_deref()
+    }
+
+    /// Records a commit that stopped on the named changed files. The
+    /// stage is kept, so the same commit can be retried with force.
+    pub fn record_conflict(&mut self, files: Vec<String>) {
+        self.status = format!(
+            "Rewind conflicts with changed files: {} \u{b7} f to retry with force",
+            files.join(", ")
+        );
+        self.conflict = Some(files);
     }
 
     /// Handles one key without changing anything on the server.
@@ -153,8 +212,27 @@ impl RewindView {
                 self.review.select(self.review.selected_index() + 1);
                 RewindAction::Moved
             }
+            crossterm::event::KeyCode::Char('o' | 'O')
+                if self.mode == RewindMode::Staged && self.staged.is_none() =>
+            {
+                self.files_choice = match self.files_choice {
+                    FilesChoice::Restore => FilesChoice::ConversationOnly,
+                    FilesChoice::ConversationOnly => FilesChoice::Restore,
+                };
+                self.conflict = None;
+                RewindAction::ScopeToggled
+            }
             crossterm::event::KeyCode::Char('s' | 'S') if self.mode == RewindMode::Staged => {
-                RewindAction::Stage
+                if self.files_choice() == FilesChoice::ConversationOnly {
+                    RewindAction::StageConversation
+                } else {
+                    RewindAction::Stage
+                }
+            }
+            crossterm::event::KeyCode::Char('f' | 'F')
+                if self.mode == RewindMode::Staged && self.conflict().is_some() =>
+            {
+                RewindAction::ForceRetry
             }
             crossterm::event::KeyCode::Char('c' | 'C')
                 if self.mode == RewindMode::Staged
@@ -220,6 +298,12 @@ impl RewindView {
                 ));
             }
         }
+        if self.mode == RewindMode::Staged && self.conversation_only() {
+            lines.push(
+                Line::from("Conversation only \u{2014} files on disk are not changed")
+                    .fg(crate::theme::DIM),
+            );
+        }
         let preview = match self.review.preview() {
             RewindPreview::NotRequested => {
                 if self.mode == RewindMode::RemoveTurns {
@@ -240,8 +324,22 @@ impl RewindView {
             RewindPreview::Files(files) => format!("Files: {} changed", files.len()),
             _ => preview.to_owned(),
         };
+        let preview = if self.conversation_only() {
+            "Files: not restored (conversation only)".to_owned()
+        } else {
+            preview
+        };
         lines.push(Line::from(preview).fg(crate::theme::DIM));
-        let (status, hints) = if !self.status.is_empty() {
+        let (status, hints) = if self.conflict.is_some() {
+            (
+                self.status.clone(),
+                vec![
+                    "f to retry with force".to_owned(),
+                    "x to clear".to_owned(),
+                    "esc to close".to_owned(),
+                ],
+            )
+        } else if !self.status.is_empty() {
             (self.status.clone(), vec!["esc to close".to_owned()])
         } else if let Some(staged) = &self.staged {
             (
@@ -254,14 +352,29 @@ impl RewindView {
             )
         } else {
             match self.mode {
-                RewindMode::Staged => (
-                    "Stage the boundary after preview".to_owned(),
-                    vec![
-                        "↑/↓ to select turn".to_owned(),
-                        "s to stage after preview".to_owned(),
-                        "esc to close".to_owned(),
-                    ],
-                ),
+                RewindMode::Staged => {
+                    if self.conversation_only() {
+                        (
+                            "Fork the conversation at this turn".to_owned(),
+                            vec![
+                                "↑/↓ to select turn".to_owned(),
+                                "s to fork the conversation here".to_owned(),
+                                "o to restore files on rewind".to_owned(),
+                                "esc to close".to_owned(),
+                            ],
+                        )
+                    } else {
+                        (
+                            "Stage the boundary after preview".to_owned(),
+                            vec![
+                                "↑/↓ to select turn".to_owned(),
+                                "s to stage after preview".to_owned(),
+                                "o conversation only".to_owned(),
+                                "esc to close".to_owned(),
+                            ],
+                        )
+                    }
+                }
                 RewindMode::RemoveTurns => (
                     "Remove this and later turns".to_owned(),
                     vec![
@@ -445,5 +558,75 @@ mod tests {
                 .expect("boundaries")
                 .handle_key(KeyEvent::from(KeyCode::Enter));
         assert_eq!(remove, RewindAction::Remove);
+    }
+
+    #[test]
+    fn conversation_only_scope_toggles_before_staging() {
+        let session = SessionKey::new(
+            ServerId::new(),
+            SessionId::try_new("ses_rewind").expect("session"),
+        );
+        let mut view = RewindView::from_items(
+            &session,
+            &[item("a", "first"), item("b", "second")],
+            RewindMode::Staged,
+        )
+        .expect("boundaries");
+        assert!(!view.conversation_only());
+        assert_eq!(
+            view.handle_key(KeyEvent::from(KeyCode::Char('o'))),
+            RewindAction::ScopeToggled
+        );
+        assert!(view.conversation_only());
+        assert_eq!(
+            view.handle_key(KeyEvent::from(KeyCode::Char('s'))),
+            RewindAction::StageConversation,
+            "staging in conversation-only scope forks instead of staging files"
+        );
+        assert_eq!(
+            view.handle_key(KeyEvent::from(KeyCode::Char('o'))),
+            RewindAction::ScopeToggled
+        );
+        assert!(!view.conversation_only());
+        assert_eq!(
+            view.handle_key(KeyEvent::from(KeyCode::Char('s'))),
+            RewindAction::Stage
+        );
+    }
+
+    #[test]
+    fn force_retry_requires_a_recorded_conflict() {
+        let session = SessionKey::new(
+            ServerId::new(),
+            SessionId::try_new("ses_rewind").expect("session"),
+        );
+        let mut view = RewindView::from_items(
+            &session,
+            &[item("a", "first"), item("b", "second")],
+            RewindMode::Staged,
+        )
+        .expect("boundaries");
+        assert_eq!(
+            view.handle_key(KeyEvent::from(KeyCode::Char('f'))),
+            RewindAction::Unhandled,
+            "force retry is unavailable until a commit conflicts"
+        );
+        view.record_conflict(vec!["src/a.rs".to_owned(), "src/b.rs".to_owned()]);
+        assert!(
+            view.conflict()
+                .is_some_and(|files| files == ["src/a.rs", "src/b.rs"]),
+            "the blocking files are kept with the stage"
+        );
+        assert!(
+            view.overlay_lines()
+                .hints
+                .iter()
+                .any(|hint| hint == "f to retry with force"),
+            "the picker offers the force retry"
+        );
+        assert_eq!(
+            view.handle_key(KeyEvent::from(KeyCode::Char('f'))),
+            RewindAction::ForceRetry
+        );
     }
 }

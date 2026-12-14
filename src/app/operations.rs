@@ -71,6 +71,22 @@ pub(super) fn remove_turns_refusal(history_revert: runtime::Capability) -> Optio
         .map(|_| "/revert is not available on this server.")
 }
 
+/// The blocking files a rewind-conflict refusal names, when the
+/// refusal is one. The backend error carries the names in its
+/// conflicts field and in this message; the runtime outcome the
+/// picker sees keeps only the message, so the names are read back
+/// from its stable prefix rather than re-derived.
+pub(super) fn rewind_conflict_files(reason: &str) -> Option<Vec<String>> {
+    let files = reason.strip_prefix("rewind conflicts with changed files: ")?;
+    let files: Vec<String> = files
+        .split(", ")
+        .map(str::trim)
+        .filter(|file| !file.is_empty())
+        .map(ToOwned::to_owned)
+        .collect();
+    (!files.is_empty()).then_some(files)
+}
+
 /// The prompt policy the target session's harness reported, from
 /// that server's latest snapshot: attachment admission, mention
 /// dialect and rewind model. This is the form dispatch and rewind
@@ -356,6 +372,37 @@ impl App {
         Ok(())
     }
 
+    /// Dispatches undo/redo as named server commands: the daemon's
+    /// core commands, run through the same named-command path as a
+    /// catalogued server command.
+    fn server_command(
+        &mut self,
+        service: &mut ClientService,
+        effects: &mut JoinSet<Completion>,
+        session: &SessionKey,
+        revision: u64,
+        name: &str,
+        arguments: String,
+    ) -> Result<()> {
+        let args = PromptDraft {
+            text: arguments,
+            delivery: Some(self.action(false).delivery()),
+            ..PromptDraft::default()
+        };
+        let prepared =
+            service
+                .coordinator_mut()
+                .prepare_named_command(session, name.to_owned(), args)?;
+        let task = effects.spawn(async move {
+            Completion::Command {
+                result: prepared.dispatch().await,
+                revision,
+            }
+        });
+        self.track_settling(task.id(), session, false);
+        Ok(())
+    }
+
     async fn local_extension(
         &mut self,
         service: &mut ClientService,
@@ -385,6 +432,12 @@ impl App {
                     anyhow::bail!("/revert is not available on this server.");
                 }
                 self.open_rewind(service, effects, RewindMode::RemoveTurns)?;
+            }
+            LocalExtension::Undo(arguments) => {
+                self.server_command(service, effects, session, revision, "undo", arguments)?;
+            }
+            LocalExtension::Redo(arguments) => {
+                self.server_command(service, effects, session, revision, "redo", arguments)?;
             }
             LocalExtension::DiffTurn => {
                 let from = self.newest_user_message();
@@ -2487,7 +2540,46 @@ impl App {
                     });
                 }
             }
-            RewindAction::Commit => {
+            RewindAction::StageConversation => {
+                let (session, boundary) = {
+                    let Route::Rewind(view) = &self.route else {
+                        return Ok(());
+                    };
+                    (
+                        view.review().session().clone(),
+                        view.review()
+                            .selected()
+                            .map(|selected| selected.message.clone()),
+                    )
+                };
+                let Some(boundary) = boundary else {
+                    return Ok(());
+                };
+                if let Route::Rewind(view) = &mut self.route {
+                    view.set_status(
+                        "Forking the conversation at the selected turn…".to_owned(),
+                        None,
+                    );
+                }
+                // Conversation-only: fork before the boundary. The
+                // fork copies history up to the boundary and never
+                // touches files, on every harness that can fork.
+                let forked = self.mutate(
+                    service,
+                    effects,
+                    &session,
+                    SessionMutation::Fork {
+                        before: Some(boundary),
+                    },
+                );
+                if let Err(error) = forked {
+                    if let Route::Rewind(view) = &mut self.route {
+                        view.set_status(error.to_string(), None);
+                    }
+                }
+            }
+            RewindAction::ScopeToggled => self.start_rewind_preview(service, effects)?,
+            RewindAction::Commit | RewindAction::ForceRetry => {
                 let staged = {
                     let Route::Rewind(view) = &self.route else {
                         return Ok(());
@@ -2598,6 +2690,32 @@ impl App {
             RewindAction::Unhandled => {}
         }
         Ok(())
+    }
+
+    /// Opens a just-forked session, refreshing until the server
+    /// snapshot lists it. A fork outcome settles before the refreshed
+    /// catalog publishes, so one immediate open can lose that race
+    /// and strand the reader in the source session.
+    async fn open_forked(
+        &mut self,
+        service: &mut ClientService,
+        session: SessionKey,
+    ) -> Result<()> {
+        let server = session.server();
+        for _ in 0..50 {
+            self.refresh(service, server).await;
+            let known = service.snapshot(server).is_some_and(|snapshot| {
+                snapshot
+                    .sessions
+                    .iter()
+                    .any(|summary| summary.key == session)
+            });
+            if known {
+                return self.open(service, session).await;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        self.open(service, session).await
     }
 
     /// `/criteria [criterion; criterion]`
@@ -3126,7 +3244,7 @@ Reply with the numbered steps only; do not start working yet.";
                             .navigation_eligible(intent, session.server())
                     });
                     if current {
-                        if let Err(error) = self.open(service, session).await {
+                        if let Err(error) = self.open_forked(service, session).await {
                             self.notice_error(error.to_string());
                         } else {
                             self.notice_info("Forked into a new session");
@@ -3186,6 +3304,7 @@ Reply with the numbered steps only; do not start working yet.";
                     Ok(_) => "The revert result is unknown".to_owned(),
                     Err(error) => error.to_string(),
                 };
+                let commit_failed = matches!(step, super::RevertStep::Commit(_));
                 if let Route::Rewind(view) = &mut self.route {
                     match step {
                         RevertStep::Stage(boundary) if succeeded => {
@@ -3202,8 +3321,17 @@ Reply with the numbered steps only; do not start working yet.";
                             view.set_status("Staged revert cancelled.".to_owned(), None);
                         }
                         _ => {
-                            let staged = view.staged().cloned();
-                            view.set_status(reason.clone(), staged);
+                            if commit_failed {
+                                if let Some(files) = rewind_conflict_files(&reason) {
+                                    view.record_conflict(files);
+                                } else {
+                                    let staged = view.staged().cloned();
+                                    view.set_status(reason.clone(), staged);
+                                }
+                            } else {
+                                let staged = view.staged().cloned();
+                                view.set_status(reason.clone(), staged);
+                            }
                         }
                     }
                 }
@@ -3214,7 +3342,7 @@ Reply with the numbered steps only; do not start working yet.";
                 // land in the fork the way a fork mutation does.
                 if let Some(fork) = forked {
                     if self.session.as_ref() == Some(&session) {
-                        if let Err(error) = self.open(service, fork).await {
+                        if let Err(error) = self.open_forked(service, fork).await {
                             self.notice_error(error.to_string());
                         } else {
                             self.notice_info("Forked into a new session");

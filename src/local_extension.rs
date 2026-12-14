@@ -9,7 +9,7 @@ use crate::model_defaults::parse as parse_model_default;
 use crate::model_defaults::ModelDefaultAction;
 
 /// A local-command form handled by Margarita itself.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum LocalExtension {
     /// `/model default ...`; `None` means the options were malformed.
     ModelDefault(Option<ModelDefaultAction>),
@@ -19,6 +19,11 @@ pub(crate) enum LocalExtension {
     DiffTurn,
     /// A bare `/revert`, opening the history-only turn picker.
     Revert,
+    /// `/undo [N]`, dispatched as the server's undo command with the
+    /// arguments (possibly empty) that followed the name.
+    Undo(String),
+    /// `/redo`, dispatched as the server's redo command.
+    Redo(String),
 }
 
 /// Recognizes an extension form. Anything else returns `None` and follows the
@@ -38,6 +43,8 @@ pub(crate) fn parse(input: &str) -> Option<LocalExtension> {
     let command = words.next()?;
     let rest = trimmed[command.len()..].trim();
     match command {
+        "/undo" => Some(LocalExtension::Undo(rest.to_owned())),
+        "/redo" => Some(LocalExtension::Redo(rest.to_owned())),
         "/diff" if rest == "turn" => Some(LocalExtension::DiffTurn),
         "/model" if rest.split_whitespace().next() == Some("default") => {
             let arguments = rest["default".len()..].trim();
@@ -77,6 +84,14 @@ mod tests {
         assert_eq!(parse("/diff turn"), Some(LocalExtension::DiffTurn));
         assert_eq!(parse("/revert"), Some(LocalExtension::Revert));
         assert_eq!(parse("/rewind"), None);
+        assert_eq!(parse("/undo"), Some(LocalExtension::Undo(String::new())));
+        assert_eq!(
+            parse("  /undo   2  "),
+            Some(LocalExtension::Undo("2".to_owned()))
+        );
+        assert_eq!(parse("/redo"), Some(LocalExtension::Redo(String::new())));
+        assert_eq!(parse("/undone"), None);
+        assert_eq!(parse("/redone"), None);
     }
 
     #[test]
