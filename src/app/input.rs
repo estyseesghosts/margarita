@@ -475,9 +475,8 @@ impl App {
                     .as_ref()
                     .is_none_or(|session| !self.interaction_pending.contains(session)) =>
             {
-                // The picker lists every actionable request, including a
-                // dismissed one, a child's and one owned by another
-                // directory.
+                // The picker lists the requests of the displayed session's
+                // tree, including dismissed ones. Other trees stay out.
                 self.open_requests();
             }
             KeyCode::PageUp if modifiers.contains(KeyModifiers::CONTROL) => {

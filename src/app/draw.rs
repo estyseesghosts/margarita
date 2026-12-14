@@ -1095,11 +1095,14 @@ impl App {
         }
     }
 
-    /// Requests body: pending rows as list rows (C1-06).
+    /// Requests body: the displayed tree's pending rows as list rows (C1-06).
     fn requests_overlay_lines(&self) -> super::overlay::LinesContent {
         use super::overlay::LinesContent;
-        let pending = self.requests.pending();
-        let selected = self.requests.selected();
+        let pending = self.requests.pending_for_tree(self.session.as_ref());
+        let selected = self
+            .requests
+            .selected()
+            .min(pending.len().saturating_sub(1));
         let mut lines = Vec::new();
         if pending.is_empty() {
             lines.push(Line::from("No request is waiting."));
@@ -1507,7 +1510,7 @@ impl App {
                 .count();
             let waiting = children
                 .iter()
-                .filter(|child| self.requests.needs_input(Some(&child.key)))
+                .filter(|child| self.requests.needs_input_in_subtree(&child.key))
                 .count();
             let mut parts = vec![format!("{} total", children.len())];
             if running > 0 {

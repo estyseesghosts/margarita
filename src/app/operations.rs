@@ -2155,7 +2155,11 @@ impl App {
             ));
             return;
         }
-        if self.requests.pending().is_empty() {
+        if self
+            .requests
+            .pending_for_tree(self.session.as_ref())
+            .is_empty()
+        {
             self.notice_info("No request is waiting for input.");
         } else {
             self.base_for_overlay();

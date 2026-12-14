@@ -236,16 +236,69 @@ impl RequestInbox {
         }
     }
 
-    /// Whether any request waits for the given session or one of its
-    /// descendants. `None` means the overview, where any request counts.
+    /// The root of `session`'s tree: itself when it has no recorded
+    /// parent (a root, or a session the catalog has not shown yet), else
+    /// the top of its parent chain. A cycle stops the walk at the
+    /// revisited session instead of looping.
+    fn tree_root(&self, session: &SessionKey) -> SessionKey {
+        let mut current = session.clone();
+        let mut visited: BTreeSet<SessionKey> = BTreeSet::new();
+        loop {
+            if !visited.insert(current.clone()) {
+                return current;
+            }
+            match self.parents.get(&current) {
+                Some(parent) => current = parent.clone(),
+                None => return current,
+            }
+        }
+    }
+
+    /// Whether both sessions belong to the same tree: the root session
+    /// or any of its descendants, whichever thread is displayed.
+    fn same_tree(&self, left: &SessionKey, right: &SessionKey) -> bool {
+        self.tree_root(left) == self.tree_root(right)
+    }
+
+    /// Whether any request waits anywhere in `session`'s tree: the tree
+    /// root, the displayed session's siblings, or any descendant.
+    /// `None` means the overview, where any request counts. Requests
+    /// from other trees never count; a request whose owning session the
+    /// catalog has not shown yet is its own root, so it counts only for
+    /// itself until its tree is known.
     #[must_use]
     pub(crate) fn needs_input(&self, session: Option<&SessionKey>) -> bool {
         match session {
             Some(session) => self
                 .pending
                 .iter()
-                .any(|request| self.is_self_or_descendant(&request.session, session)),
+                .any(|request| self.same_tree(&request.session, session)),
             None => !self.pending.is_empty(),
+        }
+    }
+
+    /// Whether any request waits for `session` itself or one of its
+    /// descendants. Unlike [`Self::needs_input`] this is subtree-scoped,
+    /// for per-session counts such as the children waiting total.
+    #[must_use]
+    pub(crate) fn needs_input_in_subtree(&self, session: &SessionKey) -> bool {
+        self.pending
+            .iter()
+            .any(|request| self.is_self_or_descendant(&request.session, session))
+    }
+
+    /// Pending requests belonging to `session`'s tree, in pending order.
+    /// `None` means every pending request, as on the overview. Requests
+    /// from other trees are retained in the inbox but not listed here.
+    #[must_use]
+    pub(crate) fn pending_for_tree(&self, session: Option<&SessionKey>) -> Vec<&PendingRequest> {
+        match session {
+            Some(session) => self
+                .pending
+                .iter()
+                .filter(|request| self.same_tree(&request.session, session))
+                .collect(),
+            None => self.pending().iter().collect(),
         }
     }
 
@@ -255,9 +308,10 @@ impl RequestInbox {
         self.selected
     }
 
-    /// Moves the picker selection one row, wrapping at both ends.
-    pub(crate) fn move_selection(&mut self, delta: isize) {
-        let count = self.pending.len();
+    /// Moves the picker selection one row within `session`'s tree list,
+    /// wrapping at both ends. `None` selects over every pending request.
+    pub(crate) fn move_selection(&mut self, session: Option<&SessionKey>, delta: isize) {
+        let count = self.pending_for_tree(session).len();
         if count == 0 {
             self.selected = 0;
             return;
@@ -274,20 +328,23 @@ impl RequestInbox {
         self.selected = index.min(self.pending.len().saturating_sub(1));
     }
 
-    /// The row currently selected in the picker.
+    /// The row currently selected in the picker, within `session`'s tree
+    /// list. `None` selects over every pending request.
     #[must_use]
-    pub(crate) fn selected_request(&self) -> Option<&PendingRequest> {
-        self.pending.get(self.selected)
+    pub(crate) fn selected_request(&self, session: Option<&SessionKey>) -> Option<&PendingRequest> {
+        let rows = self.pending_for_tree(session);
+        let index = self.selected.min(rows.len().saturating_sub(1));
+        rows.get(index).copied()
     }
 
-    /// The first request for the foreground session that the reader has not
-    /// dismissed. Used to present the first arrival without reopening a
-    /// request the reader deliberately put away.
+    /// The first request anywhere in `session`'s tree that the reader has
+    /// not dismissed. Used to present the first arrival without reopening
+    /// a request the reader deliberately put away. Requests from other
+    /// trees never present.
     #[must_use]
     pub(crate) fn first_visible_for(&self, session: &SessionKey) -> Option<&PendingRequest> {
         self.pending.iter().find(|request| {
-            self.is_self_or_descendant(&request.session, session)
-                && !self.dismissed.contains(&request.key)
+            self.same_tree(&request.session, session) && !self.dismissed.contains(&request.key)
         })
     }
 
@@ -578,33 +635,109 @@ mod tests {
     }
 
     #[test]
-    fn descendant_request_counts_for_the_displayed_ancestor() {
+    fn any_thread_in_a_tree_surfaces_the_whole_trees_requests() {
         let server = ServerId::new();
         let parent = session(server, "ses_parent");
         let child = session(server, "ses_child");
+        let sibling = session(server, "ses_sibling");
         let grandchild = session(server, "ses_grandchild");
         let unrelated = session(server, "ses_unrelated");
         let sessions = [
             summary(&parent, None),
             summary(&child, Some(parent.session().clone())),
+            summary(&sibling, Some(parent.session().clone())),
             summary(&grandchild, Some(child.session().clone())),
             summary(&unrelated, None),
         ];
-        let view = form(server, "ses_grandchild", "form_1", "Choose");
+        // One prompt per thread in the tree, plus a foreign tree's prompt.
+        let forms = [
+            form(server, "ses_parent", "form_parent", "Parent"),
+            form(server, "ses_sibling", "form_sibling", "Sibling"),
+            form(server, "ses_grandchild", "form_grandchild", "Grandchild"),
+            form(server, "ses_unrelated", "form_unrelated", "Unrelated"),
+        ];
+        let mut inbox = RequestInbox::default();
+        inbox.sync(source(&sessions, &forms, &[], &[]), Some(&child));
+
+        // From every thread in the tree the whole tree needs input; the
+        // foreign tree does not count, and vice versa.
+        for viewer in [&parent, &child, &sibling, &grandchild] {
+            assert!(inbox.needs_input(Some(viewer)), "{viewer} sees the tree");
+            let presented = inbox
+                .first_visible_for(viewer)
+                .expect("a tree request presents from every thread");
+            assert_ne!(presented.session, unrelated);
+        }
+        assert!(inbox.first_visible_for(&unrelated).is_some());
+        assert_eq!(
+            inbox
+                .first_visible_for(&unrelated)
+                .expect("own prompt")
+                .session,
+            unrelated
+        );
+
+        // The tree list holds exactly the tree's three prompts, from any
+        // thread, and the subtree count stays scoped to one branch.
+        let tree_sessions: Vec<SessionKey> = inbox
+            .pending_for_tree(Some(&sibling))
+            .iter()
+            .map(|request| request.session.clone())
+            .collect();
+        assert_eq!(tree_sessions.len(), 3);
+        assert!(!tree_sessions.contains(&unrelated));
+        assert_eq!(inbox.pending_for_tree(None).len(), 4);
+        assert!(inbox.needs_input_in_subtree(&child));
+        // The subtree count is branch-scoped, unlike the tree-wide rule:
+        // with only the sibling's prompt live, the child's branch is quiet
+        // even though the child's tree still needs input.
+        let sibling_only = [form(server, "ses_sibling", "form_sibling", "Sibling")];
+        let mut scoped = RequestInbox::default();
+        scoped.sync(source(&sessions, &sibling_only, &[], &[]), Some(&child));
+        assert!(scoped.needs_input(Some(&child)));
+        assert!(!scoped.needs_input_in_subtree(&child));
+        assert!(scoped.needs_input_in_subtree(&sibling));
+
+        // Selection stays inside the tree list: wrapping from its last
+        // row lands on its first, never on the foreign prompt.
+        inbox.select(2);
+        inbox.move_selection(Some(&child), 1);
+        assert_eq!(inbox.selected(), 0);
+        let selected = inbox
+            .selected_request(Some(&child))
+            .expect("a tree row is selected");
+        assert_ne!(selected.session, unrelated);
+    }
+
+    #[test]
+    fn unseen_session_request_is_retained_until_its_tree_is_known() {
+        let server = ServerId::new();
+        let parent = session(server, "ses_parent");
+        let child = session(server, "ses_child");
+        let view = form(server, "ses_child", "form_1", "Choose");
         let forms = [view];
         let mut inbox = RequestInbox::default();
-        inbox.sync(source(&sessions, &forms, &[], &[]), Some(&parent));
 
+        // The catalog has not shown the child yet: the request is
+        // retained in the inbox, but no known tree claims it.
+        let sessions = [summary(&parent, None)];
+        inbox.sync(source(&sessions, &forms, &[], &[]), Some(&parent));
+        assert_eq!(inbox.pending().len(), 1, "the request is not lost");
+        assert!(inbox.needs_input(None), "the overview still counts it");
+        assert!(!inbox.needs_input(Some(&parent)));
+        assert!(inbox.first_visible_for(&parent).is_none());
+        assert!(inbox.needs_input(Some(&child)), "it counts for its owner");
+
+        // Once the snapshot shows the child under the parent, the same
+        // retained request surfaces for the whole tree.
+        let sessions = [
+            summary(&parent, None),
+            summary(&child, Some(parent.session().clone())),
+        ];
+        inbox.sync(source(&sessions, &forms, &[], &[]), Some(&parent));
+        assert_eq!(inbox.pending().len(), 1);
         assert!(inbox.needs_input(Some(&parent)));
-        assert!(inbox.needs_input(Some(&child)));
-        assert!(inbox.needs_input(Some(&grandchild)));
-        assert!(!inbox.needs_input(Some(&unrelated)));
-        let presented = inbox
-            .first_visible_for(&parent)
-            .expect("a descendant request presents for the displayed parent");
-        assert_eq!(presented.session, grandchild);
-        assert!(inbox.first_visible_for(&child).is_some());
-        assert!(inbox.first_visible_for(&unrelated).is_none());
+        assert!(inbox.first_visible_for(&parent).is_some());
     }
 
     #[test]
@@ -697,9 +830,9 @@ mod tests {
         assert_eq!(inbox.pending().len(), 2);
         assert_ne!(inbox.pending()[0].key, inbox.pending()[1].key);
         inbox.select(0);
-        inbox.move_selection(-1);
+        inbox.move_selection(None, -1);
         assert_eq!(inbox.selected(), 1);
-        inbox.move_selection(1);
+        inbox.move_selection(None, 1);
         assert_eq!(inbox.selected(), 0);
         let _ = two;
     }

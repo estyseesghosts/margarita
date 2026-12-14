@@ -3336,10 +3336,13 @@ impl App {
                 self.requests.close();
                 self.close_overlay();
             }
-            KeyCode::Up => self.requests.move_selection(-1),
-            KeyCode::Down => self.requests.move_selection(1),
+            KeyCode::Up => self.requests.move_selection(self.session.as_ref(), -1),
+            KeyCode::Down => self.requests.move_selection(self.session.as_ref(), 1),
             KeyCode::Enter | KeyCode::Char(' ') => {
-                if let Some(selected) = self.requests.selected_request().map(|row| row.key.clone())
+                if let Some(selected) = self
+                    .requests
+                    .selected_request(self.session.as_ref())
+                    .map(|row| row.key.clone())
                 {
                     self.open_request(&selected);
                 }
@@ -4807,6 +4810,299 @@ mod tests {
         .await
         .expect("the child's permission presents over the child");
         assert_eq!(app.session, Some(child));
+        service.shutdown().await.expect("shut down fixture client");
+    }
+
+    /// Visits `session` with a typed draft held so its pending request is
+    /// known to the inbox but never presented, then clears the draft.
+    /// The fake server only reads pending lists for the active session,
+    /// so this is how a request enters the inbox the way a live event
+    /// would deliver it.
+    async fn seed_request_for(
+        app: &mut App,
+        service: &mut ClientService,
+        server: identity::ServerId,
+        session: &SessionKey,
+    ) {
+        app.open(service, session.clone())
+            .await
+            .expect("open the seeding session");
+        if let Some(draft) = app.drafts.get_mut(session) {
+            draft.editor.set_text("hold the prompt".to_owned());
+        }
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            app.refresh(service, server).await;
+            if app
+                .requests
+                .pending()
+                .iter()
+                .any(|request| &request.session == session)
+            {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out seeding a request for {session}"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        if let Some(draft) = app.drafts.get_mut(session) {
+            draft.editor.set_text(String::new());
+        }
+    }
+
+    fn acceptance_without_tree_prompts() -> FakeConfig {
+        let mut config = FakeConfig::acceptance(1_700_000_000_000);
+        config.permissions.remove("ses_child_running");
+        config.forms.remove("ses_child_idle");
+        config
+    }
+
+    fn add_permission(config: &mut FakeConfig, session: &str, id: &str) {
+        config.permissions.insert(
+            session.to_owned(),
+            vec![serde_json::json!({
+                "id": id, "sessionID": session,
+                "action": "shell", "resources": ["/tmp"],
+                "save": ["once"], "message": "Proceed?"
+            })],
+        );
+    }
+
+    #[tokio::test]
+    async fn parent_permission_auto_presents_while_a_child_is_displayed() {
+        let mut config = acceptance_without_tree_prompts();
+        add_permission(&mut config, "ses_accept", "perm_parent");
+        let fake = FakeServer::start(config).await.expect("fake OpenCode");
+        let (_state, mut service, session) = connect_fake(&fake);
+        let server = session.server();
+        service
+            .ready_snapshot(server)
+            .await
+            .expect("fake server ready");
+        let parent = SessionKey::new(server, SessionId::try_new("ses_accept").expect("parent"));
+        let child = SessionKey::new(
+            server,
+            SessionId::try_new("ses_child_running").expect("child"),
+        );
+        let mut app = App::new(None, None);
+        seed_request_for(&mut app, &mut service, server, &parent).await;
+        app.open_child_session(&mut service, &child)
+            .await
+            .expect("open the child");
+        let mut updates = service.subscribe();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                app.refresh(&mut service, server).await;
+                if matches!(app.route, Route::Permission(_)) {
+                    break;
+                }
+                updates.recv().await.expect("permission update");
+            }
+        })
+        .await
+        .expect("the parent permission presents over the child");
+        assert_eq!(app.session, Some(child));
+        let Route::Permission(screen) = &app.route else {
+            panic!("a permission is presented")
+        };
+        assert_eq!(screen.view.request.session_id.as_str(), "ses_accept");
+        service.shutdown().await.expect("shut down fixture client");
+    }
+
+    #[tokio::test]
+    async fn sibling_form_auto_presents_while_a_child_is_displayed() {
+        let mut config = acceptance_without_tree_prompts();
+        config.forms.insert(
+            "ses_child_idle".to_owned(),
+            vec![serde_json::json!({
+                "id": "form_1", "sessionID": "ses_child_idle",
+                "title": "Which cache should the workflow keep?",
+                "fields": [
+                    {"key": "reason", "type": "string", "title": "Reason", "required": true},
+                    {"key": "include_target", "type": "boolean", "title": "Cache target/"},
+                    {"key": "scope", "type": "string", "title": "Scope", "required": true,
+                     "options": [{"value": "lock", "label": "Lockfile"}, {"value": "all", "label": "Whole workspace"}, {"value": "none", "label": "No cache"}]},
+                    {"key": "notes", "type": "multiselect", "title": "Notes",
+                     "options": [{"value": "linux", "label": "Linux"}, {"value": "windows", "label": "Windows"}, {"value": "macos", "label": "macOS"}]}
+                ]
+            })],
+        );
+        let fake = FakeServer::start(config).await.expect("fake OpenCode");
+        let (_state, mut service, session) = connect_fake(&fake);
+        let server = session.server();
+        service
+            .ready_snapshot(server)
+            .await
+            .expect("fake server ready");
+        let idle = SessionKey::new(
+            server,
+            SessionId::try_new("ses_child_idle").expect("sibling"),
+        );
+        let running = SessionKey::new(
+            server,
+            SessionId::try_new("ses_child_running").expect("child"),
+        );
+        let mut app = App::new(None, None);
+        seed_request_for(&mut app, &mut service, server, &idle).await;
+        app.open(&mut service, running.clone())
+            .await
+            .expect("open the running child");
+        let mut updates = service.subscribe();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                app.refresh(&mut service, server).await;
+                if matches!(app.route, Route::Question(_)) {
+                    break;
+                }
+                updates.recv().await.expect("form update");
+            }
+        })
+        .await
+        .expect("the sibling form presents over the child");
+        assert_eq!(app.session, Some(running));
+        let Route::Question(question) = &app.route else {
+            panic!("a form is presented")
+        };
+        assert_eq!(question.form().session_id.as_str(), "ses_child_idle");
+        service.shutdown().await.expect("shut down fixture client");
+    }
+
+    #[tokio::test]
+    async fn foreign_tree_request_never_presents_or_counts_for_this_tree() {
+        let mut config = acceptance_without_tree_prompts();
+        add_permission(&mut config, "ses_old_one", "perm_foreign");
+        let fake = FakeServer::start(config).await.expect("fake OpenCode");
+        let (_state, mut service, session) = connect_fake(&fake);
+        let server = session.server();
+        service
+            .ready_snapshot(server)
+            .await
+            .expect("fake server ready");
+        let foreign = SessionKey::new(server, SessionId::try_new("ses_old_one").expect("foreign"));
+        let parent = SessionKey::new(server, SessionId::try_new("ses_accept").expect("parent"));
+        let child = SessionKey::new(
+            server,
+            SessionId::try_new("ses_child_running").expect("child"),
+        );
+        let location =
+            LocationKey::try_new("/home/terezi/workdir/acceptance").expect("fixture directory");
+        let mut app = App::new(None, None);
+        seed_request_for(&mut app, &mut service, server, &foreign).await;
+        app.open(&mut service, child.clone())
+            .await
+            .expect("open the child");
+        for _ in 0..10 {
+            app.refresh(&mut service, server).await;
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            matches!(app.route, Route::Conversation),
+            "the foreign prompt never presents"
+        );
+        assert!(!app.requests.needs_input(Some(&child)));
+        assert!(!app.requests.needs_input(Some(&parent)));
+        assert!(app.requests.needs_input(Some(&foreign)));
+        assert!(app.requests.needs_input(None), "retained for the overview");
+        assert!(app.requests.first_visible_for(&child).is_none());
+        assert!(app.requests.pending_for_tree(Some(&child)).is_empty());
+        let mut effects = JoinSet::new();
+        app.key(
+            &mut service,
+            &mut effects,
+            server,
+            &location,
+            KeyEvent::new(KeyCode::F(4), KeyModifiers::NONE),
+        )
+        .await
+        .expect("f4 with only a foreign request");
+        assert!(
+            matches!(app.route, Route::Conversation),
+            "f4 does not list another tree"
+        );
+        service.shutdown().await.expect("shut down fixture client");
+    }
+
+    #[tokio::test]
+    async fn f4_lists_only_the_displayed_trees_requests() {
+        let mut config = FakeConfig::acceptance(1_700_000_000_000);
+        add_permission(&mut config, "ses_old_one", "perm_foreign");
+        let fake = FakeServer::start(config).await.expect("fake OpenCode");
+        let (_state, mut service, session) = connect_fake(&fake);
+        let server = session.server();
+        service
+            .ready_snapshot(server)
+            .await
+            .expect("fake server ready");
+        let foreign = SessionKey::new(server, SessionId::try_new("ses_old_one").expect("foreign"));
+        let running = SessionKey::new(
+            server,
+            SessionId::try_new("ses_child_running").expect("running child"),
+        );
+        let idle = SessionKey::new(
+            server,
+            SessionId::try_new("ses_child_idle").expect("idle child"),
+        );
+        let location =
+            LocationKey::try_new("/home/terezi/workdir/acceptance").expect("fixture directory");
+        let mut app = App::new(None, None);
+        seed_request_for(&mut app, &mut service, server, &foreign).await;
+        seed_request_for(&mut app, &mut service, server, &running).await;
+        seed_request_for(&mut app, &mut service, server, &idle).await;
+        app.open(&mut service, running.clone())
+            .await
+            .expect("open the running child");
+        let mut effects = JoinSet::new();
+        app.key(
+            &mut service,
+            &mut effects,
+            server,
+            &location,
+            KeyEvent::new(KeyCode::F(4), KeyModifiers::NONE),
+        )
+        .await
+        .expect("open the picker");
+        assert!(matches!(app.route, Route::Requests));
+        let listed: Vec<SessionKey> = app
+            .requests
+            .pending_for_tree(app.session.as_ref())
+            .iter()
+            .map(|r| r.session.clone())
+            .collect();
+        assert_eq!(listed.len(), 2, "only this tree is listed: {listed:?}");
+        assert!(listed.contains(&running) && listed.contains(&idle));
+        assert!(!listed.contains(&foreign));
+        app.key(
+            &mut service,
+            &mut effects,
+            server,
+            &location,
+            KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
+        )
+        .await
+        .expect("move within the tree list");
+        let selected = app
+            .requests
+            .selected_request(app.session.as_ref())
+            .expect("a tree row is selected");
+        assert!(
+            selected.session == running || selected.session == idle,
+            "selection stays in the tree"
+        );
+        app.key(
+            &mut service,
+            &mut effects,
+            server,
+            &location,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        )
+        .await
+        .expect("open the selected tree request");
+        assert!(
+            matches!(app.route, Route::Permission(_) | Route::Question(_)),
+            "a tree request opens"
+        );
         service.shutdown().await.expect("shut down fixture client");
     }
 
