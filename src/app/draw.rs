@@ -2497,7 +2497,15 @@ fn slash_argument_hint(text: &str) -> Option<&'static str> {
     if name.contains(char::is_whitespace) {
         return None;
     }
-    client_core::LocalCommand::from_name(name).and_then(|c| c.arguments().hint())
+    // `/compact` and `/diff` take arguments the shared local grammar
+    // refuses, so their hints live with the frontend forms that accept
+    // them (`local_extension`); `/attach` is a frontend command too.
+    match name {
+        "compact" => Some("[--from <seq>] [--to <seq>] [focus]"),
+        "diff" => Some("[turn|working|all]"),
+        "attach" => Some("<session-id-prefix>"),
+        _ => client_core::LocalCommand::from_name(name).and_then(|c| c.arguments().hint()),
+    }
 }
 
 /// Byte ranges in `text` painted SELECTION: a leading known `/name` and
@@ -3161,7 +3169,18 @@ mod tests {
             super::slash_argument_hint("/model "),
             Some("[provider/model#variant]")
         );
-        assert_eq!(super::slash_argument_hint("/compact "), None);
+        assert_eq!(
+            super::slash_argument_hint("/compact "),
+            Some("[--from <seq>] [--to <seq>] [focus]")
+        );
+        assert_eq!(
+            super::slash_argument_hint("/diff "),
+            Some("[turn|working|all]")
+        );
+        assert_eq!(
+            super::slash_argument_hint("/attach "),
+            Some("<session-id-prefix>")
+        );
     }
 
     #[test]

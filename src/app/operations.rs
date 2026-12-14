@@ -87,6 +87,47 @@ pub(super) fn rewind_conflict_files(reason: &str) -> Option<Vec<String>> {
     (!files.is_empty()).then_some(files)
 }
 
+/// One snapshot field for a notice line: server text with terminal
+/// controls flattened, never trusted raw.
+fn info_field(text: &str) -> String {
+    text.chars()
+        .map(|ch| {
+            if ch.is_control() || ch == '\n' {
+                ' '
+            } else {
+                ch
+            }
+        })
+        .collect()
+}
+
+/// The `/info` line for one session summary: id, title, model, agent
+/// and directory, as the snapshot reports them.
+fn info_text(summary: &runtime::SessionSummary) -> String {
+    let model = summary.model.as_ref().map_or_else(
+        || "Unknown".to_owned(),
+        |model| {
+            let variant = model
+                .variant
+                .as_ref()
+                .map_or_else(String::new, |variant| format!(" ({variant})"));
+            format!("{}/{}{variant}", model.provider_id, model.id)
+        },
+    );
+    let title = if summary.title.trim().is_empty() {
+        "Untitled"
+    } else {
+        summary.title.as_str()
+    };
+    format!(
+        "Session {} · {} · Model {} · Agent {} · {}",
+        summary.key.session().as_str(),
+        info_field(title),
+        info_field(&model),
+        info_field(summary.agent.as_deref().unwrap_or("Unknown")),
+        info_field(&summary.location),
+    )
+}
 /// The prompt policy the target session's harness reported, from
 /// that server's latest snapshot: attachment admission, mention
 /// dialect and rewind model. This is the form dispatch and rewind
@@ -446,11 +487,164 @@ impl App {
                 }
                 self.request_changes(service, effects, from)?;
             }
+            LocalExtension::DiffScope(scope) => {
+                self.server_command(service, effects, session, revision, "diff", scope)?;
+            }
+            LocalExtension::DiffUnknown => {
+                self.notice_info("Usage: /diff [turn|working|all]");
+            }
+            LocalExtension::CompactArgs(arguments) => {
+                if crate::local_extension::compact_arguments_valid(&arguments) {
+                    self.request_compaction_with_args(
+                        service, effects, session, revision, arguments,
+                    )?;
+                } else {
+                    self.notice_info("Usage: /compact [--from <seq>] [--to <seq>] [focus]");
+                }
+            }
+            LocalExtension::Children => {
+                self.children_command(service).await?;
+            }
+            LocalExtension::Parent => {
+                self.parent_command(service).await;
+            }
+            LocalExtension::Attach(prefix) => {
+                self.attach_command(service, &prefix).await;
+            }
+            LocalExtension::Info => {
+                self.info_command();
+            }
         }
         self.finish_command_draft(service, session, revision, true)
             .await
     }
 
+    /// `/children`: switch to a child session. One child opens
+    /// directly; several focus the existing agent list when it can
+    /// show them, and the notice always names them so a prefix for
+    /// `/attach` is at hand.
+    async fn children_command(&mut self, service: &mut ClientService) -> Result<()> {
+        let root = self.root_session_key().context("select a session first")?;
+        let Some(snapshot) = self.snapshot.clone() else {
+            self.notice_info("Waiting for the server snapshot.");
+            return Ok(());
+        };
+        let children = snapshot.children_of(&root);
+        match children.len() {
+            0 => {
+                self.notice_info("This session has no children.");
+            }
+            1 => {
+                let child = children[0].key.clone();
+                self.open_child_session(service, &child).await?;
+            }
+            count => {
+                self.refresh_jobs();
+                if !self.agent_rows().is_empty() {
+                    let first_child = self
+                        .agent_rows()
+                        .iter()
+                        .position(|row| matches!(row, crate::app::draw::AgentRowData::Child { .. }))
+                        .unwrap_or(0);
+                    self.agent_focus = Some(first_child);
+                }
+                let names: Vec<String> = children
+                    .iter()
+                    .map(|child| {
+                        format!(
+                            "{} ({})",
+                            info_field(&child.title),
+                            child.key.session().as_str()
+                        )
+                    })
+                    .collect();
+                self.notice_info(format!(
+                    "{count} children · {} · /attach <prefix> opens one",
+                    names.join(", ")
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// `/parent`: return from a viewed child to its parent, the
+    /// command form of Esc.
+    async fn parent_command(&mut self, service: &mut ClientService) {
+        if self.parent.is_none() {
+            self.notice_info("This session has no parent to return to.");
+            return;
+        }
+        if let Err(error) = self.return_to_parent(service).await {
+            self.notice_error(error.to_string());
+        }
+    }
+
+    /// `/attach <prefix>`: resume the session whose id uniquely
+    /// starts with the prefix, among this server's catalog. An
+    /// ambiguous prefix lists its matches; none match, nothing moves.
+    async fn attach_command(&mut self, service: &mut ClientService, prefix: &str) {
+        let prefix = prefix.trim();
+        if prefix.is_empty() || prefix.contains(char::is_whitespace) {
+            self.notice_info("Usage: /attach <session-id-prefix>");
+            return;
+        }
+        let Some(snapshot) = self.snapshot.clone() else {
+            self.notice_info("Waiting for the server snapshot.");
+            return;
+        };
+        let mut matches: Vec<_> = snapshot
+            .sessions
+            .iter()
+            .filter(|summary| summary.key.session().as_str().starts_with(prefix))
+            .collect();
+        matches.sort_by(|left, right| {
+            left.key
+                .session()
+                .as_str()
+                .cmp(right.key.session().as_str())
+        });
+        match matches.len() {
+            0 => {
+                self.notice_error(format!("No session matches '{prefix}'."));
+            }
+            1 => {
+                let target = matches[0].key.clone();
+                let saved_parent = self.parent.take();
+                let saved_restoring = self.restoring_parent.take();
+                if let Err(error) = self.open(service, target).await {
+                    self.parent = saved_parent;
+                    self.restoring_parent = saved_restoring;
+                    self.notice_error(error.to_string());
+                }
+            }
+            count => {
+                let names: Vec<String> = matches
+                    .iter()
+                    .map(|summary| {
+                        format!(
+                            "{} ({})",
+                            summary.key.session().as_str(),
+                            info_field(&summary.title)
+                        )
+                    })
+                    .collect();
+                self.notice_error(format!(
+                    "Session prefix '{prefix}' is ambiguous ({count} matches): {}",
+                    names.join(", ")
+                ));
+            }
+        }
+    }
+
+    /// `/info`: the session's basic facts from the snapshot, on the
+    /// notice line. The status overlay carries the fuller reading.
+    fn info_command(&mut self) {
+        let Some(summary) = self.session_summary().cloned() else {
+            self.notice_info("No session is open yet.");
+            return;
+        };
+        self.notice_info(info_text(&summary));
+    }
     /// `/model default show|set|clear [user|project]`.
     ///
     /// Only an explicit command writes a pin. A pin is stored through the

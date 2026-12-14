@@ -17,6 +17,25 @@ pub(crate) enum LocalExtension {
     Effort,
     /// `/diff turn`, scoped to the newest user message.
     DiffTurn,
+    /// `/diff working` or `/diff all`, dispatched as the server's
+    /// `diff` command with that argument.
+    DiffScope(String),
+    /// `/diff <other>`, answered with the usage line.
+    DiffUnknown,
+    /// `/compact <arguments>`: focus text plus optional `--from` /
+    /// `--to` sequence bounds, matching the daemon's compact grammar.
+    /// The raw argument text is forwarded and the daemon parses it
+    /// authoritatively; `compact_arguments_valid` screens the
+    /// malformed shapes the daemon would only warn about.
+    CompactArgs(String),
+    /// `/children`, switching to a child session of this one.
+    Children,
+    /// `/parent`, returning from a viewed child to its parent.
+    Parent,
+    /// `/attach <session-id-prefix>`, resuming by unique prefix.
+    Attach(String),
+    /// `/info`, the session's basic facts from the snapshot.
+    Info,
     /// A bare `/revert`, opening the history-only turn picker.
     Revert,
     /// `/undo [N]`, dispatched as the server's undo command with the
@@ -39,13 +58,29 @@ pub(crate) fn parse(input: &str) -> Option<LocalExtension> {
     if trimmed == "/revert" {
         return Some(LocalExtension::Revert);
     }
+    if trimmed == "/children" {
+        return Some(LocalExtension::Children);
+    }
+    if trimmed == "/parent" {
+        return Some(LocalExtension::Parent);
+    }
+    if trimmed == "/info" {
+        return Some(LocalExtension::Info);
+    }
     let mut words = trimmed.split_whitespace();
     let command = words.next()?;
     let rest = trimmed[command.len()..].trim();
     match command {
         "/undo" => Some(LocalExtension::Undo(rest.to_owned())),
         "/redo" => Some(LocalExtension::Redo(rest.to_owned())),
+        // A bare `/diff` keeps the shared whole-session path.
         "/diff" if rest == "turn" => Some(LocalExtension::DiffTurn),
+        "/diff" if rest == "working" || rest == "all" => {
+            Some(LocalExtension::DiffScope(rest.to_owned()))
+        }
+        "/diff" if !rest.is_empty() => Some(LocalExtension::DiffUnknown),
+        "/compact" if !rest.is_empty() => Some(LocalExtension::CompactArgs(rest.to_owned())),
+        "/attach" => Some(LocalExtension::Attach(rest.to_owned())),
         "/model" if rest.split_whitespace().next() == Some("default") => {
             let arguments = rest["default".len()..].trim();
             Some(LocalExtension::ModelDefault(parse_model_default(arguments)))
@@ -54,6 +89,34 @@ pub(crate) fn parse(input: &str) -> Option<LocalExtension> {
     }
 }
 
+/// Whether `/compact` arguments screen clean before dispatch. Mirrors
+/// the daemon's grammar: the first `--from` and `--to` each take the
+/// next token, which must be a sequence number; every other token is
+/// focus text. A malformed bound is refused here with a usage line
+/// rather than dispatched to a warning.
+pub(crate) fn compact_arguments_valid(arguments: &str) -> bool {
+    let mut tokens = arguments.split_whitespace();
+    let mut seen_from = false;
+    let mut seen_to = false;
+    while let Some(token) = tokens.next() {
+        let seen = match token {
+            "--from" => &mut seen_from,
+            "--to" => &mut seen_to,
+            _ => continue,
+        };
+        if *seen {
+            continue;
+        }
+        *seen = true;
+        let Some(value) = tokens.next() else {
+            return false;
+        };
+        if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+            return false;
+        }
+    }
+    true
+}
 #[cfg(test)]
 mod tests {
     use super::parse;
@@ -82,6 +145,43 @@ mod tests {
         assert_eq!(parse("/effort"), Some(LocalExtension::Effort));
         assert_eq!(parse(" /effort  "), Some(LocalExtension::Effort));
         assert_eq!(parse("/diff turn"), Some(LocalExtension::DiffTurn));
+        assert_eq!(
+            parse("/diff working"),
+            Some(LocalExtension::DiffScope("working".to_owned()))
+        );
+        assert_eq!(
+            parse("  /diff  all "),
+            Some(LocalExtension::DiffScope("all".to_owned()))
+        );
+        assert_eq!(parse("/diff session"), Some(LocalExtension::DiffUnknown));
+        assert_eq!(parse("/diff turn now"), Some(LocalExtension::DiffUnknown));
+        assert_eq!(
+            parse("/compact --from 3 focus on the parser"),
+            Some(LocalExtension::CompactArgs(
+                "--from 3 focus on the parser".to_owned()
+            ))
+        );
+        assert_eq!(
+            parse("/compact focus only"),
+            Some(LocalExtension::CompactArgs("focus only".to_owned()))
+        );
+        assert!(super::compact_arguments_valid("--from 3 --to 9 the parser"));
+        assert!(super::compact_arguments_valid("the parser"));
+        assert!(super::compact_arguments_valid("--verbose stuff"));
+        assert!(!super::compact_arguments_valid("--from"));
+        assert!(!super::compact_arguments_valid("--from soon"));
+        assert!(!super::compact_arguments_valid("--to 9x"));
+        assert_eq!(parse("/children"), Some(LocalExtension::Children));
+        assert_eq!(parse("/parent"), Some(LocalExtension::Parent));
+        assert_eq!(parse("/info"), Some(LocalExtension::Info));
+        assert_eq!(
+            parse("/attach ses_ab"),
+            Some(LocalExtension::Attach("ses_ab".to_owned()))
+        );
+        assert_eq!(
+            parse("/attach"),
+            Some(LocalExtension::Attach(String::new()))
+        );
         assert_eq!(parse("/revert"), Some(LocalExtension::Revert));
         assert_eq!(parse("/rewind"), None);
         assert_eq!(parse("/undo"), Some(LocalExtension::Undo(String::new())));
@@ -98,7 +198,10 @@ mod tests {
     fn ordinary_and_literal_forms_are_left_to_the_shared_classifier() {
         assert_eq!(parse("/effort high"), None);
         assert_eq!(parse("/diff"), None);
-        assert_eq!(parse("/diff session"), None);
+        assert_eq!(parse("/compact"), None);
+        assert_eq!(parse("/children now"), None);
+        assert_eq!(parse("/parental"), None);
+        assert_eq!(parse("/infox"), None);
         assert_eq!(parse("/model"), None);
         assert_eq!(parse("/rewind now"), None);
         assert_eq!(parse("/revert all"), None);

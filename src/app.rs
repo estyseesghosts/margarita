@@ -10502,6 +10502,238 @@ mod tests {
         service.shutdown().await.expect("shut down fixture client");
     }
 
+    #[tokio::test]
+    async fn diff_working_and_all_dispatch_as_server_commands() {
+        let fake = FakeServer::start(FakeConfig::long(1))
+            .await
+            .expect("fake OpenCode");
+        let (_state, mut service, session) = connect_fake(&fake);
+        let server = session.server();
+        service
+            .ready_snapshot(server)
+            .await
+            .expect("fake server ready");
+        let mut app = App::new(None, Some(service.storage()));
+        app.open(&mut service, session.clone())
+            .await
+            .expect("open fixture conversation");
+        open_loaded_idle(&fake, &mut app, &mut service, server).await;
+
+        let mut effects = JoinSet::new();
+        submit_text(&mut app, &mut service, &mut effects, "/diff working").await;
+        drain_effects(&mut app, &mut service, &mut effects).await;
+        submit_text(&mut app, &mut service, &mut effects, "/diff all").await;
+        drain_effects(&mut app, &mut service, &mut effects).await;
+        submit_text(&mut app, &mut service, &mut effects, "/diff session").await;
+        let state = fake.state();
+        let state = state.lock().await;
+        assert!(state.admitted_prompts.is_empty());
+        let runs: Vec<(&str, &str)> = state
+            .command_runs
+            .iter()
+            .filter_map(|run| {
+                Some((
+                    run["name"].as_str()?,
+                    run["text"].as_str().unwrap_or_default(),
+                ))
+            })
+            .collect();
+        assert_eq!(
+            runs,
+            [("diff", "working"), ("diff", "all")],
+            "working and all dispatch once each; the unknown scope runs nothing"
+        );
+        drop(state);
+        assert!(
+            app.notice.text.contains("/diff [turn|working|all]"),
+            "the unknown scope shows the usage line: {}",
+            app.notice.text
+        );
+        service.shutdown().await.expect("shut down fixture client");
+    }
+
+    #[tokio::test]
+    async fn compact_with_arguments_dispatches_once_and_malformed_ones_do_not() {
+        let fake = FakeServer::start(FakeConfig::long(1))
+            .await
+            .expect("fake OpenCode");
+        let (_state, mut service, session) = connect_fake(&fake);
+        let server = session.server();
+        service
+            .ready_snapshot(server)
+            .await
+            .expect("fake server ready");
+        let mut app = App::new(None, Some(service.storage()));
+        app.open(&mut service, session.clone())
+            .await
+            .expect("open fixture conversation");
+        open_loaded_idle(&fake, &mut app, &mut service, server).await;
+
+        let mut effects = JoinSet::new();
+        submit_text(
+            &mut app,
+            &mut service,
+            &mut effects,
+            "/compact --from 3 focus on the parser",
+        )
+        .await;
+        drain_effects(&mut app, &mut service, &mut effects).await;
+        submit_text(&mut app, &mut service, &mut effects, "/compact --to").await;
+        let state = fake.state();
+        let state = state.lock().await;
+        assert!(state.admitted_prompts.is_empty());
+        let runs: Vec<(&str, &str)> = state
+            .command_runs
+            .iter()
+            .filter_map(|run| {
+                Some((
+                    run["name"].as_str()?,
+                    run["text"].as_str().unwrap_or_default(),
+                ))
+            })
+            .collect();
+        assert_eq!(
+            runs,
+            [("compact", "--from 3 focus on the parser")],
+            "the valid arguments dispatch once; the malformed bound runs nothing"
+        );
+        drop(state);
+        assert!(
+            app.notice.text.contains("/compact [--from <seq>]"),
+            "the malformed bound shows the usage line: {}",
+            app.notice.text
+        );
+        service.shutdown().await.expect("shut down fixture client");
+    }
+
+    #[tokio::test]
+    async fn children_switches_to_the_only_child_and_parent_returns() {
+        let mut config = FakeConfig::long(1);
+        let mut child = config.sessions[0].clone();
+        child["id"] = serde_json::json!("ses_kid");
+        child["parentID"] = serde_json::json!("ses_long");
+        child["title"] = serde_json::json!("Kid session");
+        config.sessions.push(child);
+        config.messages.insert("ses_kid".to_owned(), Vec::new());
+        let fake = FakeServer::start(config).await.expect("fake OpenCode");
+        let (_state, mut service, session) = connect_fake(&fake);
+        let server = session.server();
+        service
+            .ready_snapshot(server)
+            .await
+            .expect("fake server ready");
+        let mut app = App::new(None, Some(service.storage()));
+        app.open(&mut service, session.clone())
+            .await
+            .expect("open the parent");
+        let kid = SessionKey::new(
+            server,
+            SessionId::try_new("ses_kid").expect("child session"),
+        );
+
+        let mut effects = JoinSet::new();
+        submit_text(&mut app, &mut service, &mut effects, "/children").await;
+        assert_eq!(
+            app.session,
+            Some(kid.clone()),
+            "/children opens the only child"
+        );
+        assert!(app.parent.is_some(), "the parent is kept for the return");
+        submit_text(&mut app, &mut service, &mut effects, "/parent").await;
+        assert_eq!(app.session, Some(session.clone()), "/parent returns");
+        submit_text(&mut app, &mut service, &mut effects, "/parent").await;
+        assert!(
+            app.notice.text.contains("no parent"),
+            "a second /parent says so plainly: {}",
+            app.notice.text
+        );
+        service.shutdown().await.expect("shut down fixture client");
+    }
+
+    #[tokio::test]
+    async fn attach_by_unique_prefix_ambiguous_prefix_and_info() {
+        let fake = FakeServer::start(FakeConfig::acceptance(1_700_000_000_000))
+            .await
+            .expect("fake OpenCode");
+        let (_state, mut service, session) = connect_fake(&fake);
+        let server = session.server();
+        service
+            .ready_snapshot(server)
+            .await
+            .expect("fake server ready");
+        let parent = SessionKey::new(
+            server,
+            SessionId::try_new("ses_accept").expect("parent session"),
+        );
+        let mut app = App::new(None, Some(service.storage()));
+        app.open(&mut service, parent.clone())
+            .await
+            .expect("open the parent");
+
+        let mut effects = JoinSet::new();
+        submit_text(&mut app, &mut service, &mut effects, "/info").await;
+        for fact in [
+            "ses_accept",
+            "Fix the CI cache",
+            "anthropic/claude-sonnet",
+            "build",
+            "/home/terezi/workdir/acceptance",
+        ] {
+            assert!(
+                app.notice.text.contains(fact),
+                "/info names {fact}: {}",
+                app.notice.text
+            );
+        }
+        submit_text(&mut app, &mut service, &mut effects, "/children").await;
+        assert_eq!(
+            app.session,
+            Some(parent.clone()),
+            "two children are named, not guessed between"
+        );
+        assert!(
+            app.notice.text.contains("ses_child_running")
+                && app.notice.text.contains("ses_child_idle"),
+            "the children notice names both: {}",
+            app.notice.text
+        );
+        submit_text(&mut app, &mut service, &mut effects, "/attach ses_child_").await;
+        assert_eq!(
+            app.session,
+            Some(parent.clone()),
+            "an ambiguous prefix moves nothing"
+        );
+        assert!(
+            app.notice.text.contains("ambiguous")
+                && app.notice.text.contains("ses_child_running")
+                && app.notice.text.contains("ses_child_idle"),
+            "the ambiguity error lists the matches: {}",
+            app.notice.text
+        );
+        submit_text(
+            &mut app,
+            &mut service,
+            &mut effects,
+            "/attach ses_child_idle",
+        )
+        .await;
+        let idle = SessionKey::new(
+            server,
+            SessionId::try_new("ses_child_idle").expect("idle child"),
+        );
+        assert_eq!(
+            app.session,
+            Some(idle),
+            "a unique prefix resumes that session"
+        );
+        submit_text(&mut app, &mut service, &mut effects, "/attach ses_nope").await;
+        assert!(
+            app.notice.text.contains("No session matches"),
+            "an unknown prefix says so: {}",
+            app.notice.text
+        );
+        service.shutdown().await.expect("shut down fixture client");
+    }
     #[test]
     fn wheel_rows_scroll_toward_older_and_newer_content() {
         assert_eq!(wheel_rows(MouseEventKind::ScrollUp), Some(3));

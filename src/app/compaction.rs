@@ -43,6 +43,52 @@ impl App {
         Ok(())
     }
 
+    /// `/compact <arguments>`: the daemon's compact command with its
+    /// focus and `--from`/`--to` bounds, dispatched as a named server
+    /// command because the typed compaction path carries no arguments.
+    /// Admission mirrors [`Self::request_compaction`]; the snapshot's
+    /// compaction phase reports the outcome from here.
+    pub(super) fn request_compaction_with_args(
+        &mut self,
+        service: &mut ClientService,
+        effects: &mut JoinSet<Completion>,
+        session: &SessionKey,
+        revision: u64,
+        arguments: String,
+    ) -> Result<()> {
+        let snapshot = service.snapshot(session.server());
+        if let Some(reason) = self.feature_reason(harness_api::Feature::Compaction) {
+            anyhow::bail!("compaction is unavailable on this harness: {reason}");
+        }
+        ensure!(
+            !self.compaction_requests.contains(session)
+                && !matches!(
+                    phase(snapshot.as_deref(), session),
+                    Some(CompactionPhase::Requested | CompactionPhase::Running)
+                ),
+            "A compaction is already pending or running."
+        );
+        let draft = harness_api::PromptDraft {
+            text: arguments,
+            delivery: Some(self.action(false).delivery()),
+            ..harness_api::PromptDraft::default()
+        };
+        let prepared = service.coordinator_mut().prepare_named_command(
+            session,
+            "compact".to_owned(),
+            draft,
+        )?;
+        self.compaction_requests.insert(session.clone());
+        let task = effects.spawn(async move {
+            Completion::Command {
+                result: prepared.dispatch().await,
+                revision,
+            }
+        });
+        self.track_settling(task.id(), session, true);
+        self.notice_info("Requesting compaction…");
+        Ok(())
+    }
     pub(super) async fn finish_compaction(
         &mut self,
         service: &mut ClientService,
