@@ -342,6 +342,20 @@ impl App {
         }
     }
 
+    /// The open session's retained history failure, if the snapshot
+    /// carries one. Shown durably in the conversation view: the
+    /// one-time notice that first reports a failed load retires,
+    /// and an empty pane would otherwise say nothing forever.
+    pub(super) fn session_history_error(&self) -> Option<String> {
+        let session = self.session.as_ref()?;
+        self.snapshot
+            .as_ref()?
+            .resources
+            .iter()
+            .find(|resource| &resource.key == session)
+            .and_then(|resource| resource.history_error.clone())
+    }
+
     pub(super) fn session_summary(&self) -> Option<&SessionSummary> {
         self.snapshot
             .as_ref()?
@@ -658,7 +672,9 @@ impl App {
             .iter()
             .filter(|j| j.kind == "subagent")
             .count();
+        let permissions_text = self.permission_policy_now().map(policy_text);
         let facts = FooterFacts {
+            permissions: permissions_text.as_deref().filter(|_| !choosing),
             agent: summary.and_then(|item| item.agent.as_deref()).or_else(|| {
                 choosing
                     .then_some(self.new_choice.agent.as_deref())
@@ -1737,6 +1753,31 @@ impl App {
             document.height,
         );
         let transcript = content;
+        // A retained history failure owns the transcript's first row
+        // for as long as the snapshot carries it. Ctrl+Page Up, the
+        // existing older-history key, retries the tail load below.
+        let transcript = match self.session_history_error() {
+            Some(error) if transcript.height > 2 => {
+                let text = crate::ui::truncate_end(
+                    &format!(
+                        "History failed to load · {} · Ctrl+Page Up to retry",
+                        safe_text(&error)
+                    ),
+                    usize::from(transcript.width),
+                );
+                frame.render_widget(
+                    Line::from(text).fg(crate::theme::WARNING),
+                    Rect::new(transcript.x, transcript.y, transcript.width, 1),
+                );
+                Rect::new(
+                    transcript.x,
+                    transcript.y + 1,
+                    transcript.width,
+                    transcript.height - 1,
+                )
+            }
+            _ => transcript,
+        };
         self.transcript.set_header(header);
         self.transcript_area = transcript;
         self.transcript.set_activity(activity);
@@ -2512,7 +2553,7 @@ fn directory_name(directory: &str) -> String {
 /// The reported approval and sandbox words, exactly as the harness
 /// spelled them. An unrecognized half stays `unknown`; neither half is
 /// ever filled in from the other or from a harness default.
-fn policy_text(policy: harness_api::PermissionPolicy) -> String {
+pub(super) fn policy_text(policy: harness_api::PermissionPolicy) -> String {
     format!(
         "{} · sandbox {}",
         approval_word(policy.approval),
@@ -2814,6 +2855,44 @@ mod tests {
         assert!(screen_row(buffer, 42).starts_with('─'));
     }
 
+    #[test]
+    fn a_retained_history_error_stays_visible_in_the_conversation() {
+        let (mut app, session) = composer_app("");
+        let resource = runtime::SessionResource {
+            key: session.clone(),
+            binding: identity::BindingRevision::INITIAL,
+            activity: SessionActivity::Idle,
+            transcript: runtime::TranscriptState::Materialized,
+            history_error: Some("history tail read failed".to_owned()),
+            inbox: runtime::InboxState::Loaded,
+            queued: None,
+            pending_permissions: 0,
+            pending_forms: 0,
+            pending_reads: runtime::PendingReads::default(),
+            unresolved_work: true,
+            readiness: runtime::SessionReadiness::Ready,
+        };
+        let snapshot = Arc::make_mut(app.snapshot.as_mut().expect("snapshot"));
+        snapshot.resources = Arc::from(vec![resource]);
+        let mut terminal = Terminal::new(TestBackend::new(100, 24)).expect("test backend");
+        terminal.draw(|frame| app.render(frame)).expect("draw");
+        let buffer = terminal.backend().buffer();
+        let rows: Vec<String> = (0..24).map(|row| screen_row(buffer, row)).collect();
+        assert!(
+            rows.iter()
+                .any(|row| row.contains("History failed to load")),
+            "the retained failure is painted, not just noticed once: {rows:?}"
+        );
+        assert!(
+            rows.iter()
+                .any(|row| row.contains("history tail read failed")),
+            "the reported reason rides with it: {rows:?}"
+        );
+        assert!(
+            rows.iter().any(|row| row.contains("Ctrl+Page Up to retry")),
+            "the existing retry key is named: {rows:?}"
+        );
+    }
     #[test]
     fn launching_without_a_session_opens_a_blank_new_session() {
         let mut terminal = Terminal::new(TestBackend::new(100, 24)).expect("test backend");

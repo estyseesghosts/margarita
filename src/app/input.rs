@@ -255,6 +255,19 @@ impl App {
             }
             return Ok(());
         }
+        // Ctrl+Shift+Tab cycles the permission mode where the terminal
+        // reports it distinctly (BackTab carrying CONTROL, which the
+        // disambiguation flags in main.rs ask supporting terminals to
+        // send). Plain Shift+Tab still cycles the agent below; where
+        // the encoding cannot tell the two apart nothing changes.
+        if matches!(self.route, Route::Conversation)
+            && key.modifiers.contains(KeyModifiers::CONTROL)
+            && (key.code == KeyCode::BackTab
+                || (key.code == KeyCode::Tab && key.modifiers.contains(KeyModifiers::SHIFT)))
+        {
+            self.cycle_permissions(service, effects)?;
+            return Ok(());
+        }
         if matches!(self.route, Route::Conversation)
             && (key.code == KeyCode::BackTab
                 || (key.code == KeyCode::Tab && key.modifiers.contains(KeyModifiers::SHIFT)))
@@ -451,18 +464,43 @@ impl App {
             }
             KeyCode::PageUp if modifiers.contains(KeyModifiers::CONTROL) => {
                 if let Some(session) = self.session.clone() {
-                    let access = service.coordinator().session_access(&session)?;
-                    effects.spawn(async move {
-                        let text = match access.load_older().await {
-                            // The transcript itself shows what was loaded.
-                            Ok(_) => super::Notice::info(String::new()),
-                            Err(error) => super::Notice::error(error.to_string()),
-                        };
-                        Completion::Notice {
-                            session: Some(session),
-                            text,
+                    if self.session_history_error().is_some() {
+                        // A failed tail load has no older-page cursor to
+                        // walk: this same key retries the history tail.
+                        let handle = service
+                            .coordinator()
+                            .servers()
+                            .handle(session.server())
+                            .cloned();
+                        let target = handle
+                            .as_ref()
+                            .and_then(|handle| handle.action_target(&session));
+                        if let (Some(handle), Some(target)) = (handle, target) {
+                            effects.spawn(async move {
+                                let text = match handle.refresh_session(target).await {
+                                    Ok(_) => super::Notice::info(String::new()),
+                                    Err(error) => super::Notice::error(error.to_string()),
+                                };
+                                Completion::Notice {
+                                    session: Some(session),
+                                    text,
+                                }
+                            });
                         }
-                    });
+                    } else {
+                        let access = service.coordinator().session_access(&session)?;
+                        effects.spawn(async move {
+                            let text = match access.load_older().await {
+                                // The transcript itself shows what was loaded.
+                                Ok(_) => super::Notice::info(String::new()),
+                                Err(error) => super::Notice::error(error.to_string()),
+                            };
+                            Completion::Notice {
+                                session: Some(session),
+                                text,
+                            }
+                        });
+                    }
                 }
             }
             KeyCode::PageUp | KeyCode::PageDown => {

@@ -1109,6 +1109,67 @@ impl App {
         Ok(())
     }
 
+    /// Cycles the open session's permission mode through the server
+    /// command path the daemon owns (`/permissions cycle`), mirroring
+    /// the agent cycle: the daemon advances and reports the mode, this
+    /// side never invents the next value. The policy is re-read after
+    /// the dispatch so the footer shows the harness-reported result.
+    pub(super) fn cycle_permissions(
+        &self,
+        service: &mut ClientService,
+        effects: &mut JoinSet<Completion>,
+    ) -> Result<()> {
+        let session = self.session.clone().context("select a session first")?;
+        let prepared = service.coordinator_mut().prepare_named_command(
+            &session,
+            "permissions".to_owned(),
+            PromptDraft {
+                text: "cycle".to_owned(),
+                ..PromptDraft::default()
+            },
+        )?;
+        let snapshot = service
+            .snapshot(session.server())
+            .context("waiting for the server snapshot")?;
+        let location = snapshot
+            .sessions
+            .iter()
+            .find(|summary| summary.key == session)
+            .map(|summary| summary.location.clone())
+            .context("select a session first")?;
+        let handle = service
+            .coordinator()
+            .servers()
+            .handle(session.server())
+            .cloned()
+            .context("waiting for the server snapshot")?;
+        effects.spawn(async move {
+            let dispatch = match prepared.dispatch().await.result {
+                Ok(CommandOutcome::Succeeded) => Ok(()),
+                Ok(CommandOutcome::Rejected { reason })
+                | Ok(CommandOutcome::NotAdmitted { reason })
+                | Ok(CommandOutcome::LocalOverload { reason })
+                | Ok(CommandOutcome::Unknown { reason })
+                | Ok(CommandOutcome::Stale { reason }) => Err(reason),
+                Ok(_) => Err("The permission cycle result is unknown".to_owned()),
+                Err(error) => Err(error.to_string()),
+            };
+            let policy = match &dispatch {
+                Ok(()) => match handle.permission_policy(location.clone()).await {
+                    Ok(reported) => reported,
+                    Err(error) => Err(error.to_string()),
+                },
+                Err(reason) => Err(reason.clone()),
+            };
+            Completion::PermissionCycle {
+                session,
+                location,
+                dispatch,
+                policy,
+            }
+        });
+        Ok(())
+    }
     /// Cycles model variants for the open session's model (or the change
     /// already waiting for the next message). Nothing is sent until then.
     pub(super) fn cycle_effort(&mut self, service: &mut ClientService, delta: isize) -> Result<()> {
@@ -1350,12 +1411,36 @@ impl App {
         service: &ClientService,
         effects: &mut JoinSet<Completion>,
     ) {
+        // Failed catalog slots in the snapshot this drive inherited.
+        // The sync below replaces that snapshot, so capture the scopes
+        // worth retrying on re-entry before it runs.
+        let failed_reads: Vec<NewLocationRead> = self
+            .new_location_reads
+            .iter()
+            .filter(|read| {
+                self.new_snapshot.as_ref().is_some_and(|snapshot| {
+                    snapshot.server == read.server
+                        && Self::catalog_slot_failed(snapshot, &read.location)
+                })
+            })
+            .cloned()
+            .collect();
         self.sync_new_location(service);
-        if !self.choosing_new() {
+        let choosing = self.choosing_new();
+        let target_now = self.new_target();
+        // Re-entering the flow (or switching its target) is the retry
+        // point for a failed catalog slot: the runtime skips only Loaded
+        // slots, so a fresh read is allowed there. Staying in the flow
+        // keeps the one-read-per-scope dedupe instead of retrying every
+        // tick while the server keeps failing.
+        let entered = (choosing && !self.was_choosing_new)
+            || (choosing && target_now != self.last_new_target);
+        self.was_choosing_new = choosing;
+        self.last_new_target = target_now.clone();
+        if !choosing {
             return;
         }
-        let (Some((location, server)), Some(snapshot)) = (self.new_target(), &self.new_snapshot)
-        else {
+        let (Some((location, server)), Some(snapshot)) = (target_now, &self.new_snapshot) else {
             return;
         };
         if snapshot.status != runtime::ConnectionStatus::Ready || snapshot.server != server {
@@ -1363,9 +1448,14 @@ impl App {
         }
         let scope = NewLocationRead {
             server,
-            location,
+            location: location.clone(),
             epoch: snapshot.epoch,
         };
+        if entered {
+            for read in &failed_reads {
+                self.new_location_reads.remove(read);
+            }
+        }
         if !self.new_location_reads.insert(scope.clone()) {
             return;
         }
@@ -1415,6 +1505,23 @@ impl App {
             .await;
             Completion::NewLocationRead { scope, result }
         });
+    }
+
+    fn catalog_slot_failed(snapshot: &runtime::ServerSnapshot, location: &LocationKey) -> bool {
+        snapshot
+            .catalog_for_location(location)
+            .is_some_and(|catalog| {
+                matches!(catalog.models.status, runtime::CatalogStatus::Failed { .. })
+                    || matches!(catalog.agents.status, runtime::CatalogStatus::Failed { .. })
+                    || matches!(
+                        catalog.commands.status,
+                        runtime::CatalogStatus::Failed { .. }
+                    )
+                    || matches!(
+                        catalog.mcp_servers.status,
+                        runtime::CatalogStatus::Failed { .. }
+                    )
+            })
     }
 
     pub(super) fn new_model_for_create(&self, location: &LocationKey) -> Result<Option<ModelRef>> {
@@ -1911,6 +2018,19 @@ impl App {
 
     /// The account usage windows, only while they describe the open session.
     #[must_use]
+    /// The open session's last authoritative permission policy, when
+    /// the read for this exact session succeeded. The footer shows
+    /// only this reported value, never a guessed mode.
+    pub(super) fn permission_policy_now(&self) -> Option<harness_api::PermissionPolicy> {
+        let session = self.session.as_ref()?;
+        self.permission_policy
+            .as_ref()
+            .filter(|view| &view.session == session)
+            .and_then(|view| match &view.result {
+                Ok(policy) => Some(*policy),
+                Err(_) => None,
+            })
+    }
     pub(super) fn usage_limits_now(&self) -> Option<&Result<Vec<harness_api::UsageLimit>, String>> {
         let session = self.session.as_ref()?;
         self.usage_limits
@@ -2727,6 +2847,92 @@ Reply with the numbered steps only; do not start working yet.";
         Ok(())
     }
 
+    /// Lands on a session this dispatch created: opens it when the
+    /// captured navigation intent is still eligible and stages the
+    /// initial draft exactly as a confirmed creation does.
+    async fn land_created(
+        &mut self,
+        service: &mut ClientService,
+        session: SessionKey,
+        intent: &client_core::NavigationIntent,
+        draft: Option<super::NewDraft>,
+    ) {
+        let confirmed_model = service.snapshot(session.server()).and_then(|snapshot| {
+            snapshot
+                .sessions
+                .iter()
+                .find(|summary| summary.key == session)
+                .and_then(|summary| summary.model.clone())
+        });
+        if service
+            .coordinator()
+            .navigation_eligible(intent, session.server())
+        {
+            if let Err(error) = self.open(service, session.clone()).await {
+                self.notice_error(error.to_string());
+            } else {
+                self.fresh = false;
+                if let Some(draft) = draft {
+                    match self
+                        .stage_initial_prompt(
+                            service,
+                            session.clone(),
+                            intent.epoch,
+                            draft.text,
+                            draft.literal,
+                        )
+                        .await
+                    {
+                        Ok(()) => {
+                            if self.new_choice_target.as_ref() == Some(&draft.target)
+                                && self.overview_revision == draft.revision
+                            {
+                                self.overview_editor = Editor::new();
+                                self.overview_literal = false;
+                            }
+                            self.overview_focused = false;
+                        }
+                        Err(error) => self.notice_error(error.to_string()),
+                    }
+                }
+            }
+        } else {
+            self.notice_info(format!("Session {session} created · initial draft kept"));
+        }
+        if let Some(model) = confirmed_model {
+            self.remember_model(session.server(), model).await;
+        }
+    }
+
+    /// The session an Unknown creation left in the catalog: listed at
+    /// the creation target, absent from the pre-dispatch baseline, and
+    /// not the route the dispatch started from. Without a captured
+    /// baseline there is no candidate, never a guess.
+    pub(super) fn created_after_unknown(
+        &self,
+        service: &ClientService,
+        intent: &client_core::NavigationIntent,
+        draft: Option<&super::NewDraft>,
+    ) -> Option<SessionKey> {
+        let baseline = self.create_baseline.as_ref()?;
+        let location = draft.map(|draft| draft.target.0.clone()).or_else(|| {
+            self.new_choice_target
+                .as_ref()
+                .map(|(location, _)| location.clone())
+        })?;
+        let snapshot = service.snapshot(intent.server)?;
+        snapshot
+            .sessions
+            .iter()
+            .filter(|summary| {
+                summary.location == location.as_str()
+                    && !baseline.contains(&summary.key)
+                    && intent.route.as_ref() != Some(&summary.key)
+            })
+            .max_by_key(|summary| summary.updated_ms)
+            .map(|summary| summary.key.clone())
+    }
+
     pub(super) async fn complete(&mut self, service: &mut ClientService, completion: Completion) {
         match completion {
             Completion::Prompt { result, revision } => {
@@ -2767,62 +2973,39 @@ Reply with the numbered steps only; do not start working yet.";
                 self.creating = false;
                 match result.result {
                     Ok(CreateSessionOutcome::Created { session }) => {
-                        let confirmed_model =
-                            service.snapshot(session.server()).and_then(|snapshot| {
-                                snapshot
-                                    .sessions
-                                    .iter()
-                                    .find(|summary| summary.key == session)
-                                    .and_then(|summary| summary.model.clone())
-                            });
-                        if service
-                            .coordinator()
-                            .navigation_eligible(&intent, session.server())
-                        {
-                            if let Err(error) = self.open(service, session.clone()).await {
-                                self.notice_error(error.to_string());
-                            } else {
-                                self.fresh = false;
-                                if let Some(draft) = draft {
-                                    match self
-                                        .stage_initial_prompt(
-                                            service,
-                                            session.clone(),
-                                            intent.epoch,
-                                            draft.text,
-                                            draft.literal,
-                                        )
-                                        .await
-                                    {
-                                        Ok(()) => {
-                                            if self.new_choice_target.as_ref()
-                                                == Some(&draft.target)
-                                                && self.overview_revision == draft.revision
-                                            {
-                                                self.overview_editor = Editor::new();
-                                                self.overview_literal = false;
-                                            }
-                                            self.overview_focused = false;
-                                        }
-                                        Err(error) => self.notice_error(error.to_string()),
-                                    }
-                                }
+                        self.create_baseline = None;
+                        self.land_created(service, session, &intent, draft).await;
+                    }
+                    Ok(CreateSessionOutcome::Unknown { reason }) => {
+                        // The daemon may have created the session even
+                        // though the outcome is unknown (for example an
+                        // agent-set failure after creation). Land on that
+                        // session when the reconciled catalog shows it:
+                        // never strand it, and never guess without the
+                        // pre-dispatch baseline.
+                        let candidate =
+                            self.created_after_unknown(service, &intent, draft.as_ref());
+                        self.create_baseline = None;
+                        match candidate {
+                            Some(session)
+                                if service
+                                    .coordinator()
+                                    .navigation_eligible(&intent, session.server()) =>
+                            {
+                                self.land_created(service, session, &intent, draft).await;
+                                self.notice_error(reason);
                             }
-                        } else {
-                            self.notice_info(format!(
-                                "Session {session} created · initial draft kept"
-                            ));
-                        }
-                        if let Some(model) = confirmed_model {
-                            self.remember_model(session.server(), model).await;
+                            _ => self.notice_error(reason),
                         }
                     }
                     Ok(
                         CreateSessionOutcome::Rejected { reason }
-                        | CreateSessionOutcome::Unknown { reason }
                         | CreateSessionOutcome::Stale { reason }
                         | CreateSessionOutcome::LocalOverload { reason },
-                    ) => self.notice_error(reason),
+                    ) => {
+                        self.create_baseline = None;
+                        self.notice_error(reason);
+                    }
                     Ok(_) => self.notice_error("Session creation could not be confirmed"),
                     Err(error) => self.notice_error(error.to_string()),
                 }
@@ -2959,6 +3142,29 @@ Reply with the numbered steps only; do not start working yet.";
                         location,
                         result,
                     });
+                }
+            }
+            Completion::PermissionCycle {
+                session,
+                location,
+                dispatch,
+                policy,
+            } => {
+                if self.session.as_ref() == Some(&session) {
+                    let notice = match (&dispatch, &policy) {
+                        (Ok(()), Ok(reported)) => Notice::info(format!(
+                            "Permissions · {}",
+                            super::draw::policy_text(*reported)
+                        )),
+                        (Ok(()), Err(_)) => Notice::info("Permissions cycled".to_owned()),
+                        (Err(reason), _) => Notice::error(reason.clone()),
+                    };
+                    self.permission_policy = Some(super::PolicyView {
+                        session,
+                        location,
+                        result: policy,
+                    });
+                    self.notice = notice;
                 }
             }
             Completion::UsageLimits { session, result } => {

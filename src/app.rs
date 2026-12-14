@@ -209,6 +209,13 @@ enum Completion {
         location: String,
         result: Result<harness_api::PermissionPolicy, String>,
     },
+    /// A permission-mode cycle dispatch and the policy read that follows it.
+    PermissionCycle {
+        session: SessionKey,
+        location: String,
+        dispatch: Result<(), String>,
+        policy: Result<harness_api::PermissionPolicy, String>,
+    },
     /// The account usage windows for the open session.
     UsageLimits {
         session: SessionKey,
@@ -484,6 +491,15 @@ struct App {
     new_choices: BTreeMap<(LocationKey, ServerId), NewChoice>,
     new_snapshot: Option<Arc<ServerSnapshot>>,
     new_location_reads: BTreeSet<NewLocationRead>,
+    /// Whether the previous drive was inside the new-session flow, so a
+    /// re-entry (not every tick) can retry a failed catalog slot.
+    was_choosing_new: bool,
+    /// The new-session target at the previous drive, for the same retry.
+    last_new_target: Option<(LocationKey, ServerId)>,
+    /// Sessions already listed for the pending creation target when the
+    /// create was dispatched. An Unknown outcome may land only on a
+    /// session outside this set: the daemon-created one, never a guess.
+    create_baseline: Option<BTreeSet<SessionKey>>,
     new_editors: BTreeMap<(LocationKey, ServerId), NewEditor>,
     /// Where margarita was launched: the blank new session's home.
     home: Option<(LocationKey, ServerId)>,
@@ -1079,6 +1095,9 @@ impl App {
             new_choices: BTreeMap::new(),
             new_snapshot: None,
             new_location_reads: BTreeSet::new(),
+            was_choosing_new: false,
+            last_new_target: None,
+            create_baseline: None,
             new_editors: BTreeMap::new(),
             home: None,
             send_new_draft: None,
@@ -2613,6 +2632,21 @@ impl App {
                 .prepare_create_session(server, location.clone(), model, None)?
                 .with_agent(agent);
             let intent = prepared.navigation_intent().clone();
+            // Baseline for an Unknown outcome: sessions already listed
+            // at this target are not the one this dispatch may have made.
+            self.create_baseline = Some(
+                service
+                    .snapshot(server)
+                    .map(|snapshot| {
+                        snapshot
+                            .sessions
+                            .iter()
+                            .filter(|summary| summary.location == location.as_str())
+                            .map(|summary| summary.key.clone())
+                            .collect::<BTreeSet<SessionKey>>()
+                    })
+                    .unwrap_or_default(),
+            );
             self.creating = true;
             effects.spawn(async move {
                 Completion::Created {
@@ -7352,13 +7386,45 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unknown_create_preserves_the_new_draft_and_target_without_retrying() {
+    async fn unknown_create_without_a_baseline_candidate_never_guesses_a_session() {
+        let fake = FakeServer::start(FakeConfig::long(1))
+            .await
+            .expect("fake OpenCode");
+        let (_state, mut service, session) = connect_fake(&fake);
+        let server = session.server();
+        let location = LocationKey::try_new("/srv/long").expect("fixture directory");
+        service
+            .ready_snapshot(server)
+            .await
+            .expect("fake server ready");
+        service
+            .coordinator_mut()
+            .select_server(server)
+            .expect("select the launch server");
+        let prepared = service
+            .coordinator_mut()
+            .prepare_create_session(server, location.clone(), None, None)
+            .expect("prepare a creation intent");
+        let intent = prepared.navigation_intent().clone();
+        let mut app = App::new(None, None);
+        app.new_choice_target = Some((location, server));
+        app.refresh(&mut service, server).await;
+        // No baseline captured: even the listed session is not evidence.
+        assert_eq!(app.created_after_unknown(&service, &intent, None), None);
+        // Baseline naming the only listed session: nothing was created.
+        app.create_baseline = Some(std::collections::BTreeSet::from([session.clone()]));
+        assert_eq!(app.created_after_unknown(&service, &intent, None), None);
+        service.shutdown().await.expect("shut down fixture client");
+    }
+    #[tokio::test]
+    async fn unknown_create_lands_on_the_session_the_daemon_created() {
         let mut config = FakeConfig::long(1);
         config.drop_create_response = true;
         let fake = FakeServer::start(config).await.expect("fake OpenCode");
         let (_state, mut service, session) = connect_fake(&fake);
         let server = session.server();
         let location = LocationKey::try_new("/srv/long").expect("fixture directory");
+        let mut updates = service.subscribe();
         service
             .ready_snapshot(server)
             .await
@@ -7370,8 +7436,11 @@ mod tests {
         app.overview_focused = true;
         app.route = Route::Overview;
         app.refresh(&mut service, server).await;
+        service
+            .coordinator_mut()
+            .select_server(server)
+            .expect("select the launch server");
         app.edit_overview(|editor| editor.insert("my prompt here"));
-        let before = app.overview_editor.text().to_owned();
         let mut effects = JoinSet::new();
         app.overview_key(
             &mut service,
@@ -7388,22 +7457,44 @@ mod tests {
             .expect("creation settles")
             .expect("creation effect")
             .expect("creation task");
+        // The dropped response still created the session server-side; wait
+        // for the reconciled catalog to list it, then land the outcome.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                app.refresh(&mut service, server).await;
+                if app.snapshot.as_ref().is_some_and(|snapshot| {
+                    snapshot
+                        .sessions
+                        .iter()
+                        .any(|summary| summary.key.session().as_str() != "ses_long")
+                }) {
+                    break;
+                }
+                updates.recv().await.expect("created session update");
+            }
+        })
+        .await
+        .expect("created session publishes");
         app.complete(&mut service, created).await;
         assert!(!app.creating);
-        assert_eq!(app.overview_editor.text(), before, "the draft is kept");
-        assert_eq!(
-            app.new_choice_target,
-            Some((location, server)),
-            "the selected target is kept"
+        let created_session = app
+            .session
+            .clone()
+            .expect("the daemon-created session is opened, not stranded");
+        assert_ne!(
+            created_session.session().as_str(),
+            "ses_long",
+            "navigation lands on the new session, not the pre-existing one"
         );
         assert!(
-            app.session.is_none(),
-            "an unknown create must not synthesize a session"
+            matches!(app.route, Route::Conversation),
+            "the created session opens: {:?}",
+            app.notice
         );
         {
             let state = fake.state();
             let state = state.lock().await;
-            assert!(state.admitted_prompts.is_empty());
+            assert!(state.admitted_prompts.is_empty(), "no prompt is sent twice");
         }
         assert!(effects.is_empty(), "an unknown create is never retried");
         service.shutdown().await.expect("shut down fixture client");
@@ -7455,6 +7546,70 @@ mod tests {
             app.new_snapshot.is_some(),
             "the target snapshot is retained"
         );
+        service.shutdown().await.expect("shut down fixture client");
+    }
+
+    #[tokio::test]
+    async fn reentering_the_new_flow_retries_a_failed_catalog_slot() {
+        let fake = FakeServer::start(FakeConfig::long(1))
+            .await
+            .expect("fake OpenCode");
+        let (_state, mut service, session) = connect_fake(&fake);
+        let server = session.server();
+        let location = LocationKey::try_new("/srv/long").expect("fixture directory");
+        service
+            .ready_snapshot(server)
+            .await
+            .expect("fake server ready");
+        let mut app = App::new(None, None);
+        app.home = Some((location.clone(), server));
+        app.new_choice_target = app.home.clone();
+        app.route = Route::Overview;
+        app.refresh(&mut service, server).await;
+        let mut effects = JoinSet::new();
+        app.drive_new_location(&service, &mut effects);
+        assert_eq!(effects.len(), 1, "entering the flow reads once");
+        let read = tokio::time::timeout(Duration::from_secs(5), effects.join_next())
+            .await
+            .expect("catalog read settles")
+            .expect("catalog effect")
+            .expect("catalog task");
+        app.complete(&mut service, read).await;
+        // The runtime slot for this location reports Failed: the state a
+        // failed models read leaves behind. The next drive inherits it in
+        // the snapshot it holds before syncing a fresh one.
+        let fail_slot = |app: &mut App| {
+            let snapshot =
+                std::sync::Arc::make_mut(app.new_snapshot.as_mut().expect("new snapshot"));
+            let mut catalogs: Vec<runtime::LocationCatalog> = snapshot.location_catalogs.to_vec();
+            let catalog = catalogs
+                .iter_mut()
+                .find(|catalog| catalog.location == location)
+                .expect("location catalog");
+            catalog.models.status = runtime::CatalogStatus::Failed {
+                message: "models read failed".to_owned(),
+            };
+            snapshot.location_catalogs = std::sync::Arc::from(catalogs);
+        };
+        fail_slot(&mut app);
+        // Staying in the flow keeps the dedupe: no retry every tick.
+        app.drive_new_location(&service, &mut effects);
+        assert!(effects.is_empty(), "no retry while staying in the flow");
+        // Leaving and re-entering is the retry point.
+        app.fresh = false;
+        app.route = Route::Conversation;
+        app.drive_new_location(&service, &mut effects);
+        assert!(effects.is_empty(), "no read outside the flow");
+        fail_slot(&mut app);
+        app.route = Route::Overview;
+        app.drive_new_location(&service, &mut effects);
+        assert_eq!(effects.len(), 1, "re-entering retries the failed slot");
+        let retry = tokio::time::timeout(Duration::from_secs(5), effects.join_next())
+            .await
+            .expect("retry settles")
+            .expect("retry effect")
+            .expect("retry task");
+        app.complete(&mut service, retry).await;
         service.shutdown().await.expect("shut down fixture client");
     }
 

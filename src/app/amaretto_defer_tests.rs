@@ -265,3 +265,147 @@ async fn mid_turn_model_and_effort_defer_until_the_next_message() {
     );
     service.shutdown().await.expect("shut down the fake client");
 }
+
+/// Builds a daemon status carrying `mode` as its permission mode.
+fn status_with_mode(mode: &str) -> amaretto_proto::client::Status {
+    amaretto_proto::client::Status {
+        provider: "fake".to_owned(),
+        model: "test-model".to_owned(),
+        permission_mode: mode.to_owned(),
+        context_tokens: 0,
+        context_limit: 0,
+        cost_usd: None,
+        input_tokens_total: 0,
+        output_tokens_total: 0,
+        background: Default::default(),
+        cache: Default::default(),
+        autocompact_at: 0,
+        settings_provenance: Default::default(),
+        agent: String::new(),
+        moo: String::new(),
+        wait: None,
+        checkpoints: String::new(),
+        tool_style: String::new(),
+        steer_queued: 0,
+        variant: None,
+        pending_model: None,
+        pending_agent: None,
+        deferred_queued: 0,
+        goal: None,
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ctrl_shift_tab_cycles_permissions_and_shift_tab_still_cycles_the_agent() {
+    use amaretto_proto::client::SESSION_COMMAND;
+    use crossterm::event::KeyCode;
+    use crossterm::event::KeyEvent;
+    use crossterm::event::KeyModifiers;
+
+    let directory = tempfile::tempdir().expect("temporary Amaretto directory");
+    let mut meta = fake_amaretto::session_meta(SESSION_ID);
+    meta.cwd = directory
+        .path()
+        .to_str()
+        .expect("temporary path")
+        .to_owned();
+    let scenario = Scenario::default().with_session(
+        SessionScenario::new(meta)
+            .state(idle_state())
+            .status(status_with_mode("readonly")),
+    );
+    let daemon = FakeDaemon::start(scenario).await.expect("bind fake daemon");
+    let (mut service, server, session) = amaretto_service(directory.path(), daemon.socket_path());
+    service
+        .ready_snapshot(server)
+        .await
+        .expect("the Amaretto profile becomes ready");
+    let mut app = App::new(None, None);
+    app.open(&mut service, session.clone())
+        .await
+        .expect("open the conversation");
+    let location =
+        identity::LocationKey::try_new(directory.path().to_str().expect("path")).expect("location");
+    let mut effects = JoinSet::new();
+    // Plain Shift+Tab is the agent cycle and must not touch permissions.
+    let plain = app
+        .key(
+            &mut service,
+            &mut effects,
+            server,
+            &location,
+            KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT),
+        )
+        .await;
+    if plain.is_ok() && !effects.is_empty() {
+        let done = effects
+            .join_next()
+            .await
+            .expect("plain shift-tab effect")
+            .expect("plain shift-tab task");
+        app.complete(&mut service, done).await;
+    }
+    assert!(
+        daemon
+            .received_frames()
+            .iter()
+            .all(|frame| frame.t != SESSION_COMMAND),
+        "plain Shift+Tab never sends a permission cycle: {:?}",
+        daemon
+            .received_frames()
+            .iter()
+            .map(|f| f.t.clone())
+            .collect::<Vec<_>>()
+    );
+    // Ctrl+Shift+Tab sends the daemon-owned cycle, once per press.
+    for press in 1..=2 {
+        assert!(effects.is_empty(), "no stray effect before press {press}");
+        app.key(
+            &mut service,
+            &mut effects,
+            server,
+            &location,
+            KeyEvent::new(
+                KeyCode::BackTab,
+                KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+            ),
+        )
+        .await
+        .expect("ctrl+shift+tab cycles permissions");
+        assert_eq!(effects.len(), 1, "press {press} dispatches one cycle");
+        let done = tokio::time::timeout(WAIT, effects.join_next())
+            .await
+            .expect("cycle settles")
+            .expect("cycle effect")
+            .expect("cycle task");
+        app.complete(&mut service, done).await;
+        let cycles: Vec<String> = daemon
+            .received_frames()
+            .iter()
+            .filter(|frame| frame.t == SESSION_COMMAND)
+            .map(|frame| frame.body["text"].as_str().unwrap_or_default().to_owned())
+            .collect();
+        assert_eq!(
+            cycles.len(),
+            press,
+            "each press reaches the daemon once: {cycles:?}"
+        );
+        assert!(
+            cycles.iter().all(|text| text == "/permissions cycle"),
+            "the daemon cycle command: {cycles:?}"
+        );
+    }
+    // The re-read after dispatch puts the reported mode on the app,
+    // where the footer shows it next to the agent.
+    let reported = app
+        .permission_policy_now()
+        .expect("reported policy after cycling");
+    assert_eq!(reported.sandbox, harness_api::SandboxPolicy::ReadOnly);
+    assert!(
+        app.notice.text.contains("Permissions"),
+        "the cycle reports itself: {}",
+        app.notice.text
+    );
+    service.shutdown().await.expect("shut down the fake client");
+}

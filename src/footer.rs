@@ -60,6 +60,8 @@ impl ExecutionState {
 pub enum SegmentRole {
     /// Selected agent identity.
     Agent,
+    /// Reported permission policy for the open session.
+    Permissions,
     /// Selected model, provider and variant.
     Model,
     /// Backend execution state.
@@ -108,6 +110,10 @@ pub struct FooterSegment {
 pub struct FooterFacts<'a> {
     /// Server-reported selected agent.
     pub agent: Option<&'a str>,
+    /// Harness-reported permission policy words for the open session,
+    /// from the last authoritative policy read. `None` until one lands;
+    /// never derived from the agent or guessed.
+    pub permissions: Option<&'a str>,
     /// Server-reported selected model, including variant.
     pub model: Option<&'a ModelRef>,
     /// Backend state, or the local needs-input condition.
@@ -158,6 +164,20 @@ pub fn footer_segments(facts: &FooterFacts<'_>, width: u16) -> Vec<FooterSegment
                 },
                 priority: 2,
                 min_width: 44,
+            });
+        }
+    }
+    if let Some(permissions) = facts.permissions {
+        let text = crate::ui::truncate_end(permissions, usize::from(width));
+        if !text.is_empty() {
+            candidates.push(Candidate {
+                segment: FooterSegment {
+                    text: format!("permissions {text}"),
+                    role: SegmentRole::Permissions,
+                    action: None,
+                },
+                priority: 3,
+                min_width: 64,
             });
         }
     }
@@ -319,11 +339,12 @@ pub fn footer_right(facts: &FooterFacts<'_>, width: u16, left_cells: usize) -> V
 fn display_order(role: SegmentRole) -> u8 {
     match role {
         SegmentRole::Agent => 0,
-        SegmentRole::Model => 1,
-        SegmentRole::State => 2,
-        SegmentRole::Cost => 3,
-        SegmentRole::Queue => 4,
-        SegmentRole::Background => 5,
+        SegmentRole::Permissions => 1,
+        SegmentRole::Model => 2,
+        SegmentRole::State => 3,
+        SegmentRole::Cost => 4,
+        SegmentRole::Queue => 5,
+        SegmentRole::Background => 6,
     }
 }
 
@@ -361,6 +382,7 @@ mod tests {
     ) -> FooterFacts<'a> {
         FooterFacts {
             agent,
+            permissions: None,
             model,
             state: ExecutionState::Idle,
             queued: 0,
@@ -378,6 +400,29 @@ mod tests {
             .into_iter()
             .map(|segment| segment.role)
             .collect()
+    }
+
+    #[test]
+    fn reported_permissions_show_beside_the_agent_at_ordinary_widths() {
+        let mut with_policy = facts(Some("build"), None, None, Some(1.25));
+        with_policy.permissions = Some("never · sandbox read only");
+        let segments = footer_segments(&with_policy, 160);
+        let text = footer_text(&segments);
+        assert!(
+            text.contains("permissions never · sandbox read only"),
+            "the reported policy rides the footer row: {text}"
+        );
+        assert!(
+            segments
+                .iter()
+                .any(|segment| segment.role == SegmentRole::Permissions),
+            "the policy is its own segment: {segments:?}"
+        );
+        let bare = facts(Some("build"), None, None, Some(1.25));
+        assert!(
+            !footer_text(&footer_segments(&bare, 160)).contains("permissions"),
+            "no policy read yet means no invented segment"
+        );
     }
 
     #[test]

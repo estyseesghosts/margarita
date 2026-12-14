@@ -26,11 +26,18 @@ const KEY_ROWS: &[(&str, &str)] = &[
     ("F8", "Toggle details for the row at the reading position"),
     ("[ / ] on an empty prompt", "Page through nested tool calls"),
     ("Page Up / Page Down", "Scroll the transcript"),
-    ("Ctrl+Page Up", "Ask the server for an older history page"),
+    (
+        "Ctrl+Page Up",
+        "Ask the server for an older history page; retry a failed history load",
+    ),
     ("Ctrl+End", "Follow the live transcript"),
     ("Ctrl+F", "Find in the loaded transcript"),
     ("Ctrl+G / Ctrl+Shift+G", "Find the next or previous match"),
     ("Shift+Tab / Alt+Shift+Tab", "Next or previous agent"),
+    (
+        "Ctrl+Shift+Tab",
+        "Cycle permission mode (where the terminal reports it distinctly)",
+    ),
     ("Alt+P or F10", "Choose the model"),
     ("F11", "Choose the agent"),
     (
