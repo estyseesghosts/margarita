@@ -20,25 +20,38 @@ test = false
 [workspace]
 resolver = "2"
 
+# OpenClient pin: the revision below is the newest one on the
+# OpenClient remote (main@origin at the last fetch). It predates
+# backend-amaretto, fake-amaretto, and later APIs this crate uses,
+# so it cannot build Margarita on its own yet. The [patch] table
+# at the bottom is therefore required, not a dev convenience: it
+# redirects every pinned crate to the local OpenClient checkout
+# at its local main, which carries the Amaretto backend. The
+# previous pin, 221ffa95, was a local-only descendant of this
+# revision with no remote bookmark, so a clean clone could not
+# fetch it as a git revision either. A standalone release needs
+# OpenClient main pushed, this pin bumped to that pushed
+# revision, and the [patch] table removed. See
+# docs/dependency-development.md.
 [dependencies]
 anyhow = "1"
 arboard = { version = "3", default-features = false, features = ["wayland-data-control"] }
-client-core = { git = "https://github.com/estyseesghosts/openclient", rev = "221ffa9507561ce9288eb7656718cbf545d7bd0e" }
+client-core = { git = "https://github.com/estyseesghosts/openclient", rev = "b91dade34fa73c393a3fb71cbf916371df780493" }
 crossterm = { version = "0.29", features = ["event-stream"] }
 fastrand = "2"
 futures-util = "0.3"
-harness-api = { git = "https://github.com/estyseesghosts/openclient", rev = "221ffa9507561ce9288eb7656718cbf545d7bd0e" }
-identity = { git = "https://github.com/estyseesghosts/openclient", rev = "221ffa9507561ce9288eb7656718cbf545d7bd0e" }
-interactions = { git = "https://github.com/estyseesghosts/openclient", rev = "221ffa9507561ce9288eb7656718cbf545d7bd0e" }
-platform-api = { git = "https://github.com/estyseesghosts/openclient", rev = "221ffa9507561ce9288eb7656718cbf545d7bd0e" }
-presentation = { git = "https://github.com/estyseesghosts/openclient", rev = "221ffa9507561ce9288eb7656718cbf545d7bd0e" }
-projection = { git = "https://github.com/estyseesghosts/openclient", rev = "221ffa9507561ce9288eb7656718cbf545d7bd0e" }
-profiles = { git = "https://github.com/estyseesghosts/openclient", rev = "221ffa9507561ce9288eb7656718cbf545d7bd0e" }
+harness-api = { git = "https://github.com/estyseesghosts/openclient", rev = "b91dade34fa73c393a3fb71cbf916371df780493" }
+identity = { git = "https://github.com/estyseesghosts/openclient", rev = "b91dade34fa73c393a3fb71cbf916371df780493" }
+interactions = { git = "https://github.com/estyseesghosts/openclient", rev = "b91dade34fa73c393a3fb71cbf916371df780493" }
+platform-api = { git = "https://github.com/estyseesghosts/openclient", rev = "b91dade34fa73c393a3fb71cbf916371df780493" }
+presentation = { git = "https://github.com/estyseesghosts/openclient", rev = "b91dade34fa73c393a3fb71cbf916371df780493" }
+projection = { git = "https://github.com/estyseesghosts/openclient", rev = "b91dade34fa73c393a3fb71cbf916371df780493" }
+profiles = { git = "https://github.com/estyseesghosts/openclient", rev = "b91dade34fa73c393a3fb71cbf916371df780493" }
 pulldown-cmark = { version = "0.13", default-features = false }
 ratatui = { version = "0.30.2", default-features = false, features = ["crossterm", "crossterm_0_29", "layout-cache", "std", "underline-color"] }
-runtime = { git = "https://github.com/estyseesghosts/openclient", rev = "221ffa9507561ce9288eb7656718cbf545d7bd0e" }
+runtime = { git = "https://github.com/estyseesghosts/openclient", rev = "b91dade34fa73c393a3fb71cbf916371df780493" }
 serde_json = "1"
-storage-redb = { git = "https://github.com/estyseesghosts/openclient", rev = "221ffa9507561ce9288eb7656718cbf545d7bd0e" }
+storage-redb = { git = "https://github.com/estyseesghosts/openclient", rev = "b91dade34fa73c393a3fb71cbf916371df780493" }
 tempfile = "3"
 time = { version = "0.3", features = ["local-offset"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
@@ -47,16 +60,20 @@ unicode-width = "0.2"
 uuid = { version = "1", features = ["v5"] }
 
 [dev-dependencies]
-backend-codex = { git = "https://github.com/estyseesghosts/openclient", rev = "221ffa9507561ce9288eb7656718cbf545d7bd0e" }
-protocol-v2 = { git = "https://github.com/estyseesghosts/openclient", rev = "221ffa9507561ce9288eb7656718cbf545d7bd0e" }
-backend-opencode = { git = "https://github.com/estyseesghosts/openclient", rev = "221ffa9507561ce9288eb7656718cbf545d7bd0e" }
-fake-opencode = { git = "https://github.com/estyseesghosts/openclient", rev = "221ffa9507561ce9288eb7656718cbf545d7bd0e" }
+backend-codex = { git = "https://github.com/estyseesghosts/openclient", rev = "b91dade34fa73c393a3fb71cbf916371df780493" }
+protocol-v2 = { git = "https://github.com/estyseesghosts/openclient", rev = "b91dade34fa73c393a3fb71cbf916371df780493" }
+backend-opencode = { git = "https://github.com/estyseesghosts/openclient", rev = "b91dade34fa73c393a3fb71cbf916371df780493" }
+fake-opencode = { git = "https://github.com/estyseesghosts/openclient", rev = "b91dade34fa73c393a3fb71cbf916371df780493" }
 
 # The Amaretto daemon double and the wire types it scripts with. FakeDaemon
-# binds a Unix socket, so these stay Unix-only. Direct paths, not the pinned
-# OpenClient revision: the pin predates tools/fake-amaretto, and the local
-# checkout is the documented development mode for this unpublished project
-# (see the [patch] wiring below).
+# binds a Unix socket, so these stay Unix-only. Direct absolute paths,
+# not the pinned OpenClient revision: the pin (b91dade3) predates
+# tools/fake-amaretto, and Amaretto's proto crate has no git remote
+# and no published crate to pin (see OpenClient's
+# docs/dependency-wiring.md). These paths build only in this
+# checkout geometry and must become git dependencies on the same
+# pushed OpenClient revision as the pin above before a standalone
+# release. See docs/dependency-development.md.
 [target.'cfg(unix)'.dev-dependencies]
 amaretto-proto = { package = "proto", path = "/home/terezi/workdir/amaretto/crates/proto" }
 fake-amaretto = { path = "/home/terezi/workdir/opencode-stuff/openclient/tools/fake-amaretto" }
@@ -70,10 +87,15 @@ all = "deny"
 [profile.dev]
 debug = "line-tables-only"
 
-# Local development wiring: build against the local OpenClient checkout at
-# /home/terezi/workdir/opencode-stuff/openclient (which carries Amaretto)
-# instead of the pinned git revision. Remove or repoint when Amaretto lands
-# in a pinned OpenClient revision.
+# Required local wiring, not an optional override: build against the
+# local OpenClient checkout at /home/terezi/workdir/opencode-stuff/openclient
+# (local main, which carries Amaretto) instead of the pinned git
+# revision, because no published revision contains backend-amaretto
+# or the APIs this crate uses. Remove this table only when the pin
+# above names a pushed OpenClient revision that contains Amaretto,
+# and verify a clean-clone build after removing it. Note this table
+# cannot redirect fake-amaretto or amaretto-proto: the pinned
+# revision has no such crates, so those two stay direct paths above.
 [patch."https://github.com/estyseesghosts/openclient"]
 client-core = { path = "/home/terezi/workdir/opencode-stuff/openclient/crates/client-core" }
 harness-api = { path = "/home/terezi/workdir/opencode-stuff/openclient/crates/harness-api" }

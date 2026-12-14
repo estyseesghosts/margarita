@@ -13,9 +13,15 @@ cargo run --locked -- --server https://opencode.example.test --cwd /server/workt
 cargo run --locked -- --resume <session-id>
 ```
 
-The extracted working copy temporarily resolves OpenClient through the sibling
-checkout. See [dependency-development.md](docs/dependency-development.md);
-this path-based setup is not a standalone release configuration.
+Margarita does not build standalone from a clean clone yet, and the
+wiring says so outright. The OpenClient pin in `Cargo.toml` names the
+newest revision on the OpenClient remote, but that revision predates
+the Amaretto backend and APIs this crate uses, so a `[patch]` table
+redirects every pinned crate to the local OpenClient checkout, and
+the fake-amaretto test double plus Amaretto's wire crate are direct
+absolute paths. That setup builds in this checkout geometry only. See
+[dependency-development.md](docs/dependency-development.md) for exactly
+what a standalone release still needs.
 
 The installed command is `marg`. `margarita` remains available for existing
 launchers. A single quoted positional prompt opens the interactive client.
