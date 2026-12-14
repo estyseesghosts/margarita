@@ -445,6 +445,7 @@ mod tests {
     fn job(id: &str) -> JobInfo {
         JobInfo {
             id: id.to_owned(),
+            session_id: None,
             kind: "shell".to_owned(),
             status: "running".to_owned(),
             title: None,

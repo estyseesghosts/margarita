@@ -342,6 +342,17 @@ impl App {
         }
     }
 
+    /// The open conversation's live state, when the snapshot's active
+    /// conversation is the open session.
+    pub(super) fn live_state(&self) -> Option<std::sync::Arc<runtime::LiveState>> {
+        let session = self.session.as_ref()?;
+        let snapshot = self.snapshot.as_ref()?;
+        let active = snapshot.active.as_ref()?;
+        (active.key == *session)
+            .then(|| snapshot.live.clone())
+            .flatten()
+    }
+
     /// The open session's retained history failure, if the snapshot
     /// carries one. Shown durably in the conversation view: the
     /// one-time notice that first reports a failed load retires,
@@ -1781,6 +1792,12 @@ impl App {
         self.transcript.set_header(header);
         self.transcript_area = transcript;
         self.transcript.set_activity(activity);
+        // The in-flight turn's ephemeral surface (streamed text, tool
+        // tails, task lines, command output), from the open
+        // conversation's snapshot live state. It paints transiently
+        // after the canonical tail and clears when the snapshot drops
+        // it at turn end; it never becomes a transcript row.
+        self.transcript.set_live(self.live_state());
         self.transcript.render(frame, transcript);
         if overlay_open {
             // The overlay owns the bottom rows: the transcript above
@@ -3078,6 +3095,8 @@ mod tests {
             jobs: Default::default(),
             queue: None,
             turn_work: None,
+            live: None,
+            live_revision: 0,
             active: None,
             permissions: Arc::from(Vec::new()),
             forms: Arc::from(Vec::new()),
@@ -3277,6 +3296,7 @@ mod tests {
         // jobs: two running subagents
         let job1 = runtime::JobInfo {
             id: "job1".to_owned(),
+            session_id: None,
             kind: "subagent".to_owned(),
             status: "running".to_owned(),
             title: None,

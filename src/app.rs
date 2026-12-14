@@ -4,6 +4,8 @@ mod compaction;
 pub(crate) mod draw;
 mod input;
 mod layout;
+#[cfg(all(test, unix))]
+mod live_tests;
 mod operations;
 pub(crate) mod overlay;
 mod queue;
@@ -727,6 +729,8 @@ fn snapshot_painted_changed(
         || previous.revert_phase != next.revert_phase
         || previous.jobs != next.jobs
         || previous.goal != next.goal
+        || previous.live_revision != next.live_revision
+        || !arc_opt_ptr_eq(&previous.live, &next.live)
         || previous.compaction != next.compaction
         || previous.capabilities != next.capabilities
         || previous.child_activity != next.child_activity
@@ -6853,6 +6857,8 @@ mod tests {
             jobs: Default::default(),
             queue: None,
             turn_work: None,
+            live: None,
+            live_revision: 0,
             active: None,
             permissions: Arc::from(Vec::new()),
             forms: Arc::from(Vec::new()),

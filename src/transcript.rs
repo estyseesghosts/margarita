@@ -33,6 +33,8 @@ use ratatui::widgets::Block;
 use ratatui::widgets::Borders;
 use ratatui::Frame;
 use runtime::ActiveConversation;
+use runtime::LiveBlockKind;
+use runtime::LiveState;
 use runtime::ShellOutputView;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
@@ -237,6 +239,9 @@ pub struct TranscriptView {
     /// Running-turn label owned by the live turn and painted as a transcript
     /// row. It is never a notice and never reserves composer space.
     activity: Option<crate::throbber::Facts>,
+    /// Ephemeral live state of the in-flight turn, painted after the
+    /// canonical tail. Never transcript rows: cleared when the turn ends.
+    live: Option<Arc<LiveState>>,
     reduced_motion: bool,
     layout_cache: RefCell<LayoutCache>,
     stream_prefix: RefCell<Option<StreamPrefix>>,
@@ -277,6 +282,7 @@ impl TranscriptView {
             shell_sizes: HashMap::new(),
             child_pages: BTreeMap::new(),
             activity: None,
+            live: None,
             reduced_motion: std::env::var_os("MARGARITA_REDUCED_MOTION").is_some(),
             layout_cache: RefCell::new(LayoutCache::default()),
             stream_prefix: RefCell::new(None),
@@ -356,6 +362,7 @@ impl TranscriptView {
         self.follow_tail = true;
         self.older_available = false;
         self.line_hits.clear();
+        self.live = None;
         self.child_pages.clear();
         *self.stream_prefix.get_mut() = None;
         self.layout_cache.get_mut().clear();
@@ -759,6 +766,13 @@ impl TranscriptView {
         self.activity = facts;
     }
 
+    /// Sets the in-flight turn's ephemeral live surface, painted after
+    /// the canonical tail and before the activity row. Passing None
+    /// (the turn ended) removes it without touching transcript rows.
+    pub fn set_live(&mut self, live: Option<Arc<LiveState>>) {
+        self.live = live;
+    }
+
     /// Draws only rows needed for the current viewport.
     pub fn render(&mut self, frame: &mut Frame<'_>, area: Rect) {
         if area.width == 0 || area.height == 0 {
@@ -856,8 +870,15 @@ impl TranscriptView {
         // The reference view adds one row of space above the indicator. Reserve
         // both rows before selecting visible rows so the live turn cannot push
         // its own latest output off the viewport.
+        let live_lines = live_lines(self.live.as_deref(), usize::from(area.width));
+        let activity_rows = 2 * usize::from(self.activity.is_some());
+        let live_separator = usize::from(!live_lines.is_empty());
+        // Keep at least one canonical row visible when the area allows.
+        let live_take = live_lines
+            .len()
+            .min(usize::from(area.height).saturating_sub(activity_rows + live_separator + 1));
         let mut remaining =
-            usize::from(area.height).saturating_sub(2 * usize::from(self.activity.is_some()));
+            usize::from(area.height).saturating_sub(activity_rows + live_take + live_separator);
         for row_index in (0..self.state.ids().len()).rev() {
             let lines = self.row_lines(row_index, area.width);
             let take = lines.len().min(remaining);
@@ -898,6 +919,17 @@ impl TranscriptView {
                     break;
                 }
                 self.paint_line(frame, area, y, row_index, line);
+                y = y.saturating_add(1);
+            }
+        }
+        if live_take > 0 {
+            y = y.saturating_add(1);
+            let bottom = area.y.saturating_add(area.height);
+            for line in live_lines.iter().skip(live_lines.len() - live_take) {
+                if y >= bottom {
+                    break;
+                }
+                frame.render_widget(line.clone(), Rect::new(area.x, y, area.width, 1));
                 y = y.saturating_add(1);
             }
         }
@@ -1901,6 +1933,193 @@ fn list_marker_width(rest: &str) -> usize {
     0
 }
 
+/// Logical lines kept from one streamed text source: the tail, since
+/// only the newest screenful can paint and wrapping a capped 256 KiB
+/// block whole on every frame would dwarf the rows it produces.
+const LIVE_STREAM_LINES: usize = 32;
+/// Logical lines kept from one command-output body: head and tail, so a
+/// long listing shows both its title rows and its end.
+const LIVE_COMMAND_HEAD: usize = 24;
+const LIVE_COMMAND_TAIL: usize = 24;
+
+fn live_tail_lines(text: &str, max_lines: usize) -> Vec<String> {
+    let safe = sanitize(text);
+    let lines: Vec<&str> = safe.lines().collect();
+    let skipped = lines.len().saturating_sub(max_lines);
+    lines
+        .into_iter()
+        .skip(skipped)
+        .map(ToOwned::to_owned)
+        .collect()
+}
+
+fn live_bounded_lines(text: &str) -> Vec<String> {
+    let safe = sanitize(text);
+    let lines: Vec<String> = safe.lines().map(ToOwned::to_owned).collect();
+    let keep = LIVE_COMMAND_HEAD + LIVE_COMMAND_TAIL;
+    if lines.len() <= keep {
+        return lines;
+    }
+    let mut out: Vec<String> = lines.iter().take(LIVE_COMMAND_HEAD).cloned().collect();
+    out.push(format!("  {} more rows", lines.len() - keep));
+    out.extend(lines.iter().skip(lines.len() - LIVE_COMMAND_TAIL).cloned());
+    out
+}
+
+fn live_styled_lines(
+    lines: &[String],
+    style: Style,
+    width: usize,
+    indent: &str,
+) -> Vec<Line<'static>> {
+    let mut out = Vec::new();
+    for line in lines {
+        let text = format!("{indent}{line}");
+        let len = text.len();
+        for wrapped in wrap_text(&text, &[(0..len, style)], width, None) {
+            out.push(Line::from(wrapped.spans));
+        }
+    }
+    out
+}
+
+/// Paints one transient command output in the existing view vocabulary:
+/// the overlay title treatment (PERMISSION bold) over the body, the
+/// title alone when the body is empty. Diff bodies go through the one
+/// shared diff painter; an uninterpreted kind keeps its kind string in
+/// the title row so the body still reads as what it is.
+fn live_command_lines(output: &runtime::CommandOutputView, width: usize) -> Vec<Line<'static>> {
+    let mut spans = vec![Span::raw("  ")];
+    let title = sanitize(&output.title);
+    spans.push(Span::styled(
+        title,
+        Style::default()
+            .fg(crate::theme::PERMISSION)
+            .add_modifier(Modifier::BOLD),
+    ));
+    if let harness_api::CommandOutputKind::Other(kind) = &output.kind {
+        spans.push(Span::styled(
+            format!("  {}", sanitize(kind)),
+            Style::default().fg(crate::theme::DIM),
+        ));
+    }
+    let mut out = vec![Line::from(spans)];
+    if output.body.is_empty() {
+        return out;
+    }
+    if output.kind == harness_api::CommandOutputKind::Diff {
+        for line in live_bounded_lines(&output.body) {
+            let kind = crate::diff_view::kind_for_patch_line(&line);
+            let text = match kind {
+                projection::DiffLineKind::Add | projection::DiffLineKind::Remove => {
+                    line.get(1..).unwrap_or("").to_owned()
+                }
+                projection::DiffLineKind::Context => line
+                    .strip_prefix(' ')
+                    .map_or_else(|| line.clone(), str::to_owned),
+                projection::DiffLineKind::Header => line.clone(),
+            };
+            let row = crate::diff_view::DiffRow {
+                kind,
+                text: &text,
+                old_line: None,
+                new_line: None,
+                word_ranges: &[],
+            };
+            out.extend(crate::diff_view::paint(&row, 0, width));
+        }
+        return out;
+    }
+    let style = Style::default().fg(crate::theme::TEXT);
+    out.extend(live_styled_lines(
+        &live_bounded_lines(&output.body),
+        style,
+        width,
+        "  ",
+    ));
+    out
+}
+
+/// The ephemeral live surface of one in-flight turn as paintable lines,
+/// in a fixed reading order: streamed blocks (answer in TEXT, reasoning
+/// dim italic like a committed reasoning row, tool input in CODE under
+/// its tool name), running tool tails, background task lines, the
+/// server activity line, then transient command outputs. Empty when
+/// nothing is streaming. Server text is sanitized before it paints.
+fn live_lines(live: Option<&LiveState>, width: usize) -> Vec<Line<'static>> {
+    let Some(live) = live else { return Vec::new() };
+    if width == 0 {
+        return Vec::new();
+    };
+    let mut out: Vec<Line<'static>> = Vec::new();
+    for block in &live.blocks {
+        if block.text.trim().is_empty() {
+            continue;
+        }
+        let lines = live_tail_lines(&block.text, LIVE_STREAM_LINES);
+        if lines.is_empty() {
+            continue;
+        }
+        match block.kind {
+            LiveBlockKind::Text(harness_api::TextKind::Answer) => {
+                let style = Style::default().fg(crate::theme::TEXT);
+                out.extend(live_styled_lines(&lines, style, width, ""));
+            }
+            LiveBlockKind::Text(harness_api::TextKind::Reasoning) => {
+                let style = Style::default()
+                    .fg(crate::theme::DIM)
+                    .add_modifier(Modifier::ITALIC);
+                let heading = "∴ Reasoning (model-provided)";
+                out.extend(live_styled_lines(&[heading.to_owned()], style, width, ""));
+                out.extend(live_styled_lines(&lines, style, width, "  "));
+            }
+            LiveBlockKind::ToolInput => {
+                if let Some(tool) = block.tool_name.as_deref().filter(|tool| !tool.is_empty()) {
+                    out.push(Line::from(Span::styled(
+                        format!("  {}", sanitize(tool)),
+                        Style::default()
+                            .fg(crate::theme::DIM)
+                            .add_modifier(Modifier::BOLD),
+                    )));
+                }
+                let style = Style::default().fg(crate::theme::CODE);
+                out.extend(live_styled_lines(&lines, style, width, "  "));
+            }
+        }
+    }
+    for tail in &live.tool_tails {
+        if tail.tail.trim().is_empty() {
+            continue;
+        }
+        let lines = live_tail_lines(&tail.tail, LIVE_STREAM_LINES);
+        let style = Style::default().fg(crate::theme::DIM);
+        out.extend(live_styled_lines(&lines, style, width, "  "));
+    }
+    for task in &live.task_activities {
+        if task.text.is_empty() {
+            continue;
+        }
+        out.push(Line::from(vec![
+            Span::raw("  "),
+            Span::styled(
+                sanitize(&task.task),
+                Style::default().fg(crate::theme::BACKGROUND_WORK),
+            ),
+            Span::styled(" · ", Style::default().fg(crate::theme::DIM)),
+            Span::styled(sanitize(&task.text), Style::default().fg(crate::theme::DIM)),
+        ]));
+    }
+    if let Some(activity) = live.activity.as_deref().filter(|text| !text.is_empty()) {
+        out.push(Line::from(vec![
+            Span::raw("  "),
+            Span::styled(sanitize(activity), Style::default().fg(crate::theme::DIM)),
+        ]));
+    }
+    for output in &live.command_outputs {
+        out.extend(live_command_lines(output, width));
+    }
+    out
+}
 fn wrap_text(
     text: &str,
     styles: &[(std::ops::Range<usize>, Style)],
@@ -2035,10 +2254,12 @@ mod tests {
     use projection::TranscriptItem;
     use projection::TranscriptItemId;
     use ratatui::backend::TestBackend;
+    use ratatui::style::Modifier;
     use ratatui::Terminal;
     use runtime::ActiveConversation;
 
     use super::is_noisy_detailed_row;
+    use super::live_lines;
     use super::LayoutLine;
     use super::TranscriptView;
 
@@ -2404,6 +2625,207 @@ line two"
         assert!(view.source_index.is_empty(), "navigation clears the index");
     }
 
+    fn live_state(blocks: Vec<runtime::LiveBlock>) -> Arc<runtime::LiveState> {
+        Arc::new(runtime::LiveState {
+            turn: Some("t-1".to_owned()),
+            blocks,
+            ..runtime::LiveState::default()
+        })
+    }
+
+    fn live_answer(text: &str) -> runtime::LiveBlock {
+        runtime::LiveBlock {
+            block_index: 0,
+            kind: runtime::LiveBlockKind::Text(harness_api::TextKind::Answer),
+            tool_name: None,
+            text: text.to_owned(),
+        }
+    }
+
+    #[test]
+    fn live_answer_and_reasoning_paint_in_distinct_styles() {
+        let reasoning = runtime::LiveBlock {
+            block_index: 1,
+            kind: runtime::LiveBlockKind::Text(harness_api::TextKind::Reasoning),
+            tool_name: None,
+            text: "why it works".to_owned(),
+        };
+        let lines = live_lines(
+            Some(&live_state(vec![live_answer("the answer"), reasoning])),
+            40,
+        );
+        let text: Vec<String> = lines
+            .iter()
+            .map(|line| {
+                line.spans
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect()
+            })
+            .collect();
+        assert!(
+            text.iter().any(|row| row.contains("the answer")),
+            "{text:?}"
+        );
+        assert!(
+            text.iter().any(|row| row.contains("why it works")),
+            "{text:?}"
+        );
+        let answer_fg = lines
+            .iter()
+            .flat_map(|line| line.spans.iter())
+            .find(|span| span.content.contains("the answer"))
+            .map(|span| span.style.fg);
+        let reasoning_span = lines
+            .iter()
+            .flat_map(|line| line.spans.iter())
+            .find(|span| span.content.contains("why it works"))
+            .expect("reasoning span");
+        assert_eq!(
+            answer_fg,
+            Some(Some(crate::theme::TEXT)),
+            "answer paints in body text"
+        );
+        assert_eq!(
+            reasoning_span.style.fg,
+            Some(crate::theme::DIM),
+            "reasoning paints dim"
+        );
+        assert!(
+            reasoning_span.style.add_modifier.contains(Modifier::ITALIC),
+            "reasoning paints italic"
+        );
+    }
+
+    #[test]
+    fn live_tool_tail_task_and_activity_paint_after_blocks() {
+        let mut state = (*live_state(vec![live_answer("hi")])).clone();
+        state.tool_tails.push(runtime::LiveToolTail {
+            tool_call_id: "call_1".to_owned(),
+            tail: "compiling\nlinking".to_owned(),
+        });
+        state.task_activities.push(runtime::LiveTaskActivity {
+            task: "task-9".to_owned(),
+            text: "running tests".to_owned(),
+        });
+        state.activity = Some("reading files".to_owned());
+        let lines = live_lines(Some(&state), 60);
+        let text: String = lines
+            .iter()
+            .flat_map(|line| line.spans.iter().map(|span| span.content.to_string()))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("compiling"), "{text}");
+        assert!(text.contains("linking"), "{text}");
+        assert!(
+            text.contains("task-9") && text.contains("running tests"),
+            "{text}"
+        );
+        assert!(text.contains("reading files"), "{text}");
+    }
+
+    #[test]
+    fn live_command_output_text_diff_and_other_render_in_view_vocabulary() {
+        let mut state = (*live_state(Vec::new())).clone();
+        state.command_outputs.push(runtime::CommandOutputView {
+            turn: None,
+            kind: harness_api::CommandOutputKind::Text,
+            title: "Permissions".to_owned(),
+            body: "readonly mode".to_owned(),
+            meta: harness_api::DataValue::Null,
+        });
+        state.command_outputs.push(runtime::CommandOutputView {
+            turn: None,
+            kind: harness_api::CommandOutputKind::Diff,
+            title: "Turn 1".to_owned(),
+            body: "@@ -1 +1 @@\n-old\n+new".to_owned(),
+            meta: harness_api::DataValue::Null,
+        });
+        state.command_outputs.push(runtime::CommandOutputView {
+            turn: None,
+            kind: harness_api::CommandOutputKind::Other("html".to_owned()),
+            title: "Page".to_owned(),
+            body: "<p>hi</p>".to_owned(),
+            meta: harness_api::DataValue::Null,
+        });
+        let lines = live_lines(Some(&state), 60);
+        let text: String = lines
+            .iter()
+            .map(|line| {
+                line.spans
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            text.contains("Permissions") && text.contains("readonly mode"),
+            "{text}"
+        );
+        assert!(
+            text.contains("Turn 1") && text.contains("+ new") && text.contains("- old"),
+            "{text}"
+        );
+        assert!(
+            text.contains("Page") && text.contains("html") && text.contains("<p>hi</p>"),
+            "{text}"
+        );
+        let title = lines
+            .iter()
+            .flat_map(|line| line.spans.iter())
+            .find(|span| span.content.contains("Permissions"))
+            .expect("title span");
+        assert_eq!(
+            title.style.fg,
+            Some(crate::theme::PERMISSION),
+            "command title uses the overlay title colour"
+        );
+        assert!(
+            title.style.add_modifier.contains(Modifier::BOLD),
+            "command title is bold"
+        );
+    }
+
+    #[test]
+    fn live_surface_paints_transiently_and_clears_without_touching_rows() {
+        let key = session("ses_a");
+        let mut view = TranscriptView::new();
+        let full = conversation_items(key, vec![item("a1", "committed")]);
+        view.apply(Some(&full), false, &[]);
+        let rows_before = view.state.ids().len();
+        view.set_live(Some(live_state(vec![live_answer("streaming words")])));
+        let mut terminal = Terminal::new(TestBackend::new(80, 10)).expect("test backend");
+        let paint = |view: &mut TranscriptView, terminal: &mut Terminal<TestBackend>| -> String {
+            terminal
+                .draw(|frame| view.render(frame, frame.area()))
+                .expect("draw");
+            let buffer = terminal.backend().buffer();
+            (0..buffer.area.height)
+                .map(|row| {
+                    (0..buffer.area.width)
+                        .filter_map(|column| buffer.cell((column, row)))
+                        .map(|cell| cell.symbol().to_owned())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let shown = paint(&mut view, &mut terminal);
+        assert!(shown.contains("streaming words"), "{shown}");
+        assert_eq!(
+            view.state.ids().len(),
+            rows_before,
+            "live text never becomes a row"
+        );
+        view.set_live(None);
+        let cleared = paint(&mut view, &mut terminal);
+        assert!(
+            !cleared.contains("streaming words"),
+            "turn end clears the live surface: {cleared}"
+        );
+        assert!(cleared.contains("committed"), "{cleared}");
+    }
     #[test]
     fn running_turn_marker_is_painted_inside_the_transcript_viewport() {
         let key = session("ses_a");
