@@ -163,6 +163,9 @@ enum Completion {
     /// Err carries the failure text for an error notice.
     Interrupt {
         session: SessionKey,
+        /// Identity of the press that spawned this dispatch; only
+        /// that press's pending entry may be settled by its failure.
+        press: u64,
         result: Result<(), String>,
     },
     /// Server files for an `@reference` query.
@@ -449,12 +452,35 @@ struct WelcomeCache {
     lines: std::sync::Arc<[ratatui::text::Line<'static>]>,
 }
 
+/// How long a dispatched interrupt may wait for a snapshot to confirm
+/// its outcome before the press expires unconfirmed. Confirmation is a
+/// snapshot away in practice; half a minute only guards a wedged turn.
+const PENDING_INTERRUPT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// One in-flight interrupt press awaiting snapshot confirmation.
+///
+/// `press` distinguishes successive presses on one session: a dispatch
+/// completion may only settle the press that spawned it, never a newer
+/// press that has since replaced it. `deadline` bounds the wait so a
+/// leaked or stale entry cannot announce an outcome for a later turn.
+/// `epoch` is the connection generation observed at press time; a
+/// reconnect on a new epoch expires the entry instead of confirming
+/// against facts from the old connection.
+#[derive(Clone, Copy, Debug)]
+struct PendingInterrupt {
+    press: u64,
+    deadline: Instant,
+    epoch: Option<identity::ConnectionEpoch>,
+}
+
 struct ParentConversation {
     session: SessionKey,
     transcript: TranscriptView,
-    /// The parent session's jobs as they stood when the child was opened.
-    /// The agent list is rooted at the parent, so it reads these while a
-    /// child is displayed instead of the child's own (usually empty) jobs.
+    /// The parent session's jobs retained when the child was opened and
+    /// reconciled against each new snapshot while the child is
+    /// displayed. The agent list is rooted at the parent, so it reads
+    /// these while a child is displayed instead of the child's own
+    /// (usually empty) jobs.
     jobs: JobsView,
 }
 
@@ -631,11 +657,18 @@ struct App {
     changes_focused: bool,
     creating: bool,
     interaction_pending: BTreeSet<SessionKey>,
-    /// Sessions with an interrupt the daemon accepted but no
-    /// snapshot has confirmed yet. The success notice waits
-    /// for the confirmed outcome; a dispatch failure removes
-    /// the entry and errors at once.
-    pending_interrupts: BTreeSet<SessionKey>,
+    /// Sessions with an interrupt press dispatched but not yet
+    /// confirmed by a snapshot, keyed by session with the press
+    /// identity, deadline and press-time epoch. An entry is recorded
+    /// only after `prepare_interrupt` succeeds and the dispatch is
+    /// spawned. The success notice waits for the confirmed outcome;
+    /// a dispatch failure settles only its own press. Entries expire
+    /// on their deadline, on a session or server switch, when the
+    /// session is absent from a ready snapshot, and on an epoch
+    /// change, so a stale press can never announce a later turn.
+    pending_interrupts: BTreeMap<SessionKey, PendingInterrupt>,
+    /// Monotonic identity of the next interrupt press.
+    interrupt_press: u64,
     queue_selection: Option<crate::queues::QueueIdentity>,
     queue_confirm: Option<crate::queues::QueueIdentity>,
     queue_pending: bool,
@@ -665,6 +698,11 @@ struct App {
     agent_hits: Vec<(Rect, AgentTarget)>,
     /// Root session currently watched for child activity (A8), if any.
     watched_root: Option<SessionKey>,
+    /// Last throttled `list_children` poll for the retained parent
+    /// while a child is displayed. The snapshot cannot name a sibling
+    /// the catalog has not listed yet, so discovering one takes an
+    /// explicit ask; this bounds how often refresh asks.
+    parent_children_listed_at: Option<Instant>,
     /// Server files matching the `@reference` being typed: the query they
     /// answer, the query last asked for, and the entries.
     mention_files: (String, String, Vec<harness_api::FsEntry>),
@@ -1187,7 +1225,8 @@ impl App {
             changes_focused: false,
             creating: false,
             interaction_pending: BTreeSet::new(),
-            pending_interrupts: BTreeSet::new(),
+            pending_interrupts: BTreeMap::new(),
+            interrupt_press: 0,
             queue_selection: None,
             queue_confirm: None,
             queue_pending: false,
@@ -1222,6 +1261,7 @@ impl App {
             agent_focus: None,
             agent_hits: Vec::new(),
             watched_root: None,
+            parent_children_listed_at: None,
         }
     }
 
@@ -1252,11 +1292,19 @@ impl App {
             // than copy from a frame that no longer matches the screen.
             self.selection = None;
         }
+        // A new epoch or a different server invalidates every press
+        // recorded against the old snapshot. The disconnect-to-None
+        // then reconnect-on-a-new-epoch gap (previous snapshot
+        // missing here) is closed by the press-time epoch check in
+        // note_pending_interrupts, which runs against the new
+        // snapshot below.
         if self
             .snapshot
             .as_ref()
             .zip(next.as_ref())
-            .is_some_and(|(previous, next)| previous.epoch != next.epoch)
+            .is_some_and(|(previous, next)| {
+                previous.epoch != next.epoch || previous.server != next.server
+            })
         {
             self.pending_interrupts.clear();
             self.close_changes();
@@ -1288,6 +1336,7 @@ impl App {
         }
         self.snapshot = next;
         self.note_pending_interrupts();
+        self.refresh_parent_jobs();
         let resolved = match self.snapshot.as_deref() {
             Some(snapshot) => self.requests.sync(
                 crate::requests::InboxSource {
@@ -2202,6 +2251,23 @@ impl App {
             .map(|summary| &summary.activity)
     }
 
+    /// Records a freshly dispatched interrupt press and returns its
+    /// identity. The deadline and the snapshot epoch observed now
+    /// bound and qualify the wait for confirmation.
+    fn track_pending_interrupt(&mut self, session: SessionKey) -> u64 {
+        self.interrupt_press = self.interrupt_press.wrapping_add(1);
+        let press = self.interrupt_press;
+        self.pending_interrupts.insert(
+            session,
+            PendingInterrupt {
+                press,
+                deadline: Instant::now() + PENDING_INTERRUPT_TIMEOUT,
+                epoch: self.snapshot.as_deref().map(|snapshot| snapshot.epoch),
+            },
+        );
+        press
+    }
+
     /// Shows the outcome of interrupts awaiting confirmation.
     /// A pending interrupt confirms only when the snapshot
     /// shows its session no longer working with
@@ -2211,19 +2277,45 @@ impl App {
     /// confirmed. While the session still works, or has
     /// reported no outcome yet, nothing is claimed and the
     /// entry stays pending.
+    ///
+    /// Expiry is silent except on deadline: an entry whose session
+    /// is absent from a ready snapshot, whose press-time epoch no
+    /// longer matches, or that outlives its deadline is removed so a
+    /// stale press can never announce a later turn. A deadline expiry
+    /// for the displayed session does claim "Interrupt not confirmed",
+    /// because the user is still looking at the turn that never ended.
     fn note_pending_interrupts(&mut self) {
         if self.pending_interrupts.is_empty() {
             return;
         }
-        let Some(snapshot) = self.snapshot.as_deref() else {
-            return;
-        };
-        if snapshot.status != runtime::ConnectionStatus::Ready {
-            return;
-        }
-        let mut resolved: Vec<(SessionKey, Notice)> = Vec::new();
-        for key in self.pending_interrupts.iter() {
+        let now = Instant::now();
+        // `None` settles silently (absent session, epoch change);
+        // `Some` carries the notice a confirmed or expired press shows.
+        let mut resolved: Vec<(SessionKey, Option<Notice>)> = Vec::new();
+        let ready = self
+            .snapshot
+            .as_deref()
+            .filter(|snapshot| snapshot.status == runtime::ConnectionStatus::Ready);
+        for (key, pending) in &self.pending_interrupts {
+            if now >= pending.deadline {
+                resolved.push((
+                    key.clone(),
+                    Some(Notice::error("Interrupt not confirmed".to_owned())),
+                ));
+                continue;
+            }
+            let Some(snapshot) = ready else {
+                continue;
+            };
+            if pending.epoch.is_some_and(|epoch| epoch != snapshot.epoch) {
+                resolved.push((key.clone(), None));
+                continue;
+            }
             let Some(summary) = snapshot.sessions.iter().find(|s| &s.key == key) else {
+                // Absent from a ready catalog: the session is gone or
+                // this snapshot is another server's. Drop the entry
+                // silently instead of announcing a later turn.
+                resolved.push((key.clone(), None));
                 continue;
             };
             if summary.activity.is_working() {
@@ -2231,12 +2323,12 @@ impl App {
             }
             match summary.last_execution {
                 Some(runtime::ExecutionResult::Interrupted) => {
-                    resolved.push((key.clone(), Notice::info("Interrupted".to_owned())));
+                    resolved.push((key.clone(), Some(Notice::info("Interrupted".to_owned()))));
                 }
                 Some(_) => {
                     resolved.push((
                         key.clone(),
-                        Notice::error("Interrupt not confirmed".to_owned()),
+                        Some(Notice::error("Interrupt not confirmed".to_owned())),
                     ));
                 }
                 None => continue,
@@ -2244,8 +2336,10 @@ impl App {
         }
         for (key, text) in resolved {
             self.pending_interrupts.remove(&key);
-            if self.session.as_ref() == Some(&key) {
-                self.notice = text;
+            if let Some(text) = text {
+                if self.session.as_ref() == Some(&key) {
+                    self.notice = text;
+                }
             }
         }
     }
@@ -2382,6 +2476,17 @@ impl App {
         if self.session.as_ref() != Some(&session) {
             self.activity_started = None;
             self.done_line = None;
+            // A press left pending on the session being left expires
+            // with the switch: switching away and back must not let
+            // it announce an outcome for whatever turn runs then. A
+            // server switch expires every press.
+            if let Some(leaving) = &self.session {
+                if leaving.server() != session.server() {
+                    self.pending_interrupts.clear();
+                } else {
+                    self.pending_interrupts.remove(leaving);
+                }
+            }
         }
         self.agent_focus = None;
         if !self.drafts.contains_key(&session) {
@@ -3027,6 +3132,30 @@ impl App {
         };
         if want == self.watched_root {
             self.list_missing_children(service).await;
+            // While a child is displayed, a sibling spawned after the
+            // child was opened is invisible to every snapshot fact
+            // (no summary, no child_activity entry) until the catalog
+            // lists the root's children. Poll that listing, throttled,
+            // so refresh_parent_jobs can reconcile the retained copy
+            // with reality instead of freezing it at open time.
+            if self.parent.is_some() {
+                let due = self
+                    .parent_children_listed_at
+                    .is_none_or(|at| at.elapsed() >= Duration::from_secs(1));
+                if due {
+                    self.parent_children_listed_at = Some(Instant::now());
+                    if let Some(root) = self.watched_root.clone() {
+                        if let Some(handle) = service
+                            .coordinator()
+                            .servers()
+                            .handle(root.server())
+                            .cloned()
+                        {
+                            let _ = handle.list_children(root).await;
+                        }
+                    }
+                }
+            }
             return;
         }
         let server = want.as_ref().map_or_else(
@@ -3044,10 +3173,18 @@ impl App {
                 let _ = handle.watch_children(old_root, false).await;
             }
         }
-        self.watched_root = want.clone();
+        // Record the new watch only once enabling it has succeeded.
+        // A failed enable (no handle, or the supervisor refused the
+        // command) leaves `watched_root` unset, so the early return
+        // above does not fire and the next refresh retries instead of
+        // assuming a watch that was never turned on.
         if let (Some(root), Some(server)) = (want, server) {
-            if let Some(handle) = service.coordinator().servers().handle(server).cloned() {
-                let _ = handle.watch_children(root, true).await;
+            let enabled = match service.coordinator().servers().handle(server).cloned() {
+                Some(handle) => handle.watch_children(root.clone(), true).await.is_ok(),
+                None => false,
+            };
+            if enabled {
+                self.watched_root = Some(root);
             }
         }
     }
@@ -3177,6 +3314,79 @@ impl App {
         Ok(())
     }
 
+    /// Reconciles the retained parent jobs with the current snapshot.
+    ///
+    /// While a child is displayed, `ServerSnapshot.jobs` describes the
+    /// child, so the parent view retained at open time would otherwise
+    /// freeze: new sibling subagents never appear and finished ones
+    /// still offer stop. The snapshot does carry the facts needed to
+    /// reconcile it: each session summary names its parent and whether
+    /// it is working, and `child_activity` (populated while the child
+    /// watch is enabled for the root) keys exactly the running
+    /// children. A summary that is present and not working marks its
+    /// job finished; a working summary or a `child_activity` entry
+    /// marks it running and synthesizes a row for a sibling the
+    /// retained view predates. Absent summaries change nothing here;
+    /// `list_missing_children` owns asking the server for them.
+    fn refresh_parent_jobs(&mut self) {
+        let Some(parent) = &self.parent else {
+            return;
+        };
+        let root = parent.session.clone();
+        let Some(snapshot) = &self.snapshot else {
+            return;
+        };
+        if snapshot.status != runtime::ConnectionStatus::Ready {
+            return;
+        }
+        let mut running: Vec<(SessionKey, String)> = Vec::new();
+        let mut finished: Vec<SessionKey> = Vec::new();
+        for summary in snapshot.sessions.iter() {
+            if summary.key == root || summary.parent.as_ref() != Some(root.session()) {
+                continue;
+            }
+            if summary.activity.is_working() || snapshot.child_activity.contains_key(&summary.key) {
+                running.push((summary.key.clone(), summary.title.clone()));
+            } else if summary.activity != runtime::SessionActivity::Unknown {
+                finished.push(summary.key.clone());
+            }
+        }
+        // Watched running children whose summary the catalog has not
+        // shown yet still belong in the parent list.
+        for key in snapshot.child_activity.keys() {
+            if key.server() == root.server()
+                && key != &root
+                && !running.iter().any(|(known, _)| known == key)
+                && !finished.contains(key)
+            {
+                running.push((key.clone(), key.session().as_str().to_owned()));
+            }
+        }
+        let Some(parent) = &mut self.parent else {
+            return;
+        };
+        for child in &finished {
+            parent
+                .jobs
+                .set_child_running(child.session().as_str(), false);
+        }
+        for (child, title) in &running {
+            let child_id = child.session().as_str().to_owned();
+            parent.jobs.set_child_running(&child_id, true);
+            parent.jobs.ensure_child_job(runtime::JobInfo {
+                id: format!("subagent:{child_id}"),
+                session_id: Some(root.session().clone()),
+                kind: "subagent".to_owned(),
+                status: "running".to_owned(),
+                title: Some(title.clone()),
+                command: None,
+                description: Some(title.clone()),
+                shell_id: None,
+                child_session_id: Some(child_id),
+            });
+        }
+    }
+
     fn refresh_jobs(&mut self) {
         let Some(session) = &self.session else { return };
         let Some(snapshot) = &self.snapshot else {
@@ -3192,6 +3402,10 @@ impl App {
         } else {
             self.jobs.update(session, &JobsState::Unavailable, &[]);
         }
+        // The Down handler reaches the agent list through here while a
+        // child is displayed, so refreshing only the child's own view
+        // must still reconcile the retained parent copy behind it.
+        self.refresh_parent_jobs();
     }
 
     fn background_tools(
@@ -6193,6 +6407,187 @@ mod tests {
             assert_eq!(app.session, Some(parent), "Main returns to the parent");
             service.shutdown().await.expect("shut down fixture client");
         }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn parent_jobs_reconcile_while_a_child_is_displayed() {
+            let directory = tempfile::tempdir().expect("temporary Margarita state");
+            let daemon = FakeDaemon::start(scenario())
+                .await
+                .expect("bind fake daemon");
+            let (mut service, server, parent) = service_for(directory.path(), daemon.socket_path());
+            service
+                .ready_snapshot(server)
+                .await
+                .expect("the Amaretto profile becomes ready");
+            let mut app = App::new(None, None);
+            let viewed = open_running_child(&mut app, &mut service, server, &parent).await;
+            assert!(
+                app.parent.is_some(),
+                "the retained parent view must exist while viewing a child"
+            );
+
+            // A new sibling starts while the first child is displayed.
+            // The retained parent jobs must pick it up instead of
+            // staying frozen at the moment the child was opened.
+            daemon.add_session(&spawned_child());
+            daemon
+                .append_event(
+                    PARENT,
+                    amaretto_proto::events::RESOURCE_STARTED,
+                    json!({"kind": "child", "id": SPAWNED, "name": "index the docs"}),
+                )
+                .expect("child spawn event");
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                app.refresh(&mut service, server).await;
+                let spawned_running = app.root_jobs().jobs().iter().any(|job| {
+                    job.child_session_id.as_deref() == Some(SPAWNED) && job.status == "running"
+                });
+                if spawned_running {
+                    break;
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "the new sibling never appeared in the retained parent jobs: {:?}",
+                    app.root_jobs()
+                        .jobs()
+                        .iter()
+                        .map(|job| (job.id.as_str(), job.status.as_str()))
+                        .collect::<Vec<_>>()
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            assert!(
+                app.agent_rows().iter().any(|row| matches!(
+                    row,
+                    crate::app::draw::AgentRowData::Child { child_key, .. }
+                        if child_key.session().as_str() == SPAWNED
+                )),
+                "the agent list shows the new sibling"
+            );
+
+            // Both children finish while the first is still displayed:
+            // neither may keep showing as running or offer stop.
+            for (child, turn) in [(CANCEL, "t-cancel"), (SPAWNED, "t-spawn")] {
+                daemon
+                    .append_event(
+                        child,
+                        amaretto_proto::events::TURN_ENDED,
+                        json!({"turn_id": turn, "reason": "end_turn"}),
+                    )
+                    .expect("child turn ends");
+                daemon.broadcast_state(child, state(TurnState::Idle));
+                daemon
+                    .append_event(
+                        PARENT,
+                        amaretto_proto::events::RESOURCE_ENDED,
+                        json!({"kind": "child", "id": child}),
+                    )
+                    .expect("child end event");
+            }
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                app.refresh(&mut service, server).await;
+                let still_running = app
+                    .root_jobs()
+                    .jobs()
+                    .iter()
+                    .filter(|job| {
+                        matches!(
+                            job.child_session_id.as_deref(),
+                            Some(CANCEL) | Some(SPAWNED)
+                        )
+                    })
+                    .any(|job| job.status == "running");
+                if !still_running {
+                    break;
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "finished children still show running in the retained parent jobs: {:?}",
+                    app.root_jobs()
+                        .jobs()
+                        .iter()
+                        .map(|job| (job.id.as_str(), job.status.as_str()))
+                        .collect::<Vec<_>>()
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            assert!(
+                !app.agent_rows().iter().any(|row| matches!(
+                    row,
+                    crate::app::draw::AgentRowData::Child { child_key, .. }
+                        if child_key.session().as_str() == CANCEL
+                            || child_key.session().as_str() == SPAWNED
+                )),
+                "finished children leave the agent list: {:?}",
+                app.agent_rows()
+            );
+            // And the finished child's row no longer offers stop.
+            app.root_jobs_mut().select(CANCEL);
+            let mut effects = JoinSet::new();
+            app.stop_selected_child(&service, &mut effects)
+                .expect("stop on a finished child is a no-op");
+            assert!(
+                effects.is_empty(),
+                "a finished child spawns no stop dispatch"
+            );
+            assert_eq!(app.session, Some(viewed));
+            service.shutdown().await.expect("shut down fixture client");
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn switching_away_expires_a_pending_interrupt() {
+            let directory = tempfile::tempdir().expect("temporary Margarita state");
+            let daemon = FakeDaemon::start(scenario())
+                .await
+                .expect("bind fake daemon");
+            let (mut service, server, parent) = service_for(directory.path(), daemon.socket_path());
+            service
+                .ready_snapshot(server)
+                .await
+                .expect("the Amaretto profile becomes ready");
+            let mut app = App::new(None, None);
+            app.open(&mut service, parent.clone())
+                .await
+                .expect("open the parent");
+            app.route = Route::Jobs;
+            jobs_until(&mut app, &mut service, server, |jobs| {
+                lists_status(jobs, DONE, "completed") && lists_status(jobs, CANCEL, "running")
+            })
+            .await;
+            wait_for_session(&mut app, &mut service, server, &child_key(server, DONE)).await;
+
+            // An interrupt press on the parent is in flight when the
+            // user switches away to a child and back. The press must
+            // expire at the switch, not announce the parent's next
+            // turn whenever it happens to end.
+            app.track_pending_interrupt(parent.clone());
+            app.jobs.select(DONE);
+            app.open_child(&mut service)
+                .await
+                .expect("open the completed child");
+            assert_eq!(app.session, Some(child_key(server, DONE)));
+            assert!(
+                app.pending_interrupts.is_empty(),
+                "switching away expires the parent press"
+            );
+            app.return_to_parent(&mut service)
+                .await
+                .expect("return to the parent");
+            assert_eq!(app.session, Some(parent));
+            app.notice.clear();
+            app.refresh(&mut service, server).await;
+            assert!(
+                app.pending_interrupts.is_empty(),
+                "switching back does not resurrect the press"
+            );
+            assert_ne!(
+                app.notice.text, "Interrupted",
+                "an expired press announces nothing on return"
+            );
+            service.shutdown().await.expect("shut down fixture client");
+        }
     }
 
     #[tokio::test]
@@ -7531,7 +7926,7 @@ mod tests {
         }
         let mut app = App::new(None, None);
         app.session = Some(key.clone());
-        app.pending_interrupts.insert(key.clone());
+        app.track_pending_interrupt(key.clone());
         app.snapshot = Some(snapshot_with(summary(
             &key,
             runtime::SessionActivity::Busy,
@@ -7544,7 +7939,7 @@ mod tests {
             app.notice
         );
         assert!(
-            app.pending_interrupts.contains(&key),
+            app.pending_interrupts.contains_key(&key),
             "still pending while working"
         );
         app.snapshot = Some(snapshot_with(summary(
@@ -7560,7 +7955,7 @@ mod tests {
             "confirmed outcome clears the pending entry"
         );
         app.notice.clear();
-        app.pending_interrupts.insert(key.clone());
+        app.track_pending_interrupt(key.clone());
         app.snapshot = Some(snapshot_with(summary(
             &key,
             runtime::SessionActivity::Idle,
@@ -7570,6 +7965,316 @@ mod tests {
         assert_eq!(app.notice.text, "Interrupt not confirmed");
         assert_eq!(app.notice.tone, super::Tone::Error);
         assert!(app.pending_interrupts.is_empty());
+    }
+
+    fn pending_summary(
+        key: &SessionKey,
+        activity: runtime::SessionActivity,
+        last: Option<runtime::ExecutionResult>,
+    ) -> runtime::SessionSummary {
+        runtime::SessionSummary {
+            revert: None,
+            key: key.clone(),
+            title: "fixture".to_owned(),
+            project_id: identity::ProjectId::try_new("project").expect("project"),
+            location: "/work".to_owned(),
+            parent: None,
+            updated_ms: 1,
+            agent: None,
+            pending_agent: None,
+            pending_model: None,
+            model: None,
+            cost: 0.0,
+            tokens: harness_api::Usage::default(),
+            outcome: None,
+            viewed: false,
+            idle_ms: None,
+            activity,
+            last_execution: last,
+            status_observed_ms: 0,
+            busy: false,
+            busy_ms: None,
+            archived: false,
+            binding: identity::BindingRevision::INITIAL,
+        }
+    }
+
+    fn pending_snapshot(
+        server: ServerId,
+        epoch: identity::ConnectionEpoch,
+        sessions: Vec<runtime::SessionSummary>,
+    ) -> Arc<runtime::ServerSnapshot> {
+        Arc::new(runtime::ServerSnapshot {
+            server,
+            epoch,
+            status: runtime::ConnectionStatus::Ready,
+            version: None,
+            server_now_ms: 0,
+            sessions: Arc::from(sessions),
+            resources: Arc::from(Vec::new()),
+            models: Arc::from(Vec::new()),
+            agents: Arc::from(Vec::new()),
+            commands: Arc::from(Vec::new()),
+            mcp_servers: Arc::from(Vec::new()),
+            location_catalogs: Arc::from(Vec::new()),
+            capabilities: runtime::Capabilities::default(),
+            prompt_policy: harness_api::PromptPolicy::default(),
+            inbox: Arc::from(Vec::new()),
+            compaction: None,
+            goal: Default::default(),
+            revert_phase: None,
+            jobs: Default::default(),
+            queue: None,
+            turn_work: None,
+            live: None,
+            live_revision: 0,
+            active: None,
+            permissions: Arc::from(Vec::new()),
+            forms: Arc::from(Vec::new()),
+            location_forms: Arc::from(Vec::new()),
+            shell_outputs: Arc::from(Vec::new()),
+            last_error: None,
+            transcript_revision: 0,
+            sessions_revision: 0,
+            resources_revision: 0,
+            interactions_revision: 0,
+            inbox_revision: 0,
+            catalog_revision: 0,
+            child_activity: Default::default(),
+            diagnostics: Arc::from(Vec::new()),
+            shell_output_revision: 0,
+            connection_revision: 0,
+            publication_revision: 0,
+        })
+    }
+
+    #[test]
+    fn pending_interrupt_expires_when_its_session_is_absent() {
+        let server = ServerId::new();
+        let key = SessionKey::new(server, SessionId::try_new("ses_gone").expect("fixture id"));
+        let mut app = App::new(None, None);
+        app.session = Some(key.clone());
+        app.track_pending_interrupt(key.clone());
+        // A ready snapshot that no longer lists the session: the press
+        // must expire silently instead of waiting to announce whatever
+        // a later turn does.
+        app.snapshot = Some(pending_snapshot(
+            server,
+            identity::ConnectionEpoch::INITIAL,
+            vec![],
+        ));
+        app.note_pending_interrupts();
+        assert!(
+            app.pending_interrupts.is_empty(),
+            "absent session expires the pending press"
+        );
+        assert!(app.notice.is_empty(), "absent expiry claims nothing");
+    }
+
+    #[test]
+    fn pending_interrupt_expires_on_its_deadline() {
+        let server = ServerId::new();
+        let key = SessionKey::new(server, SessionId::try_new("ses_slow").expect("fixture id"));
+        let mut app = App::new(None, None);
+        app.session = Some(key.clone());
+        app.track_pending_interrupt(key.clone());
+        app.pending_interrupts
+            .get_mut(&key)
+            .expect("tracked press")
+            .deadline = Instant::now() - Duration::from_secs(1);
+        app.snapshot = Some(pending_snapshot(
+            server,
+            identity::ConnectionEpoch::INITIAL,
+            vec![pending_summary(&key, runtime::SessionActivity::Busy, None)],
+        ));
+        app.note_pending_interrupts();
+        assert!(
+            app.pending_interrupts.is_empty(),
+            "an overdue press expires even while the turn still runs"
+        );
+        assert_eq!(app.notice.text, "Interrupt not confirmed");
+        assert_eq!(app.notice.tone, super::Tone::Error);
+    }
+
+    #[test]
+    fn pending_interrupt_expires_on_epoch_change() {
+        let server = ServerId::new();
+        let key = SessionKey::new(server, SessionId::try_new("ses_epoch").expect("fixture id"));
+        let mut app = App::new(None, None);
+        app.session = Some(key.clone());
+        app.snapshot = Some(pending_snapshot(
+            server,
+            identity::ConnectionEpoch::INITIAL,
+            vec![pending_summary(&key, runtime::SessionActivity::Busy, None)],
+        ));
+        app.track_pending_interrupt(key.clone());
+        // Reconnect on a new epoch, then a snapshot that would have
+        // confirmed against the old connection: the press must expire
+        // silently, never announce "Interrupted" from stale facts.
+        let next_epoch = identity::ConnectionEpoch::INITIAL
+            .checked_next()
+            .expect("next epoch");
+        app.snapshot = Some(pending_snapshot(
+            server,
+            next_epoch,
+            vec![pending_summary(
+                &key,
+                runtime::SessionActivity::Idle,
+                Some(runtime::ExecutionResult::Interrupted),
+            )],
+        ));
+        app.note_pending_interrupts();
+        assert!(app.pending_interrupts.is_empty());
+        assert!(
+            app.notice.is_empty(),
+            "a press from the old epoch confirms nothing: {:?}",
+            app.notice
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_interrupt_prepare_leaves_no_pending_entry() {
+        let fake = FakeServer::start(FakeConfig::long(1))
+            .await
+            .expect("fake OpenCode");
+        let (_state, mut service, _session) = connect_fake(&fake);
+        service
+            .ready_snapshot(_session.server())
+            .await
+            .expect("fake server ready");
+        let mut app = App::new(None, None);
+        let foreign = SessionKey::new(
+            ServerId::new(),
+            SessionId::try_new("ses_foreign").expect("fixture id"),
+        );
+        let mut effects = JoinSet::new();
+        let result = app.interrupt(&mut service, &mut effects, foreign);
+        assert!(result.is_err(), "preparing an unknown server must fail");
+        assert!(
+            app.pending_interrupts.is_empty(),
+            "a prepare failure leaves nothing pending to fire later"
+        );
+        service.shutdown().await.expect("shut down fixture client");
+    }
+
+    #[tokio::test]
+    async fn a_dispatch_error_settles_only_its_own_press() {
+        let fake = FakeServer::start(FakeConfig::long(1))
+            .await
+            .expect("fake OpenCode");
+        let (_state, mut service, session) = connect_fake(&fake);
+        let server = session.server();
+        service
+            .ready_snapshot(server)
+            .await
+            .expect("fake server ready");
+        let mut app = App::new(None, None);
+        app.session = Some(session.clone());
+        let first = app.track_pending_interrupt(session.clone());
+        let second = app.track_pending_interrupt(session.clone());
+        // The first press fails after the second replaced it: the
+        // newer press's entry and outcome stay untouched.
+        app.complete(
+            &mut service,
+            Completion::Interrupt {
+                session: session.clone(),
+                press: first,
+                result: Err("dispatch failed".to_owned()),
+            },
+        )
+        .await;
+        assert_eq!(
+            app.pending_interrupts
+                .get(&session)
+                .map(|pending| pending.press),
+            Some(second),
+            "a superseded press must not remove the newer entry"
+        );
+        assert!(
+            app.notice.is_empty(),
+            "a superseded press claims nothing: {:?}",
+            app.notice
+        );
+        // Confirmation lands, then the same press's late dispatch
+        // error arrives: it must not overwrite the confirmed notice.
+        app.snapshot = Some(pending_snapshot(
+            server,
+            identity::ConnectionEpoch::INITIAL,
+            vec![pending_summary(
+                &session,
+                runtime::SessionActivity::Idle,
+                Some(runtime::ExecutionResult::Interrupted),
+            )],
+        ));
+        app.note_pending_interrupts();
+        assert_eq!(app.notice.text, "Interrupted");
+        app.complete(
+            &mut service,
+            Completion::Interrupt {
+                session: session.clone(),
+                press: second,
+                result: Err("late dispatch failure".to_owned()),
+            },
+        )
+        .await;
+        assert_eq!(
+            app.notice.text, "Interrupted",
+            "a late dispatch error must not overwrite a confirmed outcome"
+        );
+        service.shutdown().await.expect("shut down fixture client");
+    }
+
+    #[tokio::test]
+    async fn a_failed_child_watch_enable_is_retried_on_the_next_refresh() {
+        let fake = FakeServer::start(FakeConfig::long(1))
+            .await
+            .expect("fake OpenCode");
+        let (_state, mut service, session) = connect_fake(&fake);
+        let server = session.server();
+        service
+            .ready_snapshot(server)
+            .await
+            .expect("fake server ready");
+        let running_child = runtime::JobInfo {
+            id: "job_child".to_owned(),
+            session_id: None,
+            kind: "subagent".to_owned(),
+            status: "running".to_owned(),
+            title: None,
+            command: None,
+            description: None,
+            shell_id: None,
+            child_session_id: Some("ses_child_of_root".to_owned()),
+        };
+        let mut app = App::new(None, None);
+        // Root on a server with no attached handle: enabling the watch
+        // cannot succeed, so watched_root must stay unset and the next
+        // refresh must retry rather than early-return forever.
+        let foreign_root = SessionKey::new(
+            ServerId::new(),
+            SessionId::try_new("ses_foreign_root").expect("fixture id"),
+        );
+        app.session = Some(foreign_root.clone());
+        app.jobs.update(
+            &foreign_root,
+            &runtime::JobsState::Confirmed(vec![running_child.clone()]),
+            &[],
+        );
+        app.sync_child_watch(&mut service).await;
+        assert_eq!(
+            app.watched_root, None,
+            "a failed enable must not be recorded as watching"
+        );
+        // The retry against the attached server records the watch.
+        app.session = Some(session.clone());
+        app.jobs.update(
+            &session,
+            &runtime::JobsState::Confirmed(vec![running_child]),
+            &[],
+        );
+        app.sync_child_watch(&mut service).await;
+        assert_eq!(app.watched_root, Some(session));
+        service.shutdown().await.expect("shut down fixture client");
     }
 
     #[test]

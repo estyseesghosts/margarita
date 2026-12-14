@@ -1089,20 +1089,25 @@ impl App {
         effects: &mut JoinSet<Completion>,
         session: SessionKey,
     ) -> Result<()> {
-        // Recorded before dispatch: a daemon ack is not a
-        // stopped turn. Success shows no notice here; the
-        // outcome notice waits for the snapshot confirmation
-        // in note_pending_interrupts. A dispatch failure
-        // removes the entry and errors in the completion arm.
-        self.pending_interrupts.insert(session.clone());
+        // Prepared first: a prepare failure must leave no pending
+        // entry behind. Once prepared, the press is recorded before
+        // dispatch: a daemon ack is not a stopped turn. Success shows
+        // no notice here; the outcome notice waits for the snapshot
+        // confirmation in note_pending_interrupts. A dispatch failure
+        // settles only its own press in the completion arm.
         let prepared = service.coordinator_mut().prepare_interrupt(&session)?;
+        let press = self.track_pending_interrupt(session.clone());
         effects.spawn(async move {
             let result = prepared
                 .dispatch()
                 .await
                 .result
                 .map_err(|error| error.to_string());
-            Completion::Interrupt { session, result }
+            Completion::Interrupt {
+                session,
+                press,
+                result,
+            }
         });
         Ok(())
     }
@@ -3790,11 +3795,26 @@ Reply with the numbered steps only; do not start working yet.";
                     self.notice = text;
                 }
             }
-            Completion::Interrupt { session, result } => {
+            Completion::Interrupt {
+                session,
+                press,
+                result,
+            } => {
                 if let Err(error) = result {
-                    self.pending_interrupts.remove(&session);
-                    if self.session.as_ref() == Some(&session) {
-                        self.notice = Notice::error(error);
+                    // Settle only this press. A snapshot may already
+                    // have confirmed it (the entry is gone, and its
+                    // notice must not be overwritten by this late
+                    // failure), or a newer press may have replaced it
+                    // (its entry and pending outcome stay untouched).
+                    let own_press = self
+                        .pending_interrupts
+                        .get(&session)
+                        .is_some_and(|pending| pending.press == press);
+                    if own_press {
+                        self.pending_interrupts.remove(&session);
+                        if self.session.as_ref() == Some(&session) {
+                            self.notice = Notice::error(error);
+                        }
                     }
                 }
                 // Ok: the daemon accepted the interrupt. Say

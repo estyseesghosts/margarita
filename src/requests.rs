@@ -239,13 +239,18 @@ impl RequestInbox {
     /// The root of `session`'s tree: itself when it has no recorded
     /// parent (a root, or a session the catalog has not shown yet), else
     /// the top of its parent chain. A cycle stops the walk at the
-    /// revisited session instead of looping.
+    /// smallest session in the visited set, so every member of one
+    /// cycle shares a single canonical root.
     fn tree_root(&self, session: &SessionKey) -> SessionKey {
         let mut current = session.clone();
         let mut visited: BTreeSet<SessionKey> = BTreeSet::new();
         loop {
             if !visited.insert(current.clone()) {
-                return current;
+                return visited
+                    .iter()
+                    .next()
+                    .cloned()
+                    .unwrap_or_else(|| current.clone());
             }
             match self.parents.get(&current) {
                 Some(parent) => current = parent.clone(),
@@ -589,6 +594,29 @@ mod tests {
             forms,
             location_forms,
         }
+    }
+
+    #[test]
+    fn a_three_node_parent_cycle_shares_one_canonical_root() {
+        let server = ServerId::new();
+        let a = session(server, "ses_a");
+        let b = session(server, "ses_b");
+        let c = session(server, "ses_c");
+        // A -> B -> C -> A: no member is its own root under the old
+        // revisit rule, so same_tree(A, B) was false inside one cycle.
+        let sessions = [
+            summary(&a, Some(b.session().clone())),
+            summary(&b, Some(c.session().clone())),
+            summary(&c, Some(a.session().clone())),
+        ];
+        let mut inbox = RequestInbox::default();
+        inbox.sync(source(&sessions, &[], &[], &[]), Some(&a));
+        assert_eq!(inbox.tree_root(&a), a);
+        assert_eq!(inbox.tree_root(&b), a);
+        assert_eq!(inbox.tree_root(&c), a);
+        assert!(inbox.same_tree(&a, &b));
+        assert!(inbox.same_tree(&b, &c));
+        assert!(inbox.same_tree(&a, &c));
     }
 
     #[test]

@@ -76,6 +76,11 @@ impl App {
         }
         self.frame_queued = None;
         self.frame_goal_badge = None;
+        // The agent list is drawn from the retained parent jobs while
+        // a child is displayed; reconcile them first so this frame
+        // never paints a finished child as running (or misses a new
+        // sibling). No-op without a retained parent.
+        self.refresh_parent_jobs();
         let area = frame.area();
         self.overlay_area = Rect::default();
         // Build the overlay body once, before any base paint, and

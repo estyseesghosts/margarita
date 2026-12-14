@@ -117,6 +117,56 @@ impl JobsView {
         self.clamp_output_offset();
     }
 
+    /// Marks every subagent job for `child_session_id` running or finished.
+    ///
+    /// Used to reconcile a retained parent view against facts learned
+    /// while a child is displayed: a child the snapshot no longer
+    /// shows working stops offering stop actions, and one working
+    /// again becomes stoppable. Selection is re-clamped afterwards.
+    pub(crate) fn set_child_running(&mut self, child_session_id: &str, running: bool) {
+        for job in &mut self.jobs {
+            if job.child_session_id.as_deref() == Some(child_session_id) {
+                job.status = if running { "running" } else { "completed" }.to_owned();
+            }
+        }
+        self.selected = if self.jobs.is_empty() {
+            0
+        } else {
+            self.selected.min(self.jobs.len() - 1)
+        };
+        self.selected_id = self.selected_job().map(|job| job.id.clone());
+    }
+
+    /// Adds `job` when no held job already names its child session.
+    ///
+    /// Synthesizes a running subagent row for a sibling the retained
+    /// parent view predates. Returns whether the job was added.
+    pub(crate) fn ensure_child_job(&mut self, job: JobInfo) -> bool {
+        let Some(child) = job.child_session_id.as_deref() else {
+            return false;
+        };
+        if self
+            .jobs
+            .iter()
+            .any(|held| held.child_session_id.as_deref() == Some(child))
+        {
+            return false;
+        }
+        // Keep the selected job stable across the insert, matching
+        // `update` ordering (shells, agents, others; running first).
+        let prior_id = self.selected_job().map(|job| job.id.clone());
+        self.jobs.push(job);
+        self.jobs
+            .sort_by_key(|job| (kind_rank(&job.kind), job.status != "running"));
+        if let Some(prior) = &prior_id {
+            if let Some(index) = self.jobs.iter().position(|job| &job.id == prior) {
+                self.selected = index;
+            }
+        }
+        self.selected_id = self.selected_job().map(|job| job.id.clone());
+        true
+    }
+
     /// Moves focus among the current session's jobs without wrapping.
     pub fn move_selection(&mut self, delta: i32) {
         if self.jobs.is_empty() {
