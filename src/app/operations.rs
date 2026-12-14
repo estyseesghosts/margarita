@@ -328,7 +328,7 @@ impl App {
                     LocalInvocation::Agent(None) => self.open_catalog(CatalogKind::Agent)?,
                     LocalInvocation::Model(None) => self.open_catalog(CatalogKind::Model)?,
                     LocalInvocation::Interrupt => {
-                        Self::interrupt(service, effects, session.clone())?
+                        self.interrupt(service, effects, session.clone())?
                     }
                     LocalInvocation::CopyLastResponse => {
                         self.notice = self.copy_last_response(); // Notice already carries tone
@@ -1084,20 +1084,25 @@ impl App {
     }
 
     pub(super) fn interrupt(
+        &mut self,
         service: &mut ClientService,
         effects: &mut JoinSet<Completion>,
         session: SessionKey,
     ) -> Result<()> {
+        // Recorded before dispatch: a daemon ack is not a
+        // stopped turn. Success shows no notice here; the
+        // outcome notice waits for the snapshot confirmation
+        // in note_pending_interrupts. A dispatch failure
+        // removes the entry and errors in the completion arm.
+        self.pending_interrupts.insert(session.clone());
         let prepared = service.coordinator_mut().prepare_interrupt(&session)?;
         effects.spawn(async move {
-            let text = match prepared.dispatch().await.result {
-                Ok(()) => Notice::info("Interrupt requested".to_owned()),
-                Err(error) => Notice::error(error.to_string()),
-            };
-            Completion::Notice {
-                session: Some(session),
-                text,
-            }
+            let result = prepared
+                .dispatch()
+                .await
+                .result
+                .map_err(|error| error.to_string());
+            Completion::Interrupt { session, result }
         });
         Ok(())
     }
@@ -3784,6 +3789,17 @@ Reply with the numbered steps only; do not start working yet.";
                 if session == self.session {
                     self.notice = text;
                 }
+            }
+            Completion::Interrupt { session, result } => {
+                if let Err(error) = result {
+                    self.pending_interrupts.remove(&session);
+                    if self.session.as_ref() == Some(&session) {
+                        self.notice = Notice::error(error);
+                    }
+                }
+                // Ok: the daemon accepted the interrupt. Say
+                // nothing yet; refresh confirms or refuses the
+                // outcome from the next snapshot.
             }
             Completion::MentionFiles { query, result } => {
                 if query == self.mention_files.1 {

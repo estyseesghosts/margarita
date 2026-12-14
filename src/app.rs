@@ -156,6 +156,15 @@ enum Completion {
         session: Option<SessionKey>,
         text: Notice,
     },
+    /// An Esc/Ctrl+C interrupt dispatch finished. Ok means
+    /// only that the daemon accepted the request: no notice
+    /// is shown until a snapshot confirms the turn actually
+    /// ended interrupted (see note_pending_interrupts).
+    /// Err carries the failure text for an error notice.
+    Interrupt {
+        session: SessionKey,
+        result: Result<(), String>,
+    },
     /// Server files for an `@reference` query.
     MentionFiles {
         query: String,
@@ -622,6 +631,11 @@ struct App {
     changes_focused: bool,
     creating: bool,
     interaction_pending: BTreeSet<SessionKey>,
+    /// Sessions with an interrupt the daemon accepted but no
+    /// snapshot has confirmed yet. The success notice waits
+    /// for the confirmed outcome; a dispatch failure removes
+    /// the entry and errors at once.
+    pending_interrupts: BTreeSet<SessionKey>,
     queue_selection: Option<crate::queues::QueueIdentity>,
     queue_confirm: Option<crate::queues::QueueIdentity>,
     queue_pending: bool,
@@ -1173,6 +1187,7 @@ impl App {
             changes_focused: false,
             creating: false,
             interaction_pending: BTreeSet::new(),
+            pending_interrupts: BTreeSet::new(),
             queue_selection: None,
             queue_confirm: None,
             queue_pending: false,
@@ -1243,6 +1258,7 @@ impl App {
             .zip(next.as_ref())
             .is_some_and(|(previous, next)| previous.epoch != next.epoch)
         {
+            self.pending_interrupts.clear();
             self.close_changes();
             self.close_overlay();
             self.queue_selection = None;
@@ -1271,6 +1287,7 @@ impl App {
             }
         }
         self.snapshot = next;
+        self.note_pending_interrupts();
         let resolved = match self.snapshot.as_deref() {
             Some(snapshot) => self.requests.sync(
                 crate::requests::InboxSource {
@@ -1410,7 +1427,7 @@ impl App {
         if running {
             self.exit_armed = false;
             if let Some(session) = self.session.clone() {
-                Self::interrupt(service, effects, session)?;
+                self.interrupt(service, effects, session)?;
             }
             return Ok(CtrlC::Handled);
         }
@@ -2183,6 +2200,54 @@ impl App {
             .iter()
             .find(|summary| &summary.key == session)
             .map(|summary| &summary.activity)
+    }
+
+    /// Shows the outcome of interrupts awaiting confirmation.
+    /// A pending interrupt confirms only when the snapshot
+    /// shows its session no longer working with
+    /// last_execution Interrupted (the server turn-ended
+    /// outcome, projected). A turn that ended any other way
+    /// is an error notice, plainly: the interrupt was not
+    /// confirmed. While the session still works, or has
+    /// reported no outcome yet, nothing is claimed and the
+    /// entry stays pending.
+    fn note_pending_interrupts(&mut self) {
+        if self.pending_interrupts.is_empty() {
+            return;
+        }
+        let Some(snapshot) = self.snapshot.as_deref() else {
+            return;
+        };
+        if snapshot.status != runtime::ConnectionStatus::Ready {
+            return;
+        }
+        let mut resolved: Vec<(SessionKey, Notice)> = Vec::new();
+        for key in self.pending_interrupts.iter() {
+            let Some(summary) = snapshot.sessions.iter().find(|s| &s.key == key) else {
+                continue;
+            };
+            if summary.activity.is_working() {
+                continue;
+            }
+            match summary.last_execution {
+                Some(runtime::ExecutionResult::Interrupted) => {
+                    resolved.push((key.clone(), Notice::info("Interrupted".to_owned())));
+                }
+                Some(_) => {
+                    resolved.push((
+                        key.clone(),
+                        Notice::error("Interrupt not confirmed".to_owned()),
+                    ));
+                }
+                None => continue,
+            }
+        }
+        for (key, text) in resolved {
+            self.pending_interrupts.remove(&key);
+            if self.session.as_ref() == Some(&key) {
+                self.notice = text;
+            }
+        }
     }
 
     /// Done-line facts for the just-finished turn (C2-07); None without a start.
@@ -7379,6 +7444,132 @@ mod tests {
         );
         assert_eq!(app.notice.tone, super::Tone::Error);
         service.shutdown().await.expect("shut down fixture client");
+    }
+
+    #[test]
+    fn interrupt_notice_waits_for_the_confirmed_outcome() {
+        // Esc must not claim success at daemon ack time. The
+        // notice appears only when a snapshot confirms the
+        // turn ended interrupted; any other outcome is an
+        // error, and a still-working session says nothing.
+        let server = ServerId::new();
+        let key = SessionKey::new(server, SessionId::try_new("ses_cut").expect("fixture id"));
+        fn summary(
+            key: &SessionKey,
+            activity: runtime::SessionActivity,
+            last: Option<runtime::ExecutionResult>,
+        ) -> runtime::SessionSummary {
+            runtime::SessionSummary {
+                revert: None,
+                key: key.clone(),
+                title: "fixture".to_owned(),
+                project_id: identity::ProjectId::try_new("project").expect("project"),
+                location: "/work".to_owned(),
+                parent: None,
+                updated_ms: 1,
+                agent: None,
+                pending_agent: None,
+                pending_model: None,
+                model: None,
+                cost: 0.0,
+                tokens: harness_api::Usage::default(),
+                outcome: None,
+                viewed: false,
+                idle_ms: None,
+                activity,
+                last_execution: last,
+                status_observed_ms: 0,
+                busy: false,
+                busy_ms: None,
+                archived: false,
+                binding: identity::BindingRevision::INITIAL,
+            }
+        }
+        fn snapshot_with(summary: runtime::SessionSummary) -> Arc<runtime::ServerSnapshot> {
+            Arc::new(runtime::ServerSnapshot {
+                server: summary.key.server(),
+                epoch: identity::ConnectionEpoch::INITIAL,
+                status: runtime::ConnectionStatus::Ready,
+                version: None,
+                server_now_ms: 0,
+                sessions: Arc::from(vec![summary]),
+                resources: Arc::from(Vec::new()),
+                models: Arc::from(Vec::new()),
+                agents: Arc::from(Vec::new()),
+                commands: Arc::from(Vec::new()),
+                mcp_servers: Arc::from(Vec::new()),
+                location_catalogs: Arc::from(Vec::new()),
+                capabilities: runtime::Capabilities::default(),
+                prompt_policy: harness_api::PromptPolicy::default(),
+                inbox: Arc::from(Vec::new()),
+                compaction: None,
+                goal: Default::default(),
+                revert_phase: None,
+                jobs: Default::default(),
+                queue: None,
+                turn_work: None,
+                live: None,
+                live_revision: 0,
+                active: None,
+                permissions: Arc::from(Vec::new()),
+                forms: Arc::from(Vec::new()),
+                location_forms: Arc::from(Vec::new()),
+                shell_outputs: Arc::from(Vec::new()),
+                last_error: None,
+                transcript_revision: 0,
+                sessions_revision: 0,
+                resources_revision: 0,
+                interactions_revision: 0,
+                inbox_revision: 0,
+                catalog_revision: 0,
+                child_activity: Default::default(),
+                diagnostics: Arc::from(Vec::new()),
+                shell_output_revision: 0,
+                connection_revision: 0,
+                publication_revision: 0,
+            })
+        }
+        let mut app = App::new(None, None);
+        app.session = Some(key.clone());
+        app.pending_interrupts.insert(key.clone());
+        app.snapshot = Some(snapshot_with(summary(
+            &key,
+            runtime::SessionActivity::Busy,
+            Some(runtime::ExecutionResult::Interrupted),
+        )));
+        app.note_pending_interrupts();
+        assert!(
+            app.notice.is_empty(),
+            "no success claim while the turn still runs: {:?}",
+            app.notice
+        );
+        assert!(
+            app.pending_interrupts.contains(&key),
+            "still pending while working"
+        );
+        app.snapshot = Some(snapshot_with(summary(
+            &key,
+            runtime::SessionActivity::Idle,
+            Some(runtime::ExecutionResult::Interrupted),
+        )));
+        app.note_pending_interrupts();
+        assert_eq!(app.notice.text, "Interrupted");
+        assert_eq!(app.notice.tone, super::Tone::Info);
+        assert!(
+            app.pending_interrupts.is_empty(),
+            "confirmed outcome clears the pending entry"
+        );
+        app.notice.clear();
+        app.pending_interrupts.insert(key.clone());
+        app.snapshot = Some(snapshot_with(summary(
+            &key,
+            runtime::SessionActivity::Idle,
+            Some(runtime::ExecutionResult::Succeeded),
+        )));
+        app.note_pending_interrupts();
+        assert_eq!(app.notice.text, "Interrupt not confirmed");
+        assert_eq!(app.notice.tone, super::Tone::Error);
+        assert!(app.pending_interrupts.is_empty());
     }
 
     #[test]

@@ -343,7 +343,7 @@ impl App {
                     .is_some_and(SessionActivity::is_working)
                 {
                     if let Some(session) = self.session.clone() {
-                        Self::interrupt(service, effects, session)?;
+                        self.interrupt(service, effects, session)?;
                     }
                 } else if !self.draft_is_empty() {
                     // Double Esc clears the draft; the first press only arms.
