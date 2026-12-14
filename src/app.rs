@@ -8183,7 +8183,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn conversation_only_rewind_forks_without_staging_files() {
+    async fn conversation_only_rewind_uses_the_staged_path() {
         let fake = FakeServer::start(FakeConfig::long(2))
             .await
             .expect("fake OpenCode");
@@ -8212,48 +8212,59 @@ mod tests {
         drain_effects(&mut app, &mut service, &mut effects).await;
         let conversation_only = match &app.route {
             Route::Rewind(view) => view.conversation_only(),
-            Route::Conversation
-            | Route::Overview
-            | Route::Help
-            | Route::Status
-            | Route::Catalog(_)
-            | Route::History(_)
-            | Route::Plan(_)
-            | Route::Review(_)
-            | Route::Usage
-            | Route::Queue
-            | Route::Requests
-            | Route::Export(_)
-            | Route::Search(_)
-            | Route::Question(_)
-            | Route::Permission(_)
-            | Route::Jobs => false,
+            _ => false,
         };
         assert!(conversation_only, "the o key selects conversation-only");
         app.key(&mut service, &mut effects, server, &location, key('s'))
             .await
-            .expect("fork the conversation");
+            .expect("stage conversation-only");
+        drain_effects(&mut app, &mut service, &mut effects).await;
+        let staged = match &app.route {
+            Route::Rewind(view) => view.staged().cloned(),
+            _ => None,
+        };
+        assert!(
+            staged.is_some(),
+            "conversation-only stages through the staged path, notice: {:?}",
+            app.notice.text
+        );
+        {
+            let state = fake.state();
+            let state = state.lock().await;
+            assert_eq!(
+                state.config.revert_steps,
+                ["stage"],
+                "the stage reached the backend, not a plain fork"
+            );
+            assert_eq!(
+                state.config.sessions.len(),
+                sessions_before,
+                "staging a conversation-only rewind forks nothing"
+            );
+        }
+        app.key(&mut service, &mut effects, server, &location, key('c'))
+            .await
+            .expect("commit conversation-only");
         drain_effects(&mut app, &mut service, &mut effects).await;
         {
             let state = fake.state();
             let state = state.lock().await;
-            assert!(
-                state.config.revert_steps.is_empty(),
-                "conversation-only never stages or commits files: {:?}",
-                state.config.revert_steps
+            assert_eq!(
+                state.config.revert_steps,
+                ["stage", "commit"],
+                "the conversation-only commit went through the staged commit"
             );
             assert!(state.admitted_prompts.is_empty());
             assert_eq!(
                 state.config.sessions.len(),
-                sessions_before + 1,
-                "the fork created exactly one new session"
+                sessions_before,
+                "no fork session was created on this harness"
             );
         }
-        assert_ne!(
+        assert_eq!(
             app.session.as_ref(),
             Some(&session),
-            "a conversation-only rewind lands in the fork (notice: {:?})",
-            app.notice.text
+            "the source session stays visible after the commit"
         );
         service.shutdown().await.expect("shut down fixture client");
     }
@@ -8288,8 +8299,43 @@ mod tests {
             Route::Rewind(view) => view.staged().cloned(),
             _ => None,
         }
-        .expect("the stage is confirmed before the conflict");
-        // The commit stops on changed files; the refusal names them.
+        .expect("the stage is confirmed before the commit guard check");
+
+        // While the commit is in flight, a second commit key does not
+        // dispatch again.
+        app.key(&mut service, &mut effects, server, &location, key('c'))
+            .await
+            .expect("commit rewind");
+        app.key(&mut service, &mut effects, server, &location, key('c'))
+            .await
+            .expect("second commit key while pending");
+        assert_eq!(
+            effects.len(),
+            1,
+            "only the in-flight commit is pending; the guard held the second key"
+        );
+        drain_effects(&mut app, &mut service, &mut effects).await;
+
+        // Stage again for the conflict leg.
+        app.key(&mut service, &mut effects, server, &location, key('s'))
+            .await
+            .expect("stage rewind again");
+        drain_effects(&mut app, &mut service, &mut effects).await;
+        let boundary = match &app.route {
+            Route::Rewind(view) => view.staged().cloned(),
+            _ => None,
+        }
+        .unwrap_or(boundary);
+        // The commit stops on changed files; the refusal names them
+        // typed on the outcome and in the backend message.
+        let backend_error = harness_api::BackendError::rewind_conflict(vec![
+            "src/a.rs".to_owned(),
+            "src/b.rs".to_owned(),
+        ]);
+        let mut outcome = runtime::RevertOutcome::new(runtime::CommandOutcome::Rejected {
+            reason: backend_error.message.clone(),
+        });
+        outcome.conflicts = backend_error.conflicts.clone();
         app.complete(
             &mut service,
             Completion::Revert {
@@ -8299,12 +8345,7 @@ mod tests {
                     client_core::OperationId::new(41),
                     client_core::OperationKind::Revert,
                     Some(session.clone()),
-                    Ok(runtime::RevertOutcome::new(
-                        runtime::CommandOutcome::Rejected {
-                            reason: "rewind conflicts with changed files: src/a.rs, src/b.rs"
-                                .to_owned(),
-                        },
-                    )),
+                    Ok(outcome),
                 ),
             },
         )
@@ -8316,7 +8357,7 @@ mod tests {
         assert_eq!(
             conflict,
             Some(vec!["src/a.rs".to_owned(), "src/b.rs".to_owned()]),
-            "the blocking files are kept for the retry"
+            "the typed blocking files are kept for the retry"
         );
         app.key(&mut service, &mut effects, server, &location, key('f'))
             .await
@@ -8327,7 +8368,7 @@ mod tests {
             let state = state.lock().await;
             assert_eq!(
                 state.config.revert_steps,
-                ["stage", "commit"],
+                ["stage", "commit", "stage", "commit"],
                 "the force retry redispatches exactly one commit"
             );
             assert!(state.admitted_prompts.is_empty());
@@ -8338,6 +8379,23 @@ mod tests {
         };
         assert_eq!(conflict, None, "a settled retry clears the conflict");
         service.shutdown().await.expect("shut down fixture client");
+    }
+
+    #[test]
+    fn conflict_parser_reads_the_real_backend_message_shape() {
+        let error = harness_api::BackendError::rewind_conflict(vec![
+            "src/a.rs".to_owned(),
+            "src/b.rs".to_owned(),
+        ]);
+        assert_eq!(
+            super::operations::rewind_conflict_files(&error.message),
+            Some(error.conflicts.clone()),
+            "the display fallback parses the names the backend message carries"
+        );
+        assert_eq!(
+            super::operations::rewind_conflict_files("rewind is unavailable"),
+            None
+        );
     }
 
     #[tokio::test]
@@ -8358,6 +8416,31 @@ mod tests {
         open_loaded_idle(&fake, &mut app, &mut service, server).await;
 
         let mut effects = JoinSet::new();
+        // Malformed arguments are screened before dispatch: nothing
+        // reaches the server for either command.
+        submit_text(&mut app, &mut service, &mut effects, "/undo soon").await;
+        drain_effects(&mut app, &mut service, &mut effects).await;
+        assert!(
+            app.notice.text.contains("Usage: /undo"),
+            "malformed undo is refused with usage: {:?}",
+            app.notice.text
+        );
+        submit_text(&mut app, &mut service, &mut effects, "/redo now").await;
+        drain_effects(&mut app, &mut service, &mut effects).await;
+        assert!(
+            app.notice.text.contains("Usage: /redo"),
+            "redo with arguments is refused with usage: {:?}",
+            app.notice.text
+        );
+        {
+            let state = fake.state();
+            let state = state.lock().await;
+            assert!(
+                state.command_runs.is_empty(),
+                "malformed undo/redo dispatched nothing: {:?}",
+                state.command_runs
+            );
+        }
         submit_text(&mut app, &mut service, &mut effects, "/undo 2").await;
         drain_effects(&mut app, &mut service, &mut effects).await;
         submit_text(&mut app, &mut service, &mut effects, "/redo").await;

@@ -89,6 +89,22 @@ pub(crate) fn parse(input: &str) -> Option<LocalExtension> {
     }
 }
 
+/// Whether `/undo` arguments screen clean before dispatch: empty
+/// (one turn) or a single non-zero decimal count, matching the
+/// daemon's checkpoints turn-index grammar. Anything else is
+/// refused here with a usage line rather than dispatched.
+pub(crate) fn undo_arguments_valid(arguments: &str) -> bool {
+    arguments.is_empty()
+        || (arguments.bytes().all(|byte| byte.is_ascii_digit())
+            && arguments.bytes().any(|byte| byte != b'0'))
+}
+
+/// Whether `/redo` arguments screen clean before dispatch: redo
+/// replays the last undo and takes no arguments at all.
+pub(crate) fn redo_arguments_valid(arguments: &str) -> bool {
+    arguments.is_empty()
+}
+
 /// Whether `/compact` arguments screen clean before dispatch. Mirrors
 /// the daemon's grammar: the first `--from` and `--to` each take the
 /// next token, which must be a sequence number; every other token is
@@ -105,6 +121,11 @@ pub(crate) fn compact_arguments_valid(arguments: &str) -> bool {
             _ => continue,
         };
         if *seen {
+            // A duplicate flag still consumes its value token, so
+            // the value is never rescanned as a flag or focus text.
+            if tokens.next().is_none() {
+                return false;
+            }
             continue;
         }
         *seen = true;
@@ -171,6 +192,11 @@ mod tests {
         assert!(!super::compact_arguments_valid("--from"));
         assert!(!super::compact_arguments_valid("--from soon"));
         assert!(!super::compact_arguments_valid("--to 9x"));
+        assert!(super::compact_arguments_valid("--from 3 --from 4 focus"));
+        assert!(!super::compact_arguments_valid("--from 3 --from"));
+        assert!(super::compact_arguments_valid(
+            "--from 3 --from --to 9 focus"
+        ));
         assert_eq!(parse("/children"), Some(LocalExtension::Children));
         assert_eq!(parse("/parent"), Some(LocalExtension::Parent));
         assert_eq!(parse("/info"), Some(LocalExtension::Info));
@@ -192,6 +218,24 @@ mod tests {
         assert_eq!(parse("/redo"), Some(LocalExtension::Redo(String::new())));
         assert_eq!(parse("/undone"), None);
         assert_eq!(parse("/redone"), None);
+        assert!(super::undo_arguments_valid(""));
+        assert!(super::undo_arguments_valid("2"));
+        assert!(super::undo_arguments_valid("007"));
+        assert!(!super::undo_arguments_valid("0"));
+        assert!(!super::undo_arguments_valid("00"));
+        assert!(!super::undo_arguments_valid("soon"));
+        assert!(!super::undo_arguments_valid("2 now"));
+        assert!(!super::undo_arguments_valid("-1"));
+        assert!(super::redo_arguments_valid(""));
+        assert!(!super::redo_arguments_valid("now"));
+        assert_eq!(
+            parse("/undo soon"),
+            Some(LocalExtension::Undo("soon".to_owned()))
+        );
+        assert_eq!(
+            parse("/redo now"),
+            Some(LocalExtension::Redo("now".to_owned()))
+        );
     }
 
     #[test]

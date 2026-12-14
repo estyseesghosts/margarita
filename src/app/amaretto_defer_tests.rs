@@ -8,22 +8,33 @@ use std::time::Duration;
 use amaretto_proto::client::CorePresence;
 use amaretto_proto::client::ModelStatus;
 use amaretto_proto::client::ProviderStatus;
+use amaretto_proto::client::SessionDiffRes;
 use amaretto_proto::client::SessionState;
 use amaretto_proto::client::TurnState;
+use amaretto_proto::client::SESSION_CHECKPOINT_REWIND;
 use amaretto_proto::client::SESSION_INPUT;
 use amaretto_proto::client::SESSION_MODEL_SET;
 use amaretto_proto::client::SESSION_STEER;
 use client_core::ServerLocality;
+use crossterm::event::KeyCode;
+use crossterm::event::KeyEvent;
+use crossterm::event::KeyModifiers;
+use fake_amaretto::checkpoint_info;
 use fake_amaretto::FakeDaemon;
 use fake_amaretto::Scenario;
 use fake_amaretto::SessionScenario;
+use fake_amaretto::SESSION_FORK;
+use identity::LocationKey;
 use identity::ServerId;
 use identity::SessionId;
 use identity::SessionKey;
+use runtime::SessionActivity;
 use storage_redb::StorageConfig;
 use tokio::task::JoinSet;
 
 use super::App;
+use super::Completion;
+use super::Route;
 use crate::service::ClientService;
 
 const SESSION_ID: &str = "ses_defer";
@@ -408,4 +419,268 @@ async fn ctrl_shift_tab_cycles_permissions_and_shift_tab_still_cycles_the_agent(
         app.notice.text
     );
     service.shutdown().await.expect("shut down the fake client");
+}
+
+/// Two completed turns on an idle session, with a checkpoint at the
+/// second turn and an empty scripted diff for the rewind preview.
+fn rewind_scenario(directory: &std::path::Path) -> SessionScenario {
+    let mut meta = fake_amaretto::session_meta(SESSION_ID);
+    meta.cwd = directory
+        .to_str()
+        .expect("temporary path is text")
+        .to_owned();
+    SessionScenario::new(meta)
+        .event(fake_amaretto::turn_started_event(1, "t-1"))
+        .event(fake_amaretto::user_message_event(2, "first"))
+        .event(fake_amaretto::assistant_message_event(3, "one"))
+        .event(fake_amaretto::turn_ended_event(4, "t-1", "end_turn"))
+        .event(fake_amaretto::turn_started_event(5, "t-2"))
+        .event(fake_amaretto::user_message_event(6, "second"))
+        .event(fake_amaretto::assistant_message_event(7, "two"))
+        .event(fake_amaretto::turn_ended_event(8, "t-2", "end_turn"))
+        .state(idle_state())
+        .checkpoint(checkpoint_info("cp-t2-a", Some("t-2"), Some(6)))
+        .diff(SessionDiffRes {
+            from_checkpoint: "cp-t2-a".to_owned(),
+            to_checkpoint: "working".to_owned(),
+            files: Vec::new(),
+            file_count: 0,
+            additions: 0,
+            deletions: 0,
+            truncated: false,
+        })
+}
+
+async fn drain_rewind_effects(
+    app: &mut App,
+    service: &mut ClientService,
+    effects: &mut JoinSet<Completion>,
+) {
+    while let Ok(Some(done)) = tokio::time::timeout(WAIT, effects.join_next()).await {
+        app.complete(service, done.expect("rewind effect task"))
+            .await;
+    }
+}
+
+async fn open_rewind_picker(
+    app: &mut App,
+    service: &mut ClientService,
+    effects: &mut JoinSet<Completion>,
+    server: ServerId,
+    session: &SessionKey,
+    daemon: &FakeDaemon,
+) {
+    let mut updates = service.subscribe();
+    tokio::time::timeout(WAIT, async {
+        loop {
+            // The list record carries no turn observation; the idle
+            // state broadcast is what publishes the session as Idle.
+            // Re-broadcast until it lands: one send can precede the
+            // backend's subscription.
+            daemon.broadcast_state(SESSION_ID, idle_state());
+            app.refresh(service, server).await;
+            let loaded = app
+                .snapshot
+                .as_ref()
+                .and_then(|snapshot| snapshot.active.as_ref())
+                .is_some_and(|active| {
+                    active.key == *session
+                        && active
+                            .items
+                            .iter()
+                            .filter(|item| item.kind == projection::ItemKind::UserText)
+                            .count()
+                            >= 2
+                });
+            let idle = app.session_activity() == Some(&SessionActivity::Idle);
+            if loaded && idle {
+                break;
+            }
+            updates.recv().await.expect("next Amaretto snapshot");
+        }
+    })
+    .await
+    .expect("both turns load");
+    submit_text(app, service, effects, "/rewind").await;
+    assert!(
+        matches!(app.route, Route::Rewind(_)),
+        "the rewind picker opens (notice: {})",
+        app.notice.text
+    );
+    drain_rewind_effects(app, service, effects).await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rewind_conflict_retries_with_typed_force_on_amaretto() {
+    let directory = tempfile::tempdir().expect("temporary Amaretto directory");
+    let scenario = rewind_scenario(directory.path())
+        .rewind_conflicts(vec!["src/main.rs".to_owned(), "src/lib.rs".to_owned()]);
+    let daemon = FakeDaemon::start(
+        Scenario::default()
+            .with_session(scenario)
+            .with_model(model("test-model", &[]))
+            .with_provider(ProviderStatus {
+                name: "fake".to_owned(),
+                auth_configured: true,
+            }),
+    )
+    .await
+    .expect("bind fake daemon");
+    let (mut service, server, session) = amaretto_service(directory.path(), daemon.socket_path());
+    service
+        .ready_snapshot(server)
+        .await
+        .expect("the Amaretto profile becomes ready");
+    let mut app = App::new(None, Some(service.storage()));
+    app.open(&mut service, session.clone())
+        .await
+        .expect("open the idle Amaretto conversation");
+    let location = LocationKey::try_new(directory.path().to_str().expect("temporary path is text"))
+        .expect("fixture directory");
+    let key = |character| KeyEvent::new(KeyCode::Char(character), KeyModifiers::NONE);
+    let mut effects = JoinSet::new();
+    open_rewind_picker(
+        &mut app,
+        &mut service,
+        &mut effects,
+        server,
+        &session,
+        &daemon,
+    )
+    .await;
+
+    app.key(&mut service, &mut effects, server, &location, key('s'))
+        .await
+        .expect("stage rewind");
+    drain_rewind_effects(&mut app, &mut service, &mut effects).await;
+    let staged = match &app.route {
+        Route::Rewind(view) => view.staged().cloned(),
+        _ => None,
+    };
+    assert!(
+        staged.is_some(),
+        "the stage is confirmed (notice: {})",
+        app.notice.text
+    );
+    app.key(&mut service, &mut effects, server, &location, key('c'))
+        .await
+        .expect("commit rewind");
+    drain_rewind_effects(&mut app, &mut service, &mut effects).await;
+    let conflict = match &app.route {
+        Route::Rewind(view) => view.conflict().map(<[String]>::to_vec),
+        _ => None,
+    };
+    assert_eq!(
+        conflict,
+        Some(vec!["src/main.rs".to_owned(), "src/lib.rs".to_owned()]),
+        "the typed conflicts reach the picker (notice: {})",
+        app.notice.text
+    );
+    app.key(&mut service, &mut effects, server, &location, key('f'))
+        .await
+        .expect("retry the commit with force");
+    drain_rewind_effects(&mut app, &mut service, &mut effects).await;
+    let frames = daemon.received_of_type(SESSION_CHECKPOINT_REWIND);
+    assert_eq!(frames.len(), 2, "one conflicting commit, one forced retry");
+    assert_eq!(
+        frames[0].body["force"],
+        serde_json::json!(false),
+        "the plain commit reached the daemon unforced"
+    );
+    assert_eq!(
+        frames[1].body["force"],
+        serde_json::json!(true),
+        "the force retry reached the daemon with force set"
+    );
+    let conflict = match &app.route {
+        Route::Rewind(view) => view.conflict().map(<[String]>::to_vec),
+        _ => None,
+    };
+    assert_eq!(conflict, None, "the forced commit settled the conflict");
+    service.shutdown().await.expect("shut down the fake client");
+    daemon.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn conversation_only_rewind_stages_and_forks_on_amaretto() {
+    let directory = tempfile::tempdir().expect("temporary Amaretto directory");
+    // Conflicts are armed: a restoring commit would refuse, so only a
+    // conversation-only commit can land.
+    let scenario =
+        rewind_scenario(directory.path()).rewind_conflicts(vec!["src/main.rs".to_owned()]);
+    let daemon = FakeDaemon::start(
+        Scenario::default()
+            .with_session(scenario)
+            .with_model(model("test-model", &[]))
+            .with_provider(ProviderStatus {
+                name: "fake".to_owned(),
+                auth_configured: true,
+            }),
+    )
+    .await
+    .expect("bind fake daemon");
+    let (mut service, server, session) = amaretto_service(directory.path(), daemon.socket_path());
+    service
+        .ready_snapshot(server)
+        .await
+        .expect("the Amaretto profile becomes ready");
+    let mut app = App::new(None, Some(service.storage()));
+    app.open(&mut service, session.clone())
+        .await
+        .expect("open the idle Amaretto conversation");
+    let location = LocationKey::try_new(directory.path().to_str().expect("temporary path is text"))
+        .expect("fixture directory");
+    let key = |character| KeyEvent::new(KeyCode::Char(character), KeyModifiers::NONE);
+    let mut effects = JoinSet::new();
+    open_rewind_picker(
+        &mut app,
+        &mut service,
+        &mut effects,
+        server,
+        &session,
+        &daemon,
+    )
+    .await;
+
+    app.key(&mut service, &mut effects, server, &location, key('o'))
+        .await
+        .expect("toggle conversation-only scope");
+    drain_rewind_effects(&mut app, &mut service, &mut effects).await;
+    app.key(&mut service, &mut effects, server, &location, key('s'))
+        .await
+        .expect("stage conversation-only");
+    drain_rewind_effects(&mut app, &mut service, &mut effects).await;
+    let staged = match &app.route {
+        Route::Rewind(view) => view.staged().cloned(),
+        _ => None,
+    };
+    assert!(
+        staged.is_some(),
+        "the conversation-only stage is confirmed (notice: {})",
+        app.notice.text
+    );
+    app.key(&mut service, &mut effects, server, &location, key('c'))
+        .await
+        .expect("commit conversation-only");
+    drain_rewind_effects(&mut app, &mut service, &mut effects).await;
+    assert_eq!(
+        daemon.received_of_type(SESSION_CHECKPOINT_REWIND).len(),
+        0,
+        "no restoring checkpoint rewind reached the daemon"
+    );
+    assert_eq!(
+        daemon.received_of_type(SESSION_FORK).len(),
+        1,
+        "the plain fork carried the conversation"
+    );
+    assert_ne!(
+        app.session.as_ref(),
+        Some(&session),
+        "a conversation-only rewind lands in the fork (notice: {})",
+        app.notice.text
+    );
+    service.shutdown().await.expect("shut down the fake client");
+    daemon.shutdown().await;
 }

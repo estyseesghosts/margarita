@@ -24,10 +24,9 @@ pub enum RewindMode {
 
 /// What a staged-mode rewind does to files: restore them to the
 /// boundary, or fork the conversation there and leave files alone.
-/// The conversation-only choice mirrors harness_api::RewindFiles in
-/// the picker; confirming it forks (see the app's rewind key
-/// handling), which is the operation every backend-staged harness
-/// already offers without touching the tree.
+/// The choice is handed to the typed staged API as
+/// harness_api::RewindOptions at stage time, so the preview gate,
+/// the recorded stage, and the clear path are the same for both.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum FilesChoice {
     /// Restore the checkpoint's files on commit.
@@ -46,8 +45,6 @@ pub enum RewindAction {
     Moved,
     /// Stage the shown boundary after the preview.
     Stage,
-    /// Fork the conversation at the selected boundary, files untouched.
-    StageConversation,
     /// Make the staged rewind permanent.
     Commit,
     /// Retry a commit that stopped on changed files, with force.
@@ -72,6 +69,10 @@ pub struct RewindView {
     /// stopped on a rewind conflict. Kept with the staged boundary so
     /// the reader can retry the same commit with force.
     conflict: Option<Vec<String>>,
+    /// A commit is in flight: commit and force-retry keys stay
+    /// disarmed until its completion settles, so one press cannot
+    /// dispatch the same commit twice.
+    committing: bool,
     status: String,
 }
 
@@ -85,6 +86,7 @@ impl RewindView {
             files_choice: FilesChoice::Restore,
             staged: None,
             conflict: None,
+            committing: false,
             status: String::new(),
         }
     }
@@ -195,6 +197,23 @@ impl RewindView {
         self.conflict = Some(files);
     }
 
+    /// Whether a commit is in flight and its keys are disarmed.
+    #[must_use]
+    pub const fn committing(&self) -> bool {
+        self.committing
+    }
+
+    /// Marks a dispatched commit in flight, until its completion
+    /// settles through finish_commit.
+    pub fn begin_commit(&mut self) {
+        self.committing = true;
+    }
+
+    /// Marks the in-flight commit settled, success or failure.
+    pub fn finish_commit(&mut self) {
+        self.committing = false;
+    }
+
     /// Handles one key without changing anything on the server.
     pub fn handle_key(&mut self, key: crossterm::event::KeyEvent) -> RewindAction {
         if key.modifiers.intersects(
@@ -222,20 +241,21 @@ impl RewindView {
                 self.conflict = None;
                 RewindAction::ScopeToggled
             }
-            crossterm::event::KeyCode::Char('s' | 'S') if self.mode == RewindMode::Staged => {
-                if self.files_choice() == FilesChoice::ConversationOnly {
-                    RewindAction::StageConversation
-                } else {
-                    RewindAction::Stage
-                }
+            crossterm::event::KeyCode::Char('s' | 'S')
+                if self.mode == RewindMode::Staged && !self.committing() =>
+            {
+                RewindAction::Stage
             }
             crossterm::event::KeyCode::Char('f' | 'F')
-                if self.mode == RewindMode::Staged && self.conflict().is_some() =>
+                if self.mode == RewindMode::Staged
+                    && self.conflict().is_some()
+                    && !self.committing() =>
             {
                 RewindAction::ForceRetry
             }
             crossterm::event::KeyCode::Char('c' | 'C')
                 if self.mode == RewindMode::Staged
+                    && !self.committing()
                     && self.staged.is_some()
                     && self.staged == self.review.selected().map(|item| item.message.clone()) =>
             {
@@ -580,8 +600,8 @@ mod tests {
         assert!(view.conversation_only());
         assert_eq!(
             view.handle_key(KeyEvent::from(KeyCode::Char('s'))),
-            RewindAction::StageConversation,
-            "staging in conversation-only scope forks instead of staging files"
+            RewindAction::Stage,
+            "conversation-only stages through the same staged path"
         );
         assert_eq!(
             view.handle_key(KeyEvent::from(KeyCode::Char('o'))),
@@ -627,6 +647,50 @@ mod tests {
         assert_eq!(
             view.handle_key(KeyEvent::from(KeyCode::Char('f'))),
             RewindAction::ForceRetry
+        );
+    }
+
+    #[test]
+    fn commit_keys_stay_disarmed_while_a_commit_is_in_flight() {
+        let session = SessionKey::new(
+            ServerId::new(),
+            SessionId::try_new("ses_rewind").expect("session"),
+        );
+        let mut view = RewindView::from_items(
+            &session,
+            &[item("a", "first"), item("b", "second")],
+            RewindMode::Staged,
+        )
+        .expect("boundaries");
+        let selected = view
+            .review()
+            .selected()
+            .map(|boundary| boundary.message.clone())
+            .expect("newest boundary selected");
+        view.confirm_staged(selected);
+        assert_eq!(
+            view.handle_key(KeyEvent::from(KeyCode::Char('c'))),
+            RewindAction::Commit
+        );
+        view.record_conflict(vec!["src/a.rs".to_owned()]);
+        view.begin_commit();
+        assert!(view.committing());
+        assert_eq!(
+            view.handle_key(KeyEvent::from(KeyCode::Char('c'))),
+            RewindAction::Unhandled,
+            "commit does not redispatch while one is in flight"
+        );
+        assert_eq!(
+            view.handle_key(KeyEvent::from(KeyCode::Char('f'))),
+            RewindAction::Unhandled,
+            "force retry does not redispatch while one is in flight"
+        );
+        view.finish_commit();
+        assert!(!view.committing());
+        assert_eq!(
+            view.handle_key(KeyEvent::from(KeyCode::Char('f'))),
+            RewindAction::ForceRetry,
+            "settling the commit re-arms the retry"
         );
     }
 }

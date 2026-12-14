@@ -49,6 +49,7 @@ use crate::model_defaults::DefaultScope;
 use crate::model_defaults::ModelDefaultAction;
 use crate::plan::PlanState;
 use crate::plan::PlanView;
+use crate::rewind::FilesChoice;
 use crate::rewind::RewindAction;
 use crate::rewind::RewindMode;
 use crate::rewind::RewindView;
@@ -71,11 +72,12 @@ pub(super) fn remove_turns_refusal(history_revert: runtime::Capability) -> Optio
         .map(|_| "/revert is not available on this server.")
 }
 
-/// The blocking files a rewind-conflict refusal names, when the
-/// refusal is one. The backend error carries the names in its
-/// conflicts field and in this message; the runtime outcome the
-/// picker sees keeps only the message, so the names are read back
-/// from its stable prefix rather than re-derived.
+/// Display fallback: the blocking files a rewind-conflict refusal
+/// names in its message, when the refusal is one. The typed
+/// conflicts on the runtime outcome are consumed first; this parse
+/// of the backend's stable message prefix (see
+/// BackendError::rewind_conflict) only covers outcomes that carry
+/// no typed files.
 pub(super) fn rewind_conflict_files(reason: &str) -> Option<Vec<String>> {
     let files = reason.strip_prefix("rewind conflicts with changed files: ")?;
     let files: Vec<String> = files
@@ -475,10 +477,18 @@ impl App {
                 self.open_rewind(service, effects, RewindMode::RemoveTurns)?;
             }
             LocalExtension::Undo(arguments) => {
-                self.server_command(service, effects, session, revision, "undo", arguments)?;
+                if crate::local_extension::undo_arguments_valid(&arguments) {
+                    self.server_command(service, effects, session, revision, "undo", arguments)?;
+                } else {
+                    self.notice_info("Usage: /undo [count]");
+                }
             }
             LocalExtension::Redo(arguments) => {
-                self.server_command(service, effects, session, revision, "redo", arguments)?;
+                if crate::local_extension::redo_arguments_valid(&arguments) {
+                    self.server_command(service, effects, session, revision, "redo", arguments)?;
+                } else {
+                    self.notice_info("Usage: /redo");
+                }
             }
             LocalExtension::DiffTurn => {
                 let from = self.newest_user_message();
@@ -2698,10 +2708,17 @@ impl App {
                     let Route::Rewind(view) = &mut self.route else {
                         return Ok(());
                     };
-                    match service.coordinator_mut().prepare_revert_stage(
+                    let options = match view.files_choice() {
+                        FilesChoice::Restore => harness_api::RewindOptions::default(),
+                        FilesChoice::ConversationOnly => {
+                            harness_api::RewindOptions::conversation_only()
+                        }
+                    };
+                    match service.coordinator_mut().prepare_revert_stage_with_options(
                         view.review(),
                         boundary.clone(),
                         rewind_model,
+                        options,
                     ) {
                         Some(Ok(prepared)) => Some(prepared),
                         Some(Err(error)) => {
@@ -2734,72 +2751,26 @@ impl App {
                     });
                 }
             }
-            RewindAction::StageConversation => {
-                let (session, boundary) = {
-                    let Route::Rewind(view) = &self.route else {
-                        return Ok(());
-                    };
-                    (
-                        view.review().session().clone(),
-                        view.review()
-                            .selected()
-                            .map(|selected| selected.message.clone()),
-                    )
-                };
-                let Some(boundary) = boundary else {
-                    return Ok(());
-                };
-                if let Route::Rewind(view) = &mut self.route {
-                    view.set_status(
-                        "Forking the conversation at the selected turn…".to_owned(),
-                        None,
-                    );
-                }
-                // Conversation-only: fork before the boundary. The
-                // fork copies history up to the boundary and never
-                // touches files, on every harness that can fork.
-                let forked = self.mutate(
-                    service,
-                    effects,
-                    &session,
-                    SessionMutation::Fork {
-                        before: Some(boundary),
-                    },
-                );
-                if let Err(error) = forked {
-                    if let Route::Rewind(view) = &mut self.route {
-                        view.set_status(error.to_string(), None);
-                    }
-                }
-            }
             RewindAction::ScopeToggled => self.start_rewind_preview(service, effects)?,
-            RewindAction::Commit | RewindAction::ForceRetry => {
-                let staged = {
+            RewindAction::Commit => {
+                self.dispatch_rewind_commit(service, effects, None)?;
+            }
+            RewindAction::ForceRetry => {
+                // Force, with the files mode the stage was made under:
+                // a conversation-only stage retries as conversation-only.
+                let options = {
                     let Route::Rewind(view) = &self.route else {
                         return Ok(());
                     };
-                    view.staged().cloned()
-                };
-                let Some(boundary) = staged else {
-                    return Ok(());
-                };
-                let session = self.session.clone().context("open a session first")?;
-                let prepared = service
-                    .coordinator_mut()
-                    .prepare_revert_commit_reported(&session, boundary.clone())?;
-                if let Route::Rewind(view) = &mut self.route {
-                    view.set_status(
-                        "Committing the staged revert…".to_owned(),
-                        Some(boundary.clone()),
-                    );
-                }
-                effects.spawn(async move {
-                    Completion::Revert {
-                        session,
-                        step: super::RevertStep::Commit(boundary),
-                        result: prepared.dispatch().await,
+                    match view.files_choice() {
+                        FilesChoice::Restore => harness_api::RewindOptions::restoring(true),
+                        FilesChoice::ConversationOnly => harness_api::RewindOptions {
+                            force: true,
+                            files: harness_api::RewindFiles::ConversationOnly,
+                        },
                     }
-                });
+                };
+                self.dispatch_rewind_commit(service, effects, Some(options))?;
             }
             RewindAction::Clear => {
                 let session = self.session.clone().context("open a session first")?;
@@ -2913,6 +2884,51 @@ impl App {
     }
 
     /// `/criteria [criterion; criterion]`
+    /// Dispatches the commit of the staged boundary the picker shows,
+    /// plain (no options: the staged mode applies) or with explicit
+    /// options for a force retry. The commit is marked in flight so
+    /// its keys stay disarmed until the completion settles.
+    fn dispatch_rewind_commit(
+        &mut self,
+        service: &mut ClientService,
+        effects: &mut JoinSet<Completion>,
+        options: Option<harness_api::RewindOptions>,
+    ) -> Result<()> {
+        let staged = {
+            let Route::Rewind(view) = &self.route else {
+                return Ok(());
+            };
+            view.staged().cloned()
+        };
+        let Some(boundary) = staged else {
+            return Ok(());
+        };
+        let session = self.session.clone().context("open a session first")?;
+        let prepared = match options {
+            Some(options) => service
+                .coordinator_mut()
+                .prepare_revert_commit_reported_with_options(&session, boundary.clone(), options)?,
+            None => service
+                .coordinator_mut()
+                .prepare_revert_commit_reported(&session, boundary.clone())?,
+        };
+        if let Route::Rewind(view) = &mut self.route {
+            view.set_status(
+                "Committing the staged revert…".to_owned(),
+                Some(boundary.clone()),
+            );
+            view.begin_commit();
+        }
+        effects.spawn(async move {
+            Completion::Revert {
+                session,
+                step: super::RevertStep::Commit(boundary),
+                result: prepared.dispatch().await,
+            }
+        });
+        Ok(())
+    }
+
     fn criteria_command(
         &mut self,
         _service: &mut ClientService,
@@ -3483,6 +3499,9 @@ Reply with the numbered steps only; do not start working yet.";
                     .as_ref()
                     .ok()
                     .and_then(|outcome| outcome.forked.clone());
+                let typed_conflicts = result.result.as_ref().ok().and_then(|outcome| {
+                    (!outcome.conflicts.is_empty()).then(|| outcome.conflicts.clone())
+                });
                 let result: Result<runtime::CommandOutcome, runtime::RuntimeError> =
                     result.result.map(|outcome| outcome.command);
                 let succeeded = matches!(result, Ok(runtime::CommandOutcome::Succeeded));
@@ -3500,6 +3519,9 @@ Reply with the numbered steps only; do not start working yet.";
                 };
                 let commit_failed = matches!(step, super::RevertStep::Commit(_));
                 if let Route::Rewind(view) = &mut self.route {
+                    if commit_failed {
+                        view.finish_commit();
+                    }
                     match step {
                         RevertStep::Stage(boundary) if succeeded => {
                             view.confirm_staged(boundary.clone());
@@ -3516,7 +3538,13 @@ Reply with the numbered steps only; do not start working yet.";
                         }
                         _ => {
                             if commit_failed {
-                                if let Some(files) = rewind_conflict_files(&reason) {
+                                // Typed conflicts from the runtime outcome win;
+                                // the message parse is only a display fallback
+                                // for outcomes that carry no typed files.
+                                if let Some(files) = typed_conflicts
+                                    .clone()
+                                    .or_else(|| rewind_conflict_files(&reason))
+                                {
                                     view.record_conflict(files);
                                 } else {
                                     let staged = view.staged().cloned();
