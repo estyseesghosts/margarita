@@ -1050,6 +1050,19 @@ impl TranscriptView {
         self.paint_new_pill(frame, inner);
     }
 
+    /// Largest laid-out line count of any single presentation row.
+    /// Row budgets bound one row's layout, not the transcript total:
+    /// ten thousand short messages legitimately lay out ten thousand
+    /// two-line rows, while a 400-line diff painting unbounded would
+    /// put hundreds of lines into one row.
+    #[must_use]
+    pub(crate) fn largest_row_line_count(&self, width: u16) -> usize {
+        (0..self.state.ids().len())
+            .map(|index| self.row_lines(index, width).len())
+            .max()
+            .unwrap_or(0)
+    }
+
     /// While reading history, rows that arrived since leaving the tail are
     /// counted in a small pill centered on the bottom row. Clicking it (or
     /// Ctrl+End) returns to the tail.
@@ -3022,6 +3035,36 @@ line two"
     … 10 more rows · Ctrl+O to read the rest"
             ),
             "{text}"
+        );
+    }
+
+    #[test]
+    fn detailed_shell_reads_canonical_body_and_reports_omitted_lines() {
+        let key = session("ses_a");
+        let mut view = TranscriptView::new();
+        let body = (1..=80)
+            .map(|index| format!("line {index:02}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let shell = shell_item("shell", "cargo test", &body, ItemStatus::Completed);
+        let full = conversation_items(key, vec![shell]);
+        view.apply(Some(&full), true, &[]);
+        let text = rendered(&view.row_lines(0, 80));
+        assert!(
+            text.contains("line 01"),
+            "detailed reads the canonical body from its first line: {text}"
+        );
+        assert!(
+            text.contains("line 60"),
+            "the detailed budget shows sixty lines: {text}"
+        );
+        assert!(
+            !text.contains("line 61"),
+            "lines past the budget are omitted, not painted: {text}"
+        );
+        assert!(
+            text.contains("… 20 more rows · inspect to read the rest"),
+            "the omitted count is reported: {text}"
         );
     }
 

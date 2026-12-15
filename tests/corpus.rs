@@ -11,8 +11,8 @@ use serde_json::json;
 use serde_json::Value;
 
 const CORPUS: &str = include_str!("fixtures/corpus.json");
-const EXPECTED_FNV1A: &str = "62017d44462d2617";
-const EXPECTED_BYTES: usize = 13049;
+const EXPECTED_FNV1A: &str = "7ec87e47f9eab226";
+const EXPECTED_BYTES: usize = 17262;
 const BASELINE_SANDCAT: &str = "1d3d1860282d81fb8e9eb2d3e1d6cebc4f66844f";
 const BASELINE_TS: &str = "fe212134632c198b65c69b723a318c6e42823b9b";
 const TARGET_SIZES: [(u64, u64); 6] = [
@@ -82,11 +82,53 @@ fn validate(value: &Value) -> Result<(), String> {
         if !matches!(case["severity"].as_str(), Some("P0" | "P1" | "P2" | "P3")) {
             return Err(format!("{id} has an invalid severity"));
         }
-        let expected = &case["expected"];
-        for field in ["compact", "detailed", "absent"] {
-            if !expected[field].is_array() {
-                return Err(format!("{id}.expected.{field} must be an array"));
+        let items = case["items"]
+            .as_array()
+            .ok_or_else(|| format!("{id}.items must be an array"))?;
+        if items.is_empty() {
+            return Err(format!("{id} must name at least one item"));
+        }
+        for item in items {
+            // A generator spec carries its kind on the template it repeats.
+            let template = if item.get("repeat").is_some() {
+                &item["of"]
+            } else {
+                item
+            };
+            let kind = template["kind"]
+                .as_str()
+                .ok_or_else(|| format!("{id} has an item without a kind"))?;
+            if !matches!(
+                kind,
+                "UserText"
+                    | "AssistantText"
+                    | "Reasoning"
+                    | "Tool"
+                    | "ToolGroup"
+                    | "Shell"
+                    | "System"
+                    | "Skill"
+                    | "Compaction"
+                    | "Marker"
+            ) {
+                return Err(format!("{id} has an unknown item kind `{kind}`"));
             }
+        }
+        let expected = &case["expected"];
+        let mut expectations = 0_usize;
+        for field in ["compact", "detailed", "absent"] {
+            let markers = expected[field]
+                .as_array()
+                .ok_or_else(|| format!("{id}.expected.{field} must be an array"))?;
+            for marker in markers {
+                if !marker.as_str().is_some_and(|text| !text.is_empty()) {
+                    return Err(format!("{id}.expected.{field} must hold non-empty strings"));
+                }
+                expectations += 1;
+            }
+        }
+        if expectations == 0 {
+            return Err(format!("{id} expects nothing in either mode"));
         }
         if !expected["max_rows"]
             .as_u64()
@@ -124,30 +166,37 @@ fn corpus_bytes_are_versioned_and_unchanged() {
     validate(&corpus()).expect("committed corpus must validate");
 }
 
+const EXPECTED_IDS: [&str; 17] = [
+    "actual-and-unavailable-reasoning",
+    "child-agent",
+    "huge-minified-json",
+    "interrupted-work",
+    "large-diff",
+    "many-reads-live-call",
+    "moved-project",
+    "nested-execute-late-failure",
+    "non-ascii-paths",
+    "read-edit-read",
+    "shell-running-done-failed",
+    "stale-offline-snapshot",
+    "success-and-failed-tool-results",
+    "ten-thousand-short-messages",
+    "three-edits-same-file",
+    "two-servers-same-id",
+    "usage-before-after-compaction",
+];
+
 #[test]
 fn every_case_has_a_canonical_source_and_expectations() {
     let value = corpus();
+    validate(&value).expect("committed corpus must validate");
     let cases = value["cases"].as_array().expect("cases array");
     let ids = cases
         .iter()
         .map(|case| case["id"].as_str().expect("id"))
         .collect::<BTreeSet<_>>();
-    assert!(
-        ids.contains("many-reads-live-call"),
-        "fixture inventory: {ids:?}"
-    );
-    assert!(
-        ids.contains("nested-execute-late-failure"),
-        "fixture inventory: {ids:?}"
-    );
-    assert!(
-        ids.contains("ten-thousand-short-messages"),
-        "fixture inventory: {ids:?}"
-    );
-    assert!(
-        ids.contains("non-ascii-paths"),
-        "fixture inventory: {ids:?}"
-    );
+    let expected: BTreeSet<&str> = EXPECTED_IDS.iter().copied().collect();
+    assert_eq!(ids, expected, "the full canonical inventory");
 }
 
 #[test]
@@ -172,6 +221,28 @@ fn malformed_corpora_are_rejected_for_specific_reasons() {
     );
 
     let mut bad = corpus();
+    bad["cases"][0]["items"][0]["kind"] = json!("Bogus");
+    assert!(
+        validate(&bad)
+            .err()
+            .as_deref()
+            .is_some_and(|reason| reason.contains("unknown item kind")),
+        "an unknown item kind must not silently pass"
+    );
+
+    let mut bad = corpus();
+    bad["cases"][0]["expected"]["compact"] = json!([]);
+    bad["cases"][0]["expected"]["detailed"] = json!([]);
+    bad["cases"][0]["expected"]["absent"] = json!([]);
+    assert!(
+        validate(&bad)
+            .err()
+            .as_deref()
+            .is_some_and(|reason| reason.contains("expects nothing")),
+        "a case expecting nothing must not silently pass"
+    );
+
+    let mut bad = corpus();
     bad["cases"][0]["expected"]["max_rows"] = json!(1);
     assert!(
         validate(&bad)
@@ -179,18 +250,5 @@ fn malformed_corpora_are_rejected_for_specific_reasons() {
             .as_deref()
             .is_some_and(|reason| reason.contains("max_rows")),
         "an impossible row budget must be rejected"
-    );
-}
-
-#[test]
-fn identical_bytes_produce_equivalent_normalized_cases() {
-    let included: Value = serde_json::from_str(CORPUS).expect("included corpus");
-    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/corpus.json");
-    let from_disk = std::fs::read_to_string(path).expect("read corpus from disk");
-    let disk: Value = serde_json::from_str(&from_disk).expect("disk corpus");
-    assert_eq!(
-        serde_json::to_string(&included["cases"]).expect("normalize included"),
-        serde_json::to_string(&disk["cases"]).expect("normalize disk"),
-        "the same fixture bytes must produce the same canonical cases"
     );
 }

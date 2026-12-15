@@ -351,6 +351,21 @@ async fn mid_turn_steer_leaves_the_deferred_model_pending() {
         let done = done.expect("steer task");
         app.complete(&mut service, done).await;
     }
+    let steers: Vec<String> = daemon
+        .received_of_type(SESSION_STEER)
+        .iter()
+        .map(|frame| frame.body["text"].as_str().unwrap_or_default().to_owned())
+        .collect();
+    assert_eq!(
+        steers,
+        vec!["change course".to_owned()],
+        "the steer reaches the daemon once, carrying the typed text: {:?}",
+        daemon
+            .received_frames()
+            .iter()
+            .map(|frame| frame.t.clone())
+            .collect::<Vec<_>>()
+    );
     assert!(
         frame_index(&daemon, SESSION_MODEL_SET).is_none(),
         "a steer does not send the deferred model: {:?}",
@@ -411,10 +426,21 @@ async fn ctrl_shift_tab_cycles_permissions_and_shift_tab_still_cycles_the_agent(
         .to_str()
         .expect("temporary path")
         .to_owned();
+    meta.agent = Some("build".to_owned());
+    let agent = |name: &str, mode: &str| amaretto_proto::client::AgentInfo {
+        name: name.to_owned(),
+        description: String::new(),
+        kind: amaretto_proto::client::AgentKind::Primary,
+        mode: mode.to_owned(),
+        permission: "readonly".to_owned(),
+        model: None,
+        tool_restrictions: None,
+    };
     let scenario = Scenario::default().with_session(
         SessionScenario::new(meta)
             .state(idle_state())
-            .status(status_with_mode("readonly")),
+            .status(status_with_mode("readonly"))
+            .agents(vec![agent("build", "build"), agent("plan", "plan")]),
     );
     let daemon = FakeDaemon::start(scenario).await.expect("bind fake daemon");
     let (mut service, server, session) = amaretto_service(directory.path(), daemon.socket_path());
@@ -426,27 +452,60 @@ async fn ctrl_shift_tab_cycles_permissions_and_shift_tab_still_cycles_the_agent(
     app.open(&mut service, session.clone())
         .await
         .expect("open the conversation");
+    let mut updates = service.subscribe();
+    tokio::time::timeout(WAIT, async {
+        loop {
+            app.refresh(&mut service, server).await;
+            if app
+                .snapshot
+                .as_ref()
+                .and_then(|snapshot| snapshot.active.as_ref())
+                .is_some_and(|active| active.key == session)
+            {
+                break;
+            }
+            updates.recv().await.expect("next Amaretto snapshot");
+        }
+    })
+    .await
+    .expect("the conversation becomes active");
     let location =
         identity::LocationKey::try_new(directory.path().to_str().expect("path")).expect("location");
     let mut effects = JoinSet::new();
     // Plain Shift+Tab is the agent cycle and must not touch permissions.
-    let plain = app
-        .key(
-            &mut service,
-            &mut effects,
-            server,
-            &location,
-            KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT),
-        )
-        .await;
-    if plain.is_ok() && !effects.is_empty() {
-        let done = effects
-            .join_next()
-            .await
-            .expect("plain shift-tab effect")
-            .expect("plain shift-tab task");
-        app.complete(&mut service, done).await;
-    }
+    // The key result is propagated and the dispatched effect is required:
+    // deleting the agent cycle must fail here, not pass on the absence
+    // of a permission frame alone.
+    app.key(
+        &mut service,
+        &mut effects,
+        server,
+        &location,
+        KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT),
+    )
+    .await
+    .expect("plain shift+tab cycles the agent");
+    assert_eq!(
+        effects.len(),
+        1,
+        "plain Shift+Tab dispatches exactly one agent-cycle effect"
+    );
+    let done = tokio::time::timeout(WAIT, effects.join_next())
+        .await
+        .expect("agent cycle settles")
+        .expect("agent cycle effect")
+        .expect("agent cycle task");
+    app.complete(&mut service, done).await;
+    let agent_sets: Vec<String> = daemon
+        .received_of_type(amaretto_proto::client::SESSION_AGENT_SET)
+        .iter()
+        .map(|frame| frame.body["name"].as_str().unwrap_or_default().to_owned())
+        .collect();
+    assert_eq!(
+        agent_sets,
+        vec!["plan".to_owned()],
+        "plain Shift+Tab cycles build to the next agent exactly once"
+    );
     assert!(
         daemon
             .received_frames()
@@ -546,9 +605,13 @@ async fn drain_rewind_effects(
     service: &mut ClientService,
     effects: &mut JoinSet<Completion>,
 ) {
-    while let Ok(Some(done)) = tokio::time::timeout(WAIT, effects.join_next()).await {
-        app.complete(service, done.expect("rewind effect task"))
-            .await;
+    while !effects.is_empty() {
+        let done = tokio::time::timeout(WAIT, effects.join_next())
+            .await
+            .expect("rewind effect settles inside the wait budget")
+            .expect("rewind effect present")
+            .expect("rewind effect task");
+        app.complete(service, done).await;
     }
 }
 

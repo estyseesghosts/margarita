@@ -32,7 +32,14 @@ A case's `items` array contains item specs. A spec may use:
 
 `{index}` is replaced with a zero-padded two-digit index. Generators own their
 own indices: a nested `repeat` is not substituted by its parent. Generation is
-capped at 10,000 entries so a malformed corpus cannot hang a test.
+capped at 10,000 entries, and a repeat over the cap fails the loader loudly
+rather than rendering a shorter transcript than the case describes. An item
+spec may also carry `server` (the loader qualifies the item under that named
+server while keeping the shared upstream id), `location` and `stale` (both
+carried into the row heading), or, on a `Compaction` item,
+`since_compaction_tokens` (the post-reset context figure reported in the
+conversation usage). Unknown item kinds and statuses are loader errors, not
+defaults.
 
 ## Mapping from fixture to Rust
 
@@ -43,9 +50,11 @@ the generators into `projection::TranscriptItem`s and captures real
 - `expected.compact` markers are asserted against the 120x35 Compact buffer.
 - `expected.detailed` markers are asserted against the 120x35 Detailed buffer.
 - `expected.absent` markers must appear in neither.
-- `expected.max_rows` bounds the number of painted rows at every size in the
-  matrix; this is what catches a 400-edit patch or a 10,000-message replay
-  taking over the viewport.
+- `expected.max_rows` bounds the laid-out lines of the largest single
+  presentation row at every size in the matrix, counted before viewport
+  clipping; in Detailed listings it applies per child, since Detailed shows
+  every child on purpose. This is what catches a 400-edit patch painting
+  unbounded in Compact or a payload wrapping into hundreds of rows.
 
 The captured strings are reconstructed from painted cells, not mock text. Wide
 grapheme continuation cells are skipped so goldens do not gain phantom spaces.
@@ -68,4 +77,8 @@ change is reviewed:
 
 The normal target is deliberately avoided while the user is running Margarita:
 `target\\debug\\margarita.exe` is locked by their live process. The
-target-qualified path links a separate binary and never replaces it.
+target-qualified path links a separate binary and never replaces it. One
+qualification matters: the Amaretto fake-daemon tests bind a Unix socket
+and compile to zero tests on Windows, so a green Windows run covers the
+corpus and transcript fixtures but says nothing about the Amaretto paths
+(audit finding #77, also recorded in `docs/opencode-parity.md`).

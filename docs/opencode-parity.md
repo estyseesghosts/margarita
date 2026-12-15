@@ -38,7 +38,13 @@ reported permission policy as reported, unknown halves included.
 Attachment admission is the harness prompt policy inside OpenClient
 (Amaretto: 32 MiB, PNG/JPEG/GIF/WebP/PDF); Margarita attaches no local
 bytes and invents no limit of its own. `--print` and `--json` remain
-OpenCode-only, Amaretto included.
+OpenCode-only, Amaretto included. The Amaretto fake-daemon tests
+(`app::amaretto_defer_tests`, `app::live_tests`) are Unix-only because
+the fake daemon binds a Unix socket, so on Windows they compile to zero
+tests rather than failing; that gap is recorded here as of the
+2026-12-15 audit (finding #77) instead of being left implicit. The
+corpus and transcript fixture tests are not Unix-bound and do run on
+the Windows target.
 
 | Feature | TypeScript behavior and source | Desktop implementation | Portable contract | Rust path | Failing test ID | Evidence | Intended repair or verification |
 |---|---|---|---|---|---|---|---|
