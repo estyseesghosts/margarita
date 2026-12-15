@@ -633,12 +633,25 @@ fn find_saved<'a>(
             return Ok(server);
         }
     }
-    if let Some(server) = stored.iter().find(|server| {
-        server
-            .alias()
-            .is_some_and(|alias| alias.eq_ignore_ascii_case(wanted))
-    }) {
-        return Ok(server);
+    let alias_matches: Vec<&profiles::StoredServer> = stored
+        .iter()
+        .filter(|server| {
+            server
+                .alias()
+                .is_some_and(|alias| alias.eq_ignore_ascii_case(wanted))
+        })
+        .collect();
+    match alias_matches.as_slice() {
+        [only] => return Ok(only),
+        [] => {}
+        several => anyhow::bail!(
+            "more than one saved profile is named {wanted:?} (case-insensitively): {}; pass a server id instead",
+            several
+                .iter()
+                .map(|server| format!("{} ({})", display_name(server), server.server()))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
     }
     let available = stored
         .iter()
@@ -793,6 +806,29 @@ mod saved_profile_tests {
         );
     }
 
+    #[test]
+    fn an_alias_matching_several_profiles_is_refused_and_lists_them() {
+        let directory = tempfile::tempdir().expect("temporary profile directory");
+        let (store, secrets) = open(directory.path());
+        for alias in ["Work", "work"] {
+            profiles::add_codex_profile(
+                &store,
+                &profiles::CodexRequest {
+                    alias: Some(alias.to_owned()),
+                    ..profiles::CodexRequest::default()
+                },
+            )
+            .expect("case-variant Codex profile");
+        }
+        let saved = SavedProfiles::with(store, secrets);
+        let Err(error) = saved.resolve(&["WORK".to_owned()], None) else {
+            panic!("an ambiguous alias must not select a profile silently");
+        };
+        let message = error.to_string();
+        assert!(message.contains("more than one saved profile"), "{message}");
+        assert!(message.contains("Work"), "lists the first: {message}");
+        assert!(message.contains("work"), "lists the second: {message}");
+    }
     #[cfg(unix)]
     #[tokio::test]
     async fn amaretto_profile_resolves_by_harness_and_name() {
