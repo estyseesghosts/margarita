@@ -1292,6 +1292,7 @@ impl TranscriptView {
             },
             groups: &self.expanded_groups,
             tools: &self.expanded_tools,
+            child_page: self.child_pages.get(&row.id).copied(),
             background_hint: self.background_hint(),
             reduced_motion: self.reduced_motion,
             running_seen: &self.running_seen,
@@ -4513,6 +4514,100 @@ line two"
         let text = rendered(&view.row_lines(0, 80));
         assert!(text.contains("● Delegate(reviewer)"), "{text}");
         assert!(text.contains("● Delegate(tester)"), "{text}");
+    }
+
+    #[test]
+    fn page_children_wraps_and_repaints_the_selected_page() {
+        let key = session("ses_a");
+        let children: Vec<ToolChild> = (0..27)
+            .map(|index| {
+                let mut child = child(
+                    &format!("c{index:02}"),
+                    &format!("Read file-{index:02}.rs"),
+                    ItemStatus::Completed,
+                );
+                child.name = "read".to_owned();
+                child
+            })
+            .collect();
+        let full = conversation_items(key, vec![group_item("g", children)]);
+        let mut view = TranscriptView::new();
+        view.apply(Some(&full), false, &[]);
+        view.expanded_groups
+            .insert(TranscriptItemId::from_encoded("c00"));
+
+        let first = rendered(&view.row_lines(0, 80));
+        assert!(
+            first.contains("showing 10 of 27 nested calls · page 1/3 · [/] page"),
+            "{first}"
+        );
+        assert!(first.contains("file-00"), "{first}");
+        assert!(!first.contains("file-10"), "{first}");
+
+        assert!(view.page_children(1));
+        let second = rendered(&view.row_lines(0, 80));
+        assert!(second.contains("page 2/3"), "{second}");
+        assert!(second.contains("file-10"), "{second}");
+        assert!(!second.contains("file-00"), "{second}");
+
+        assert!(view.page_children(1));
+        let third = rendered(&view.row_lines(0, 80));
+        assert!(
+            third.contains("showing 7 of 27 nested calls · page 3/3"),
+            "{third}"
+        );
+
+        // Paging wraps in both directions and repaints the new page.
+        assert!(view.page_children(1));
+        let wrapped = rendered(&view.row_lines(0, 80));
+        assert!(wrapped.contains("page 1/3"), "{wrapped}");
+        assert!(view.page_children(-1));
+        let back = rendered(&view.row_lines(0, 80));
+        assert!(back.contains("page 3/3"), "{back}");
+    }
+
+    #[test]
+    fn page_children_is_a_noop_on_a_single_page() {
+        let key = session("ses_a");
+        let children: Vec<ToolChild> = (0..3)
+            .map(|index| {
+                let mut child = child(
+                    &format!("c{index:02}"),
+                    &format!("Read file-{index:02}.rs"),
+                    ItemStatus::Completed,
+                );
+                child.name = "read".to_owned();
+                child
+            })
+            .collect();
+        let full = conversation_items(key, vec![group_item("g", children)]);
+        let mut view = TranscriptView::new();
+        view.apply(Some(&full), false, &[]);
+        view.expanded_groups
+            .insert(TranscriptItemId::from_encoded("c00"));
+        assert!(!view.page_children(1));
+        let text = rendered(&view.row_lines(0, 80));
+        assert!(text.contains("showing 3 of 3 nested calls"), "{text}");
+        assert!(!text.contains("[/]"), "{text}");
+    }
+
+    #[test]
+    fn nested_execute_fixture_pages_its_hundred_reads() {
+        let fixture = crate::test_support::Fixture::all()
+            .into_iter()
+            .find(|fixture| fixture.id() == "nested-execute-late-failure")
+            .expect("fixture");
+        let conversation = fixture.conversation();
+        let mut view = TranscriptView::new();
+        view.apply(Some(&conversation), false, &[]);
+        view.expanded_groups
+            .insert(TranscriptItemId::from_encoded("fixture-00000-c000"));
+        let text = rendered(&view.row_lines(0, 120));
+        assert!(
+            text.contains("showing 10 of 100 nested calls · page 1/10 · [/] page"),
+            "{text}"
+        );
+        assert!(text.contains("late failure"), "{text}");
     }
 
     #[test]
