@@ -324,7 +324,7 @@ impl ClientService {
                 .default_model(directory)
                 .await
                 .context("read the default model")?
-                .map_err(|error| anyhow::anyhow!(error))?;
+                .map_err(|reason| anyhow::anyhow!(reason))?;
             Ok(model.map(|model| harness_api::ModelRef {
                 id: model.model_id().to_owned(),
                 provider_id: model.provider_id.clone(),
@@ -533,6 +533,66 @@ mod tests {
                 Err(_) => panic!("timed out waiting for accepted prompt snapshot"),
             }
         }
+    }
+
+    #[test]
+    #[tokio::test]
+    async fn a_failed_catalog_read_bails_from_launch_validation_without_timing_out() {
+        // A model entry that cannot decode makes the whole catalog
+        // read fail, so the runtime slot reports Failed. Driving
+        // validate_launch_model itself (not just the message
+        // helper) proves the wait loop bails on that status
+        // instead of holding out for its 30-second deadline.
+        let mut config = FakeConfig::long(1);
+        config.models = vec![serde_json::json!("not-a-model-object")];
+        let fake = FakeServer::start(config).await.expect("fake server");
+        let directory = tempdir().expect("temporary database directory");
+        let mut service = ClientService::try_new(
+            directory.path().join("margarita.redb"),
+            StorageConfig::default(),
+            tokio::runtime::Handle::current(),
+        )
+        .expect("create Margarita service");
+        let server = ServerId::new();
+        service
+            .register_server(
+                server,
+                ServerEndpoint::parse(&fake.base_url(), TransportSecurity::AllowPlaintext)
+                    .expect("valid fake endpoint"),
+                None,
+                None,
+                ServerLocality::Local,
+            )
+            .expect("register fake server");
+        let location = identity::LocationKey::try_new("/srv/long").expect("fixture directory");
+        let model = harness_api::ModelRef {
+            provider_id: "p".to_owned(),
+            id: "m".to_owned(),
+            variant: None,
+        };
+        let started = std::time::Instant::now();
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(10),
+            service.validate_launch_model(server, &location, &model),
+        )
+        .await
+        .expect("launch validation settles well inside its own 30s deadline");
+        let error = outcome.expect_err("a failed catalog read must be refused");
+        let text = format!("{error:#}");
+        assert!(
+            text.contains("failed to load"),
+            "the refusal names the failed read, not a timeout: {text}"
+        );
+        assert!(
+            !text.contains("timed out"),
+            "the refusal is not the generic timeout: {text}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "the bail is prompt, not the full deadline"
+        );
+        service.shutdown().await.expect("graceful client shutdown");
+        fake.shutdown();
     }
 
     #[test]
