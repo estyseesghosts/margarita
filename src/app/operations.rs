@@ -216,7 +216,7 @@ impl App {
         let Some(session) = self.session.clone() else {
             return Ok(());
         };
-        let Some(draft) = self.drafts.get(&session) else {
+        let Some(draft) = self.composer.drafts.get(&session) else {
             return Ok(());
         };
         if draft.pending || draft.editor.text().trim().is_empty() {
@@ -429,18 +429,23 @@ impl App {
                         let snapshot = service
                             .snapshot(session.server())
                             .context("waiting for the server snapshot")?;
-                        let current = self.pending_models.get(&session).cloned().or_else(|| {
-                            snapshot
-                                .sessions
-                                .iter()
-                                .find(|summary| summary.key == session)
-                                .and_then(|summary| {
-                                    summary
-                                        .pending_model
-                                        .clone()
-                                        .or_else(|| summary.model.clone())
-                                })
-                        });
+                        let current =
+                            self.composer
+                                .pending_models
+                                .get(&session)
+                                .cloned()
+                                .or_else(|| {
+                                    snapshot
+                                        .sessions
+                                        .iter()
+                                        .find(|summary| summary.key == session)
+                                        .and_then(|summary| {
+                                            summary
+                                                .pending_model
+                                                .clone()
+                                                .or_else(|| summary.model.clone())
+                                        })
+                                });
                         let mut model = current.context("this session has no model yet")?;
                         model.variant = Some(variant);
                         self.defer_model(&snapshot, session.clone(), model);
@@ -751,7 +756,7 @@ impl App {
                 let current = self
                     .session_summary()
                     .and_then(|summary| summary.model.as_ref())
-                    .or_else(|| self.pending_models.get(session));
+                    .or_else(|| self.composer.pending_models.get(session));
                 let current = current.map_or_else(
                     || "no confirmed model".to_owned(),
                     model_defaults::format_model,
@@ -781,7 +786,7 @@ impl App {
                 self.notice_info(format!("New sessions use {current}. Pins: {pins}."));
             }
             ModelDefaultAction::Set(scope) => {
-                if self.pending_models.contains_key(session) {
+                if self.composer.pending_models.contains_key(session) {
                     self.notice_info("Apply or cancel the pending model change before pinning.");
                     return Ok(());
                 }
@@ -911,6 +916,7 @@ impl App {
             self.apply_pending_model(service, session).await?;
         }
         let revision = self
+            .composer
             .drafts
             .get(session)
             .context("draft is missing")?
@@ -1027,6 +1033,7 @@ impl App {
                     .context("the harness is not attached")?;
                 // Kept so a change that does not succeed can put it back.
                 let typed = self
+                    .composer
                     .drafts
                     .get(session)
                     .map(|draft| draft.editor.text().to_owned())
@@ -1083,7 +1090,7 @@ impl App {
     }
 
     pub(super) fn mark_pending(&mut self, session: &SessionKey) {
-        if let Some(draft) = self.drafts.get_mut(session) {
+        if let Some(draft) = self.composer.drafts.get_mut(session) {
             draft.pending = true;
         }
         self.notice.clear();
@@ -1114,7 +1121,7 @@ impl App {
         revision: u64,
         accepted: bool,
     ) -> Result<()> {
-        let clear = self.drafts.get_mut(session).is_some_and(|draft| {
+        let clear = self.composer.drafts.get_mut(session).is_some_and(|draft| {
             draft.pending = false;
             accepted && draft.revision == revision
         });
@@ -1134,7 +1141,7 @@ impl App {
         outcome: &OperationOutcome<SubmissionOutcome>,
     ) -> Result<()> {
         let accepted = matches!(&outcome.result, Ok(SubmissionOutcome::Accepted { .. }));
-        let unchanged = self.drafts.get_mut(session).is_some_and(|draft| {
+        let unchanged = self.composer.drafts.get_mut(session).is_some_and(|draft| {
             draft.pending = false;
             let unchanged = draft.revision == revision;
             if accepted && unchanged {
@@ -1161,9 +1168,13 @@ impl App {
                 .await
                 .context("could not clear the saved prompt")?;
         } else if rejected {
-            let text = self.drafts.get(session).map_or_else(String::new, |draft| {
-                super::expand_pastes(draft.editor.text(), &draft.pastes)
-            });
+            let text = self
+                .composer
+                .drafts
+                .get(session)
+                .map_or_else(String::new, |draft| {
+                    super::expand_pastes(draft.editor.text(), &draft.pastes)
+                });
             let record = draft_store::draft_record(&text, storage.next_draft_revision());
             storage
                 .recover_submission(server, scope.key(), pending.revision, operation, record)
@@ -1695,12 +1706,12 @@ impl App {
             .find(|summary| summary.key == session)
             .and_then(|summary| summary.model.as_ref());
         if current == Some(&model) {
-            self.pending_models.remove(&session);
-            self.pending_model_saves.insert(session);
+            self.composer.pending_models.remove(&session);
+            self.composer.pending_model_saves.insert(session);
             self.notice_info("Model unchanged");
         } else {
-            self.pending_model_saves.insert(session.clone());
-            self.pending_models.insert(session, model);
+            self.composer.pending_model_saves.insert(session.clone());
+            self.composer.pending_models.insert(session, model);
             self.notice_info("Applies to your next message");
         }
     }
@@ -1712,7 +1723,7 @@ impl App {
         let Some(storage) = self.storage.clone() else {
             return;
         };
-        let dirty: Vec<SessionKey> = std::mem::take(&mut self.pending_model_saves)
+        let dirty: Vec<SessionKey> = std::mem::take(&mut self.composer.pending_model_saves)
             .into_iter()
             .collect();
         // One write per session at a time: a flush while a write is in
@@ -1720,15 +1731,17 @@ impl App {
         // the older one lands and cannot be overwritten by it.
         let mut ready: Vec<SessionKey> = Vec::new();
         for session in dirty {
-            if self.pending_model_save_inflight.contains(&session) {
-                self.pending_model_saves.insert(session);
+            if self.composer.pending_model_save_inflight.contains(&session) {
+                self.composer.pending_model_saves.insert(session);
             } else {
                 ready.push(session);
             }
         }
         for session in ready {
-            self.pending_model_save_inflight.insert(session.clone());
-            let model = self.pending_models.get(&session).cloned();
+            self.composer
+                .pending_model_save_inflight
+                .insert(session.clone());
+            let model = self.composer.pending_models.get(&session).cloned();
             let key = pending_model_key(&session);
             let storage = storage.clone();
             effects.spawn(async move {
@@ -1758,7 +1771,7 @@ impl App {
         let Some(storage) = self.storage.clone() else {
             return;
         };
-        if !self.pending_model_loads.insert(session.clone()) {
+        if !self.composer.pending_model_loads.insert(session.clone()) {
             return;
         }
         let key = pending_model_key(session);
@@ -2143,7 +2156,7 @@ impl App {
         service: &mut ClientService,
         session: &SessionKey,
     ) -> Result<()> {
-        let Some(model) = self.pending_models.get(session).cloned() else {
+        let Some(model) = self.composer.pending_models.get(session).cloned() else {
             return Ok(());
         };
         let prepared = service
@@ -2151,8 +2164,8 @@ impl App {
             .prepare_switch_model(session, model.clone())?;
         match prepared.dispatch().await.result {
             Ok(Ok(())) => {
-                self.pending_models.remove(session);
-                self.pending_model_saves.insert(session.clone());
+                self.composer.pending_models.remove(session);
+                self.composer.pending_model_saves.insert(session.clone());
                 self.remember_model(session.server(), model).await;
                 Ok(())
             }
@@ -3386,7 +3399,10 @@ impl App {
                     "Propose a short numbered plan for the work in this session. \
 Reply with the numbered steps only; do not start working yet.";
                 anyhow::ensure!(
-                    self.drafts.get(session).is_some_and(|draft| !draft.pending),
+                    self.composer
+                        .drafts
+                        .get(session)
+                        .is_some_and(|draft| !draft.pending),
                     "wait for the current prompt to settle first"
                 );
                 let text = PROPOSAL_PROMPT.to_owned();
@@ -4310,15 +4326,16 @@ Reply with the numbered steps only; do not start working yet.";
                 query,
                 result,
             } => {
-                if self.session.as_ref() == Some(&session) && query == self.mention_files.1 {
-                    self.mention_lookup = None;
+                if self.session.as_ref() == Some(&session) && query == self.composer.mention_files.1
+                {
+                    self.composer.mention_lookup = None;
                     match result {
                         Ok(entries) => {
-                            self.mention_error = None;
-                            self.mention_files = (query.clone(), query, entries);
+                            self.composer.mention_error = None;
+                            self.composer.mention_files = (query.clone(), query, entries);
                         }
                         Err(message) => {
-                            self.mention_error = Some((query, message));
+                            self.composer.mention_error = Some((query, message));
                         }
                     }
                 }
@@ -4333,9 +4350,9 @@ Reply with the numbered steps only; do not start working yet.";
                 self.complete_opened(service, completion).await;
             }
             Completion::PendingModelSaved { session, result } => {
-                self.pending_model_save_inflight.remove(&session);
+                self.composer.pending_model_save_inflight.remove(&session);
                 if let Err(error) = result {
-                    self.pending_model_saves.insert(session.clone());
+                    self.composer.pending_model_saves.insert(session.clone());
                     if self.session.as_ref() == Some(&session) {
                         self.notice_error(format!(
                             "Pending model could not be saved \u{b7} {error}"
@@ -4347,13 +4364,13 @@ Reply with the numbered steps only; do not start working yet.";
                 // The load is finished either way: leaving the session in
                 // the set would drop its deferred model for the process
                 // lifetime after one transient failure.
-                self.pending_model_loads.remove(&session);
+                self.composer.pending_model_loads.remove(&session);
                 match result {
                     Ok(Some(model)) => {
                         // A choice deferred after the load was scheduled
                         // wins: never overwrite a live pending entry with
                         // the loaded one.
-                        self.pending_models.entry(session).or_insert(model);
+                        self.composer.pending_models.entry(session).or_insert(model);
                     }
                     Ok(None) => {}
                     Err(error) => {

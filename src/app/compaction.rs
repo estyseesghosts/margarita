@@ -115,7 +115,7 @@ impl App {
         outcome.session = Some(session.clone());
         self.compaction_requests.remove(&session);
         let accepted = matches!(outcome.result, Ok(CommandOutcome::Succeeded));
-        let clear = self.drafts.get_mut(&session).is_some_and(|draft| {
+        let clear = self.composer.drafts.get_mut(&session).is_some_and(|draft| {
             draft.pending = false;
             accepted && draft.revision == revision
         });

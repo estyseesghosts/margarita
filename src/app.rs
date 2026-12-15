@@ -1,6 +1,7 @@
 #[cfg(test)]
 mod amaretto_defer_tests;
 mod compaction;
+mod composer;
 pub(crate) mod draw;
 mod input;
 mod layout;
@@ -635,6 +636,7 @@ struct NewLocationDefaults {
 }
 
 struct App {
+    composer: composer::Composer,
     route: Route,
     /// Set while a bounded popup owns the foreground; it names the route the
     /// popup was opened over so Esc restores it exactly.
@@ -721,29 +723,12 @@ struct App {
     /// Done-line facts kept after the turn ends until the next prompt/session.
     done_line: Option<margarita_ui::throbber::Facts>,
     reduced_motion: bool,
-    drafts: BTreeMap<SessionKey, Draft>,
-    /// Model or variant choices that apply with the session's next message,
-    /// so a stray keypress never changes a turn already under way.
-    pending_models: BTreeMap<SessionKey, ModelRef>,
-    /// Sessions whose pending model choice changed and is not yet
-    /// persisted. Flushed from the event loop like draft saves.
-    pending_model_saves: BTreeSet<SessionKey>,
-    /// Sessions with a pending-model write already in flight. A second
-    /// flush for such a session waits, so writes cannot land out of order.
-    pending_model_save_inflight: BTreeSet<SessionKey>,
-    /// Sessions whose persisted pending model was already scheduled
-    /// for a load this process.
-    pending_model_loads: BTreeSet<SessionKey>,
     /// One stable greeting per session for the process lifetime, plus the
     /// recent picks it avoids repeating (`GreetingSelector`).
     greetings: BTreeMap<SessionKey, String>,
     recent_greetings: Vec<String>,
     /// The greeting for the not-yet-created session shown at launch.
     fresh_greeting: String,
-    /// Highlighted slash-command candidate, and the draft text the list was
-    /// dismissed for (Esc) so it stays closed until the text changes.
-    completion_index: usize,
-    completion_dismissed: Option<String>,
     /// The current drag selection and the last painted frame it reads from.
     selection: Option<crate::selection::Selection>,
     last_frame: Option<ratatui::buffer::Buffer>,
@@ -833,32 +818,18 @@ struct App {
     /// and every 60th after that so a persistently failing listing
     /// is visible without flooding the log.
     child_listing_failures: u32,
-    /// Server files matching the `@reference` being typed: the query they
-    /// answer, the query last asked for, and the entries.
-    mention_files: (String, String, Vec<harness_api::FsEntry>),
-    /// The in-flight debounced mention lookup, aborted by the next query.
-    mention_lookup: Option<tokio::task::AbortHandle>,
-    /// The last failed mention lookup: (query, message).
-    mention_error: Option<(String, String)>,
     /// Drafts edited since their last save, and when each save is due.
     draft_saves: BTreeMap<SessionKey, Instant>,
     /// The session whose open is in flight in the background, if any.
     /// Keyed by session so a stale open completion for another
     /// session cannot hide this one's indicator.
     opening: Option<SessionKey>,
-    /// Where the prompt cursor is painted this frame.
-    soft_cursor: Option<ratatui::layout::Position>,
     /// The first idle Ctrl+C arms exit; only a second press quits.
     exit_armed: bool,
-    /// When the first Esc armed draft-clearing; a second within 800 ms clears.
-    esc_armed: Option<Instant>,
     /// Scroll offset of the help list.
     help_scroll: usize,
     /// Scroll offset of the status overlay body.
     status_scroll: usize,
-    /// The composer input width recorded each frame, for visual-row caret
-    /// movement between logical lines.
-    composer_width: usize,
 }
 
 fn arc_ptr_eq<T: ?Sized>(left: &Arc<T>, right: &Arc<T>) -> bool {
@@ -1001,7 +972,7 @@ fn exit_flush_grace(flushed_writes: usize) -> Duration {
 /// under a bounded grace before aborting remaining effects, so a
 /// failure exit loses no more than a normal exit would.
 async fn flush_on_exit(app: &mut App, effects: &mut JoinSet<Completion>) {
-    let flushed_writes = app.draft_saves.len() + app.pending_model_saves.len();
+    let flushed_writes = app.draft_saves.len() + app.composer.pending_model_saves.len();
     app.flush_due_drafts(effects, true);
     app.flush_pending_models(effects);
     let grace = exit_flush_grace(flushed_writes);
@@ -1043,8 +1014,8 @@ pub(crate) async fn run(
     select_launch_server(&mut app, service, server);
     if let Some(model) = launch.model {
         if let Some(session) = &launch.session {
-            app.pending_model_saves.insert(session.clone());
-            app.pending_models.insert(session.clone(), model);
+            app.composer.pending_model_saves.insert(session.clone());
+            app.composer.pending_models.insert(session.clone(), model);
         } else {
             app.new_choice.model = Some(model);
             app.new_choice.model_source = NewModelSource::Cli;
@@ -1355,11 +1326,11 @@ where
         let backend = terminal.backend_mut();
         crossterm::queue!(backend, BeginSynchronizedUpdate, Hide)?;
     }
-    app.soft_cursor = None;
+    app.composer.soft_cursor = None;
     let drawn = terminal
         .draw(|frame| {
             app.render(frame);
-            if let Some(at) = app.soft_cursor {
+            if let Some(at) = app.composer.soft_cursor {
                 if let Some(cell) = frame.buffer_mut().cell_mut(at) {
                     cell.modifier.insert(ratatui::style::Modifier::REVERSED);
                 }
@@ -1476,7 +1447,7 @@ impl App {
             server_clock: None,
             done_line: None,
             reduced_motion: std::env::var_os("MARGARITA_REDUCED_MOTION").is_some(),
-            drafts: BTreeMap::new(),
+            composer: composer::Composer::new(),
             submitted: BTreeMap::new(),
             compaction_requests: BTreeSet::new(),
             settling: BTreeMap::new(),
@@ -1505,30 +1476,18 @@ impl App {
             loading_older: false,
             notice: Notice::default(),
             exit_armed: false,
-            esc_armed: None,
             help_scroll: 0,
             status_scroll: 0,
-            composer_width: 0,
             notice_shown: None,
-            pending_models: BTreeMap::new(),
-            pending_model_saves: BTreeSet::new(),
-            pending_model_save_inflight: BTreeSet::new(),
-            pending_model_loads: BTreeSet::new(),
             greetings: BTreeMap::new(),
             recent_greetings: Vec::new(),
             fresh_greeting: margarita_ui::welcome::greeting(&[]),
-            completion_index: 0,
-            completion_dismissed: None,
             selection: None,
             last_frame: None,
             last_error_seen: None,
             idle_since: None,
             held_activity: None,
             activity_clock: None,
-            soft_cursor: None,
-            mention_files: (String::new(), String::new(), Vec::new()),
-            mention_lookup: None,
-            mention_error: None,
             draft_saves: BTreeMap::new(),
             opening: None,
             agent_focus: None,
@@ -1647,7 +1606,7 @@ impl App {
         if !resolved
             && matches!(self.route, Route::Conversation)
             && self.overlay_base.is_none()
-            && self.draft_is_empty()
+            && self.composer.draft_is_empty(self.session.as_ref())
         {
             if let Some(session) = self.session.clone() {
                 if let Some(key) = self
@@ -1764,7 +1723,7 @@ impl App {
             && self
                 .session
                 .as_ref()
-                .and_then(|session| self.drafts.get(session))
+                .and_then(|session| self.composer.drafts.get(session))
                 .is_some_and(|draft| !draft.editor.text().is_empty());
         if has_draft {
             self.exit_armed = false;
@@ -1784,7 +1743,7 @@ impl App {
 
     /// Any other key disarms the exit and retires its hint.
     fn disarm_exit(&mut self) {
-        self.esc_armed = None;
+        self.composer.esc_armed = None;
         if std::mem::take(&mut self.exit_armed) && self.notice.text == EXIT_HINT {
             self.notice.clear();
         }
@@ -1926,7 +1885,8 @@ impl App {
             + usize::from(summary.archived)
             + usize::from(!snapshot.children_of(&summary.key).is_empty())
             + usize::from(
-                self.pending_models.contains_key(&summary.key) || summary.pending_model.is_some(),
+                self.composer.pending_models.contains_key(&summary.key)
+                    || summary.pending_model.is_some(),
             )
             + usize::from(summary.pending_agent.is_some())
             + usize::from(
@@ -1960,17 +1920,21 @@ impl App {
     /// pending model (recorded by another client, or left behind
     /// when a local entry was dropped), else nothing.
     fn effective_pending_model(&self, session: &SessionKey) -> Option<ModelRef> {
-        self.pending_models.get(session).cloned().or_else(|| {
-            self.snapshot
-                .as_ref()
-                .and_then(|snapshot| {
-                    snapshot
-                        .sessions
-                        .iter()
-                        .find(|summary| summary.key == *session)
-                })
-                .and_then(|summary| summary.pending_model.clone())
-        })
+        self.composer
+            .pending_models
+            .get(session)
+            .cloned()
+            .or_else(|| {
+                self.snapshot
+                    .as_ref()
+                    .and_then(|snapshot| {
+                        snapshot
+                            .sessions
+                            .iter()
+                            .find(|summary| summary.key == *session)
+                    })
+                    .and_then(|summary| summary.pending_model.clone())
+            })
     }
 
     /// The agent that applies to `session`'s next message: the
@@ -2055,7 +2019,7 @@ impl App {
                 ) => {
                     // Put the eagerly cleared command back, exactly as
                     // the goal completion restores it on failure.
-                    if let Some(draft) = self.drafts.get_mut(session) {
+                    if let Some(draft) = self.composer.drafts.get_mut(session) {
                         let joined = if draft.editor.text().is_empty() {
                             restore
                         } else {
@@ -2083,7 +2047,7 @@ impl App {
         if compaction {
             self.compaction_requests.remove(session);
         }
-        if let Some(draft) = self.drafts.get_mut(session) {
+        if let Some(draft) = self.composer.drafts.get_mut(session) {
             draft.pending = false;
         }
     }
@@ -2098,9 +2062,13 @@ impl App {
         if self.session.as_ref() == Some(session) || self.draft_saves.contains_key(session) {
             return;
         }
-        let evictable = self.drafts.get(session).is_some_and(|draft| !draft.pending);
+        let evictable = self
+            .composer
+            .drafts
+            .get(session)
+            .is_some_and(|draft| !draft.pending);
         if evictable {
-            self.drafts.remove(session);
+            self.composer.drafts.remove(session);
             self.greetings.remove(session);
         }
     }
@@ -2130,7 +2098,7 @@ impl App {
             .collect();
         for session in due {
             self.draft_saves.remove(&session);
-            let Some(draft) = self.drafts.get_mut(&session) else {
+            let Some(draft) = self.composer.drafts.get_mut(&session) else {
                 continue;
             };
             // The stored draft is the expanded text: a restart never
@@ -2371,7 +2339,7 @@ impl App {
                     let session = self.session.clone();
                     if let Some(session) = session {
                         let placeholder = {
-                            let draft = self.drafts.entry(session.clone()).or_default();
+                            let draft = self.composer.drafts.entry(session.clone()).or_default();
                             let number = draft.next_paste.max(1);
                             draft.next_paste = number.saturating_add(1);
                             draft.pastes.insert(number, text.clone());
@@ -2407,12 +2375,12 @@ impl App {
         let Some(text) = self
             .session
             .as_ref()
-            .and_then(|session| self.drafts.get(session))
+            .and_then(|session| self.composer.drafts.get(session))
             .map(|draft| draft.editor.text())
         else {
             return Vec::new();
         };
-        if self.completion_dismissed.as_deref() == Some(text) {
+        if self.composer.completion_dismissed.as_deref() == Some(text) {
             return Vec::new();
         }
         let server = self
@@ -2426,7 +2394,7 @@ impl App {
         let cursor = self
             .session
             .as_ref()
-            .and_then(|session| self.drafts.get(session))
+            .and_then(|session| self.composer.drafts.get(session))
             .map_or(text.len(), |draft| draft.editor.cursor());
         if client_core::file_reference::active_mention(text, cursor).is_some() {
             let agents = self
@@ -2441,16 +2409,18 @@ impl App {
             let files = if search_supported
                 && mention
                     .as_ref()
-                    .is_some_and(|mention| mention.path == self.mention_files.0)
+                    .is_some_and(|mention| mention.path == self.composer.mention_files.0)
             {
-                &self.mention_files.2[..]
+                &self.composer.mention_files.2[..]
             } else {
                 &[]
             };
             let mut items = crate::completion::mention_items(text, cursor, agents, files);
             if let Some(mention) = mention.as_ref().filter(|_| search_supported) {
-                if mention.path == self.mention_files.1 && mention.path != self.mention_files.0 {
-                    match &self.mention_error {
+                if mention.path == self.composer.mention_files.1
+                    && mention.path != self.composer.mention_files.0
+                {
+                    match &self.composer.mention_error {
                         Some((query, message)) if *query == mention.path => {
                             items.push(crate::completion::Item {
                                 label_match: None,
@@ -2491,7 +2461,7 @@ impl App {
         let Some(session) = self.session.clone() else {
             return;
         };
-        let Some(draft) = self.drafts.get(&session) else {
+        let Some(draft) = self.composer.drafts.get(&session) else {
             return;
         };
         let Some(mention) =
@@ -2502,7 +2472,7 @@ impl App {
         if !self.file_search_supported() {
             return;
         }
-        if mention.path.is_empty() || mention.path == self.mention_files.1 {
+        if mention.path.is_empty() || mention.path == self.composer.mention_files.1 {
             return;
         }
         let Some(directory) = self
@@ -2519,11 +2489,11 @@ impl App {
         else {
             return;
         };
-        self.mention_files.1 = mention.path.clone();
-        if let Some(previous) = self.mention_lookup.take() {
+        self.composer.mention_files.1 = mention.path.clone();
+        if let Some(previous) = self.composer.mention_lookup.take() {
             previous.abort();
         }
-        self.mention_error = None;
+        self.composer.mention_error = None;
         let query = mention.path;
         let spawned = effects.spawn(async move {
             tokio::time::sleep(Duration::from_millis(120)).await;
@@ -2538,14 +2508,14 @@ impl App {
                 result,
             }
         });
-        self.mention_lookup = Some(spawned);
+        self.composer.mention_lookup = Some(spawned);
     }
 
     /// `routeCompletion`: Up/Down move, Tab or Enter accept, Esc dismisses.
     async fn completion_key(&mut self, service: &mut ClientService, key: KeyEvent) -> bool {
         let items = self.completion_items();
         if items.is_empty() {
-            self.completion_index = 0;
+            self.composer.completion_index = 0;
             return false;
         }
         let selectable: Vec<usize> = items
@@ -2565,7 +2535,7 @@ impl App {
                 }
                 let position = selectable
                     .iter()
-                    .position(|index| *index >= self.completion_index.min(count - 1))
+                    .position(|index| *index >= self.composer.completion_index.min(count - 1))
                     .unwrap_or(0);
                 let next = if key.code == KeyCode::Up {
                     selectable[(position + selectable.len() - 1) % selectable.len()]
@@ -2575,26 +2545,26 @@ impl App {
                 // Up from index 0 wraps via the position math above; when
                 // the current row is the status row, Down lands on the
                 // first selectable row.
-                self.completion_index = next;
+                self.composer.completion_index = next;
             }
             KeyCode::Esc => {
-                self.completion_dismissed = self
+                self.composer.completion_dismissed = self
                     .session
                     .as_ref()
-                    .and_then(|session| self.drafts.get(session))
+                    .and_then(|session| self.composer.drafts.get(session))
                     .map(|draft| draft.editor.text().to_owned());
             }
             KeyCode::Tab | KeyCode::Enter if plain => {
                 let Some(item) = selectable
                     .iter()
                     .find_map(|index| {
-                        items
-                            .get(*index)
-                            .filter(|_| *index >= self.completion_index || selectable.len() == 1)
+                        items.get(*index).filter(|_| {
+                            *index >= self.composer.completion_index || selectable.len() == 1
+                        })
                     })
                     .or_else(|| {
                         items
-                            .get(self.completion_index.min(count - 1))
+                            .get(self.composer.completion_index.min(count - 1))
                             .filter(|item| item.selectable)
                     })
                 else {
@@ -2602,7 +2572,7 @@ impl App {
                 };
                 let insert = item.insert.clone();
                 let caret = item.cursor;
-                self.completion_index = 0;
+                self.composer.completion_index = 0;
                 self.edit(service, |editor| {
                     *editor = Editor::new();
                     editor.insert(&insert);
@@ -2620,28 +2590,12 @@ impl App {
         service: &mut ClientService,
         effects: &mut JoinSet<Completion>,
     ) -> Result<()> {
-        if self.draft_is_empty() && self.steer_next_queued(service, effects)? {
+        if self.composer.draft_is_empty(self.session.as_ref())
+            && self.steer_next_queued(service, effects)?
+        {
             return Ok(());
         }
         self.submit(service, effects, true).await
-    }
-
-    fn draft_ends_with_backslash(&self) -> bool {
-        self.session
-            .as_ref()
-            .and_then(|session| self.drafts.get(session))
-            .is_some_and(|draft| {
-                let text = draft.editor.text();
-                let cursor = draft.editor.cursor();
-                cursor > 0 && text[..cursor].ends_with('\\')
-            })
-    }
-
-    fn draft_is_empty(&self) -> bool {
-        self.session
-            .as_ref()
-            .and_then(|session| self.drafts.get(session))
-            .is_none_or(|draft| draft.editor.text().is_empty())
     }
 
     fn session_activity(&self) -> Option<&SessionActivity> {
@@ -2908,13 +2862,15 @@ impl App {
         self.agent_focus = None;
         // Mention results are resolved against the previous session's
         // server and directory; a switch drops the lookup and its cache.
-        if let Some(lookup) = self.mention_lookup.take() {
+        if let Some(lookup) = self.composer.mention_lookup.take() {
             lookup.abort();
         }
-        self.mention_files = (String::new(), String::new(), Vec::new());
-        self.mention_error = None;
-        if !self.drafts.contains_key(&session) {
-            self.drafts.insert(session.clone(), Draft::default());
+        self.composer.mention_files = (String::new(), String::new(), Vec::new());
+        self.composer.mention_error = None;
+        if !self.composer.drafts.contains_key(&session) {
+            self.composer
+                .drafts
+                .insert(session.clone(), Draft::default());
         }
         self.schedule_pending_model_load(effects, &session);
         service.select_session(&session).await?;
@@ -2975,6 +2931,7 @@ impl App {
         let scope = draft_store::scope(&session);
         let generation = service.coordinator().drafts().generation(&session);
         let before = self
+            .composer
             .drafts
             .get(&session)
             .map_or(String::new(), |draft| draft.editor.text().to_owned());
@@ -3086,6 +3043,7 @@ impl App {
         };
         let generation = service.coordinator().drafts().generation(&session);
         let current = self
+            .composer
             .drafts
             .get(&session)
             .map_or(String::new(), |draft| draft.editor.text().to_owned());
@@ -3175,7 +3133,7 @@ impl App {
         } else {
             text.clone()
         };
-        if let Some(draft) = self.drafts.get_mut(session) {
+        if let Some(draft) = self.composer.drafts.get_mut(session) {
             draft.editor.set_text(shown);
             draft.history = None;
             draft.storage_revision = storage_revision;
@@ -3189,7 +3147,7 @@ impl App {
     /// Stores a restored over-limit text so it shows as one placeholder.
     fn collapse_recovered(&mut self, session: &SessionKey, text: String) -> String {
         let chars = text.chars().count();
-        let draft = self.drafts.entry(session.clone()).or_default();
+        let draft = self.composer.drafts.entry(session.clone()).or_default();
         let number = draft.next_paste.max(1);
         draft.next_paste = number.saturating_add(1);
         draft.pastes.insert(number, text);
@@ -3209,7 +3167,7 @@ impl App {
         session: &SessionKey,
         edit: impl FnOnce(&mut Editor) -> bool,
     ) {
-        let emptied = if let Some(draft) = self.drafts.get_mut(session) {
+        let emptied = if let Some(draft) = self.composer.drafts.get_mut(session) {
             if edit(&mut draft.editor) {
                 draft.history = None;
                 draft.revision = draft.revision.wrapping_add(1);
@@ -3222,7 +3180,7 @@ impl App {
             return;
         };
         if emptied {
-            if let Some(draft) = self.drafts.get_mut(session) {
+            if let Some(draft) = self.composer.drafts.get_mut(session) {
                 draft.pastes.clear();
                 draft.next_paste = 1;
             }
@@ -3234,7 +3192,7 @@ impl App {
         if let Some(draft) = self
             .session
             .as_ref()
-            .and_then(|session| self.drafts.get_mut(session))
+            .and_then(|session| self.composer.drafts.get_mut(session))
         {
             action(&mut draft.editor);
         }
@@ -3418,6 +3376,7 @@ impl App {
         literal: bool,
     ) -> Result<()> {
         let current = self
+            .composer
             .drafts
             .get(&session)
             .context("The session draft is unavailable")?;
@@ -3430,6 +3389,7 @@ impl App {
             true
         });
         let revision = self
+            .composer
             .drafts
             .get(&session)
             .context("The session draft is unavailable")?
@@ -3458,6 +3418,7 @@ impl App {
             return Ok(());
         }
         let current = self
+            .composer
             .drafts
             .get(&initial.session)
             .is_some_and(|draft| draft.revision == initial.revision && !draft.pending);
@@ -3492,7 +3453,7 @@ impl App {
     fn browsing_history(&self) -> bool {
         self.session
             .as_ref()
-            .and_then(|session| self.drafts.get(session))
+            .and_then(|session| self.composer.drafts.get(session))
             .is_some_and(|draft| {
                 draft
                     .history
@@ -3726,7 +3687,7 @@ impl App {
             return Ok(());
         };
         let mut changed = false;
-        if let Some(draft) = self.drafts.get_mut(&session) {
+        if let Some(draft) = self.composer.drafts.get_mut(&session) {
             let active = self
                 .snapshot
                 .as_ref()

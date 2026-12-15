@@ -223,7 +223,12 @@ async fn catalog_popup_keeps_the_conversation_and_restores_it_on_escape() {
     assert!(matches!(app.route, Route::Conversation));
     assert_eq!(app.overlay_base, None);
     assert_eq!(
-        app.drafts.get(&session).expect("draft").editor.text(),
+        app.composer
+            .drafts
+            .get(&session)
+            .expect("draft")
+            .editor
+            .text(),
         "a draft stays behind the popup"
     );
     service.shutdown().await.expect("shut down fixture client");
@@ -1006,7 +1011,9 @@ async fn busy_enter_queues_and_f6_steers_explicitly() {
     let mut app = App::new(None, None);
     app.session = Some(session.clone());
     app.snapshot = Some(Arc::new(snapshot));
-    app.drafts.insert(session.clone(), Draft::default());
+    app.composer
+        .drafts
+        .insert(session.clone(), Draft::default());
     let mut effects = JoinSet::new();
 
     submit_text(&mut app, &mut service, &mut effects, "queued follow-up").await;
@@ -1017,7 +1024,7 @@ async fn busy_enter_queues_and_f6_steers_explicitly() {
         .expect("prompt completion");
     app.complete(&mut service, completion).await;
 
-    if let Some(draft) = app.drafts.get_mut(&session) {
+    if let Some(draft) = app.composer.drafts.get_mut(&session) {
         draft.editor.set_text("steer this now".to_owned());
         draft.pending = false;
     }
@@ -1060,20 +1067,25 @@ async fn a_dead_dispatch_releases_its_draft_so_enter_sends_again() {
     let mut app = App::new(None, None);
     app.session = Some(session.clone());
     app.snapshot = Some(snapshot);
-    app.drafts.insert(session.clone(), Draft::default());
+    app.composer
+        .drafts
+        .insert(session.clone(), Draft::default());
     let mut effects: JoinSet<Completion> = JoinSet::new();
 
     // A dispatch that dies never sends its completion.
     let task = effects.spawn(async move { panic!("dispatch died before settling") });
     app.track_settling(task.id(), &session, false);
-    assert!(app.drafts[&session].pending, "the dispatch holds the draft");
+    assert!(
+        app.composer.drafts[&session].pending,
+        "the dispatch holds the draft"
+    );
 
     let Some(Err(error)) = effects.join_next_with_id().await else {
         panic!("the panicking dispatch fails its join");
     };
     app.task_failed(error);
     assert!(
-        !app.drafts[&session].pending,
+        !app.composer.drafts[&session].pending,
         "a dead dispatch must not hold the draft pending"
     );
     assert!(app.settling.is_empty(), "the failed task is forgotten");
@@ -1082,7 +1094,7 @@ async fn a_dead_dispatch_releases_its_draft_so_enter_sends_again() {
         "the failure surfaces through the existing notice"
     );
 
-    if let Some(draft) = app.drafts.get_mut(&session) {
+    if let Some(draft) = app.composer.drafts.get_mut(&session) {
         draft.editor.set_text("send after the failure".to_owned());
     }
     app.submit(&mut service, &mut effects, false)
@@ -1147,7 +1159,9 @@ async fn busy_server_command_takes_the_composer_delivery_and_client_commands_run
     let mut app = App::new(None, None);
     app.session = Some(session.clone());
     app.snapshot = Some(Arc::new(snapshot));
-    app.drafts.insert(session.clone(), Draft::default());
+    app.composer
+        .drafts
+        .insert(session.clone(), Draft::default());
     let mut effects = JoinSet::new();
 
     // A busy Enter on a server command queues it behind the turn.
@@ -1160,7 +1174,7 @@ async fn busy_server_command_takes_the_composer_delivery_and_client_commands_run
     app.complete(&mut service, completion).await;
 
     // The explicit steer key steers the same command into the turn.
-    if let Some(draft) = app.drafts.get_mut(&session) {
+    if let Some(draft) = app.composer.drafts.get_mut(&session) {
         draft.editor.set_text("/review later".to_owned());
         draft.pending = false;
     }
@@ -1176,7 +1190,7 @@ async fn busy_server_command_takes_the_composer_delivery_and_client_commands_run
 
     // A client-side command never reaches the server, busy or not.
     let detailed_before = app.detailed;
-    if let Some(draft) = app.drafts.get_mut(&session) {
+    if let Some(draft) = app.composer.drafts.get_mut(&session) {
         draft.editor.set_text("/transcript".to_owned());
         draft.pending = false;
     }
@@ -1254,7 +1268,7 @@ async fn pending_permission_never_replaces_a_typed_draft() {
     .await
     .expect("dismiss the permission");
     assert!(matches!(app.route, Route::Conversation));
-    if let Some(draft) = app.drafts.get_mut(&child) {
+    if let Some(draft) = app.composer.drafts.get_mut(&child) {
         draft.editor.set_text("half-written prompt".to_owned());
     }
 
@@ -1266,7 +1280,12 @@ async fn pending_permission_never_replaces_a_typed_draft() {
         "a typed draft keeps the request out of the foreground"
     );
     assert_eq!(
-        app.drafts.get(&child).expect("draft").editor.text(),
+        app.composer
+            .drafts
+            .get(&child)
+            .expect("draft")
+            .editor
+            .text(),
         "half-written prompt",
         "the request never overwrites the draft"
     );
@@ -1302,7 +1321,7 @@ async fn child_permission_auto_presents_while_parent_is_displayed() {
     app.open(&mut service, child.clone())
         .await
         .expect("open the child conversation");
-    if let Some(draft) = app.drafts.get_mut(&child) {
+    if let Some(draft) = app.composer.drafts.get_mut(&child) {
         draft.editor.set_text("hold the prompt".to_owned());
     }
     tokio::time::timeout(Duration::from_secs(5), async {
@@ -1320,7 +1339,7 @@ async fn child_permission_auto_presents_while_parent_is_displayed() {
         matches!(app.route, Route::Conversation),
         "a typed draft keeps the request out of the foreground"
     );
-    if let Some(draft) = app.drafts.get_mut(&child) {
+    if let Some(draft) = app.composer.drafts.get_mut(&child) {
         draft.editor.set_text(String::new());
     }
     app.open(&mut service, parent.clone())
@@ -1401,7 +1420,7 @@ async fn seed_request_for(
     app.open(service, session.clone())
         .await
         .expect("open the seeding session");
-    if let Some(draft) = app.drafts.get_mut(session) {
+    if let Some(draft) = app.composer.drafts.get_mut(session) {
         draft.editor.set_text("hold the prompt".to_owned());
     }
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
@@ -1421,7 +1440,7 @@ async fn seed_request_for(
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    if let Some(draft) = app.drafts.get_mut(session) {
+    if let Some(draft) = app.composer.drafts.get_mut(session) {
         draft.editor.set_text(String::new());
     }
 }
@@ -1892,7 +1911,9 @@ async fn a_refused_goal_change_puts_the_typed_command_back() {
     );
     let mut app = App::new(None, None);
     app.session = Some(session.clone());
-    app.drafts.insert(session.clone(), Draft::default());
+    app.composer
+        .drafts
+        .insert(session.clone(), Draft::default());
     // The composer was cleared when `/goal` was sent; the refusal comes back.
     app.complete(
         &mut service,
@@ -1904,7 +1925,12 @@ async fn a_refused_goal_change_puts_the_typed_command_back() {
     )
     .await;
     assert_eq!(
-        app.drafts.get(&session).expect("draft").editor.text(),
+        app.composer
+            .drafts
+            .get(&session)
+            .expect("draft")
+            .editor
+            .text(),
         "/goal ship it",
         "the refused command is back in the composer"
     );
@@ -1926,8 +1952,12 @@ async fn a_recall_updates_the_captured_session_after_a_route_switch() {
     let captured = SessionKey::new(server, SessionId::try_new("ses_captured").expect("session"));
     let mut app = App::new(None, None);
     app.session = Some(visible.clone());
-    app.drafts.insert(visible.clone(), Draft::default());
-    app.drafts.insert(captured.clone(), Draft::default());
+    app.composer
+        .drafts
+        .insert(visible.clone(), Draft::default());
+    app.composer
+        .drafts
+        .insert(captured.clone(), Draft::default());
     app.complete(
         &mut service,
         super::Completion::Queue {
@@ -1938,7 +1968,8 @@ async fn a_recall_updates_the_captured_session_after_a_route_switch() {
     )
     .await;
     assert_eq!(
-        app.drafts
+        app.composer
+            .drafts
             .get(&captured)
             .expect("captured draft")
             .editor
@@ -1947,7 +1978,8 @@ async fn a_recall_updates_the_captured_session_after_a_route_switch() {
         "the capture, not the visible route, owns the recalled text"
     );
     assert_eq!(
-        app.drafts
+        app.composer
+            .drafts
             .get(&visible)
             .expect("visible draft")
             .editor
@@ -2027,7 +2059,7 @@ async fn an_unsupported_native_review_explains_itself() {
     let mut app = App::new(None, None);
     app.session = Some(session.clone());
     app.snapshot = Some(snapshot);
-    app.drafts.insert(
+    app.composer.drafts.insert(
         session,
         Draft {
             editor: Editor::with_text("/review".to_owned()),
@@ -2082,7 +2114,7 @@ async fn review_falls_back_to_an_advertised_server_command() {
     let mut app = App::new(None, None);
     app.session = Some(session.clone());
     app.snapshot = Some(snapshot);
-    app.drafts.insert(
+    app.composer.drafts.insert(
         session,
         Draft {
             editor: Editor::with_text("/review".to_owned()),
@@ -3405,6 +3437,7 @@ async fn a_large_paste_shows_a_placeholder_and_submits_the_full_text() {
     let big = "x".repeat(50_000);
     app.paste(&mut service, &big).await;
     let shown = app
+        .composer
         .drafts
         .get(&session)
         .expect("session draft")
@@ -3607,7 +3640,7 @@ async fn a_failed_agent_switch_keeps_the_typed_command() {
     draft.editor.set_text("/agent plan".to_owned());
     draft.revision = 7;
     draft.pending = true;
-    app.drafts.insert(session.clone(), draft);
+    app.composer.drafts.insert(session.clone(), draft);
     app.complete(
         &mut service,
         Completion::AgentSwitch {
@@ -3618,7 +3651,7 @@ async fn a_failed_agent_switch_keeps_the_typed_command() {
         },
     )
     .await;
-    let kept = app.drafts.get(&session).expect("draft");
+    let kept = app.composer.drafts.get(&session).expect("draft");
     assert_eq!(kept.editor.text(), "/agent plan");
     assert!(!kept.pending);
     app.complete(
@@ -3631,7 +3664,7 @@ async fn a_failed_agent_switch_keeps_the_typed_command() {
         },
     )
     .await;
-    let kept = app.drafts.get(&session).expect("draft");
+    let kept = app.composer.drafts.get(&session).expect("draft");
     assert_eq!(
         kept.editor.text(),
         "",
@@ -3836,7 +3869,15 @@ async fn opening_a_then_b_quickly_ignores_the_late_completion() {
         .await
         .expect("begin open A");
     assert_eq!(app.opening, Some(session.clone()), "opening A is in flight");
-    assert_eq!(app.drafts.get(&session).expect("A draft").editor.text(), "");
+    assert_eq!(
+        app.composer
+            .drafts
+            .get(&session)
+            .expect("A draft")
+            .editor
+            .text(),
+        ""
+    );
     // Typing is not blocked while opening.
     app.edit(&mut service, |editor| {
         editor.insert("typed during open");
@@ -3876,14 +3917,21 @@ async fn up_moves_within_the_draft_before_recalling_history() {
     app.open(&mut service, session.clone())
         .await
         .expect("open fixture conversation");
-    app.composer_width = 80;
+    app.composer.composer_width = 80;
     app.edit(&mut service, |editor| {
         editor.set_text("first\nsecond\nthird".to_owned());
         true
     });
     let location = LocationKey::try_new("/srv/long").expect("fixture directory");
     let mut effects = JoinSet::new();
-    let draft = |app: &App| app.drafts.get(&session).expect("draft").editor.clone();
+    let draft = |app: &App| {
+        app.composer
+            .drafts
+            .get(&session)
+            .expect("draft")
+            .editor
+            .clone()
+    };
     let up = KeyEvent::new(KeyCode::Up, KeyModifiers::NONE);
     app.key(&mut service, &mut effects, server, &location, up)
         .await
@@ -3932,7 +3980,8 @@ async fn readline_keys_edit_and_move_by_word() {
     let mut effects = JoinSet::new();
     let press = |code: KeyCode, modifiers: KeyModifiers| KeyEvent::new(code, modifiers);
     let text = |app: &App| {
-        app.drafts
+        app.composer
+            .drafts
             .get(&session)
             .expect("draft")
             .editor
@@ -3953,7 +4002,15 @@ async fn readline_keys_edit_and_move_by_word() {
     )
     .await
     .expect("ctrl+a");
-    assert_eq!(app.drafts.get(&session).expect("draft").editor.cursor(), 0);
+    assert_eq!(
+        app.composer
+            .drafts
+            .get(&session)
+            .expect("draft")
+            .editor
+            .cursor(),
+        0
+    );
     app.key(
         &mut service,
         &mut effects,
@@ -3963,7 +4020,15 @@ async fn readline_keys_edit_and_move_by_word() {
     )
     .await
     .expect("ctrl+e");
-    assert_eq!(app.drafts.get(&session).expect("draft").editor.cursor(), 17);
+    assert_eq!(
+        app.composer
+            .drafts
+            .get(&session)
+            .expect("draft")
+            .editor
+            .cursor(),
+        17
+    );
     // Ctrl+W deletes the last word.
     app.key(
         &mut service,
@@ -4076,7 +4141,12 @@ async fn space_is_never_swallowed_by_a_focused_group() {
     .await
     .expect("type space");
     assert_eq!(
-        app.drafts.get(&session).expect("draft").editor.text(),
+        app.composer
+            .drafts
+            .get(&session)
+            .expect("draft")
+            .editor
+            .text(),
         " ",
         "the space lands in the draft instead of toggling the group"
     );
@@ -4102,7 +4172,8 @@ async fn double_esc_clears_the_draft_within_the_window() {
     let mut effects = JoinSet::new();
     let esc = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
     let text = |app: &App| {
-        app.drafts
+        app.composer
+            .drafts
             .get(&session)
             .expect("draft")
             .editor
@@ -4132,7 +4203,7 @@ async fn double_esc_clears_the_draft_within_the_window() {
     app.key(&mut service, &mut effects, server, &location, esc)
         .await
         .expect("arm again");
-    app.esc_armed = Some(Instant::now() - Duration::from_secs(1));
+    app.composer.esc_armed = Some(Instant::now() - Duration::from_secs(1));
     app.key(&mut service, &mut effects, server, &location, esc)
         .await
         .expect("stale second esc");
@@ -4147,7 +4218,7 @@ async fn double_esc_clears_the_draft_within_the_window() {
     )
     .await
     .expect("type x");
-    assert!(app.esc_armed.is_none(), "typing disarms the esc");
+    assert!(app.composer.esc_armed.is_none(), "typing disarms the esc");
     service.shutdown().await.expect("shut down fixture client");
 }
 
@@ -4196,7 +4267,12 @@ async fn question_help_requests_alias_and_ctrl_b_bindings() {
     .expect("question mark typed");
     assert!(matches!(app.route, Route::Conversation));
     assert_eq!(
-        app.drafts.get(&session).expect("draft").editor.text(),
+        app.composer
+            .drafts
+            .get(&session)
+            .expect("draft")
+            .editor
+            .text(),
         "draft?"
     );
     // `/requests` with nothing pending explains instead of opening.
@@ -4398,7 +4474,7 @@ async fn accepting_a_mention_mid_draft_keeps_the_caret_after_the_token() {
         .await
         .expect("open fixture conversation");
     // Seed mention files for query "sr" as the server would return.
-    app.mention_files = (
+    app.composer.mention_files = (
         "sr".to_owned(),
         "sr".to_owned(),
         vec![harness_api::FsEntry {
@@ -4422,7 +4498,7 @@ async fn accepting_a_mention_mid_draft_keeps_the_caret_after_the_token() {
     )
     .await
     .expect("accept mention");
-    let draft = app.drafts.get(&session).expect("draft");
+    let draft = app.composer.drafts.get(&session).expect("draft");
     assert_eq!(
         draft.editor.text(),
         "fix @src/ now",
@@ -4451,7 +4527,7 @@ async fn a_failed_mention_lookup_shows_a_failure_row() {
     app.open(&mut service, session.clone())
         .await
         .expect("open fixture conversation");
-    app.mention_files.1 = "zz".to_owned();
+    app.composer.mention_files.1 = "zz".to_owned();
     app.complete(
         &mut service,
         Completion::MentionFiles {
@@ -4493,7 +4569,7 @@ async fn a_mention_completion_from_another_session_is_ignored() {
     app.open(&mut service, session.clone())
         .await
         .expect("open fixture conversation");
-    app.mention_files.1 = "zz".to_owned();
+    app.composer.mention_files.1 = "zz".to_owned();
     let foreign = SessionKey::new(server, SessionId::try_new("ses_other").expect("fixture id"));
     app.complete(
         &mut service,
@@ -4505,11 +4581,11 @@ async fn a_mention_completion_from_another_session_is_ignored() {
     )
     .await;
     assert!(
-        app.mention_error.is_none(),
+        app.composer.mention_error.is_none(),
         "another session's lookup must not surface here"
     );
     assert!(
-        app.mention_files.2.is_empty(),
+        app.composer.mention_files.2.is_empty(),
         "another session's entries must not be accepted here"
     );
     service.shutdown().await.expect("shut down fixture client");
@@ -4741,7 +4817,7 @@ async fn a_saved_background_draft_is_evicted_after_a_switch() {
     }
     assert_eq!(app.session.as_ref(), Some(&other));
     assert!(
-        !app.drafts.contains_key(&session),
+        !app.composer.drafts.contains_key(&session),
         "the saved background draft is evicted once storage owns it"
     );
     assert!(
@@ -4820,7 +4896,7 @@ async fn a_failed_pending_model_load_clears_the_guard_and_can_retry() {
     let (_state, mut service, session) = connect_fake(&fake);
     let mut app = App::new(None, Some(service.storage()));
     app.session = Some(session.clone());
-    app.pending_model_loads.insert(session.clone());
+    app.composer.pending_model_loads.insert(session.clone());
     app.complete(
         &mut service,
         Completion::PendingModelLoaded {
@@ -4830,7 +4906,7 @@ async fn a_failed_pending_model_load_clears_the_guard_and_can_retry() {
     )
     .await;
     assert!(
-        !app.pending_model_loads.contains(&session),
+        !app.composer.pending_model_loads.contains(&session),
         "a finished load leaves the set even on failure"
     );
     assert!(
@@ -4861,18 +4937,18 @@ async fn a_second_pending_model_flush_waits_for_the_write_in_flight() {
         id: "model-b".to_owned(),
         variant: None,
     };
-    app.pending_models.insert(session.clone(), first);
-    app.pending_model_saves.insert(session.clone());
+    app.composer.pending_models.insert(session.clone(), first);
+    app.composer.pending_model_saves.insert(session.clone());
     let mut effects = JoinSet::new();
     app.flush_pending_models(&mut effects);
     assert_eq!(effects.len(), 1, "first flush spawns one write");
     // A newer choice lands while that write is in flight.
-    app.pending_models.insert(session.clone(), second);
-    app.pending_model_saves.insert(session.clone());
+    app.composer.pending_models.insert(session.clone(), second);
+    app.composer.pending_model_saves.insert(session.clone());
     app.flush_pending_models(&mut effects);
     assert_eq!(effects.len(), 1, "no second write races the one in flight");
     assert!(
-        app.pending_model_saves.contains(&session),
+        app.composer.pending_model_saves.contains(&session),
         "the newer choice stays dirty until the first write lands"
     );
     service.shutdown().await.expect("shut down fixture client");
@@ -4894,8 +4970,14 @@ async fn a_sessionless_compaction_completion_releases_the_tracked_guard() {
         .await
         .expect("open fixture conversation");
     app.compaction_requests.insert(session.clone());
-    app.drafts.insert(session.clone(), Draft::default());
-    app.drafts.get_mut(&session).expect("draft").pending = true;
+    app.composer
+        .drafts
+        .insert(session.clone(), Draft::default());
+    app.composer
+        .drafts
+        .get_mut(&session)
+        .expect("draft")
+        .pending = true;
     let outcome = client_core::OperationOutcome::new(
         client_core::OperationId::new(91),
         client_core::OperationKind::Revert,
@@ -4909,7 +4991,7 @@ async fn a_sessionless_compaction_completion_releases_the_tracked_guard() {
         "the tracked guard is released even without a session on the outcome"
     );
     assert!(
-        !app.drafts[&session].pending,
+        !app.composer.drafts[&session].pending,
         "the draft pending flag is cleared too"
     );
     service.shutdown().await.expect("shut down fixture client");
@@ -4946,7 +5028,9 @@ fn the_daemon_pending_model_shows_when_no_local_choice_exists() {
         id: "local-model".to_owned(),
         variant: None,
     };
-    app.pending_models.insert(session.clone(), local.clone());
+    app.composer
+        .pending_models
+        .insert(session.clone(), local.clone());
     assert_eq!(
         app.effective_pending_model(&session),
         Some(local),
@@ -5939,7 +6023,8 @@ async fn typing_does_not_wait_for_storage() {
         "no storage write ran while typing: {stored:?}"
     );
     assert_eq!(
-        app.drafts
+        app.composer
+            .drafts
             .get(&session)
             .expect("session draft")
             .editor
@@ -7561,7 +7646,8 @@ async fn changed_initial_draft_never_sends_automatically() {
     assert!(error.to_string().contains("composer changed"));
     assert!(effects.is_empty());
     assert_eq!(
-        app.drafts
+        app.composer
+            .drafts
             .get(&session)
             .expect("session draft")
             .editor
@@ -7705,7 +7791,8 @@ async fn compaction_acknowledgement_reports_pending_and_blocks_duplicates() {
     assert!(duplicate.to_string().contains("already"));
     assert!(effects.is_empty());
     assert_eq!(
-        app.drafts
+        app.composer
+            .drafts
             .get(&session)
             .expect("kept command draft")
             .editor
@@ -7738,7 +7825,12 @@ async fn compaction_acknowledgement_reports_pending_and_blocks_duplicates() {
     .await
     .expect("confirmed completion notice");
     assert_eq!(
-        app.drafts.get(&session).expect("newer draft").editor.text(),
+        app.composer
+            .drafts
+            .get(&session)
+            .expect("newer draft")
+            .editor
+            .text(),
         "/compact"
     );
     service.shutdown().await.expect("shut down fixture client");
@@ -7802,7 +7894,12 @@ async fn compaction_lost_acknowledgement_preserves_newer_draft_and_never_retries
         app.notice
     );
     assert_eq!(
-        app.drafts.get(&session).expect("newer draft").editor.text(),
+        app.composer
+            .drafts
+            .get(&session)
+            .expect("newer draft")
+            .editor
+            .text(),
         "newer draft"
     );
     assert!(effects.is_empty());
@@ -7846,7 +7943,12 @@ async fn ctrl_j_and_backslash_enter_insert_newlines() {
     .await
     .expect("Ctrl+J");
     assert_eq!(
-        app.drafts.get(&session).expect("draft").editor.text(),
+        app.composer
+            .drafts
+            .get(&session)
+            .expect("draft")
+            .editor
+            .text(),
         "line one\n"
     );
     app.edit(&mut service, |editor| {
@@ -7863,7 +7965,12 @@ async fn ctrl_j_and_backslash_enter_insert_newlines() {
     .await
     .expect("backslash Enter");
     assert_eq!(
-        app.drafts.get(&session).expect("draft").editor.text(),
+        app.composer
+            .drafts
+            .get(&session)
+            .expect("draft")
+            .editor
+            .text(),
         "ends with slash\n",
         "the backslash is replaced by a newline, nothing submitted"
     );
@@ -7899,7 +8006,7 @@ async fn escape_closes_search_then_interrupts_the_busy_root_without_editing_draf
     app.session = Some(session.clone());
     app.snapshot = Some(Arc::new(snapshot));
     app.route = Route::Search(Editor::new());
-    app.drafts.insert(
+    app.composer.drafts.insert(
         session.clone(),
         Draft {
             editor: Editor::with_text("keep my draft".to_owned()),
@@ -7931,7 +8038,8 @@ async fn escape_closes_search_then_interrupts_the_busy_root_without_editing_draf
         .expect("interrupt task");
     assert_eq!(fake.state().lock().await.interrupted_sessions, ["ses_long"]);
     assert_eq!(
-        app.drafts
+        app.composer
+            .drafts
             .get(&session)
             .expect("original draft")
             .editor
@@ -7982,7 +8090,7 @@ async fn native_goal_commands_use_prepared_operations_and_never_admit_a_prompt()
     app.session = Some(session.clone());
     app.snapshot = Some(snapshot);
     app.route = Route::Conversation;
-    app.drafts.insert(
+    app.composer.drafts.insert(
         session.clone(),
         Draft {
             editor: Editor::with_text("/go".to_owned()),
@@ -8065,7 +8173,7 @@ async fn an_unsupported_native_goal_explains_itself_and_sends_nothing() {
     let mut app = App::new(None, None);
     app.session = Some(session.clone());
     app.snapshot = Some(Arc::new(snapshot));
-    app.drafts.insert(
+    app.composer.drafts.insert(
         session,
         Draft {
             editor: Editor::with_text("/goal pause".to_owned()),
@@ -8702,7 +8810,7 @@ async fn unsupported_fork_and_rename_stay_hidden() {
         .expect("fake OpenCode");
     let (_state, mut service, session) = connect_fake(&fake);
     let mut hidden = app_without_capabilities(&service, session.clone()).await;
-    hidden.drafts.insert(
+    hidden.composer.drafts.insert(
         session.clone(),
         Draft {
             editor: Editor::with_text("/fork".to_owned()),
@@ -8720,6 +8828,7 @@ async fn unsupported_fork_and_rename_stay_hidden() {
     assert!(effects.is_empty(), "a hidden fork dispatches nothing");
 
     hidden
+        .composer
         .drafts
         .get_mut(&session)
         .expect("draft")
@@ -8796,7 +8905,7 @@ async fn unsupported_agent_and_model_cycling_stay_hidden() {
         "no picker opens without model selection"
     );
     assert!(
-        !hidden.pending_models.contains_key(&session),
+        !hidden.composer.pending_models.contains_key(&session),
         "no model change is deferred"
     );
 
@@ -8858,14 +8967,14 @@ async fn unsupported_requests_and_file_search_stay_hidden() {
         "no request inbox opens without interactions"
     );
 
-    hidden.drafts.insert(
+    hidden.composer.drafts.insert(
         session.clone(),
         Draft {
             editor: Editor::with_text("see @sr".to_owned()),
             ..Draft::default()
         },
     );
-    hidden.mention_files = (
+    hidden.composer.mention_files = (
         "sr".to_owned(),
         String::new(),
         vec![harness_api::FsEntry {
@@ -8901,7 +9010,7 @@ async fn unsupported_requests_and_file_search_stay_hidden() {
         editor.set_text("see @sr".to_owned());
         true
     });
-    shown.mention_files = (
+    shown.composer.mention_files = (
         "sr".to_owned(),
         String::new(),
         vec![harness_api::FsEntry {
@@ -9133,7 +9242,7 @@ async fn cycle_effort_refuses_a_model_without_variants() {
         app.notice.text
     );
     assert!(
-        !app.pending_models.contains_key(&session),
+        !app.composer.pending_models.contains_key(&session),
         "no model change is deferred"
     );
     assert!(matches!(app.route, Route::Conversation));

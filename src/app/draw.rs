@@ -284,7 +284,7 @@ impl App {
             frame.render_widget(Paragraph::new(visible), input);
         }
         if self.overview_focused && !self.creating {
-            self.soft_cursor = cursor_pos(input, column, row.saturating_sub(offset));
+            self.composer.soft_cursor = cursor_pos(input, column, row.saturating_sub(offset));
         }
     }
 
@@ -299,7 +299,10 @@ impl App {
         if items.is_empty() || area.is_empty() {
             return;
         }
-        let selected = self.completion_index.min(items.len().saturating_sub(1));
+        let selected = self
+            .composer
+            .completion_index
+            .min(items.len().saturating_sub(1));
         let rows = usize::from(area.height);
         let width = usize::from(area.width);
         // Window over exactly `rows` (VISIBLE=5 from caller, clamped here):
@@ -717,7 +720,7 @@ impl App {
                 .session
                 .as_ref()
                 .filter(|_| !choosing)
-                .and_then(|session| self.pending_models.get(session))
+                .and_then(|session| self.composer.pending_models.get(session))
                 .or_else(|| summary.and_then(|item| item.pending_model.as_ref()))
                 .or_else(|| summary.and_then(|item| item.model.as_ref()))
                 .or_else(|| choosing.then_some(self.new_choice.model.as_ref()).flatten()),
@@ -845,7 +848,7 @@ impl App {
         let model = self
             .session
             .as_ref()
-            .and_then(|session| self.pending_models.get(session))
+            .and_then(|session| self.composer.pending_models.get(session))
             .or_else(|| summary.and_then(|item| item.pending_model.as_ref()))
             .or_else(|| summary.and_then(|item| item.model.as_ref()))
             .or_else(|| {
@@ -1574,6 +1577,7 @@ impl App {
             rows.push(("Children".to_owned(), parts.join(", ")));
         }
         if let Some(pending) = self
+            .composer
             .pending_models
             .get(&summary.key)
             .or(summary.pending_model.as_ref())
@@ -1757,7 +1761,7 @@ impl App {
         let draft = self
             .session
             .as_ref()
-            .and_then(|session| self.drafts.get(session));
+            .and_then(|session| self.composer.drafts.get(session));
         let draft_text = draft.map_or("", |draft| draft.editor.text());
         let cursor = draft.map_or(0, |draft| draft.editor.cursor());
         let width = usize::from(area.width.saturating_sub(2).max(1));
@@ -1923,7 +1927,7 @@ impl App {
         if input.is_empty() {
             return;
         }
-        self.composer_width = usize::from(input.width);
+        self.composer.composer_width = usize::from(input.width);
         let offset = cursor_row.saturating_sub(usize::from(input.height.saturating_sub(1)));
         if draft_text.is_empty() {
             if queued_count > 0 {
@@ -1935,7 +1939,7 @@ impl App {
         } else {
             // Own the draft text first: the cached command list
             // needs `&mut self`, which cannot overlap the borrow of
-            // `self.drafts` behind `draft_text`.
+            // `self.composer.drafts` behind `draft_text`.
             let draft_owned = draft_text.to_owned();
             let highlight_ranges =
                 composer_highlight_ranges(&draft_owned, self.known_slash_commands());
@@ -1962,7 +1966,8 @@ impl App {
             }
         }
         if !self.changes_focused {
-            self.soft_cursor = cursor_pos(input, cursor_col, cursor_row.saturating_sub(offset));
+            self.composer.soft_cursor =
+                cursor_pos(input, cursor_col, cursor_row.saturating_sub(offset));
         }
     }
 
@@ -3284,7 +3289,7 @@ mod tests {
         app.route = Route::Conversation;
         app.session = Some(session.clone());
         app.snapshot = Some(snapshot_with(summary_for(&session, "margarita-redo")));
-        app.drafts.insert(
+        app.composer.drafts.insert(
             session.clone(),
             Draft {
                 editor: Editor::with_text(text.to_owned()),
@@ -3520,7 +3525,7 @@ mod tests {
         app.route = Route::Conversation;
         app.session = Some(root.clone());
         app.snapshot = Some(Arc::new(snap));
-        app.drafts.insert(root.clone(), Draft::default());
+        app.composer.drafts.insert(root.clone(), Draft::default());
         // jobs: two running subagents
         let job1 = runtime::JobInfo {
             id: "job1".to_owned(),
@@ -3932,7 +3937,7 @@ mod tests {
         app.session = Some(session.clone());
         app.route = Route::Conversation;
         app.changes_open = true;
-        app.drafts.insert(
+        app.composer.drafts.insert(
             session.clone(),
             Draft {
                 editor: Editor::with_text("draft retained".to_owned()),
@@ -3951,7 +3956,12 @@ mod tests {
             .expect("draw split changes");
         assert!(app.transcript_area.width >= 72);
         assert_eq!(
-            app.drafts.get(&session).expect("draft").editor.text(),
+            app.composer
+                .drafts
+                .get(&session)
+                .expect("draft")
+                .editor
+                .text(),
             "draft retained"
         );
     }

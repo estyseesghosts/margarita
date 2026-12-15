@@ -206,6 +206,7 @@ async fn mid_turn_model_and_effort_defer_until_the_next_message() {
         app.notice.text
     );
     let pending = app
+        .composer
         .pending_models
         .get(&session)
         .expect("the mid-turn choices are kept client-side");
@@ -258,7 +259,7 @@ async fn mid_turn_model_and_effort_defer_until_the_next_message() {
                 .map(|frame| frame.t.clone())
                 .collect::<Vec<_>>(),
             app.notice.text,
-            app.pending_models.get(&session)
+            app.composer.pending_models.get(&session)
         )
     });
 
@@ -278,7 +279,7 @@ async fn mid_turn_model_and_effort_defer_until_the_next_message() {
         "the deferred model and variant are sent: {body}"
     );
     assert!(
-        !app.pending_models.contains_key(&session),
+        !app.composer.pending_models.contains_key(&session),
         "the applied selection is no longer pending"
     );
     service.shutdown().await.expect("shut down the fake client");
@@ -347,7 +348,7 @@ async fn mid_turn_steer_leaves_the_deferred_model_pending() {
     )
     .await;
     assert!(
-        app.pending_models.contains_key(&session),
+        app.composer.pending_models.contains_key(&session),
         "the mid-turn model choice is pending before the steer"
     );
     submit_text(&mut app, &mut service, &mut effects, "/steer change course").await;
@@ -383,7 +384,7 @@ async fn mid_turn_steer_leaves_the_deferred_model_pending() {
             .collect::<Vec<_>>()
     );
     assert!(
-        app.pending_models.contains_key(&session),
+        app.composer.pending_models.contains_key(&session),
         "the deferred model stays pending after a steer"
     );
     service.shutdown().await.expect("shut down the fake client");

@@ -39,7 +39,7 @@ impl App {
         // loop's disarm_exit also covers this, but direct key() callers
         // (tests, ctrl_c path) need the same rule here.
         if key.code != KeyCode::Esc {
-            self.esc_armed = None;
+            self.composer.esc_armed = None;
         }
         let exporting = matches!(self.route, Route::Export(_));
         if let Route::Search(editor) | Route::Export(editor) = &mut self.route {
@@ -309,7 +309,7 @@ impl App {
             // never swallowed: it is the first character of a prompt.
             KeyCode::Enter
                 if modifiers.is_empty()
-                    && self.draft_is_empty()
+                    && self.composer.draft_is_empty(self.session.as_ref())
                     && self.transcript.toggle_focused() => {}
             // Reference keymap `composer.steer`: F6, Ctrl+Enter and Alt+Enter.
             // An empty composer steers the next queued prompt instead.
@@ -319,7 +319,12 @@ impl App {
             KeyCode::F(6) => self.steer(service, effects).await?,
             // A backslash right before plain Enter turns into a newline:
             // the fallback that works in every terminal.
-            KeyCode::Enter if modifiers.is_empty() && self.draft_ends_with_backslash() => {
+            KeyCode::Enter
+                if modifiers.is_empty()
+                    && self
+                        .composer
+                        .draft_ends_with_backslash(self.session.as_ref()) =>
+            {
                 self.edit(service, |editor| {
                     editor.backspace();
                     editor.insert("\n")
@@ -349,19 +354,20 @@ impl App {
                     }
                 } else if self.parent.is_some() {
                     self.return_to_parent(service).await?;
-                } else if !self.draft_is_empty() {
+                } else if !self.composer.draft_is_empty(self.session.as_ref()) {
                     // Double Esc clears the draft; the first press only arms.
                     let armed = self
+                        .composer
                         .esc_armed
                         .is_some_and(|at| at.elapsed() <= Duration::from_millis(800));
                     if armed {
-                        self.esc_armed = None;
+                        self.composer.esc_armed = None;
                         self.edit(service, |editor| {
                             editor.set_text(String::new());
                             true
                         });
                     } else {
-                        self.esc_armed = Some(Instant::now());
+                        self.composer.esc_armed = Some(Instant::now());
                         self.notice_info("Esc again to clear the draft");
                     }
                 } else {
@@ -370,13 +376,14 @@ impl App {
                     // a working session never reaches this branch, so
                     // Esc Esc there interrupts twice and opens nothing.
                     let armed = self
+                        .composer
                         .esc_armed
                         .is_some_and(|at| at.elapsed() <= Duration::from_millis(800));
                     if armed {
-                        self.esc_armed = None;
+                        self.composer.esc_armed = None;
                         self.open_rewind(service, effects, RewindMode::Staged)?;
                     } else {
-                        self.esc_armed = Some(Instant::now());
+                        self.composer.esc_armed = Some(Instant::now());
                         self.notice_info("Esc again to open rewind");
                     }
                 }
@@ -386,7 +393,7 @@ impl App {
                     && self
                         .session
                         .as_ref()
-                        .and_then(|session| self.drafts.get(session))
+                        .and_then(|session| self.composer.drafts.get(session))
                         .is_none_or(|draft| draft.editor.text().is_empty()) =>
             {
                 if let Some(session) = &self.session {
@@ -413,15 +420,15 @@ impl App {
             // the first/last visual row do they walk history.
             KeyCode::Up | KeyCode::Down
                 if modifiers.is_empty()
-                    && !self.draft_is_empty()
+                    && !self.composer.draft_is_empty(self.session.as_ref())
                     && self
                         .session
                         .as_ref()
-                        .and_then(|session| self.drafts.get_mut(session))
+                        .and_then(|session| self.composer.drafts.get_mut(session))
                         .is_some_and(|draft| {
                             draft.editor.move_vertical(
                                 key.code == KeyCode::Down,
-                                self.composer_width.max(1),
+                                self.composer.composer_width.max(1),
                             )
                         }) => {}
             // Reference keymap: Ctrl+Up/Down select transcript items; plain
@@ -439,7 +446,7 @@ impl App {
             // the old ↓ jobs panel. ↓ browsing history forwards history.
             KeyCode::Down
                 if modifiers.is_empty()
-                    && self.draft_is_empty()
+                    && self.composer.draft_is_empty(self.session.as_ref())
                     && !self.agent_rows().is_empty() =>
             {
                 self.refresh_jobs();
@@ -452,7 +459,7 @@ impl App {
             // newest queued prompt, and walks history when nothing is queued.
             KeyCode::Up
                 if modifiers.is_empty()
-                    && self.draft_is_empty()
+                    && self.composer.draft_is_empty(self.session.as_ref())
                     && self.recall_newest_queued(service, effects)? => {}
             KeyCode::Up | KeyCode::Down if modifiers.is_empty() => {
                 self.history(key.code == KeyCode::Up).await?;
@@ -463,7 +470,9 @@ impl App {
             KeyCode::F(8) => self.transcript.toggle_top(),
             KeyCode::F(10) => self.open_catalog(CatalogKind::Model)?,
             KeyCode::F(11) => self.open_catalog(CatalogKind::Agent)?,
-            KeyCode::Char('?') if modifiers.is_empty() && self.draft_is_empty() => {
+            KeyCode::Char('?')
+                if modifiers.is_empty() && self.composer.draft_is_empty(self.session.as_ref()) =>
+            {
                 self.open_help();
             }
             KeyCode::Char('b') if modifiers == KeyModifiers::CONTROL => {
@@ -584,7 +593,7 @@ impl App {
                     && self
                         .session
                         .as_ref()
-                        .and_then(|session| self.drafts.get(session))
+                        .and_then(|session| self.composer.drafts.get(session))
                         .is_none_or(|draft| draft.editor.text().is_empty()) =>
             {
                 self.transcript
