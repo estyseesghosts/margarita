@@ -75,6 +75,9 @@ fake-opencode = { git = "https://github.com/estyseesghosts/openclient", rev = "b
 # checkout geometry and must become git dependencies on the same
 # pushed OpenClient revision as the pin above before a standalone
 # release. See docs/dependency-development.md.
+[target.'cfg(unix)'.dependencies]
+socket2 = "0.6"
+
 [target.'cfg(unix)'.dev-dependencies]
 amaretto-proto = { package = "proto", path = "/home/terezi/workdir/amaretto/crates/proto" }
 fake-amaretto = { path = "/home/terezi/workdir/opencode-stuff/openclient/tools/fake-amaretto" }

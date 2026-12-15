@@ -1475,6 +1475,7 @@ dependencies = [
  "ratatui",
  "runtime",
  "serde_json",
+ "socket2",
  "storage-redb",
  "tempfile",
  "time",
