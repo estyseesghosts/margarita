@@ -1,8 +1,7 @@
 //! Project-grouped session overview for Margarita.
 
 use std::collections::BTreeMap;
-use std::time::SystemTime;
-use std::time::UNIX_EPOCH;
+use std::time::Instant;
 
 use client_core::OverviewCoordinator;
 
@@ -131,6 +130,9 @@ pub struct SessionOverviewView {
     /// Tabs take the arrow keys only after Up reaches the top of the list.
     tabs_focused: bool,
     windows: BTreeMap<GroupKey, Window>,
+    /// Per-server (server_now_ms, local Instant) captured from snapshots,
+    /// so ages compare server timestamps against the server clock.
+    server_clocks: BTreeMap<ServerId, (i64, Instant)>,
 }
 
 impl SessionOverviewView {
@@ -164,7 +166,24 @@ impl SessionOverviewView {
         });
         self.windows
             .retain(|key, _| self.groups.iter().any(|group| &group.key == key));
+        self.server_clocks
+            .retain(|server, _| self.groups.iter().any(|group| &group.server == server));
         self.repair_selection();
+    }
+
+    /// Records one server snapshot clock for age rendering. A non-positive
+    /// value is unknown and ages for that server stay unshown.
+    pub fn note_server_now(&mut self, server: ServerId, server_now_ms: i64) {
+        if server_now_ms > 0 {
+            self.server_clocks
+                .insert(server, (server_now_ms, Instant::now()));
+        }
+    }
+
+    fn server_now_ms(&self, server: ServerId) -> Option<i64> {
+        let (server_now_ms, captured_at) = self.server_clocks.get(&server)?;
+        let elapsed = i64::try_from(captured_at.elapsed().as_millis()).unwrap_or(i64::MAX);
+        Some(server_now_ms.saturating_add(elapsed))
     }
 
     /// Selects the requested exact session, exposing its page when necessary.
@@ -182,15 +201,29 @@ impl SessionOverviewView {
             return false;
         };
         self.filter = Filter::All;
-        if index >= COLLAPSED {
-            let start = (index / PAGE_SIZE) * PAGE_SIZE;
-            self.windows.insert(
-                group.key.clone(),
-                Window {
-                    start,
-                    expanded: true,
-                },
-            );
+        let window = self.windows.get(&group.key).copied().unwrap_or_default();
+        let count = if window.expanded {
+            PAGE_SIZE
+        } else {
+            COLLAPSED
+        };
+        let end = (window.start + count).min(group.sessions.len());
+        if index < window.start || index >= end {
+            // The selection must land in the visible window: a session on an
+            // earlier page is outside a window paged older, and a session
+            // past the collapsed rows needs its page opened.
+            if index >= COLLAPSED {
+                let start = (index / PAGE_SIZE) * PAGE_SIZE;
+                self.windows.insert(
+                    group.key.clone(),
+                    Window {
+                        start,
+                        expanded: true,
+                    },
+                );
+            } else {
+                self.windows.insert(group.key.clone(), Window::default());
+            }
         }
         self.selected = Some(Target::Session(selection));
         self.tabs_focused = false;
@@ -356,7 +389,12 @@ impl SessionOverviewView {
                 if selected {
                     selected_index = Some(items.len());
                 }
-                items.push(session_item(row, width, selected && focused));
+                items.push(session_item(
+                    row,
+                    width,
+                    selected && focused,
+                    self.server_now_ms(row.selection.session().server()),
+                ));
             }
             if end < rows.len() {
                 let action = if window.expanded {
@@ -649,7 +687,12 @@ fn project_item(group: &ProjectGroup, width: u16) -> ListItem<'static> {
     ListItem::new(Line::from(spans))
 }
 
-fn session_item(row: &SessionRow, width: u16, selected: bool) -> ListItem<'static> {
+fn session_item(
+    row: &SessionRow,
+    width: u16,
+    selected: bool,
+    server_now_ms: Option<i64>,
+) -> ListItem<'static> {
     let (state, dot_color) = if row.needs_input {
         ("needs input", crate::theme::WARNING)
     } else if row.has_pending_input {
@@ -666,7 +709,7 @@ fn session_item(row: &SessionRow, width: u16, selected: bool) -> ListItem<'stati
         }
     };
     let marker = if selected { "  ❯ " } else { "    " };
-    let age = age(row.updated_ms);
+    let age = age(row.updated_ms, server_now_ms);
     let status = format!("{state} · {age}");
     let available = usize::from(width);
     let status_width = if available >= 42 {
@@ -699,15 +742,16 @@ fn session_item(row: &SessionRow, width: u16, selected: bool) -> ListItem<'stati
     ListItem::new(Line::from(spans))
 }
 
-fn age(timestamp_ms: i64) -> String {
+fn age(timestamp_ms: i64, server_now_ms: Option<i64>) -> String {
+    // Timestamps are server-clock values; without a server clock no
+    // duration is invented, matching the jobs elapsed rule.
+    let Some(now_ms) = server_now_ms.filter(|now| *now > 0) else {
+        return "—".to_owned();
+    };
     if timestamp_ms <= 0 {
         return "—".to_owned();
     }
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis();
-    let elapsed = now.saturating_sub(u128::try_from(timestamp_ms).unwrap_or(0)) / 1000;
+    let elapsed = u128::try_from(now_ms.saturating_sub(timestamp_ms).max(0)).unwrap_or(0) / 1000;
     if elapsed < 60 {
         "now".to_owned()
     } else if elapsed < 3600 {
@@ -1033,6 +1077,49 @@ mod tests {
         assert_eq!(overview.selected, first);
         overview.handle_key(KeyEvent::from(KeyCode::Down));
         assert_ne!(overview.selected, first);
+    }
+
+    #[test]
+    fn selecting_a_first_page_session_after_paging_older_lands_in_the_window() {
+        let mut overview = overview();
+        overview.windows.insert(
+            overview.groups[0].key.clone(),
+            Window {
+                start: PAGE_SIZE,
+                expanded: true,
+            },
+        );
+        let session = overview.groups[0].sessions[2].selection.session().clone();
+        assert!(overview.select_session(&session));
+        let target = Target::Session(
+            SessionSelection::new(session.server(), session).expect("qualified session"),
+        );
+        assert!(
+            overview.targets().contains(&target),
+            "the selected session is in the visible window"
+        );
+        assert_eq!(
+            overview.selected_index(),
+            overview.targets().iter().position(|item| item == &target)
+        );
+    }
+
+    #[test]
+    fn ages_use_the_server_clock_and_refuse_without_one() {
+        assert_eq!(age(1_000, Some(61_000)), "1m");
+        assert_eq!(age(1_000, None), "—", "no server clock, no invented age");
+        assert_eq!(age(1_000, Some(0)), "—");
+        assert_eq!(
+            age(120_000, Some(61_000)),
+            "now",
+            "a future stamp clamps to now"
+        );
+        let server = ServerId::new();
+        let mut view = SessionOverviewView::new();
+        view.note_server_now(server, 61_000);
+        let now_ms = view.server_now_ms(server).expect("clock recorded");
+        assert!((60_000..=62_000).contains(&now_ms), "{now_ms}");
+        assert_eq!(view.server_now_ms(ServerId::new()), None);
     }
 
     #[test]
