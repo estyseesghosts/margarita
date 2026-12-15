@@ -717,7 +717,7 @@ impl App {
             shells: running_shells,
             agents: running_agents,
             jobs_supported: self.jobs_supported(),
-            cost: summary.map(|item| item.cost),
+            cost: summary.and_then(|item| item.cost),
             stale: status != Some(ConnectionStatus::Ready),
         };
         let segments = crate::footer::footer_segments(&facts, area.width);
@@ -3125,7 +3125,7 @@ mod tests {
             pending_agent: None,
             pending_model: None,
             model: None,
-            cost: 0.0,
+            cost: None,
             tokens: harness_api::Usage::default(),
             outcome: None,
             viewed: false,

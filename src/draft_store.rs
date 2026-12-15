@@ -13,8 +13,9 @@ use identity::SessionKey;
 use storage_redb::DraftRecord;
 use storage_redb::SubmissionRecord;
 
-/// This reader's stable name. Core qualifies it as `ses_x@margarita`, so one
-/// client cannot clear or overwrite another client's draft of the same session.
+/// This reader's stable name. Core length-prefixes it into the storage key,
+/// so one client cannot clear or overwrite another client's draft of the
+/// same session, whatever characters the names carry.
 const READER: &str = "margarita";
 
 /// The storage scope of one session for this reader.
@@ -87,7 +88,11 @@ mod tests {
     fn reader_scope_is_qualified_and_distinct_from_desktop() {
         let session = session("ses_a");
         let scope = scope(&session);
-        assert_eq!(scope.key(), "ses_a@margarita");
+        assert!(
+            scope.key().contains("margarita") && scope.key().ends_with("ses_a"),
+            "the reader name qualifies the storage key: {:?}",
+            scope.key()
+        );
         assert_eq!(scope.session().session().as_str(), "ses_a");
         let desktop = client_core::draft_recovery::DraftScope::new(session, DraftOrigin::Desktop);
         assert_ne!(

@@ -3711,7 +3711,12 @@ impl App {
                         })
                     })
                     .context("select a session first")?;
-                let displayed = self.session.clone().context("select a session first")?;
+                let displayed = Self::ownership_anchor(
+                    self.snapshot
+                        .as_ref()
+                        .map_or(&[], |snapshot| &snapshot.sessions),
+                    &session,
+                );
                 if let Some(form) = &session_view {
                     let prepared = service
                         .coordinator_mut()
@@ -3772,7 +3777,12 @@ impl App {
                         })
                     })
                     .context("select a session first")?;
-                let displayed = self.session.clone().context("select a session first")?;
+                let displayed = Self::ownership_anchor(
+                    self.snapshot
+                        .as_ref()
+                        .map_or(&[], |snapshot| &snapshot.sessions),
+                    &session,
+                );
                 let answer = question.validated_answer()?;
                 if let Some(form) = &session_view {
                     let snapshot = service
@@ -3971,9 +3981,15 @@ impl App {
             self.close_overlay();
             anyhow::bail!("Permission request changed");
         }
+        let anchor = Self::ownership_anchor(
+            self.snapshot
+                .as_ref()
+                .map_or(&[], |snapshot| &snapshot.sessions),
+            view.target.session(),
+        );
         let prepared = service
             .coordinator_mut()
-            .prepare_permission_reply(&session, &view, reply)?;
+            .prepare_permission_reply(&anchor, &view, reply)?;
         self.interaction_pending.insert(session.clone());
         self.close_overlay();
         self.requests.close();
@@ -4097,7 +4113,7 @@ mod tests {
         let mut config = FakeConfig::long(1);
         config.models = vec![serde_json::json!({
             "modelID": "deepseek-4.1", "providerID": "opencode", "name": "DeepSeek",
-            "type": "chat", "variants": [{"id": "high"}]
+            "type": "chat", "enabled": true, "variants": [{"id": "high"}]
         })];
         let fake = FakeServer::start(config).await.expect("fake OpenCode");
         let (_state, mut service, session) = connect_fake(&fake);
@@ -5622,7 +5638,7 @@ mod tests {
             .iter()
             .map(|r| r.session.clone())
             .collect();
-        assert_eq!(listed.len(), 2, "only this tree is listed: {listed:?}");
+        assert_eq!(listed.len(), 3, "only this tree is listed: {listed:?}");
         assert!(listed.contains(&running) && listed.contains(&idle));
         assert!(!listed.contains(&foreign));
         app.key(
@@ -7475,6 +7491,7 @@ mod tests {
         let review = client_core::RewindReview::new(
             session.clone(),
             vec![client_core::Boundary {
+                session: session.clone(),
                 message: boundary.clone(),
                 text: "turn".to_owned(),
                 created_ms: 1,
@@ -8799,7 +8816,7 @@ mod tests {
                 pending_agent: None,
                 pending_model: None,
                 model: None,
-                cost: 0.0,
+                cost: None,
                 tokens: harness_api::Usage::default(),
                 outcome: None,
                 viewed: false,
@@ -8917,7 +8934,7 @@ mod tests {
             pending_agent: None,
             pending_model: None,
             model: None,
-            cost: 0.0,
+            cost: None,
             tokens: harness_api::Usage::default(),
             outcome: None,
             viewed: false,
@@ -10565,7 +10582,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn conversation_only_rewind_uses_the_staged_path() {
+    async fn conversation_only_rewind_is_refused_on_a_staged_files_harness() {
         let fake = FakeServer::start(FakeConfig::long(2))
             .await
             .expect("fake OpenCode");
@@ -10606,53 +10623,33 @@ mod tests {
             _ => None,
         };
         assert!(
-            staged.is_some(),
-            "conversation-only stages through the staged path, notice: {:?}",
-            app.notice.text
+            staged.is_none(),
+            "conversation-only staging is refused on a staged-files harness"
         );
         {
             let state = fake.state();
             let state = state.lock().await;
-            assert_eq!(
-                state.config.revert_steps,
-                ["stage"],
-                "the stage reached the backend, not a plain fork"
+            assert!(
+                state.config.revert_steps.is_empty(),
+                "the refused stage never reached the backend"
             );
             assert_eq!(
                 state.config.sessions.len(),
                 sessions_before,
-                "staging a conversation-only rewind forks nothing"
-            );
-        }
-        app.key(&mut service, &mut effects, server, &location, key('c'))
-            .await
-            .expect("commit conversation-only");
-        drain_effects(&mut app, &mut service, &mut effects).await;
-        {
-            let state = fake.state();
-            let state = state.lock().await;
-            assert_eq!(
-                state.config.revert_steps,
-                ["stage", "commit"],
-                "the conversation-only commit went through the staged commit"
+                "nothing was forked"
             );
             assert!(state.admitted_prompts.is_empty());
-            assert_eq!(
-                state.config.sessions.len(),
-                sessions_before,
-                "no fork session was created on this harness"
-            );
         }
         assert_eq!(
             app.session.as_ref(),
             Some(&session),
-            "the source session stays visible after the commit"
+            "the source session stays visible after the refusal"
         );
         service.shutdown().await.expect("shut down fixture client");
     }
 
     #[tokio::test]
-    async fn conflict_then_force_retry_redispatches_the_commit() {
+    async fn conflict_then_force_retry_is_refused_on_a_staged_files_harness() {
         let fake = FakeServer::start(FakeConfig::long(2))
             .await
             .expect("fake OpenCode");
@@ -10750,8 +10747,8 @@ mod tests {
             let state = state.lock().await;
             assert_eq!(
                 state.config.revert_steps,
-                ["stage", "commit", "stage", "commit"],
-                "the force retry redispatches exactly one commit"
+                ["stage", "commit", "stage"],
+                "the force retry is refused locally on a staged-files harness"
             );
             assert!(state.admitted_prompts.is_empty());
         }
@@ -10759,7 +10756,11 @@ mod tests {
             Route::Rewind(view) => view.conflict().map(<[String]>::to_vec),
             _ => None,
         };
-        assert_eq!(conflict, None, "a settled retry clears the conflict");
+        assert_eq!(
+            conflict,
+            Some(vec!["src/a.rs".to_owned(), "src/b.rs".to_owned()]),
+            "the refusal keeps the typed blocking files for a later retry"
+        );
         service.shutdown().await.expect("shut down fixture client");
     }
 

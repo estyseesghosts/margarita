@@ -857,10 +857,10 @@ mod tests {
     fn models_sort_by_provider_then_name() {
         let wire: Vec<protocol_v2::ModelInfo> = serde_json::from_str(
             r#"[
-                {"modelID": "z", "providerID": "openai", "name": "Zeta", "type": "chat"},
-                {"modelID": "b", "providerID": "anthropic", "name": "beta", "type": "chat"},
-                {"modelID": "a", "providerID": "openai", "name": "Alpha", "type": "chat"},
-                {"modelID": "c", "providerID": "Anthropic2", "name": "Alpha", "type": "chat"}
+                {"modelID": "z", "providerID": "openai", "name": "Zeta", "type": "chat", "enabled": true},
+                {"modelID": "b", "providerID": "anthropic", "name": "beta", "type": "chat", "enabled": true},
+                {"modelID": "a", "providerID": "openai", "name": "Alpha", "type": "chat", "enabled": true},
+                {"modelID": "c", "providerID": "Anthropic2", "name": "Alpha", "type": "chat", "enabled": true}
             ]"#,
         )
         .expect("models");
@@ -883,7 +883,7 @@ mod tests {
     #[test]
     fn model_kinds_match_case_insensitively_and_non_chat_kinds_are_excluded() {
         let wire: Vec<protocol_v2::ModelInfo> = serde_json::from_str(
-            r#"[{"modelID": "a", "providerID": "p", "name": "Alpha", "type": "Chat"}, {"modelID": "b", "providerID": "p", "name": "Beta", "type": "CHAT"}, {"modelID": "c", "providerID": "p", "name": "Gamma", "type": "chat"}, {"modelID": "d", "providerID": "p", "name": "Delta", "type": "embedding"}, {"modelID": "e", "providerID": "p", "name": "Echo"}]"#,
+            r#"[{"modelID": "a", "providerID": "p", "name": "Alpha", "type": "Chat", "enabled": true}, {"modelID": "b", "providerID": "p", "name": "Beta", "type": "CHAT", "enabled": true}, {"modelID": "c", "providerID": "p", "name": "Gamma", "type": "chat", "enabled": true}, {"modelID": "d", "providerID": "p", "name": "Delta", "type": "embedding"}, {"modelID": "e", "providerID": "p", "name": "Echo", "enabled": true}]"#,
         )
         .expect("models");
         let models: Vec<_> = wire.iter().map(backend_opencode::model_info).collect();
@@ -904,7 +904,7 @@ mod tests {
     #[test]
     fn a_current_choice_missing_from_the_catalog_selects_nothing() {
         let wire: Vec<protocol_v2::ModelInfo> = serde_json::from_str(
-            r#"[{"modelID": "a", "providerID": "p", "name": "Alpha", "type": "chat"}, {"modelID": "b", "providerID": "p", "name": "Beta", "type": "chat"}]"#,
+            r#"[{"modelID": "a", "providerID": "p", "name": "Alpha", "type": "chat", "enabled": true}, {"modelID": "b", "providerID": "p", "name": "Beta", "type": "chat", "enabled": true}]"#,
         )
         .expect("models");
         let models: Vec<_> = wire.iter().map(backend_opencode::model_info).collect();
@@ -939,9 +939,9 @@ mod tests {
     fn variants_fold_under_their_model_until_unfolded() {
         let wire: Vec<protocol_v2::ModelInfo> = serde_json::from_str(
             r#"[
-                {"modelID": "a", "providerID": "p", "name": "Alpha", "type": "chat",
+                {"modelID": "a", "providerID": "p", "name": "Alpha", "type": "chat", "enabled": true,
                  "variants": [{"id": "high"}, {"id": "low"}]},
-                {"modelID": "b", "providerID": "p", "name": "Beta", "type": "chat"}
+                {"modelID": "b", "providerID": "p", "name": "Beta", "type": "chat", "enabled": true}
             ]"#,
         )
         .expect("models");
@@ -982,8 +982,8 @@ mod tests {
     fn only_a_model_with_variants_reports_variants_to_choose() {
         let wire: Vec<protocol_v2::ModelInfo> = serde_json::from_str(
             r#"[
-                {"modelID": "plain", "providerID": "p", "name": "Plain", "type": "chat"},
-                {"modelID": "rich", "providerID": "p", "name": "Rich", "type": "chat",
+                {"modelID": "plain", "providerID": "p", "name": "Plain", "type": "chat", "enabled": true},
+                {"modelID": "rich", "providerID": "p", "name": "Rich", "type": "chat", "enabled": true,
                  "variants": [{"id": "high"}]}
             ]"#,
         )
@@ -1008,7 +1008,7 @@ mod tests {
     #[test]
     fn variants_refusal_distinguishes_an_empty_catalog_from_a_plain_model() {
         let plain: Vec<protocol_v2::ModelInfo> = serde_json::from_str(
-            r#"[{"modelID": "plain", "providerID": "p", "name": "Plain", "type": "chat"}]"#,
+            r#"[{"modelID": "plain", "providerID": "p", "name": "Plain", "type": "chat", "enabled": true}]"#,
         )
         .expect("models");
         let picker = test_picker(&plain);
@@ -1067,7 +1067,7 @@ mod tests {
     #[test]
     fn a_tiny_terminal_keeps_the_escape_hint_without_underflowing() {
         let wire: Vec<protocol_v2::ModelInfo> = serde_json::from_str(
-            r#"[{"modelID": "deepseek-4.1", "providerID": "opencode", "name": "DeepSeek", "type": "chat"}]"#,
+            r#"[{"modelID": "deepseek-4.1", "providerID": "opencode", "name": "DeepSeek", "type": "chat", "enabled": true}]"#,
         )
         .expect("models");
         let picker = test_picker(&wire);
@@ -1112,8 +1112,8 @@ mod tests {
         let wire: Vec<protocol_v2::ModelInfo> = serde_json::from_str(
             r#"[
                 {"modelID": "deepseek-4.1", "providerID": "opencode", "name": "DeepSeek",
-                 "type": "chat", "variants": [{"id": "high"}, {"id": "low"}]},
-                {"modelID": "gpt-5", "providerID": "openai", "name": "GPT", "type": "chat"}
+                 "type": "chat", "enabled": true, "variants": [{"id": "high"}, {"id": "low"}]},
+                {"modelID": "gpt-5", "providerID": "openai", "name": "GPT", "type": "chat", "enabled": true}
             ]"#,
         )
         .expect("models");
@@ -1152,9 +1152,9 @@ mod tests {
     fn filtering_keeps_variants_expanded_and_selection_by_identity() {
         let wire: Vec<protocol_v2::ModelInfo> = serde_json::from_str(
             r#"[
-                {"modelID": "a", "providerID": "p", "name": "Alpha", "type": "chat",
+                {"modelID": "a", "providerID": "p", "name": "Alpha", "type": "chat", "enabled": true,
                  "variants": [{"id": "high"}, {"id": "low"}]},
-                {"modelID": "b", "providerID": "p", "name": "Beta", "type": "chat"}
+                {"modelID": "b", "providerID": "p", "name": "Beta", "type": "chat", "enabled": true}
             ]"#,
         )
         .expect("models");
@@ -1185,9 +1185,9 @@ mod tests {
     fn bare_effort_unfolds_the_current_model_and_keeps_its_identity() {
         let wire: Vec<protocol_v2::ModelInfo> = serde_json::from_str(
             r#"[
-                {"modelID": "a", "providerID": "p", "name": "Alpha", "type": "chat",
+                {"modelID": "a", "providerID": "p", "name": "Alpha", "type": "chat", "enabled": true,
                  "variants": [{"id": "high"}, {"id": "low"}]},
-                {"modelID": "b", "providerID": "p", "name": "Beta", "type": "chat"}
+                {"modelID": "b", "providerID": "p", "name": "Beta", "type": "chat", "enabled": true}
             ]"#,
         )
         .expect("models");

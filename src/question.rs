@@ -141,7 +141,8 @@ impl QuestionView {
         };
         let session = SessionKey::new(server, form.session_id.clone());
         let key = FormKey::new(session, form.id.clone());
-        let editor = FormEditorState::new(key, form);
+        let editor =
+            FormEditorState::new(key, form).expect("the editor key is built from the form");
         let visible_fields: Vec<usize> = form
             .fields
             .iter()
@@ -715,6 +716,7 @@ mod tests {
                     when: Vec::new(),
                     default: None,
                     custom: false,
+                    url: None,
                 },
                 FormField {
                     key: "count".to_owned(),
@@ -728,6 +730,7 @@ mod tests {
                     when: Vec::new(),
                     default: None,
                     custom: false,
+                    url: None,
                 },
                 FormField {
                     key: "hidden".to_owned(),
@@ -741,6 +744,7 @@ mod tests {
                     when: Vec::new(),
                     default: None,
                     custom: false,
+                    url: None,
                 },
             ],
         }
@@ -866,6 +870,7 @@ mod tests {
             when: Vec::new(),
             default,
             custom: false,
+            url: None,
         }
     }
 
