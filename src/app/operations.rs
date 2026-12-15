@@ -3880,8 +3880,12 @@ Reply with the numbered steps only; do not start working yet.";
                 // nothing yet; refresh confirms or refuses the
                 // outcome from the next snapshot.
             }
-            Completion::MentionFiles { query, result } => {
-                if query == self.mention_files.1 {
+            Completion::MentionFiles {
+                session,
+                query,
+                result,
+            } => {
+                if self.session.as_ref() == Some(&session) && query == self.mention_files.1 {
                     self.mention_lookup = None;
                     match result {
                         Ok(entries) => {

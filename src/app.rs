@@ -175,8 +175,11 @@ enum Completion {
         press: u64,
         result: Result<(), String>,
     },
-    /// Server files for an `@reference` query.
+    /// Server files for an `@reference` query. The session names the
+    /// request's owner: results resolved against another session's
+    /// server or directory are dropped, never accepted here.
     MentionFiles {
+        session: SessionKey,
         query: String,
         result: Result<Vec<harness_api::FsEntry>, String>,
     },
@@ -189,6 +192,10 @@ enum Completion {
     Opened {
         session: SessionKey,
         detail: Option<tokio::sync::watch::Receiver<Arc<runtime::SessionViewSnapshot>>>,
+        /// Why the detail subscription failed, when it did. Carried
+        /// instead of swallowed so a session never opens silently
+        /// with a dead detail stream.
+        detail_error: Option<String>,
         stored: Result<StoredComposer, String>,
         captured: ComposerCapture,
         awaiting: Vec<u64>,
@@ -732,8 +739,10 @@ struct App {
     mention_error: Option<(String, String)>,
     /// Drafts edited since their last save, and when each save is due.
     draft_saves: BTreeMap<SessionKey, Instant>,
-    /// A session open is in flight in the background.
-    opening: bool,
+    /// The session whose open is in flight in the background, if any.
+    /// Keyed by session so a stale open completion for another
+    /// session cannot hide this one's indicator.
+    opening: Option<SessionKey>,
     /// Where the prompt cursor is painted this frame.
     soft_cursor: Option<ratatui::layout::Position>,
     /// The first idle Ctrl+C arms exit; only a second press quits.
@@ -1280,7 +1289,7 @@ impl App {
             mention_lookup: None,
             mention_error: None,
             draft_saves: BTreeMap::new(),
-            opening: false,
+            opening: None,
             agent_focus: None,
             agent_hits: Vec::new(),
             watched_root: None,
@@ -2153,7 +2162,11 @@ impl App {
                 Ok(Err(error)) => Err(error),
                 Err(error) => Err(error.to_string()),
             };
-            Completion::MentionFiles { query, result }
+            Completion::MentionFiles {
+                session: session.clone(),
+                query,
+                result,
+            }
         });
         self.mention_lookup = Some(spawned);
     }
@@ -2512,6 +2525,13 @@ impl App {
             }
         }
         self.agent_focus = None;
+        // Mention results are resolved against the previous session's
+        // server and directory; a switch drops the lookup and its cache.
+        if let Some(lookup) = self.mention_lookup.take() {
+            lookup.abort();
+        }
+        self.mention_files = (String::new(), String::new(), Vec::new());
+        self.mention_error = None;
         if !self.drafts.contains_key(&session) {
             self.drafts.insert(session.clone(), Draft::default());
         }
@@ -2525,7 +2545,7 @@ impl App {
         self.transcript.reset();
         self.project();
         self.notice.clear();
-        self.opening = false;
+        self.opening = None;
 
         let Some(storage) = self.storage.clone() else {
             // Without storage there are no reads, but the detail
@@ -2535,16 +2555,20 @@ impl App {
                 .servers()
                 .handle(session.server())
                 .cloned();
-            self.opening = true;
+            self.opening = Some(session.clone());
             effects.spawn(async move {
-                let detail = match &handle {
-                    Some(handle) => handle.subscribe_session(session.clone()).await.ok(),
-                    None => None,
+                let (detail, detail_error) = match &handle {
+                    Some(handle) => match handle.subscribe_session(session.clone()).await {
+                        Ok(detail) => (Some(detail), None),
+                        Err(error) => (None, Some(error.to_string())),
+                    },
+                    None => (None, Some("the server is not attached".to_owned())),
                 };
                 let session_key = session.clone();
                 Completion::Opened {
                     session,
                     detail,
+                    detail_error,
                     stored: Ok(StoredComposer {
                         draft: None,
                         submissions: Vec::new(),
@@ -2573,11 +2597,14 @@ impl App {
             .servers()
             .handle(session.server())
             .cloned();
-        self.opening = true;
+        self.opening = Some(session.clone());
         effects.spawn(async move {
-            let detail = match &handle {
-                Some(handle) => handle.subscribe_session(session.clone()).await.ok(),
-                None => None,
+            let (detail, detail_error) = match &handle {
+                Some(handle) => match handle.subscribe_session(session.clone()).await {
+                    Ok(detail) => (Some(detail), None),
+                    Err(error) => (None, Some(error.to_string())),
+                },
+                None => (None, Some("the server is not attached".to_owned())),
             };
             let stored = async {
                 let draft = storage.read_draft(session.server(), scope.key()).await?;
@@ -2591,6 +2618,7 @@ impl App {
             Completion::Opened {
                 session,
                 detail,
+                detail_error,
                 stored,
                 captured,
                 awaiting,
@@ -2620,6 +2648,7 @@ impl App {
         let Completion::Opened {
             session,
             detail,
+            detail_error,
             stored,
             captured,
             awaiting,
@@ -2627,12 +2656,21 @@ impl App {
         else {
             return;
         };
-        self.opening = false;
+        // Only the open this completion belongs to clears the flag; a
+        // stale open for another session must not hide the current one.
+        if self.opening.as_ref() == Some(&session) {
+            self.opening = None;
+        }
         if self.session.as_ref() != Some(&session) {
             return;
         }
+        let has_detail = detail.is_some();
         if let Some(detail) = detail {
             self.detail = Some((session.clone(), detail));
+        } else if let Some(error) = &detail_error {
+            crate::log::append(&format!(
+                "detail stream subscription failed for {session:?}: {error}"
+            ));
         }
         // The subscription just completed may have loaded the active
         // conversation; re-read the snapshot so recovery and painting see it.
@@ -2710,6 +2748,11 @@ impl App {
                         self.notice_error(format!("Unsent prompt could not be restored · {error}"));
                     }
                 }
+            }
+        }
+        if !has_detail {
+            if let Some(error) = detail_error {
+                self.notice_error(format!("Session details unavailable · {error}"));
             }
         }
     }
@@ -7142,7 +7185,7 @@ mod tests {
         app.begin_open(&mut service, &mut effects, session.clone())
             .await
             .expect("begin open A");
-        assert!(app.opening, "opening A is in flight");
+        assert_eq!(app.opening, Some(session.clone()), "opening A is in flight");
         assert_eq!(app.drafts.get(&session).expect("A draft").editor.text(), "");
         // Typing is not blocked while opening.
         app.edit(&mut service, |editor| {
@@ -7161,7 +7204,10 @@ mod tests {
             }
         }
         assert_eq!(app.session.as_ref(), Some(&other));
-        assert!(!app.opening, "no open remains in flight after completions");
+        assert_eq!(
+            app.opening, None,
+            "no open remains in flight after completions"
+        );
         service.shutdown().await.expect("shut down fixture client");
     }
 
@@ -7753,6 +7799,7 @@ mod tests {
         app.complete(
             &mut service,
             Completion::MentionFiles {
+                session: session.clone(),
                 query: "zz".to_owned(),
                 result: Err("boom".to_owned()),
             },
@@ -7772,6 +7819,142 @@ mod tests {
         assert!(items
             .iter()
             .all(|item| !item.selectable || item.label.starts_with('@')));
+        service.shutdown().await.expect("shut down fixture client");
+    }
+
+    #[tokio::test]
+    async fn a_mention_completion_from_another_session_is_ignored() {
+        let fake = FakeServer::start(FakeConfig::long(1))
+            .await
+            .expect("fake OpenCode");
+        let (_state, mut service, session) = connect_fake(&fake);
+        let server = session.server();
+        service
+            .ready_snapshot(server)
+            .await
+            .expect("fake server ready");
+        let mut app = App::new(None, None);
+        app.open(&mut service, session.clone())
+            .await
+            .expect("open fixture conversation");
+        app.mention_files.1 = "zz".to_owned();
+        let foreign = SessionKey::new(server, SessionId::try_new("ses_other").expect("fixture id"));
+        app.complete(
+            &mut service,
+            Completion::MentionFiles {
+                session: foreign,
+                query: "zz".to_owned(),
+                result: Err("boom".to_owned()),
+            },
+        )
+        .await;
+        assert!(
+            app.mention_error.is_none(),
+            "another session's lookup must not surface here"
+        );
+        assert!(
+            app.mention_files.2.is_empty(),
+            "another session's entries must not be accepted here"
+        );
+        service.shutdown().await.expect("shut down fixture client");
+    }
+
+    #[tokio::test]
+    async fn a_stale_open_completion_keeps_the_newer_opening_indicator() {
+        let fake = FakeServer::start(FakeConfig::long(1))
+            .await
+            .expect("fake OpenCode");
+        let (_state, mut service, session) = connect_fake(&fake);
+        let server = session.server();
+        service
+            .ready_snapshot(server)
+            .await
+            .expect("fake server ready");
+        let other = SessionKey::new(
+            server,
+            SessionId::try_new("ses_second").expect("fixture id"),
+        );
+        let mut app = App::new(None, None);
+        app.session = Some(other.clone());
+        app.opening = Some(other.clone());
+        app.complete_opened(
+            &mut service,
+            Completion::Opened {
+                session: session.clone(),
+                detail: None,
+                detail_error: None,
+                stored: Ok(super::StoredComposer {
+                    draft: None,
+                    submissions: Vec::new(),
+                }),
+                captured: super::ComposerCapture::new(session.clone(), 0, &String::new()),
+                awaiting: Vec::new(),
+            },
+        )
+        .await;
+        assert_eq!(
+            app.opening,
+            Some(other.clone()),
+            "a stale open must not hide the newer open still in flight"
+        );
+        app.complete_opened(
+            &mut service,
+            Completion::Opened {
+                session: other.clone(),
+                detail: None,
+                detail_error: None,
+                stored: Ok(super::StoredComposer {
+                    draft: None,
+                    submissions: Vec::new(),
+                }),
+                captured: super::ComposerCapture::new(other.clone(), 0, &String::new()),
+                awaiting: Vec::new(),
+            },
+        )
+        .await;
+        assert_eq!(app.opening, None, "the matching open clears the flag");
+        service.shutdown().await.expect("shut down fixture client");
+    }
+
+    #[tokio::test]
+    async fn a_failed_detail_subscription_surfaces_a_notice() {
+        let fake = FakeServer::start(FakeConfig::long(1))
+            .await
+            .expect("fake OpenCode");
+        let (_state, mut service, session) = connect_fake(&fake);
+        let server = session.server();
+        service
+            .ready_snapshot(server)
+            .await
+            .expect("fake server ready");
+        let mut app = App::new(None, None);
+        app.session = Some(session.clone());
+        app.opening = Some(session.clone());
+        app.complete_opened(
+            &mut service,
+            Completion::Opened {
+                session: session.clone(),
+                detail: None,
+                detail_error: Some("supervisor stopped".to_owned()),
+                stored: Ok(super::StoredComposer {
+                    draft: None,
+                    submissions: Vec::new(),
+                }),
+                captured: super::ComposerCapture::new(session.clone(), 0, &String::new()),
+                awaiting: Vec::new(),
+            },
+        )
+        .await;
+        assert!(
+            app.notice.text.contains("Session details unavailable"),
+            "notice: {:?}",
+            app.notice
+        );
+        assert!(
+            app.notice.text.contains("supervisor stopped"),
+            "notice: {:?}",
+            app.notice
+        );
         service.shutdown().await.expect("shut down fixture client");
     }
 

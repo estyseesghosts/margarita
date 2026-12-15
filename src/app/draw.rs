@@ -1922,7 +1922,7 @@ impl App {
     }
 
     fn has_notice(&self) -> bool {
-        !self.notice.is_empty() || self.creating || self.opening || self.parent.is_some()
+        !self.notice.is_empty() || self.creating || self.opening.is_some() || self.parent.is_some()
     }
 
     /// Facts for the waiting slot when root is idle but children run (C3-04).
@@ -2167,7 +2167,7 @@ impl App {
                 waiting
             } else if !self.notice.is_empty() {
                 &self.notice.text
-            } else if self.opening {
+            } else if self.opening.is_some() {
                 "Opening session…"
             } else if self.creating {
                 "Creating session…"
