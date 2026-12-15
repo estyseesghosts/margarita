@@ -226,15 +226,13 @@ impl App {
                 self.dispatch_server(service, effects, session, &snapshot, mutation, None)?;
             }
             QueueIdentity::Local { .. } => {
-                if projection.paused.is_some() {
-                    self.dispatch_local(
-                        service,
-                        effects,
-                        session,
-                        &snapshot,
-                        QueueRequest::Resume,
-                    )?;
+                // Only a paused local queue has an action here. Anything else
+                // dispatches nothing, so report not handled and let the composer
+                // steer fallback run.
+                if projection.paused.is_none() {
+                    return Ok(false);
                 }
+                self.dispatch_local(service, effects, session, &snapshot, QueueRequest::Resume)?;
             }
         }
         Ok(true)
