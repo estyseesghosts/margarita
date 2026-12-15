@@ -594,7 +594,8 @@ impl App {
                     let right = right_parts.join(" · ");
                     let show_activity = width >= 60;
                     let title_text = crate::ui::truncate_end(&safe_text(title), 24);
-                    let title_padded = format!("{title_text:<24}", title_text = title_text);
+                    let title_pad = 24usize.saturating_sub(title_text.width());
+                    let title_padded = format!("{title_text}{}", " ".repeat(title_pad));
                     let activity = if show_activity {
                         activity_label.clone().unwrap_or_default()
                     } else {
@@ -1287,11 +1288,10 @@ impl App {
             };
             let mut out = Vec::new();
             for line in &diff.lines {
-                // DiffLine.text includes its diff prefix; strip +- for painter text.
-                let text = line
-                    .text
-                    .strip_prefix(['+', '-', ' '])
-                    .unwrap_or(&line.text);
+                // DiffLine.text includes its diff prefix; strip it the way
+                // the transcript painter does, so ---/+++ headers keep
+                // their path instead of losing a character to "-- a/f".
+                let text = permission_diff_text(line.kind, &line.text);
                 let row = crate::diff_view::DiffRow {
                     kind: line.kind,
                     text,
@@ -2376,6 +2376,25 @@ fn styled_with_match(
     out
 }
 
+/// The painter text for one permission-preview diff line: headers lose
+/// their `--- `/`+++ ` prefix, add/remove lines lose the marker and one
+/// following space, context lines lose their leading space. Mirrors the
+/// transcript diff painter so `--- a/f` never becomes `-- a/f`.
+fn permission_diff_text<'a>(kind: projection::DiffLineKind, text: &'a str) -> &'a str {
+    match kind {
+        projection::DiffLineKind::Header => text
+            .strip_prefix("--- ")
+            .or_else(|| text.strip_prefix("+++ "))
+            .or_else(|| text.strip_prefix("---"))
+            .or_else(|| text.strip_prefix("+++"))
+            .unwrap_or(text),
+        projection::DiffLineKind::Add | projection::DiffLineKind::Remove => text
+            .strip_prefix(['+', '-'])
+            .map_or(text, |rest| rest.strip_prefix(' ').unwrap_or(rest)),
+        projection::DiffLineKind::Context => text.strip_prefix(' ').unwrap_or(text),
+    }
+}
+
 fn clip_completion_spans(spans: Vec<Span<'static>>, width: usize) -> Vec<Span<'static>> {
     let mut out = Vec::new();
     let mut used = 0usize;
@@ -2384,13 +2403,15 @@ fn clip_completion_spans(spans: Vec<Span<'static>>, width: usize) -> Vec<Span<'s
             break;
         }
         let mut text = String::new();
-        for ch in span.content.chars() {
-            let w = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+        for grapheme in
+            unicode_segmentation::UnicodeSegmentation::graphemes(span.content.as_ref(), true)
+        {
+            let w = unicode_width::UnicodeWidthStr::width(grapheme);
             if used + w > width {
                 break;
             }
             used += w;
-            text.push(ch);
+            text.push_str(grapheme);
         }
         if !text.is_empty() {
             out.push(Span::styled(text, span.style));
@@ -3413,6 +3434,74 @@ mod tests {
             app2.waiting_children_facts().is_some(),
             "root idle + children -> waiting slot facts"
         );
+    }
+
+    #[test]
+    fn agent_list_cjk_title_pads_by_cells_so_the_right_side_fits() {
+        let (mut app, _root, child1, _child2) = app_with_children();
+        // Eight CJK chars are 16 cells: the title column must pad to
+        // 24 cells, not 24 chars, or the right-aligned tokens clip off.
+        let mut snap = (*app.snapshot.expect("snapshot")).clone();
+        snap.sessions = Arc::from(
+            snap.sessions
+                .iter()
+                .enumerate()
+                .map(|(index, summary)| {
+                    let mut summary = summary.clone();
+                    if index == 1 {
+                        summary.title = "日本語日本語日本".to_owned();
+                    }
+                    summary
+                })
+                .collect::<Vec<_>>(),
+        );
+        snap.child_activity.remove(&child1);
+        app.snapshot = Some(Arc::new(snap));
+        let mut terminal = Terminal::new(TestBackend::new(60, 12)).expect("backend");
+        terminal.draw(|f| app.render(f)).expect("draw");
+        let b = terminal.backend().buffer();
+        let text: Vec<String> = (0..12).map(|y| screen_row(b, y)).collect();
+        assert!(
+            text.iter()
+                .any(|r| r.contains('日') && r.contains("110.5k tokens")),
+            "cjk title row keeps its right side: {text:?}"
+        );
+    }
+
+    #[test]
+    fn permission_diff_headers_keep_their_paths() {
+        use projection::DiffLineKind;
+        assert_eq!(
+            super::permission_diff_text(DiffLineKind::Header, "--- a/f.rs"),
+            "a/f.rs"
+        );
+        assert_eq!(
+            super::permission_diff_text(DiffLineKind::Header, "+++ b/f.rs"),
+            "b/f.rs"
+        );
+        assert_eq!(
+            super::permission_diff_text(DiffLineKind::Add, "+ added"),
+            "added"
+        );
+        assert_eq!(
+            super::permission_diff_text(DiffLineKind::Remove, "-removed"),
+            "removed"
+        );
+        assert_eq!(
+            super::permission_diff_text(DiffLineKind::Context, " ctx"),
+            "ctx"
+        );
+    }
+
+    #[test]
+    fn completion_clip_never_splits_a_grapheme() {
+        use ratatui::style::Style;
+        use ratatui::text::Span;
+        let family = "👨‍👩‍👧‍👦";
+        let spans = vec![Span::styled(format!("{family}xy"), Style::default())];
+        let clipped = super::clip_completion_spans(spans, 2);
+        let joined: String = clipped.iter().map(|s| s.content.as_ref()).collect();
+        assert_eq!(joined, family, "whole family or nothing: {joined:?}");
     }
 
     fn permission_screen() -> super::super::PermissionScreen {
