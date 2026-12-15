@@ -560,7 +560,9 @@ mod tests {
             crossterm::event::PushKeyboardEnhancementFlags(
                 crossterm::event::KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES,
             ),
-            crossterm::event::PopKeyboardEnhancementFlags
+            crossterm::event::PopKeyboardEnhancementFlags,
+            DisableMouseCapture,
+            DisableBracketedPaste
         )
         .expect("expected sequences encode");
         assert_eq!(
@@ -590,8 +592,13 @@ mod tests {
             Ok(()),
             Err(anyhow::anyhow!("shutdown failed")),
         );
-        assert!(result.is_ok());
-        assert!(shutdown_error.is_some());
+        assert_eq!(
+            result
+                .expect_err("a lone shutdown failure is the result")
+                .to_string(),
+            "shutdown failed"
+        );
+        assert!(shutdown_error.is_none());
         let (result, shutdown_error) =
             combine_run_and_shutdown::<Vec<String>>(Ok(()), Ok(Vec::new()));
         assert!(result.is_ok());
