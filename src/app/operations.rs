@@ -962,6 +962,12 @@ impl App {
                     .handle(session.server())
                     .cloned()
                     .context("the harness is not attached")?;
+                // Kept so a change that does not succeed can put it back.
+                let typed = self
+                    .drafts
+                    .get(session)
+                    .map(|draft| draft.editor.text().to_owned())
+                    .filter(|text| !text.is_empty());
                 self.edit_session(service, session, |editor| {
                     if editor.text().is_empty() {
                         false
@@ -972,7 +978,13 @@ impl App {
                 });
                 let target_session = session.clone();
                 effects.spawn(async move {
-                    let text = match handle.change_native_goal(target, action).await {
+                    let outcome = handle.change_native_goal(target, action).await;
+                    let restore = if matches!(outcome, Ok(CommandOutcome::Succeeded)) {
+                        None
+                    } else {
+                        typed
+                    };
+                    let text = match outcome {
                         Ok(CommandOutcome::Succeeded) => Notice::info("Goal updated".to_owned()),
                         Ok(
                             CommandOutcome::Rejected { reason }
@@ -986,9 +998,10 @@ impl App {
                         Ok(_) => Notice::error("Goal change not confirmed".to_owned()),
                         Err(error) => Notice::error(format!("Goal change failed · {error}")),
                     };
-                    Completion::Notice {
-                        session: Some(target_session),
+                    Completion::GoalChange {
+                        session: target_session,
                         text,
+                        restore,
                     }
                 });
                 Ok(())
@@ -3792,6 +3805,28 @@ Reply with the numbered steps only; do not start working yet.";
                         Ok(_) => self.notice_error("The reply outcome is unknown"),
                         Err(error) => self.notice_error(error.to_string()),
                     }
+                }
+            }
+            Completion::GoalChange {
+                session,
+                text,
+                restore,
+            } => {
+                if let Some(restore) = restore {
+                    self.edit_session(service, &session, |editor| {
+                        // Text typed while the change ran is kept; the command
+                        // follows it, as a recalled queue prompt does.
+                        let joined = if editor.text().is_empty() {
+                            restore
+                        } else {
+                            format!("{}\n{restore}", editor.text())
+                        };
+                        editor.set_text(joined);
+                        true
+                    });
+                }
+                if self.session.as_ref() == Some(&session) {
+                    self.notice = text;
                 }
             }
             Completion::Notice { session, text } => {

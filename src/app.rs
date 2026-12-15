@@ -156,6 +156,13 @@ enum Completion {
         session: Option<SessionKey>,
         text: Notice,
     },
+    /// A `/goal` change finished. A change that did not succeed puts the typed
+    /// command back in the composer that was cleared when it was sent.
+    GoalChange {
+        session: SessionKey,
+        text: Notice,
+        restore: Option<String>,
+    },
     /// An Esc/Ctrl+C interrupt dispatch finished. Ok means
     /// only that the daemon accepted the request: no notice
     /// is shown until a snapshot confirms the turn actually
@@ -5487,6 +5494,41 @@ mod tests {
         );
         assert!(app.queue_confirm.is_none());
         assert!(!app.queue_pending);
+        service.shutdown().await.expect("shut down fixture client");
+    }
+
+    #[tokio::test]
+    async fn a_refused_goal_change_puts_the_typed_command_back() {
+        let state = tempfile::tempdir().expect("isolated state");
+        let mut service = ClientService::try_new(
+            state.path().join("margarita.redb"),
+            storage_redb::StorageConfig::default(),
+            tokio::runtime::Handle::current(),
+        )
+        .expect("create Margarita service");
+        let session = SessionKey::new(
+            ServerId::new(),
+            SessionId::try_new("ses_goal").expect("session"),
+        );
+        let mut app = App::new(None, None);
+        app.session = Some(session.clone());
+        app.drafts.insert(session.clone(), Draft::default());
+        // The composer was cleared when `/goal` was sent; the refusal comes back.
+        app.complete(
+            &mut service,
+            super::Completion::GoalChange {
+                session: session.clone(),
+                text: super::Notice::error("Goal not changed · rejected".to_owned()),
+                restore: Some("/goal ship it".to_owned()),
+            },
+        )
+        .await;
+        assert_eq!(
+            app.drafts.get(&session).expect("draft").editor.text(),
+            "/goal ship it",
+            "the refused command is back in the composer"
+        );
+        assert!(app.notice.text.contains("Goal not changed"));
         service.shutdown().await.expect("shut down fixture client");
     }
 
