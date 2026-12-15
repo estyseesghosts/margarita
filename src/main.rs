@@ -353,6 +353,9 @@ async fn run_terminal(
     storage: storage_redb::StorageHandle,
 ) -> Result<()> {
     let mut terminal = ratatui::try_init().context("initialize terminal")?;
+    // The guard must exist before any fallible terminal setup below, so an
+    // early `?` still leaves raw mode and the alternate screen.
+    let mut guard = TerminalGuard { enhanced: false };
     // Log panics, then still run ratatui's restore hook so the shell
     // stays usable after a crash.
     let previous_hook = std::panic::take_hook();
@@ -378,8 +381,8 @@ async fn run_terminal(
                 crossterm::event::KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES,
             )
         )?;
+        guard.enhanced = true;
     }
-    let guard = TerminalGuard { enhanced };
     let result = app::run(&mut terminal, service, server, location, launch, storage).await;
     drop(guard);
     result
