@@ -330,7 +330,8 @@ impl RequestInbox {
     }
 
     /// The selected row in the picker, as a position in the global
-    /// pending list. Kept for callers that paint the unfiltered list.
+    /// pending list. Kept for tests that assert on the global position.
+    #[cfg(test)]
     #[must_use]
     pub(crate) fn selected(&self) -> usize {
         self.selected_key
