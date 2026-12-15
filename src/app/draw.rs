@@ -186,7 +186,7 @@ impl App {
                         Rect::new(footer.x, footer.y + 1, footer.width, footer.height - 1);
                     self.render_agent_list(frame, agents_area, agent_rows);
                 } else {
-                    self.agent_hits.clear();
+                    self.catalog.agent_hits.clear();
                 }
             }
         }
@@ -443,7 +443,7 @@ impl App {
     /// key above changes (epoch/revisions/session identity).
     pub(super) fn known_slash_commands(&mut self) -> &[String] {
         let key = self.slash_cache_key_for();
-        if self.slash_cache_key != key {
+        if self.catalog.slash_cache_key != key {
             let mut names: Vec<String> = client_core::LocalCommand::ALL
                 .iter()
                 .map(|c| c.name().to_owned())
@@ -463,10 +463,10 @@ impl App {
                     }
                 }
             }
-            self.slash_cache = names;
-            self.slash_cache_key = key;
+            self.catalog.slash_cache = names;
+            self.catalog.slash_cache_key = key;
         }
-        &self.slash_cache
+        &self.catalog.slash_cache
     }
 
     /// Display rows for the agent list (C3-04).
@@ -524,7 +524,7 @@ impl App {
 
     /// Paints agent rows into `area` (below footer) and records hits.
     fn render_agent_list(&mut self, frame: &mut Frame<'_>, area: Rect, rows: &[AgentRowData]) {
-        self.agent_hits.clear();
+        self.catalog.agent_hits.clear();
         if area.is_empty() {
             return;
         }
@@ -533,7 +533,7 @@ impl App {
         for (index, row) in rows.iter().enumerate().take(usize::from(area.height)) {
             let y = area.y + index as u16;
             let rect = Rect::new(area.x, y, area.width, 1);
-            let focused = self.agent_focus == Some(index);
+            let focused = self.catalog.agent_focus == Some(index);
             let prefix = if focused { "❯" } else { " " };
             let prefix_style = if focused {
                 Style::default().fg(margarita_ui::theme::SELECTION)
@@ -567,7 +567,9 @@ impl App {
                         ),
                     ]);
                     frame.render_widget(line, rect);
-                    self.agent_hits.push((rect, crate::app::AgentTarget::Main));
+                    self.catalog
+                        .agent_hits
+                        .push((rect, crate::app::AgentTarget::Main));
                 }
                 AgentRowData::Overflow(extra) => {
                     frame.render_widget(
@@ -648,7 +650,7 @@ impl App {
                         ));
                     }
                     frame.render_widget(Line::from(spans), rect);
-                    self.agent_hits.push((
+                    self.catalog.agent_hits.push((
                         rect,
                         crate::app::AgentTarget::Child(child_key.session().clone()),
                     ));
@@ -668,7 +670,7 @@ impl App {
             .filter(|_| !matches!(self.screen.route, Route::Overview));
         let choosing = matches!(self.screen.route, Route::Overview);
         let status = if choosing {
-            &self.new_snapshot
+            &self.catalog.new_snapshot
         } else {
             &self.conversation.snapshot
         }
@@ -719,7 +721,7 @@ impl App {
                 .or_else(|| summary.and_then(|item| item.agent.as_deref()))
                 .or_else(|| {
                     choosing
-                        .then_some(self.new_choice.agent.as_deref())
+                        .then_some(self.catalog.new_choice.agent.as_deref())
                         .flatten()
                 }),
             // A deferred choice is what the next message will use.
@@ -731,7 +733,11 @@ impl App {
                 .and_then(|session| self.composer.pending_models.get(session))
                 .or_else(|| summary.and_then(|item| item.pending_model.as_ref()))
                 .or_else(|| summary.and_then(|item| item.model.as_ref()))
-                .or_else(|| choosing.then_some(self.new_choice.model.as_ref()).flatten()),
+                .or_else(|| {
+                    choosing
+                        .then_some(self.catalog.new_choice.model.as_ref())
+                        .flatten()
+                }),
             state,
             queued: match &self.screen.frame_queued {
                 Some(queue) => queue.pending_count(),
@@ -829,17 +835,21 @@ impl App {
     pub(super) fn welcome_lines(&mut self, width: usize) -> Arc<[Line<'static>]> {
         let greeting = match self.conversation.session.clone() {
             Some(key) => {
-                if !self.greetings.contains_key(&key) {
-                    let pick = margarita_ui::welcome::greeting(&self.recent_greetings);
-                    self.recent_greetings.push(pick.clone());
-                    if self.recent_greetings.len() > 8 {
-                        self.recent_greetings.remove(0);
+                if !self.catalog.greetings.contains_key(&key) {
+                    let pick = margarita_ui::welcome::greeting(&self.catalog.recent_greetings);
+                    self.catalog.recent_greetings.push(pick.clone());
+                    if self.catalog.recent_greetings.len() > 8 {
+                        self.catalog.recent_greetings.remove(0);
                     }
-                    self.greetings.insert(key.clone(), pick);
+                    self.catalog.greetings.insert(key.clone(), pick);
                 }
-                self.greetings.get(&key).cloned().unwrap_or_default()
+                self.catalog
+                    .greetings
+                    .get(&key)
+                    .cloned()
+                    .unwrap_or_default()
             }
-            None => self.fresh_greeting.clone(),
+            None => self.catalog.fresh_greeting.clone(),
         };
         let summary = if self.conversation.session.is_some() {
             self.session_summary()
@@ -866,7 +876,7 @@ impl App {
             .or_else(|| summary.and_then(|item| item.model.as_ref()))
             .or_else(|| {
                 (summary.is_none() && self.screen.fresh)
-                    .then_some(self.new_choice.model.as_ref())
+                    .then_some(self.catalog.new_choice.model.as_ref())
                     .flatten()
             })
             .map(|model| {
@@ -882,7 +892,7 @@ impl App {
             .or_else(|| summary.and_then(|item| item.agent.clone()))
             .or_else(|| {
                 (summary.is_none() && self.screen.fresh)
-                    .then(|| self.new_choice.agent.clone())
+                    .then(|| self.catalog.new_choice.agent.clone())
                     .flatten()
             });
         let detail = match (agent, model) {
@@ -895,7 +905,7 @@ impl App {
         let directory = safe_text(&directory);
         let detail = safe_text(&detail);
         let key = (greeting.clone(), detail.clone(), directory.clone(), width);
-        if let Some(cache) = &self.welcome_cache {
+        if let Some(cache) = &self.catalog.welcome_cache {
             if cache.key == key {
                 return cache.lines.clone();
             }
@@ -916,7 +926,7 @@ impl App {
             )
             .as_slice(),
         );
-        self.welcome_cache = Some(super::WelcomeCache {
+        self.catalog.welcome_cache = Some(super::WelcomeCache {
             key,
             lines: built.clone(),
         });
@@ -3015,7 +3025,7 @@ mod tests {
         let mut app = App::new(None, None);
         app.working_directory = r"C:\work\margarita".to_owned();
         app.screen.route = Route::Conversation;
-        app.fresh_greeting = "hey!".to_owned();
+        app.catalog.fresh_greeting = "hey!".to_owned();
         terminal
             .draw(|frame| app.render(frame))
             .expect("draw conversation");
@@ -3086,7 +3096,7 @@ mod tests {
         let mut terminal = Terminal::new(TestBackend::new(100, 24)).expect("test backend");
         let mut app = App::new(None, None);
         app.working_directory = "/work/margarita".to_owned();
-        app.fresh_greeting = "hey!".to_owned();
+        app.catalog.fresh_greeting = "hey!".to_owned();
         terminal
             .draw(|frame| app.render(frame))
             .expect("draw new session");
@@ -3108,7 +3118,7 @@ mod tests {
     fn welcome_lines_are_cached_across_identical_frames() {
         let mut app = App::new(None, None);
         app.working_directory = "/work/margarita".to_owned();
-        app.fresh_greeting = "hey!".to_owned();
+        app.catalog.fresh_greeting = "hey!".to_owned();
         let _ = app.welcome_lines(80);
         let after_first = app.activity.counters.welcome_rebuilds;
         assert_eq!(after_first, 1);
@@ -3159,7 +3169,7 @@ mod tests {
             let mut app = App::new(None, None);
             app.screen.route = Route::Conversation;
             app.working_directory = "/work/margarita".to_owned();
-            app.fresh_greeting = "hey!".to_owned();
+            app.catalog.fresh_greeting = "hey!".to_owned();
             terminal
                 .draw(|frame| app.render(frame))
                 .unwrap_or_else(|error| panic!("render at {width}x{height}: {error}"));
@@ -3601,10 +3611,10 @@ mod tests {
                 && r.contains("110.5k tokens")),
             "{text:?}"
         );
-        assert!(!app.agent_hits.is_empty());
-        assert_eq!(app.agent_hits[0].1, crate::app::AgentTarget::Main);
+        assert!(!app.catalog.agent_hits.is_empty());
+        assert_eq!(app.catalog.agent_hits[0].1, crate::app::AgentTarget::Main);
         assert_eq!(
-            app.agent_hits[1].1,
+            app.catalog.agent_hits[1].1,
             crate::app::AgentTarget::Child(child1.session().clone())
         );
     }

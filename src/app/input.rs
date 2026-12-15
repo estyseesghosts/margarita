@@ -254,7 +254,7 @@ impl App {
             }
             return Ok(());
         }
-        if self.agent_focus.is_some()
+        if self.catalog.agent_focus.is_some()
             && matches!(self.screen.route, Route::Conversation)
             && self.agent_key(service, effects, key).await?
         {
@@ -478,7 +478,7 @@ impl App {
                     && !self.agent_rows().is_empty() =>
             {
                 self.refresh_jobs();
-                self.agent_focus = Some(0);
+                self.catalog.agent_focus = Some(0);
             }
             KeyCode::Down if modifiers.is_empty() && !self.browsing_history() => {
                 self.refresh_jobs();

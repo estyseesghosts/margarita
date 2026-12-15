@@ -697,12 +697,12 @@ async fn a_catalog_completion_for_an_old_epoch_is_ignored() {
         .await
         .expect("fake server ready");
     let mut app = App::new(None, None);
-    app.home = Some((location.clone(), server));
-    app.new_choice_target = app.home.clone();
+    app.catalog.home = Some((location.clone(), server));
+    app.catalog.new_choice_target = app.catalog.home.clone();
     app.refresh(&mut service, server).await;
-    app.new_choice.model = None;
-    app.new_choice.model_source = super::NewModelSource::ServerDefault;
-    app.new_choice.seeded = false;
+    app.catalog.new_choice.model = None;
+    app.catalog.new_choice.model_source = super::NewModelSource::ServerDefault;
+    app.catalog.new_choice.seeded = false;
     let model = harness_api::ModelRef {
         provider_id: "opencode".to_owned(),
         id: "deepseek-4.1".to_owned(),
@@ -726,7 +726,7 @@ async fn a_catalog_completion_for_an_old_epoch_is_ignored() {
     )
     .await;
     assert!(
-        app.new_choice.model.is_none(),
+        app.catalog.new_choice.model.is_none(),
         "an old epoch must not seed the blank session"
     );
     app.complete(
@@ -746,7 +746,7 @@ async fn a_catalog_completion_for_an_old_epoch_is_ignored() {
     )
     .await;
     assert_eq!(
-        app.new_choice.model,
+        app.catalog.new_choice.model,
         Some(model),
         "the current epoch still applies the server default"
     );
@@ -2931,7 +2931,11 @@ mod amaretto_subagents {
         )
         .await
         .expect("down in the child");
-        assert_eq!(app.agent_focus, Some(0), "down focuses the agent list");
+        assert_eq!(
+            app.catalog.agent_focus,
+            Some(0),
+            "down focuses the agent list"
+        );
         let rows = app.agent_rows();
         assert!(
             matches!(rows.first(), Some(crate::app::draw::AgentRowData::Main)),
@@ -4859,7 +4863,9 @@ async fn a_saved_background_draft_is_evicted_after_a_switch() {
         editor.set_text("background draft".to_owned());
         true
     });
-    app.greetings.insert(session.clone(), "hello".to_owned());
+    app.catalog
+        .greetings
+        .insert(session.clone(), "hello".to_owned());
     let mut effects = JoinSet::new();
     app.begin_open(&mut service, &mut effects, other.clone())
         .await
@@ -4878,7 +4884,7 @@ async fn a_saved_background_draft_is_evicted_after_a_switch() {
         "the saved background draft is evicted once storage owns it"
     );
     assert!(
-        !app.greetings.contains_key(&session),
+        !app.catalog.greetings.contains_key(&session),
         "the background greeting is evicted with its draft"
     );
     service.shutdown().await.expect("shut down fixture client");
@@ -6396,8 +6402,8 @@ async fn modeled_initial_prompt_creates_one_session_and_sends_once() {
         .await
         .expect("fake server ready");
     let mut app = App::new(None, None);
-    app.home = Some((location.clone(), server));
-    app.new_choice_target = app.home.clone();
+    app.catalog.home = Some((location.clone(), server));
+    app.catalog.new_choice_target = app.catalog.home.clone();
     app.overview.project = Some((location.clone(), server));
     app.overview.focused = true;
     app.screen.route = Route::Overview;
@@ -6411,8 +6417,8 @@ async fn modeled_initial_prompt_creates_one_session_and_sends_once() {
         id: "deepseek-4.1".to_owned(),
         variant: Some("high".to_owned()),
     };
-    app.new_choice.model = Some(model.clone());
-    app.new_choice.model_source = super::NewModelSource::Cli;
+    app.catalog.new_choice.model = Some(model.clone());
+    app.catalog.new_choice.model_source = super::NewModelSource::Cli;
     app.edit_overview(|editor| editor.insert("my prompt here"));
     let mut effects = JoinSet::new();
     app.drive_new_location(&service, &mut effects);
@@ -6511,8 +6517,8 @@ async fn unknown_create_with_a_concurrent_creation_opens_none_and_keeps_the_draf
         .await
         .expect("fake server ready");
     let mut app = App::new(None, None);
-    app.home = Some((location.clone(), server));
-    app.new_choice_target = app.home.clone();
+    app.catalog.home = Some((location.clone(), server));
+    app.catalog.new_choice_target = app.catalog.home.clone();
     app.overview.project = Some((location.clone(), server));
     app.overview.focused = true;
     app.screen.route = Route::Overview;
@@ -6582,7 +6588,7 @@ async fn unknown_create_with_a_concurrent_creation_opens_none_and_keeps_the_draf
         app.conversation.session.is_none(),
         "ambiguous candidates open nothing"
     );
-    assert!(app.pending_unknown_create.is_none());
+    assert!(app.catalog.pending_unknown_create.is_none());
     assert!(matches!(app.screen.route, Route::Overview));
     assert_eq!(
         app.overview.editor.text(),
@@ -6788,8 +6794,8 @@ async fn unknown_create_lands_when_the_reconciled_listing_arrives() {
         state.config.sessions_gate = Some(gate.clone());
     }
     let mut app = App::new(None, None);
-    app.home = Some((location.clone(), server));
-    app.new_choice_target = app.home.clone();
+    app.catalog.home = Some((location.clone(), server));
+    app.catalog.new_choice_target = app.catalog.home.clone();
     app.overview.project = Some((location.clone(), server));
     app.overview.focused = true;
     app.screen.route = Route::Overview;
@@ -6819,7 +6825,7 @@ async fn unknown_create_lands_when_the_reconciled_listing_arrives() {
     app.complete(&mut service, created).await;
     assert!(!app.creating);
     assert!(
-        app.pending_unknown_create.is_some(),
+        app.catalog.pending_unknown_create.is_some(),
         "an unreconciled Unknown parks instead of stranding or guessing"
     );
     assert!(
@@ -6839,7 +6845,7 @@ async fn unknown_create_lands_when_the_reconciled_listing_arrives() {
     })
     .await
     .expect("the parked outcome lands when the listing arrives");
-    assert!(app.pending_unknown_create.is_none());
+    assert!(app.catalog.pending_unknown_create.is_none());
     let landed = app
         .conversation
         .session
@@ -6887,8 +6893,8 @@ async fn delayed_new_catalogs_coalesce_and_keep_keys_responsive() {
         .await
         .expect("fake server ready");
     let mut app = App::new(None, None);
-    app.home = Some((location.clone(), server));
-    app.new_choice_target = app.home.clone();
+    app.catalog.home = Some((location.clone(), server));
+    app.catalog.new_choice_target = app.catalog.home.clone();
     app.refresh(&mut service, server).await;
     let mut effects = JoinSet::new();
     app.drive_new_location(&service, &mut effects);
@@ -6914,7 +6920,7 @@ async fn delayed_new_catalogs_coalesce_and_keep_keys_responsive() {
         .expect("catalog task");
     app.complete(&mut service, read).await;
     assert!(
-        app.new_snapshot.is_some(),
+        app.catalog.new_snapshot.is_some(),
         "the target snapshot is retained"
     );
     service.shutdown().await.expect("shut down fixture client");
@@ -6933,8 +6939,8 @@ async fn reentering_the_new_flow_retries_a_failed_catalog_slot() {
         .await
         .expect("fake server ready");
     let mut app = App::new(None, None);
-    app.home = Some((location.clone(), server));
-    app.new_choice_target = app.home.clone();
+    app.catalog.home = Some((location.clone(), server));
+    app.catalog.new_choice_target = app.catalog.home.clone();
     app.screen.route = Route::Overview;
     app.refresh(&mut service, server).await;
     let mut effects = JoinSet::new();
@@ -6950,7 +6956,8 @@ async fn reentering_the_new_flow_retries_a_failed_catalog_slot() {
     // failed models read leaves behind. The next drive inherits it in
     // the snapshot it holds before syncing a fresh one.
     let fail_slot = |app: &mut App| {
-        let snapshot = std::sync::Arc::make_mut(app.new_snapshot.as_mut().expect("new snapshot"));
+        let snapshot =
+            std::sync::Arc::make_mut(app.catalog.new_snapshot.as_mut().expect("new snapshot"));
         let mut catalogs: Vec<runtime::LocationCatalog> = snapshot.location_catalogs.to_vec();
         let catalog = catalogs
             .iter_mut()
@@ -7778,7 +7785,7 @@ async fn new_session_reads_follow_the_selected_host_and_restore_its_draft() {
     .expect("remote ready snapshot forwarded");
     let location = LocationKey::try_new("/srv/long").expect("same directory on both hosts");
     let mut app = App::new(None, None);
-    app.home = Some((location.clone(), primary.server()));
+    app.catalog.home = Some((location.clone(), primary.server()));
     app.conversation.session = Some(primary.clone());
     app.conversation.snapshot = service.snapshot(primary.server());
     app.sync_new_location(&service);
@@ -7796,7 +7803,10 @@ async fn new_session_reads_follow_the_selected_host_and_restore_its_draft() {
         Some(primary.server())
     );
     assert_eq!(
-        app.new_snapshot.as_ref().map(|snapshot| snapshot.server),
+        app.catalog
+            .new_snapshot
+            .as_ref()
+            .map(|snapshot| snapshot.server),
         Some(remote)
     );
     assert!(app.overview.editor.text().is_empty());
@@ -9164,8 +9174,8 @@ async fn unsupported_new_session_catalogs_stay_hidden() {
         .expect("ready fake session");
     let mut snapshot = (*ready).clone();
     snapshot.capabilities = runtime::Capabilities::default();
-    hidden.new_snapshot = Some(Arc::new(snapshot));
-    hidden.home = Some((location.clone(), server));
+    hidden.catalog.new_snapshot = Some(Arc::new(snapshot));
+    hidden.catalog.home = Some((location.clone(), server));
 
     let model = hidden.open_new_catalog(crate::catalog::CatalogKind::Model);
     assert!(
@@ -9197,8 +9207,8 @@ async fn unsupported_new_session_catalogs_stay_hidden() {
     );
 
     let mut shown = opened_fake_app(&mut service, session.clone()).await;
-    shown.new_snapshot = shown.conversation.snapshot.clone();
-    shown.home = Some((location, server));
+    shown.catalog.new_snapshot = shown.conversation.snapshot.clone();
+    shown.catalog.home = Some((location, server));
     shown
         .open_new_catalog(crate::catalog::CatalogKind::Model)
         .expect("the model feature keeps the new-session picker");
@@ -9576,16 +9586,16 @@ async fn a_project_pin_outranks_inheritance_and_the_server_default() {
     .await
     .expect("the fixture model catalog is loaded");
     let mut app = App::new(None, Some(service.storage()));
-    app.new_snapshot = Some(snapshot.clone());
-    app.new_choice_target = Some((location.clone(), server));
+    app.catalog.new_snapshot = Some(snapshot.clone());
+    app.catalog.new_choice_target = Some((location.clone(), server));
     let inherited = harness_api::ModelRef {
         id: "claude-sonnet".to_owned(),
         provider_id: "anthropic".to_owned(),
         variant: Some("low".to_owned()),
     };
-    app.new_choice.model = Some(inherited.clone());
-    app.new_choice.model_source = super::NewModelSource::Inherited;
-    app.new_choice.seeded = true;
+    app.catalog.new_choice.model = Some(inherited.clone());
+    app.catalog.new_choice.model_source = super::NewModelSource::Inherited;
+    app.catalog.new_choice.seeded = true;
     let pinned = harness_api::ModelRef {
         id: "claude-sonnet".to_owned(),
         provider_id: "anthropic".to_owned(),
@@ -9618,11 +9628,14 @@ async fn a_project_pin_outranks_inheritance_and_the_server_default() {
     )
     .await;
     assert_eq!(
-        app.new_choice.model,
+        app.catalog.new_choice.model,
         Some(pinned),
         "the project pin outranks an inherited model"
     );
-    assert_eq!(app.new_choice.model_source, super::NewModelSource::Pin);
+    assert_eq!(
+        app.catalog.new_choice.model_source,
+        super::NewModelSource::Pin
+    );
 
     app.complete(
         &mut service,
@@ -9637,12 +9650,12 @@ async fn a_project_pin_outranks_inheritance_and_the_server_default() {
     )
     .await;
     assert_eq!(
-        app.new_choice.model,
+        app.catalog.new_choice.model,
         Some(server_default),
         "a read with no pin falls back to the server default"
     );
     assert_eq!(
-        app.new_choice.model_source,
+        app.catalog.new_choice.model_source,
         super::NewModelSource::ServerDefault
     );
     service.shutdown().await.expect("shut down fixture client");

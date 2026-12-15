@@ -1,6 +1,7 @@
 mod activity;
 #[cfg(test)]
 mod amaretto_defer_tests;
+mod catalog;
 mod compaction;
 mod composer;
 mod conversation;
@@ -49,7 +50,6 @@ use identity::MessageId;
 use identity::ServerId;
 use identity::SessionId;
 use identity::SessionKey;
-use ratatui::layout::Rect;
 use ratatui::DefaultTerminal;
 use runtime::CommandOutcome;
 use runtime::CreateSessionOutcome;
@@ -570,6 +570,7 @@ struct NewLocationDefaults {
 
 struct App {
     composer: composer::Composer,
+    catalog: catalog::Catalog,
     overview: overview::Overview,
     screen: screen::Screen,
     conversation: conversation::Conversation,
@@ -577,37 +578,7 @@ struct App {
     permissions: permissions::Permissions,
     activity: activity::Activity,
     working_directory: String,
-    /// The agent and model a blank new session will start with: the last
-    /// session's here (else on this server), or the server's own default
-    /// when there is none. Changed with the usual keys before it exists.
-    new_choice: NewChoice,
-    new_choice_target: Option<(LocationKey, ServerId)>,
-    new_choices: BTreeMap<(LocationKey, ServerId), NewChoice>,
-    new_snapshot: Option<Arc<ServerSnapshot>>,
-    new_location_reads: BTreeSet<NewLocationRead>,
-    /// Scopes whose defaults read failed (error or timeout). Kept out of
-    /// the active reads so a failure cannot hot-retry every tick, and
-    /// retried when the new-session flow is re-entered for the scope.
-    new_location_failed_reads: BTreeSet<NewLocationRead>,
-    /// Whether the previous drive was inside the new-session flow, so a
-    /// re-entry (not every tick) can retry a failed catalog slot.
-    was_choosing_new: bool,
-    /// The new-session target at the previous drive, for the same retry.
-    last_new_target: Option<(LocationKey, ServerId)>,
-    /// Sessions already listed for the pending creation target when the
-    /// create was dispatched. An Unknown outcome may land only on a
-    /// session outside this set: the daemon-created one, never a guess.
-    create_baseline: Option<BTreeSet<SessionKey>>,
-    /// An Unknown creation waiting for its reconciled listing to land.
-    pending_unknown_create: Option<PendingUnknownCreate>,
-    pending_fork: Option<PendingForkLanding>,
-    new_editors: BTreeMap<(LocationKey, ServerId), NewEditor>,
-    /// Where margarita was launched: the blank new session's home.
-    home: Option<(LocationKey, ServerId)>,
-    send_new_draft: Option<InitialPrompt>,
     jobs: JobsView,
-    /// Cached session header: last `(greeting, detail, directory, width)` and lines.
-    welcome_cache: Option<WelcomeCache>,
     /// Set by `refresh` when a painted-relevant snapshot field changed;
     /// the update arm consumes it instead of redrawing unconditionally.
     refresh_dirty: bool,
@@ -616,16 +587,6 @@ struct App {
     /// Whether the last painted frame showed the changes pane covering
     /// the conversation (recorded in `draw` from the painted geometry).
     changes_covering: bool,
-    /// Cache for the draw path's slash-command list: the snapshot key it
-    /// was built from and the commands themselves.
-    slash_cache_key: u64,
-    slash_cache: Vec<String>,
-    /// One stable greeting per session for the process lifetime, plus the
-    /// recent picks it avoids repeating (`GreetingSelector`).
-    greetings: BTreeMap<SessionKey, String>,
-    recent_greetings: Vec<String>,
-    /// The greeting for the not-yet-created session shown at launch.
-    fresh_greeting: String,
     /// Local revision to `(storage revision, operation)` for sent prompts whose
     /// admission has not been settled yet.
     submitted: BTreeMap<client_core::OperationId, StoredSubmission>,
@@ -642,11 +603,6 @@ struct App {
     notice: Notice,
     /// The last server error already surfaced, so it is announced once.
     last_error_seen: Option<String>,
-    /// Focused agent-list row index (C3-04; replaces the ↓ jobs panel focus).
-    /// `Some(i)` rows: 0 = main, 1.. = children in display order.
-    agent_focus: Option<usize>,
-    /// Painted agent-row hit rects (C3-04), rebuilt each frame.
-    agent_hits: Vec<(Rect, AgentTarget)>,
     /// Root session currently watched for child activity (A8), if any.
     watched_root: Option<SessionKey>,
     /// Last throttled `list_children` poll for the retained parent
@@ -838,8 +794,8 @@ pub(crate) async fn run(
 ) -> Result<()> {
     let mut app = App::new(launch.session.clone(), Some(storage));
     app.working_directory = location.as_str().to_owned();
-    app.home = Some((location.clone(), server));
-    app.new_choice_target = app.home.clone();
+    app.catalog.home = Some((location.clone(), server));
+    app.catalog.new_choice_target = app.catalog.home.clone();
     // A blank launch still owns the selected server: overview creation and
     // restart recovery capture their navigation intent against it.
     if launch.overview {
@@ -855,8 +811,8 @@ pub(crate) async fn run(
             app.composer.pending_model_saves.insert(session.clone());
             app.composer.pending_models.insert(session.clone(), model);
         } else {
-            app.new_choice.model = Some(model);
-            app.new_choice.model_source = NewModelSource::Cli;
+            app.catalog.new_choice.model = Some(model);
+            app.catalog.new_choice.model_source = NewModelSource::Cli;
         }
     }
     let mut events = EventStream::new();
@@ -1205,33 +1161,17 @@ impl App {
         let fresh = initial.is_none();
         Self {
             working_directory: String::new(),
-            new_choice: NewChoice::default(),
-            new_choice_target: None,
-            new_choices: BTreeMap::new(),
-            new_snapshot: None,
-            new_location_reads: BTreeSet::new(),
-            new_location_failed_reads: BTreeSet::new(),
-            was_choosing_new: false,
-            last_new_target: None,
-            create_baseline: None,
-            pending_unknown_create: None,
-            pending_fork: None,
-            new_editors: BTreeMap::new(),
-            home: None,
-            send_new_draft: None,
             jobs: JobsView::new(),
-            welcome_cache: None,
             refresh_dirty: false,
             focused: true,
             changes_covering: false,
-            slash_cache_key: 0,
-            slash_cache: Vec::new(),
             activity: activity::Activity::new(),
             permissions: permissions::Permissions::new(),
             persistence: persistence::Persistence::new(storage),
             conversation: conversation::Conversation::new(),
             screen: screen::Screen::new(fresh),
             overview: overview::Overview::new(fresh),
+            catalog: catalog::Catalog::new(),
             composer: composer::Composer::new(),
             submitted: BTreeMap::new(),
             compaction_requests: BTreeSet::new(),
@@ -1243,12 +1183,7 @@ impl App {
             queue: queue::Queue::new(),
             notice: Notice::default(),
             exit_armed: false,
-            greetings: BTreeMap::new(),
-            recent_greetings: Vec::new(),
-            fresh_greeting: margarita_ui::welcome::greeting(&[]),
             last_error_seen: None,
-            agent_focus: None,
-            agent_hits: Vec::new(),
             watched_root: None,
             parent_children_listed_at: None,
             missing_children_listed_at: None,
@@ -1795,7 +1730,7 @@ impl App {
             .is_some_and(|draft| !draft.pending);
         if evictable {
             self.composer.drafts.remove(session);
-            self.greetings.remove(session);
+            self.catalog.greetings.remove(session);
         }
     }
 
@@ -1998,6 +1933,7 @@ impl App {
         row: u16,
     ) {
         let agent_target = self
+            .catalog
             .agent_hits
             .iter()
             .find(|(rect, _)| rect.contains(ratatui::layout::Position::new(column, row)))
@@ -2583,7 +2519,7 @@ impl App {
                 }
             }
         }
-        self.agent_focus = None;
+        self.catalog.agent_focus = None;
         // Mention results are resolved against the previous session's
         // server and directory; a switch drops the lookup and its cache.
         if let Some(lookup) = self.composer.mention_lookup.take() {
@@ -2972,13 +2908,13 @@ impl App {
                 .as_ref()
                 .map_or((location, server), |(directory, owner)| (directory, *owner));
             anyhow::ensure!(
-                self.new_snapshot.as_ref().is_some_and(|snapshot| {
+                self.catalog.new_snapshot.as_ref().is_some_and(|snapshot| {
                     snapshot.server == server && snapshot.status == runtime::ConnectionStatus::Ready
                 }),
                 "The selected server is not ready"
             );
             let model = self.new_model_for_create(location)?;
-            let agent = self.new_choice.agent.clone();
+            let agent = self.catalog.new_choice.agent.clone();
             let draft = send_prompt.then(|| NewDraft {
                 target: (location.clone(), server),
                 text: self.overview.editor.text().to_owned(),
@@ -2990,10 +2926,10 @@ impl App {
                 .prepare_create_session(server, location.clone(), model, None)?
                 .with_agent(agent);
             let intent = prepared.navigation_intent().clone();
-            self.pending_unknown_create = None;
+            self.catalog.pending_unknown_create = None;
             // Baseline for an Unknown outcome: sessions already listed
             // at this target are not the one this dispatch may have made.
-            self.create_baseline = Some(create_baseline_from(
+            self.catalog.create_baseline = Some(create_baseline_from(
                 service.snapshot(server).as_deref(),
                 location,
             )?);
@@ -3122,7 +3058,7 @@ impl App {
             .get(&session)
             .context("The session draft is unavailable")?
             .revision;
-        self.send_new_draft = Some(InitialPrompt {
+        self.catalog.send_new_draft = Some(InitialPrompt {
             session,
             epoch,
             revision,
@@ -3136,13 +3072,13 @@ impl App {
         service: &mut ClientService,
         effects: &mut JoinSet<Completion>,
     ) -> Result<()> {
-        let Some(initial) = self.send_new_draft.as_ref() else {
+        let Some(initial) = self.catalog.send_new_draft.as_ref() else {
             return Ok(());
         };
         if self.conversation.session.as_ref() != Some(&initial.session)
             || !matches!(self.screen.route, Route::Conversation)
         {
-            self.send_new_draft = None;
+            self.catalog.send_new_draft = None;
             return Ok(());
         }
         let current = self
@@ -3151,14 +3087,14 @@ impl App {
             .get(&initial.session)
             .is_some_and(|draft| draft.revision == initial.revision && !draft.pending);
         if !current {
-            self.send_new_draft = None;
+            self.catalog.send_new_draft = None;
             anyhow::bail!("Initial prompt kept in the draft · the composer changed");
         }
         let Some(snapshot) = self.conversation.snapshot.as_ref() else {
             return Ok(());
         };
         if snapshot.server != initial.session.server() || snapshot.epoch != initial.epoch {
-            self.send_new_draft = None;
+            self.catalog.send_new_draft = None;
             anyhow::bail!("Initial prompt kept in the draft · the connection changed");
         }
         let ready = snapshot.status == runtime::ConnectionStatus::Ready
@@ -3172,7 +3108,7 @@ impl App {
                 .await;
             // Submission either owns the captured revision, or its text is
             // still in the editor for a deliberate retry.
-            self.send_new_draft = None;
+            self.catalog.send_new_draft = None;
             outcome?;
         }
         Ok(())
@@ -3198,22 +3134,22 @@ impl App {
         effects: &mut JoinSet<Completion>,
         key: KeyEvent,
     ) -> Result<bool> {
-        let Some(focused) = self.agent_focus else {
+        let Some(focused) = self.catalog.agent_focus else {
             return Ok(false);
         };
         let rows = self.agent_rows();
         let count = rows.len();
         if count == 0 {
-            self.agent_focus = None;
+            self.catalog.agent_focus = None;
             return Ok(false);
         }
         let focused = focused.min(count - 1);
         match key.code {
-            KeyCode::Up => self.agent_focus = Some(focused.saturating_sub(1)),
-            KeyCode::Down => self.agent_focus = Some((focused + 1).min(count - 1)),
-            KeyCode::Esc => self.agent_focus = None,
+            KeyCode::Up => self.catalog.agent_focus = Some(focused.saturating_sub(1)),
+            KeyCode::Down => self.catalog.agent_focus = Some((focused + 1).min(count - 1)),
+            KeyCode::Esc => self.catalog.agent_focus = None,
             KeyCode::Enter => {
-                self.agent_focus = None;
+                self.catalog.agent_focus = None;
                 match rows.get(focused) {
                     Some(crate::app::draw::AgentRowData::Main) => {
                         self.return_to_parent(service).await?
@@ -3237,7 +3173,7 @@ impl App {
                 }
             }
             _ => {
-                self.agent_focus = None;
+                self.catalog.agent_focus = None;
                 return Ok(false);
             }
         }

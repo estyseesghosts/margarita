@@ -374,8 +374,8 @@ impl App {
                             .map(|location| (location, session.server()));
                         self.screen.fresh = true;
                         self.overview.focused = true;
-                        self.fresh_greeting =
-                            margarita_ui::welcome::greeting(&self.recent_greetings);
+                        self.catalog.fresh_greeting =
+                            margarita_ui::welcome::greeting(&self.catalog.recent_greetings);
                         self.screen.route = Route::Overview;
                     }
                     LocalInvocation::Fork => {
@@ -611,7 +611,7 @@ impl App {
                         .iter()
                         .position(|row| matches!(row, crate::app::draw::AgentRowData::Child { .. }))
                         .unwrap_or(0);
-                    self.agent_focus = Some(first_child);
+                    self.catalog.agent_focus = Some(first_child);
                 }
                 let names: Vec<String> = children
                     .iter()
@@ -859,28 +859,31 @@ impl App {
     ) {
         match scope {
             DefaultScope::Project => {
-                self.new_location_reads
+                self.catalog
+                    .new_location_reads
                     .retain(|read| read.server != server || read.location.as_str() != location);
-                self.new_location_failed_reads
+                self.catalog
+                    .new_location_failed_reads
                     .retain(|read| read.server != server || read.location.as_str() != location);
                 let current = self
+                    .catalog
                     .new_choice_target
                     .as_ref()
                     .is_some_and(|(target, owner)| target.as_str() == location && *owner == server);
                 if current {
-                    Self::reset_choice_for_cleared_pin(&mut self.new_choice, cleared);
+                    Self::reset_choice_for_cleared_pin(&mut self.catalog.new_choice, cleared);
                 }
-                for (target, choice) in &mut self.new_choices {
+                for (target, choice) in &mut self.catalog.new_choices {
                     if target.0.as_str() == location && target.1 == server {
                         Self::reset_choice_for_cleared_pin(choice, cleared);
                     }
                 }
             }
             DefaultScope::User => {
-                self.new_location_reads.clear();
-                self.new_location_failed_reads.clear();
-                Self::reset_choice_for_cleared_pin(&mut self.new_choice, cleared);
-                for choice in self.new_choices.values_mut() {
+                self.catalog.new_location_reads.clear();
+                self.catalog.new_location_failed_reads.clear();
+                Self::reset_choice_for_cleared_pin(&mut self.catalog.new_choice, cleared);
+                for choice in self.catalog.new_choices.values_mut() {
                     Self::reset_choice_for_cleared_pin(choice, cleared);
                 }
             }
@@ -1824,7 +1827,10 @@ impl App {
 
     /// The location and server a blank new session will be created at.
     pub(super) fn new_target(&self) -> Option<(LocationKey, ServerId)> {
-        self.overview.project.clone().or_else(|| self.home.clone())
+        self.overview
+            .project
+            .clone()
+            .or_else(|| self.catalog.home.clone())
     }
 
     /// Reads the blank session's starting agent and model once its server
@@ -1844,11 +1850,13 @@ impl App {
             return;
         }
         let target = self.new_target();
-        if self.new_choice_target != target {
-            if let Some(previous) = self.new_choice_target.take() {
-                self.new_choices
-                    .insert(previous.clone(), std::mem::take(&mut self.new_choice));
-                self.new_editors.insert(
+        if self.catalog.new_choice_target != target {
+            if let Some(previous) = self.catalog.new_choice_target.take() {
+                self.catalog.new_choices.insert(
+                    previous.clone(),
+                    std::mem::take(&mut self.catalog.new_choice),
+                );
+                self.catalog.new_editors.insert(
                     previous,
                     NewEditor {
                         editor: std::mem::take(&mut self.overview.editor),
@@ -1858,44 +1866,46 @@ impl App {
                 );
             }
             if let Some(target) = &target {
-                self.new_choice = self.new_choices.remove(target).unwrap_or_default();
-                if let Some(draft) = self.new_editors.remove(target) {
+                self.catalog.new_choice =
+                    self.catalog.new_choices.remove(target).unwrap_or_default();
+                if let Some(draft) = self.catalog.new_editors.remove(target) {
                     self.overview.editor = draft.editor;
                     self.overview.revision = draft.revision;
                     self.overview.literal = draft.literal;
                 }
             }
-            self.new_choice.seeded = false;
-            self.new_choice_target = target.clone();
+            self.catalog.new_choice.seeded = false;
+            self.catalog.new_choice_target = target.clone();
         }
         let Some((location, server)) = target else {
             return;
         };
         let next = service.snapshot(server);
         let epoch = next.as_ref().map(|snapshot| snapshot.epoch);
-        if self.new_choice.epoch != epoch {
-            self.new_choice.epoch = epoch;
-            self.new_choice.seeded = false;
+        if self.catalog.new_choice.epoch != epoch {
+            self.catalog.new_choice.epoch = epoch;
+            self.catalog.new_choice.seeded = false;
             if matches!(
-                self.new_choice.model_source,
+                self.catalog.new_choice.model_source,
                 NewModelSource::Inherited | NewModelSource::ServerDefault | NewModelSource::Pin
             ) {
-                self.new_choice.model = None;
-                self.new_choice.model_source = NewModelSource::ServerDefault;
+                self.catalog.new_choice.model = None;
+                self.catalog.new_choice.model_source = NewModelSource::ServerDefault;
             }
-            if !self.new_choice.explicit_agent {
-                self.new_choice.agent = None;
+            if !self.catalog.new_choice.explicit_agent {
+                self.catalog.new_choice.agent = None;
             }
         }
-        self.new_snapshot = next;
+        self.catalog.new_snapshot = next;
         self.seed_new_choice(&location);
     }
 
     fn seed_new_choice(&mut self, location: &LocationKey) {
-        if self.new_choice.seeded {
+        if self.catalog.new_choice.seeded {
             return;
         }
         let Some(snapshot) = self
+            .catalog
             .new_snapshot
             .as_ref()
             .filter(|snapshot| snapshot.status == runtime::ConnectionStatus::Ready)
@@ -1916,8 +1926,8 @@ impl App {
                 item.parent.is_none() && !item.archived && item.location == location.as_str()
             })
             .max_by_key(|item| item.updated_ms);
-        if !self.new_choice.explicit_agent {
-            self.new_choice.agent = last
+        if !self.catalog.new_choice.explicit_agent {
+            self.catalog.new_choice.agent = last
                 .and_then(|item| item.agent.as_ref())
                 .filter(|id| {
                     agents
@@ -1926,16 +1936,16 @@ impl App {
                 })
                 .cloned();
         }
-        if self.new_choice.model_source == NewModelSource::ServerDefault {
+        if self.catalog.new_choice.model_source == NewModelSource::ServerDefault {
             if let Some(model) = last
                 .and_then(|item| item.model.as_ref())
                 .filter(|model| harness_api::check_model(model, Some(models)).is_ok())
             {
-                self.new_choice.model = Some(model.clone());
-                self.new_choice.model_source = NewModelSource::Inherited;
+                self.catalog.new_choice.model = Some(model.clone());
+                self.catalog.new_choice.model_source = NewModelSource::Inherited;
             }
         }
-        self.new_choice.seeded = true;
+        self.catalog.new_choice.seeded = true;
     }
 
     pub(super) fn drive_new_location(
@@ -1947,10 +1957,11 @@ impl App {
         // The sync below replaces that snapshot, so capture the scopes
         // worth retrying on re-entry before it runs.
         let failed_reads: Vec<NewLocationRead> = self
+            .catalog
             .new_location_reads
             .iter()
             .filter(|read| {
-                self.new_snapshot.as_ref().is_some_and(|snapshot| {
+                self.catalog.new_snapshot.as_ref().is_some_and(|snapshot| {
                     snapshot.server == read.server
                         && Self::catalog_slot_failed(snapshot, &read.location)
                 })
@@ -1965,14 +1976,15 @@ impl App {
         // slots, so a fresh read is allowed there. Staying in the flow
         // keeps the one-read-per-scope dedupe instead of retrying every
         // tick while the server keeps failing.
-        let entered = (choosing && !self.was_choosing_new)
-            || (choosing && target_now != self.last_new_target);
-        self.was_choosing_new = choosing;
-        self.last_new_target = target_now.clone();
+        let entered = (choosing && !self.catalog.was_choosing_new)
+            || (choosing && target_now != self.catalog.last_new_target);
+        self.catalog.was_choosing_new = choosing;
+        self.catalog.last_new_target = target_now.clone();
         if !choosing {
             return;
         }
-        let (Some((location, server)), Some(snapshot)) = (target_now, &self.new_snapshot) else {
+        let (Some((location, server)), Some(snapshot)) = (target_now, &self.catalog.new_snapshot)
+        else {
             return;
         };
         if snapshot.status != runtime::ConnectionStatus::Ready || snapshot.server != server {
@@ -1985,20 +1997,21 @@ impl App {
         };
         if entered {
             for read in &failed_reads {
-                self.new_location_reads.remove(read);
+                self.catalog.new_location_reads.remove(read);
             }
             // A failed defaults read (error or timeout) retries here
             // too, not only when its catalog slot reports Failed.
-            self.new_location_failed_reads.retain(|read| {
+            self.catalog.new_location_failed_reads.retain(|read| {
                 read.server != scope.server
                     || read.location != scope.location
                     || read.epoch != scope.epoch
             });
         }
-        if !self.new_location_reads.insert(scope.clone()) {
+        if !self.catalog.new_location_reads.insert(scope.clone()) {
             return;
         }
-        self.new_location_reads
+        self.catalog
+            .new_location_reads
             .retain(|read| read.server != scope.server || read.epoch == scope.epoch);
         let request = service.request_location_catalogs(scope.server, scope.location.clone());
         let default =
@@ -2076,13 +2089,14 @@ impl App {
     }
 
     pub(super) fn new_model_for_create(&self, location: &LocationKey) -> Result<Option<ModelRef>> {
-        if self.new_choice.model_source == NewModelSource::ServerDefault {
+        if self.catalog.new_choice.model_source == NewModelSource::ServerDefault {
             return Ok(None);
         }
-        let Some(model) = &self.new_choice.model else {
+        let Some(model) = &self.catalog.new_choice.model else {
             return Ok(None);
         };
         let models = self
+            .catalog
             .new_snapshot
             .as_ref()
             .filter(|snapshot| snapshot.status == runtime::ConnectionStatus::Ready)
@@ -2092,7 +2106,7 @@ impl App {
             Ok(()) => Ok(Some(model.clone())),
             Err(reason)
                 if matches!(
-                    self.new_choice.model_source,
+                    self.catalog.new_choice.model_source,
                     NewModelSource::Cli | NewModelSource::Picker
                 ) =>
             {
@@ -2109,6 +2123,7 @@ impl App {
             .new_target()
             .context("no directory for a new session")?;
         let snapshot = self
+            .catalog
             .new_snapshot
             .as_ref()
             .filter(|snapshot| snapshot.server == server)
@@ -2135,8 +2150,8 @@ impl App {
             snapshot,
             &location,
             kind,
-            self.new_choice.model.as_ref(),
-            self.new_choice.agent.as_deref(),
+            self.catalog.new_choice.model.as_ref(),
+            self.catalog.new_choice.agent.as_deref(),
         )?)
     }
 
@@ -2166,6 +2181,7 @@ impl App {
     /// Keeps a picker's choice for the blank session; nothing is sent.
     fn choose_new(&mut self, picker: &CatalogPicker) -> Result<()> {
         let snapshot = self
+            .catalog
             .new_snapshot
             .as_ref()
             .context("waiting for the server snapshot")?;
@@ -2174,12 +2190,12 @@ impl App {
             .context("that choice is unavailable")?
         {
             CatalogChoice::Model(model) => {
-                self.new_choice.model = Some(model);
-                self.new_choice.model_source = NewModelSource::Picker;
+                self.catalog.new_choice.model = Some(model);
+                self.catalog.new_choice.model_source = NewModelSource::Picker;
             }
             CatalogChoice::Agent { id, .. } => {
-                self.new_choice.agent = Some(id);
-                self.new_choice.explicit_agent = true;
+                self.catalog.new_choice.agent = Some(id);
+                self.catalog.new_choice.explicit_agent = true;
             }
         }
         Ok(())
@@ -3291,14 +3307,14 @@ impl App {
     /// polling keeps completion handling off the event loop: refresh
     /// lands the fork on a later tick.
     fn park_forked(&mut self, session: SessionKey) {
-        self.pending_fork = Some(super::PendingForkLanding { session, checks: 0 });
+        self.catalog.pending_fork = Some(super::PendingForkLanding { session, checks: 0 });
     }
 
     /// Lands a parked fork from the refresh path, once the server
     /// snapshot lists it, or gives up after the bounded wait and
     /// tries the open anyway, as the old inline poll did.
     pub(super) async fn land_pending_fork(&mut self, service: &mut ClientService) {
-        let Some(mut pending) = self.pending_fork.take() else {
+        let Some(mut pending) = self.catalog.pending_fork.take() else {
             return;
         };
         let server = pending.session.server();
@@ -3311,7 +3327,7 @@ impl App {
         match fork_landing_step(known, pending.checks) {
             ForkLanding::Wait => {
                 pending.checks = pending.checks.saturating_add(1);
-                self.pending_fork = Some(pending);
+                self.catalog.pending_fork = Some(pending);
             }
             ForkLanding::Land | ForkLanding::GiveUp => {
                 if let Err(error) = self.open(service, pending.session).await {
@@ -3685,7 +3701,7 @@ Reply with the numbered steps only; do not start working yet.";
                         .await
                     {
                         Ok(()) => {
-                            if self.new_choice_target.as_ref() == Some(&draft.target)
+                            if self.catalog.new_choice_target.as_ref() == Some(&draft.target)
                                 && self.overview.revision == draft.revision
                             {
                                 self.overview.editor = Editor::new();
@@ -3739,7 +3755,7 @@ Reply with the numbered steps only; do not start working yet.";
     /// not proof. Several candidates open none. None keeps waiting
     /// until two further listings landed without one.
     pub(super) async fn land_pending_unknown_create(&mut self, service: &mut ClientService) {
-        let Some(mut pending) = self.pending_unknown_create.take() else {
+        let Some(mut pending) = self.catalog.pending_unknown_create.take() else {
             return;
         };
         if !service
@@ -3783,7 +3799,7 @@ Reply with the numbered steps only; do not start working yet.";
                         pending.reason
                     ));
                 } else {
-                    self.pending_unknown_create = Some(pending);
+                    self.catalog.pending_unknown_create = Some(pending);
                 }
             }
             count => {
@@ -3836,7 +3852,7 @@ Reply with the numbered steps only; do not start working yet.";
                 self.creating = false;
                 match result.result {
                     Ok(CreateSessionOutcome::Created { session }) => {
-                        self.create_baseline = None;
+                        self.catalog.create_baseline = None;
                         self.land_created(service, session, &intent, draft).await;
                     }
                     Ok(CreateSessionOutcome::Unknown { reason }) => {
@@ -3849,13 +3865,14 @@ Reply with the numbered steps only; do not start working yet.";
                         // outcome and let each refresh re-check. The
                         // initial prompt is never staged into a merely
                         // candidate session: identity is not proven.
-                        let baseline = self.create_baseline.take();
+                        let baseline = self.catalog.create_baseline.take();
                         let location =
                             draft
                                 .as_ref()
                                 .map(|draft| draft.target.0.clone())
                                 .or_else(|| {
-                                    self.new_choice_target
+                                    self.catalog
+                                        .new_choice_target
                                         .as_ref()
                                         .map(|(location, _)| location.clone())
                                 });
@@ -3886,7 +3903,7 @@ Reply with the numbered steps only; do not start working yet.";
                                             .snapshot(intent.server)
                                             .map(|snapshot| snapshot.sessions_revision)
                                             .unwrap_or(0);
-                                        self.pending_unknown_create =
+                                        self.catalog.pending_unknown_create =
                                             Some(super::PendingUnknownCreate {
                                                 baseline,
                                                 intent,
@@ -3912,7 +3929,7 @@ Reply with the numbered steps only; do not start working yet.";
                         | CreateSessionOutcome::Stale { reason }
                         | CreateSessionOutcome::LocalOverload { reason },
                     ) => {
-                        self.create_baseline = None;
+                        self.catalog.create_baseline = None;
                         self.notice_error(reason);
                     }
                     Ok(_) => self.notice_error("Session creation could not be confirmed"),
@@ -4136,10 +4153,10 @@ Reply with the numbered steps only; do not start working yet.";
                 if result.is_err() {
                     // Off the active reads, onto the retry set: the
                     // scope must not wedge this epoch, nor hot-retry.
-                    self.new_location_reads.remove(&scope);
-                    self.new_location_failed_reads.insert(scope.clone());
+                    self.catalog.new_location_reads.remove(&scope);
+                    self.catalog.new_location_failed_reads.insert(scope.clone());
                 } else {
-                    self.new_location_failed_reads.remove(&scope);
+                    self.catalog.new_location_failed_reads.remove(&scope);
                 }
                 let current_epoch = service
                     .snapshot(scope.server)
@@ -4147,15 +4164,16 @@ Reply with the numbered steps only; do not start working yet.";
                 let target = (scope.location.clone(), scope.server);
                 if current_epoch == Some(scope.epoch) {
                     let models = self
+                        .catalog
                         .new_snapshot
                         .as_ref()
                         .filter(|snapshot| snapshot.server == target.1)
                         .and_then(|snapshot| snapshot.catalog_for_location(&target.0))
                         .and_then(|catalog| catalog.models.loaded());
-                    let choice = if self.new_choice_target.as_ref() == Some(&target) {
-                        Some(&mut self.new_choice)
+                    let choice = if self.catalog.new_choice_target.as_ref() == Some(&target) {
+                        Some(&mut self.catalog.new_choice)
                     } else {
-                        self.new_choices.get_mut(&target)
+                        self.catalog.new_choices.get_mut(&target)
                     };
                     match result {
                         Ok(defaults) => {
@@ -4190,7 +4208,7 @@ Reply with the numbered steps only; do not start working yet.";
                         }
                         Err(error)
                             if self.choosing_new()
-                                && self.new_choice_target.as_ref() == Some(&target) =>
+                                && self.catalog.new_choice_target.as_ref() == Some(&target) =>
                         {
                             self.notice_error(format!(
                                 "Could not read new-session defaults · {error}"
