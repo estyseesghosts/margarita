@@ -94,10 +94,11 @@ impl JobsView {
             _ => &[],
         };
         self.total_jobs = records.len();
-        self.jobs = records.iter().take(MAX_JOBS).cloned().collect();
         // C3-07 ordering is the stored order: shells, agents, others; running first.
-        self.jobs
-            .sort_by_key(|job| (kind_rank(&job.kind), job.status != "running"));
+        // Sort before the cap so a running job is not dropped for being stored late.
+        let mut ordered: Vec<&JobInfo> = records.iter().collect();
+        ordered.sort_by_key(|job| (kind_rank(&job.kind), job.status != "running"));
+        self.jobs = ordered.into_iter().take(MAX_JOBS).cloned().collect();
 
         self.selected = prior_id
             .as_ref()
@@ -530,6 +531,28 @@ mod tests {
         assert_eq!(status_of("failed").as_deref(), Some("error"));
         assert_eq!(status_of("stopped").as_deref(), Some("cancelled"));
         assert_eq!(status_of("working").as_deref(), Some("completed"));
+    }
+
+    #[test]
+    fn a_running_job_past_the_cap_in_stored_order_is_still_listed() {
+        let session = session(ServerId::new());
+        let mut records: Vec<JobInfo> = (0..super::MAX_JOBS)
+            .map(|index| JobInfo {
+                status: "completed".to_owned(),
+                ..job(&format!("done-{index}"))
+            })
+            .collect();
+        records.push(job("running-last"));
+
+        let mut view = JobsView::new();
+        view.update(&session, &JobsState::Confirmed(records), &[]);
+
+        assert_eq!(
+            view.jobs.first().map(|job| job.id.as_str()),
+            Some("running-last"),
+            "running jobs sort first before the cap is applied"
+        );
+        assert_eq!(view.jobs.len(), super::MAX_JOBS);
     }
 
     fn session(server: ServerId) -> SessionKey {
