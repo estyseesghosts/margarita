@@ -4182,6 +4182,12 @@ impl App {
 
 #[cfg(test)]
 mod tests {
+    // MA-02#12: service.shutdown().await sits on the success path of
+    // most async tests, so an earlier panic skips it. That is accepted
+    // here: on panic the tokio test runtime is dropped, which aborts
+    // the detached supervisor/storage tasks and the fake server task, so
+    // teardown relies on runtime drop rather than a shutdown guard (a
+    // guard cannot await the consuming shutdown(self) from Drop).
     use std::sync::Arc;
     use std::time::{Duration, Instant};
 
@@ -7452,10 +7458,12 @@ mod tests {
             app.complete(&mut service, done.expect("prompt effect"))
                 .await;
         }
-        let state = fake.state();
-        let state = state.lock().await;
-        assert_eq!(state.admitted_prompts.len(), 1);
-        assert_eq!(state.admitted_prompts[0]["payload"]["text"], big);
+        {
+            let state = fake.state();
+            let state = state.lock().await;
+            assert_eq!(state.admitted_prompts.len(), 1);
+            assert_eq!(state.admitted_prompts[0]["payload"]["text"], big);
+        }
         service.shutdown().await.expect("shut down fixture client");
     }
 
@@ -7540,7 +7548,7 @@ mod tests {
                 result: Ok(()),
             }
         });
-        let _ = handle;
+        let _handle = handle;
         effects.abort_all();
         let cancelled = tokio::time::timeout(Duration::from_secs(5), effects.join_next())
             .await
@@ -7785,8 +7793,17 @@ mod tests {
         assert_eq!(app.child_listing_failures, 0, "success resets the count");
     }
 
-    #[test]
-    fn a_closed_update_channel_is_reported_not_silent() {
+    #[tokio::test]
+    async fn a_closed_update_channel_is_reported_not_silent() {
+        let (sender, mut receiver) = tokio::sync::broadcast::channel::<()>(1);
+        drop(sender);
+        assert!(
+            matches!(
+                receiver.recv().await,
+                Err(tokio::sync::broadcast::error::RecvError::Closed)
+            ),
+            "a dropped sender closes the update channel"
+        );
         let error = super::service_stopped_error();
         assert_eq!(error.to_string(), "the client service stopped unexpectedly");
     }
@@ -8305,15 +8322,21 @@ mod tests {
             .map(|index| format!("line {index}"))
             .collect::<Vec<_>>()
             .join("\n");
-        if let Some(snapshot) = &mut app.snapshot {
-            let snapshot = std::sync::Arc::make_mut(snapshot);
-            for permission in Arc::make_mut(&mut snapshot.permissions).iter_mut() {
-                permission.request.action = long_action.clone();
-            }
+        let snapshot = app
+            .snapshot
+            .as_mut()
+            .expect("a permission snapshot exists to mutate");
+        let snapshot = std::sync::Arc::make_mut(snapshot);
+        let mut mutated = 0usize;
+        for permission in Arc::make_mut(&mut snapshot.permissions).iter_mut() {
+            permission.request.action = long_action.clone();
+            mutated += 1;
         }
-        if let Route::Permission(screen) = &mut app.route {
-            screen.view.request.action = long_action;
-        }
+        assert!(mutated > 0, "at least one permission request was mutated");
+        let Route::Permission(screen) = &mut app.route else {
+            panic!("the permission screen is open");
+        };
+        screen.view.request.action = long_action;
         app.key(
             &mut service,
             &mut effects,
@@ -8635,15 +8658,37 @@ mod tests {
             };
             app.task_failed(error);
             match name {
-                "creating" => assert!(!app.creating, "creating released"),
-                "queue" => assert!(!app.queue_pending, "queue_pending released"),
+                "creating" => {
+                    assert!(!app.creating, "creating released");
+                    assert!(
+                        app.queue_pending && app.loading_older,
+                        "creating failure releases no other flag"
+                    );
+                }
+                "queue" => {
+                    assert!(!app.queue_pending, "queue_pending released");
+                    assert!(
+                        app.creating && app.loading_older,
+                        "queue failure releases no other flag"
+                    );
+                }
                 "interaction" => {
                     assert!(
                         !app.interaction_pending.contains(&session),
                         "interaction_pending released"
                     );
+                    assert!(
+                        app.creating && app.queue_pending && app.loading_older,
+                        "interaction failure releases no other flag"
+                    );
                 }
-                _ => assert!(!app.loading_older, "loading_older released"),
+                _ => {
+                    assert!(!app.loading_older, "loading_older released");
+                    assert!(
+                        app.creating && app.queue_pending,
+                        "older-history failure releases no other flag"
+                    );
+                }
             }
             assert!(app.settling.is_empty(), "the failed task is forgotten");
         }
@@ -8894,14 +8939,24 @@ mod tests {
             app.help_scroll_max(),
             "down keys clamp at the last useful offset"
         );
+        let below_max = app.help_scroll_max().saturating_sub(10);
+        app.help_scroll = below_max;
         let wheel = crossterm::event::MouseEvent {
             // ScrollUp moves toward older content, i.e. down the help
-            // list, so it clamps at the same maximum as the Down key.
+            // list, by the wheel step, and clamps at the same maximum
+            // as the Down key.
             kind: MouseEventKind::ScrollUp,
             column: 5,
             row: 5,
             modifiers: KeyModifiers::NONE,
         };
+        app.mouse(&mut service, &mut effects, wheel).await;
+        assert_eq!(
+            app.help_scroll,
+            (below_max + 3).min(app.help_scroll_max()),
+            "wheel scrolling advances by the wheel step from below the maximum"
+        );
+        app.help_scroll = app.help_scroll_max();
         app.mouse(&mut service, &mut effects, wheel).await;
         assert_eq!(
             app.help_scroll,
@@ -8952,8 +9007,13 @@ mod tests {
         // Transcript's last painted line sits directly above the rule:
         // row 1 is transcript content (welcome), never overlay chrome.
         assert!(!row_text(buffer, 1).contains("Help"));
-        // Nothing paints below the hint row (it is the last screen row).
-        assert_eq!(buffer.area.height, 12);
+        // Nothing paints below the hint row: the product pane ends at
+        // the last screen row.
+        assert_eq!(
+            app.overlay_area.y + app.overlay_area.height,
+            buffer.area.height,
+            "the help pane ends at the last row, below which nothing paints"
+        );
     }
 
     #[tokio::test]
@@ -9022,89 +9082,18 @@ mod tests {
         // error, and a still-working session says nothing.
         let server = ServerId::new();
         let key = SessionKey::new(server, SessionId::try_new("ses_cut").expect("fixture id"));
-        fn summary(
-            key: &SessionKey,
-            activity: runtime::SessionActivity,
-            last: Option<runtime::ExecutionResult>,
-        ) -> runtime::SessionSummary {
-            runtime::SessionSummary {
-                revert: None,
-                key: key.clone(),
-                title: "fixture".to_owned(),
-                project_id: identity::ProjectId::try_new("project").expect("project"),
-                location: "/work".to_owned(),
-                parent: None,
-                updated_ms: 1,
-                agent: None,
-                pending_agent: None,
-                pending_model: None,
-                model: None,
-                cost: None,
-                tokens: harness_api::Usage::default(),
-                outcome: None,
-                viewed: false,
-                idle_ms: None,
-                activity,
-                last_execution: last,
-                status_observed_ms: 0,
-                busy: false,
-                busy_ms: None,
-                archived: false,
-                binding: identity::BindingRevision::INITIAL,
-            }
-        }
-        fn snapshot_with(summary: runtime::SessionSummary) -> Arc<runtime::ServerSnapshot> {
-            Arc::new(runtime::ServerSnapshot {
-                server: summary.key.server(),
-                epoch: identity::ConnectionEpoch::INITIAL,
-                status: runtime::ConnectionStatus::Ready,
-                version: None,
-                server_now_ms: 0,
-                sessions: Arc::from(vec![summary]),
-                resources: Arc::from(Vec::new()),
-                models: Arc::from(Vec::new()),
-                agents: Arc::from(Vec::new()),
-                commands: Arc::from(Vec::new()),
-                mcp_servers: Arc::from(Vec::new()),
-                location_catalogs: Arc::from(Vec::new()),
-                capabilities: runtime::Capabilities::default(),
-                prompt_policy: harness_api::PromptPolicy::default(),
-                inbox: Arc::from(Vec::new()),
-                compaction: None,
-                goal: Default::default(),
-                revert_phase: None,
-                jobs: Default::default(),
-                queue: None,
-                turn_work: None,
-                live: None,
-                live_revision: 0,
-                active: None,
-                permissions: Arc::from(Vec::new()),
-                forms: Arc::from(Vec::new()),
-                location_forms: Arc::from(Vec::new()),
-                shell_outputs: Arc::from(Vec::new()),
-                last_error: None,
-                transcript_revision: 0,
-                sessions_revision: 0,
-                resources_revision: 0,
-                interactions_revision: 0,
-                inbox_revision: 0,
-                catalog_revision: 0,
-                child_activity: Default::default(),
-                diagnostics: Arc::from(Vec::new()),
-                shell_output_revision: 0,
-                connection_revision: 0,
-                publication_revision: 0,
-            })
-        }
         let mut app = App::new(None, None);
         app.session = Some(key.clone());
         app.track_pending_interrupt(key.clone());
-        app.snapshot = Some(snapshot_with(summary(
-            &key,
-            runtime::SessionActivity::Busy,
-            Some(runtime::ExecutionResult::Interrupted),
-        )));
+        app.snapshot = Some(pending_snapshot(
+            server,
+            identity::ConnectionEpoch::INITIAL,
+            vec![pending_summary(
+                &key,
+                runtime::SessionActivity::Busy,
+                Some(runtime::ExecutionResult::Interrupted),
+            )],
+        ));
         app.note_pending_interrupts();
         assert!(
             app.notice.is_empty(),
@@ -9115,11 +9104,15 @@ mod tests {
             app.pending_interrupts.contains_key(&key),
             "still pending while working"
         );
-        app.snapshot = Some(snapshot_with(summary(
-            &key,
-            runtime::SessionActivity::Idle,
-            Some(runtime::ExecutionResult::Interrupted),
-        )));
+        app.snapshot = Some(pending_snapshot(
+            server,
+            identity::ConnectionEpoch::INITIAL,
+            vec![pending_summary(
+                &key,
+                runtime::SessionActivity::Idle,
+                Some(runtime::ExecutionResult::Interrupted),
+            )],
+        ));
         app.note_pending_interrupts();
         assert_eq!(app.notice.text, "Interrupted");
         assert_eq!(app.notice.tone, super::Tone::Info);
@@ -9129,11 +9122,15 @@ mod tests {
         );
         app.notice.clear();
         app.track_pending_interrupt(key.clone());
-        app.snapshot = Some(snapshot_with(summary(
-            &key,
-            runtime::SessionActivity::Idle,
-            Some(runtime::ExecutionResult::Succeeded),
-        )));
+        app.snapshot = Some(pending_snapshot(
+            server,
+            identity::ConnectionEpoch::INITIAL,
+            vec![pending_summary(
+                &key,
+                runtime::SessionActivity::Idle,
+                Some(runtime::ExecutionResult::Succeeded),
+            )],
+        ));
         app.note_pending_interrupts();
         assert_eq!(app.notice.text, "Interrupt not confirmed");
         assert_eq!(app.notice.tone, super::Tone::Error);
@@ -10269,7 +10266,6 @@ mod tests {
             "the dead instruction is replaced by the reason: {}",
             app.notice.text
         );
-        let _ = session;
         service.shutdown().await.expect("shut down fixture client");
     }
     #[tokio::test]
@@ -10591,19 +10587,21 @@ mod tests {
             .expect("steer task");
         app.complete(&mut service, steered).await;
 
-        let state = fake.state();
-        let state = state.lock().await;
-        assert_eq!(state.admitted_prompts.len(), 2, "each action sends once");
-        assert_eq!(state.admitted_prompts[0]["delivery"], "queue");
-        assert_eq!(state.admitted_prompts[1]["delivery"], "steer");
-        assert_eq!(
-            state.admitted_prompts[0]["payload"]["text"],
-            "queued while busy"
-        );
-        assert_eq!(
-            state.admitted_prompts[1]["payload"]["text"],
-            "steer into the turn"
-        );
+        {
+            let state = fake.state();
+            let state = state.lock().await;
+            assert_eq!(state.admitted_prompts.len(), 2, "each action sends once");
+            assert_eq!(state.admitted_prompts[0]["delivery"], "queue");
+            assert_eq!(state.admitted_prompts[1]["delivery"], "steer");
+            assert_eq!(
+                state.admitted_prompts[0]["payload"]["text"],
+                "queued while busy"
+            );
+            assert_eq!(
+                state.admitted_prompts[1]["payload"]["text"],
+                "steer into the turn"
+            );
+        }
         service.shutdown().await.expect("shut down fixture client");
     }
 
@@ -10797,11 +10795,14 @@ mod tests {
         service: &mut ClientService,
         effects: &mut JoinSet<Completion>,
     ) {
-        while let Ok(Some(done)) =
-            tokio::time::timeout(Duration::from_secs(5), effects.join_next()).await
-        {
-            app.complete(service, done.expect("effect task")).await;
+        while !effects.is_empty() {
+            match tokio::time::timeout(Duration::from_secs(5), effects.join_next()).await {
+                Ok(Some(done)) => app.complete(service, done.expect("effect task")).await,
+                Ok(None) => break,
+                Err(_) => panic!("effects drained within timeout"),
+            }
         }
+        assert!(effects.is_empty(), "all effects drained");
     }
 
     #[tokio::test]
@@ -10892,7 +10893,7 @@ mod tests {
             .await
             .expect("stage rewind");
         drain_effects(&mut app, &mut service, &mut effects).await;
-        let boundary = match &app.route {
+        let _first_boundary = match &app.route {
             Route::Rewind(view) => view.staged().cloned(),
             _ => None,
         }
@@ -10922,7 +10923,7 @@ mod tests {
             Route::Rewind(view) => view.staged().cloned(),
             _ => None,
         }
-        .unwrap_or(boundary);
+        .expect("the second stage is confirmed");
         // The commit stops on changed files; the refusal names them
         // typed on the outcome and in the backend message.
         let backend_error = harness_api::BackendError::rewind_conflict(vec![
@@ -11180,7 +11181,7 @@ mod tests {
             .expect("fake OpenCode");
         let (_state, mut service, session) = connect_fake(&fake);
         let server = session.server();
-        let mut updates = service.subscribe();
+        let _updates = service.subscribe();
         service
             .ready_snapshot(server)
             .await
@@ -11221,7 +11222,6 @@ mod tests {
             let state = state.lock().await;
             assert!(state.admitted_prompts.is_empty());
         }
-        let _ = updates.try_recv();
         service.shutdown().await.expect("shut down fixture client");
     }
 
@@ -11727,6 +11727,16 @@ mod tests {
             for command in &state.command_runs {
                 assert_eq!(command["name"], "goal");
             }
+            let texts: Vec<&str> = state
+                .command_runs
+                .iter()
+                .map(|run| run["text"].as_str().unwrap_or_default())
+                .collect();
+            assert_eq!(
+                texts,
+                ["\"ship  it\n日本語\"", "pause", "resume", "clear"],
+                "each goal action carries its submitted argument verbatim"
+            );
             assert!(
                 !state.config.goals.contains_key("ses_long"),
                 "clear removed the goal"
@@ -12490,15 +12500,22 @@ mod tests {
         );
 
         let mut shown = opened_fake_app(&mut service, session.clone()).await;
-        // Supported half: the gate must not refuse. Downstream picker
-        // availability on the fake (an empty agents catalog in this
-        // flow) is covered by the catalog popup tests, not this gate.
-        if let Err(error) = shown.cycle_agent(&mut service, &mut effects, 1) {
-            assert!(
-                !error.to_string().contains("does not offer agent selection"),
-                "supported cycling passes the gate: {error}"
-            );
-        }
+        // Supported half: the gate must not refuse. On this fake the
+        // agents catalog downstream of the gate has no next agent to
+        // offer, so cycling fails with exactly that error and
+        // dispatches nothing. Picker availability with a loaded
+        // catalog is covered by the catalog popup tests.
+        let agent_error = shown
+            .cycle_agent(&mut service, &mut effects, 1)
+            .expect_err("supported cycling reaches the downstream catalog");
+        assert!(
+            agent_error.to_string().contains("the next agent is unavailable"),
+            "supported cycling passes the gate and fails only on the unavailable next agent: {agent_error}"
+        );
+        assert!(
+            effects.is_empty(),
+            "no agent switch is dispatched without a next agent"
+        );
         shown.open_effort().expect("open the effort picker");
         assert!(
             !shown
@@ -13208,6 +13225,7 @@ mod tests {
         submit_text(&mut app, &mut service, &mut effects, "/diff all").await;
         drain_effects(&mut app, &mut service, &mut effects).await;
         submit_text(&mut app, &mut service, &mut effects, "/diff session").await;
+        drain_effects(&mut app, &mut service, &mut effects).await;
         let state = fake.state();
         let state = state.lock().await;
         assert!(state.admitted_prompts.is_empty());
@@ -13266,6 +13284,7 @@ mod tests {
             "a settled /compact with arguments clears the session's compaction guard"
         );
         submit_text(&mut app, &mut service, &mut effects, "/compact --to").await;
+        drain_effects(&mut app, &mut service, &mut effects).await;
         let state = fake.state();
         let state = state.lock().await;
         assert!(state.admitted_prompts.is_empty());
