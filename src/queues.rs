@@ -119,7 +119,7 @@ impl QueueProjection {
                             QueueActions {
                                 steer: true,
                                 remove: true,
-                                recall: false,
+                                recall: true,
                             },
                         ),
                     };
@@ -128,12 +128,28 @@ impl QueueProjection {
                         text: item.payload.text.clone(),
                         state,
                         dispatchable: item.delivery == harness_api::Delivery::Queue,
-                        pending: true,
+                        pending: item.delivery == harness_api::Delivery::Queue,
                         actions,
                     }
                 })
                 .collect(),
         }
+    }
+
+    /// The entry the overlay should select on open: the first pending,
+    /// actionable entry, falling back to the first row only when nothing
+    /// is pending or actionable (delivered history is not selected over a
+    /// waiting prompt).
+    #[must_use]
+    pub(crate) fn initial_selection(&self) -> Option<QueueIdentity> {
+        self.entries
+            .iter()
+            .find(|entry| {
+                entry.pending
+                    && (entry.actions.steer || entry.actions.remove || entry.actions.recall)
+            })
+            .or_else(|| self.entries.first())
+            .map(|entry| entry.identity.clone())
     }
 
     /// The next entry dispatch would take, if any.
@@ -208,7 +224,7 @@ fn local_entry(prompt: &storage_redb::QueuedPrompt) -> QueueEntry {
             QueueActions {
                 steer: false,
                 remove: true,
-                recall: false,
+                recall: true,
             },
         ),
         QueuedState::Delivered(id) => {
@@ -287,7 +303,12 @@ mod tests {
         assert_eq!(queue.entries[0].state, "queued");
         assert_eq!(queue.entries[1].state, "steering");
         assert!(queue.entries[0].actions.remove);
+        assert!(
+            queue.entries[0].actions.recall,
+            "a queued server prompt can be recalled"
+        );
         assert!(!queue.entries[1].actions.remove);
+        assert_eq!(queue.pending_count(), 1, "a steering prompt is not pending");
         assert!(queue.next().is_some());
         assert!(queue.paused_label().is_none());
     }
@@ -313,9 +334,33 @@ mod tests {
     fn a_failed_entry_is_not_offered_as_sendable() {
         let queue = QueueProjection::local(&record(true), None);
         assert_eq!(queue.entries[1].state, "failed: busy");
-        assert!(!queue.entries[1].actions.recall);
+        assert!(
+            queue.entries[1].actions.recall,
+            "delivery was refused, so the text can be recalled"
+        );
         assert!(queue.entries[1].actions.remove);
         assert!(queue.next().is_none(), "a failed entry is not dispatched");
+    }
+
+    #[test]
+    fn the_overlay_opens_on_the_first_pending_actionable_entry() {
+        let local = QueueProjection::local(&record(false), None);
+        assert_eq!(
+            local.initial_selection(),
+            Some(QueueIdentity::Local { id: 2, revision: 4 }),
+            "delivered history does not take the opening selection from a queued prompt"
+        );
+        let server = QueueProjection::server(&[
+            server_item("m1", "steering", Delivery::Steer),
+            server_item("m2", "waiting", Delivery::Queue),
+        ]);
+        assert_eq!(
+            server.initial_selection(),
+            Some(QueueIdentity::Server(
+                MessageId::try_new("m2").expect("message id")
+            )),
+            "a steering entry is not the opening selection over a waiting one"
+        );
     }
 
     #[test]

@@ -74,12 +74,9 @@ impl App {
             self.notice_error(format!("Queue is not available on this harness · {reason}"));
             return;
         }
-        self.queue_selection = self.queue_projection().and_then(|(_, projection)| {
-            projection
-                .entries
-                .first()
-                .map(|entry| entry.identity.clone())
-        });
+        self.queue_selection = self
+            .queue_projection()
+            .and_then(|(_, projection)| projection.initial_selection());
         self.queue_confirm = None;
         self.notice.clear();
         self.base_for_overlay();
