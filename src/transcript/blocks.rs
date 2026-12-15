@@ -497,7 +497,7 @@ fn agents_block(lines: &mut Vec<LayoutLine>, children: &[&ToolChild], context: &
         theme::SUCCESS
     };
     let mut label = if any_running {
-        format!("Running {} agents…", children.len())
+        format!("{} background agents launched…", children.len())
     } else {
         format!("{} agents finished", children.len())
     };
@@ -542,10 +542,17 @@ fn agents_block(lines: &mut Vec<LayoutLine>, children: &[&ToolChild], context: &
         };
         let label = super::sanitize(child.label.lines().next().unwrap_or_default());
         let (_, subject, _) = split_label(&label);
-        let subject = subject.unwrap_or(&label);
-        let status = status_label(child.status);
-        let status_style = if child.status == ItemStatus::Failed {
-            Style::default().fg(theme::ERROR)
+        let subject = format!("Agent {}", subject.unwrap_or(&label));
+        // Completed delegates read "finished", never the generic "done".
+        let status = match child.status {
+            ItemStatus::Completed => "finished",
+            other => status_label(other),
+        };
+        let failed = child.status == ItemStatus::Failed;
+        // A failed agent's marker goes red; its error text stays in the
+        // normal text color rather than recoloring the row.
+        let status_style = if failed {
+            Style::default().fg(theme::TEXT)
         } else {
             Style::default().fg(theme::DIM)
         };
@@ -555,14 +562,19 @@ fn agents_block(lines: &mut Vec<LayoutLine>, children: &[&ToolChild], context: &
         // subject; when they cannot fit, the subject takes the whole row
         // and the suffix is omitted instead of overflowing.
         let suffix_width = 3 + super::display_width(status);
-        let mut row_spans = vec![Span::styled(prefix, Style::default().fg(theme::DIM))];
+        let prefix_style = if failed {
+            Style::default().fg(theme::ERROR)
+        } else {
+            Style::default().fg(theme::DIM)
+        };
+        let mut row_spans = vec![Span::styled(prefix, prefix_style)];
         if context.width >= used + suffix_width {
-            let fitted = super::clip(subject, context.width - used - suffix_width);
+            let fitted = super::clip(&subject, context.width - used - suffix_width);
             row_spans.push(Span::styled(fitted, Style::default().fg(theme::TEXT)));
-            row_spans.push(Span::styled("   ", Style::default().fg(theme::DIM)));
+            row_spans.push(Span::styled(" · ", Style::default().fg(theme::DIM)));
             row_spans.push(Span::styled(status.to_owned(), status_style));
         } else {
-            let fitted = super::clip(subject, context.width.saturating_sub(used));
+            let fitted = super::clip(&subject, context.width.saturating_sub(used));
             row_spans.push(Span::styled(fitted, Style::default().fg(theme::TEXT)));
         }
         push_spans(lines, super::fit_spans(row_spans, context.width), None);

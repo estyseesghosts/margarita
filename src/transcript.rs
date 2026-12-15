@@ -273,6 +273,53 @@ impl Default for TranscriptView {
     }
 }
 
+/// A background-agent completion notice parsed from a System row's body.
+///
+/// OpenClient backends tag these entries with the description
+/// "background result", but the projector drops the description when it
+/// folds Synthetic/System entries into `ItemKind::System`, so the body
+/// shape is the only signal available here: the OpenCode
+/// `<background-result ...>` message and the Amaretto wake note
+/// "Background agent <name> (<sid>) finished ...".
+struct BackgroundNotice {
+    name: Option<String>,
+    failed: bool,
+}
+
+fn background_notice(body: &str) -> Option<BackgroundNotice> {
+    let trimmed = body.trim_start();
+    let lower = body.to_ascii_lowercase();
+    let failed = lower.contains("failed") || lower.contains("error");
+    if trimmed.starts_with("<background-result") {
+        // The name comes only from an explicit agent="..." attribute on
+        // the opening tag; anything less certain falls back to unnamed.
+        let tag_end = trimmed.find('>').unwrap_or(trimmed.len());
+        let tag = &trimmed[..tag_end];
+        let name = tag
+            .split("agent=\"")
+            .nth(1)
+            .and_then(|rest| rest.split('"').next())
+            .filter(|name| !name.is_empty())
+            .map(str::to_owned);
+        return Some(BackgroundNotice { name, failed });
+    }
+    let rest = trimmed.strip_prefix("Background agent ")?;
+    // Unambiguous name: "<name> (<sid>) finished|failed|error ...".
+    let name = rest.split_once(" (").and_then(|(name, after)| {
+        let (_, tail) = after.split_once(") ")?;
+        let outcome = tail.split_whitespace().next()?;
+        if !name.is_empty()
+            && !name.contains('\n')
+            && matches!(outcome, "finished" | "failed" | "error")
+        {
+            Some(name.to_owned())
+        } else {
+            None
+        }
+    });
+    Some(BackgroundNotice { name, failed })
+}
+
 impl TranscriptView {
     /// Creates an empty transcript view that initially follows the tail.
     #[must_use]
@@ -1372,7 +1419,15 @@ impl TranscriptView {
         let item = (row.kind == PresentationKind::Content)
             .then(|| self.source_item(row))
             .flatten();
-        if self.detailed && item.is_some_and(|item| is_noisy_detailed_row(item.kind)) {
+        // Detailed mode hides protocol scaffolding, but a background
+        // agent notice is conversation evidence: it stays visible.
+        // (Compact presentation never emits System rows at all.)
+        if self.detailed
+            && item.is_some_and(|item| {
+                is_noisy_detailed_row(item.kind)
+                    && !(item.kind == ItemKind::System && background_notice(&item.body).is_some())
+            })
+        {
             return Arc::from([]);
         }
         let shell_size = (row.kind == PresentationKind::Shell)
@@ -1625,6 +1680,36 @@ impl TranscriptView {
                     ));
                     prose.text.len()
                 }
+            }
+            Some(item)
+                if item.kind == ItemKind::System && background_notice(&item.body).is_some() =>
+            {
+                let notice = background_notice(&item.body).expect("guard parsed the notice");
+                let bullet_color = if notice.failed {
+                    crate::theme::ERROR
+                } else {
+                    crate::theme::SUCCESS
+                };
+                let title = match &notice.name {
+                    Some(name) => format!("Agent {name} finished"),
+                    None => "Agent finished".to_owned(),
+                };
+                lines.push(LayoutLine {
+                    spans: vec![
+                        Span::styled("● ", Style::default().fg(bullet_color)),
+                        Span::styled(title, Style::default().fg(crate::theme::TEXT)),
+                    ],
+                    start: 0,
+                    hit: None,
+                });
+                let text = format!("  {}", sanitize(&item.body));
+                lines.extend(wrap_text(
+                    &text,
+                    &[(0..text.len(), Style::default().fg(crate::theme::DIM))],
+                    width_cells,
+                    None,
+                ));
+                text.len()
             }
             Some(item) if item.kind == ItemKind::Reasoning => {
                 // `strings.transcript.reasoning`: the heading, then the
@@ -4556,11 +4641,11 @@ line two"
         let mut view = TranscriptView::new();
         view.apply(Some(&full), false, &[]);
         let text = rendered(&view.row_lines(0, 80));
-        assert!(text.contains("● Running 3 agents…"), "{text}");
-        assert!(text.contains("├─ reviewer"), "{text}");
-        assert!(text.contains("├─ tester"), "{text}");
-        assert!(text.contains("└─ fixer"), "{text}");
-        assert!(text.contains("failed"), "{text}");
+        assert!(text.contains("● 3 background agents launched…"), "{text}");
+        assert!(text.contains("├─ Agent reviewer · running"), "{text}");
+        assert!(text.contains("├─ Agent tester · finished"), "{text}");
+        assert!(text.contains("└─ Agent fixer · failed"), "{text}");
+        assert!(text.contains("· 1 failed"), "{text}");
     }
 
     #[test]
@@ -4581,6 +4666,161 @@ line two"
         view.apply(Some(&full), false, &[]);
         let text = rendered(&view.row_lines(0, 80));
         assert!(text.contains("3 agents finished · 1 failed"), "{text}");
+    }
+
+    fn system_item(id: &str, body: &str) -> std::sync::Arc<TranscriptItem> {
+        let mut value = Arc::try_unwrap(item(id, body)).expect("single owner");
+        value.kind = ItemKind::System;
+        Arc::new(value)
+    }
+
+    #[test]
+    fn five_agents_mixed_paint_one_row_each_and_no_bodies() {
+        let key = session("ses_a");
+        let mut tester = delegate("a2", "Delegate tester", ItemStatus::Completed);
+        tester.body = "agent body text".to_owned();
+        let full = conversation_items(
+            key,
+            vec![group_item(
+                "g",
+                vec![
+                    delegate("a1", "Delegate reviewer", ItemStatus::Running),
+                    tester,
+                    delegate("a3", "Delegate fixer", ItemStatus::Failed),
+                    delegate("a4", "Delegate scout", ItemStatus::Completed),
+                    delegate("a5", "Delegate writer", ItemStatus::Running),
+                ],
+            )],
+        );
+        let mut view = TranscriptView::new();
+        view.apply(Some(&full), false, &[]);
+        let lines = view.row_lines(0, 80);
+        let text = rendered(&lines);
+        assert!(text.contains("5 background agents launched"), "{text}");
+        assert!(text.contains("· 1 failed"), "{text}");
+        assert!(text.contains("├─ Agent reviewer · running"), "{text}");
+        assert!(text.contains("├─ Agent tester · finished"), "{text}");
+        assert!(text.contains("├─ Agent fixer · failed"), "{text}");
+        assert!(text.contains("├─ Agent scout · finished"), "{text}");
+        assert!(text.contains("└─ Agent writer · running"), "{text}");
+        assert!(!text.contains("agent body text"), "no bodies: {text}");
+        // The failed agent's marker is red; its text stays normal color.
+        let failed = lines
+            .iter()
+            .find(|line| line_text(line).contains("Agent fixer"))
+            .expect("failed agent row");
+        assert_eq!(
+            failed.spans[0].style.fg,
+            Some(crate::theme::ERROR),
+            "{text}"
+        );
+        assert_eq!(failed.spans[1].style.fg, Some(crate::theme::TEXT), "{text}");
+    }
+
+    #[test]
+    fn five_agents_all_finished_say_finished_on_every_row() {
+        let key = session("ses_a");
+        let full = conversation_items(
+            key,
+            vec![group_item(
+                "g",
+                vec![
+                    delegate("a1", "Delegate reviewer", ItemStatus::Completed),
+                    delegate("a2", "Delegate tester", ItemStatus::Completed),
+                    delegate("a3", "Delegate fixer", ItemStatus::Completed),
+                    delegate("a4", "Delegate scout", ItemStatus::Completed),
+                    delegate("a5", "Delegate writer", ItemStatus::Completed),
+                ],
+            )],
+        );
+        let mut view = TranscriptView::new();
+        view.apply(Some(&full), false, &[]);
+        let text = rendered(&view.row_lines(0, 80));
+        assert!(text.contains("5 agents finished"), "{text}");
+        assert!(!text.contains("launched"), "{text}");
+        let finished_rows = text
+            .lines()
+            .filter(|line| line.contains("· finished"))
+            .count();
+        assert_eq!(finished_rows, 5, "{text}");
+    }
+
+    fn rendered_system(body: &str, width: u16) -> (Vec<LayoutLine>, String) {
+        // System rows only reach the painter in Detailed mode; Compact
+        // presentation drops them upstream.
+        let key = session("ses_a");
+        let full = conversation_items(key, vec![system_item("s1", body)]);
+        let mut view = TranscriptView::new();
+        view.apply(Some(&full), true, &[]);
+        let lines: Vec<LayoutLine> = view.row_lines(0, width).iter().cloned().collect();
+        let text = rendered(&lines);
+        (lines, text)
+    }
+
+    #[test]
+    fn opencode_background_result_renders_bullet_and_dim_prose_intact() {
+        let body =
+            "<background-result kind=\"subagent\" id=\"b1\">agent answer text</background-result>";
+        let (lines, text) = rendered_system(body, 100);
+        assert!(text.contains("● Agent finished"), "{text}");
+        assert!(text.contains(body), "prose intact: {text}");
+        let bullet = lines
+            .iter()
+            .find(|line| line_text(line).contains("Agent finished"))
+            .expect("bullet line");
+        assert_eq!(bullet.spans[0].content, "● ");
+        assert_eq!(bullet.spans[0].style.fg, Some(crate::theme::SUCCESS));
+        assert_eq!(bullet.spans[1].style.fg, Some(crate::theme::TEXT));
+        let prose = lines
+            .iter()
+            .find(|line| line_text(line).contains("<background-result"))
+            .expect("prose line");
+        assert_eq!(prose.spans[0].style.fg, Some(crate::theme::DIM));
+    }
+
+    #[test]
+    fn amaretto_wake_note_names_the_agent() {
+        let body = "Background agent Explore (child-9) finished (done). \
+                    Read its answer with agent_result id child-9.";
+        let (lines, text) = rendered_system(body, 160);
+        assert!(text.contains("● Agent Explore finished"), "{text}");
+        assert!(text.contains("agent_result id child-9"), "{text}");
+        let bullet = lines
+            .iter()
+            .find(|line| line_text(line).contains("Agent Explore finished"))
+            .expect("bullet line");
+        assert_eq!(bullet.spans[0].style.fg, Some(crate::theme::SUCCESS));
+    }
+
+    #[test]
+    fn failure_notice_paints_a_red_bullet_with_white_text() {
+        let body = "Background agent Explore (child-9) finished (failed). error: boom";
+        let (lines, text) = rendered_system(body, 120);
+        assert!(text.contains("● Agent Explore finished"), "{text}");
+        let bullet = lines
+            .iter()
+            .find(|line| line_text(line).contains("Agent Explore finished"))
+            .expect("bullet line");
+        assert_eq!(bullet.spans[0].style.fg, Some(crate::theme::ERROR));
+        assert_eq!(
+            bullet.spans[1].style.fg,
+            Some(crate::theme::TEXT),
+            "title text never takes the error color: {text}"
+        );
+        assert!(text.contains("error: boom"), "{text}");
+    }
+
+    #[test]
+    fn ordinary_user_prose_is_unchanged() {
+        let key = session("ses_a");
+        let mut value = Arc::try_unwrap(item("u1", "hello there")).expect("single owner");
+        value.kind = ItemKind::UserText;
+        let full = conversation_items(key, vec![Arc::new(value)]);
+        let mut view = TranscriptView::new();
+        view.apply(Some(&full), false, &[]);
+        let text = rendered(&view.row_lines(0, 80));
+        assert!(text.contains("> hello there"), "{text}");
+        assert!(!text.contains("Agent finished"), "{text}");
     }
 
     #[test]
