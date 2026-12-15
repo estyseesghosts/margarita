@@ -132,6 +132,11 @@ struct StreamPrefix {
     /// the source-byte split, so starts stay monotonic when Markdown
     /// rendering expands or shrinks the prefix (table borders, quotes).
     rendered_len: usize,
+    /// True for a blank-line (paragraph) split; false for the
+    /// word-boundary fallback split of a single-paragraph stream.
+    /// The two seam shapes render differently, so a cached prefix is
+    /// only reused or extended by a split of the same kind.
+    paragraph: bool,
     lines: Arc<[LayoutLine]>,
 }
 
@@ -1657,6 +1662,60 @@ impl TranscriptView {
         None
     }
 
+    /// Byte-bounded fallback split for a long single-paragraph stream
+    /// with no blank-line separator: the last word boundary (a space
+    /// or newline outside fenced code) leaving a tail of at most
+    /// 4 KiB, or the first boundary past `min_bytes` while the message
+    /// is still short. The split sits on the boundary character
+    /// itself, so no word is ever cut and the tail always starts with
+    /// content (an indented continuation line is never chosen).
+    fn stream_split_fallback(source: &str, min_bytes: usize) -> Option<usize> {
+        const STREAM_TAIL_BYTES: usize = 4096;
+        if source.len() <= min_bytes {
+            return None;
+        }
+        let target = source.len().saturating_sub(STREAM_TAIL_BYTES);
+        let mut in_fence = false;
+        let mut offset = 0usize;
+        let mut first_past_min: Option<usize> = None;
+        let mut last_at_or_before_target: Option<usize> = None;
+        for line in source.split_inclusive('\n') {
+            let trimmed = line.trim_start();
+            if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+                in_fence = !in_fence;
+                offset += line.len();
+                continue;
+            }
+            if !in_fence {
+                for (index, character) in line.char_indices() {
+                    if character != ' ' && character != '\n' {
+                        continue;
+                    }
+                    let split = offset + index;
+                    if split < min_bytes || split == 0 || split >= source.len() {
+                        continue;
+                    }
+                    let after = &source[split + character.len_utf8()..];
+                    if after.is_empty() || after.starts_with(|ch: char| ch.is_whitespace()) {
+                        continue;
+                    }
+                    if first_past_min.is_none() {
+                        first_past_min = Some(split);
+                    }
+                    if split <= target {
+                        last_at_or_before_target = Some(split);
+                    }
+                }
+            }
+            offset += line.len();
+        }
+        if target >= min_bytes {
+            last_at_or_before_target.or(first_past_min)
+        } else {
+            first_past_min
+        }
+    }
+
     fn stream_hash(bytes: &[u8]) -> u64 {
         use std::hash::Hash;
         use std::hash::Hasher;
@@ -1697,7 +1756,11 @@ impl TranscriptView {
                 // tail: the stable prefix (up to the last blank-line
                 // separator outside fences) is cached by content hash.
                 if item.kind == ItemKind::AssistantText {
-                    if let Some(split) = Self::stream_split(&source, 2048) {
+                    let paragraph_split = Self::stream_split(&source, 2048);
+                    let split =
+                        paragraph_split.or_else(|| Self::stream_split_fallback(&source, 2048));
+                    let paragraph = paragraph_split.is_some();
+                    if let Some(split) = split {
                         let prefix_hash = Self::stream_hash(&source.as_bytes()[..split]);
                         // Reuse the cached prefix on an exact hash hit, or
                         // extend it by rendering only the delta when the
@@ -1712,6 +1775,7 @@ impl TranscriptView {
                                 entry.id == row.id
                                     && entry.width == width_cells as u16
                                     && entry.detailed == self.detailed
+                                    && entry.paragraph == paragraph
                             });
                             match entry {
                                 Some(entry)
@@ -1739,27 +1803,46 @@ impl TranscriptView {
                         {
                             Some((lines, rendered_len, None)) => (lines, rendered_len),
                             Some((old_lines, old_rendered_len, Some(old_split_len))) => {
-                                // The cached split was a blank-line split, so
-                                // the delta starts at a paragraph boundary
-                                // outside any fence, exactly like the tail:
-                                // rendering it alone matches the whole render.
                                 let delta =
                                     markdown::render(&source[old_split_len..split], width_cells);
-                                let delta_len = delta.text.len();
-                                let mut extended: Vec<LayoutLine> =
-                                    old_lines.iter().cloned().collect();
-                                extended.push(LayoutLine {
-                                    spans: vec![Span::raw("  ")],
-                                    start: old_rendered_len + 1,
-                                    hit: None,
-                                });
-                                let mut delta_lines =
-                                    wrap_text(&delta.text, &delta.styles, width_cells, Some("  "));
-                                for line in &mut delta_lines {
-                                    line.start += old_rendered_len + 2;
-                                }
-                                extended.extend(delta_lines);
-                                let rendered_len = old_rendered_len + 2 + delta_len;
+                                let (extended, rendered_len) = if paragraph {
+                                    // The cached split was a blank-line split, so
+                                    // the delta starts at a paragraph boundary
+                                    // outside any fence, exactly like the tail:
+                                    // rendering it alone matches the whole render.
+                                    let delta_len = delta.text.len();
+                                    let mut extended: Vec<LayoutLine> =
+                                        old_lines.iter().cloned().collect();
+                                    extended.push(LayoutLine {
+                                        spans: vec![Span::raw("  ")],
+                                        start: old_rendered_len + 1,
+                                        hit: None,
+                                    });
+                                    let mut delta_lines = wrap_text(
+                                        &delta.text,
+                                        &delta.styles,
+                                        width_cells,
+                                        Some("  "),
+                                    );
+                                    for line in &mut delta_lines {
+                                        line.start += old_rendered_len + 2;
+                                    }
+                                    extended.extend(delta_lines);
+                                    (extended, old_rendered_len + 2 + delta_len)
+                                } else {
+                                    // Fallback delta starts mid-paragraph at a
+                                    // word boundary: merge it into the last
+                                    // cached line and rewrap only that seam,
+                                    // so the result wraps exactly like the
+                                    // whole-message render.
+                                    let (extended, added) = append_rendered_chunk(
+                                        old_lines.iter().cloned().collect(),
+                                        &delta.text,
+                                        &delta.styles,
+                                        width_cells,
+                                    );
+                                    (extended, old_rendered_len + added)
+                                };
                                 let wrapped = Arc::from(extended);
                                 *self.stream_prefix.borrow_mut() = Some(StreamPrefix {
                                     id: row.id.clone(),
@@ -1768,6 +1851,7 @@ impl TranscriptView {
                                     prefix_len: split,
                                     prefix_hash,
                                     rendered_len,
+                                    paragraph,
                                     lines: Arc::clone(&wrapped),
                                 });
                                 (wrapped, rendered_len)
@@ -1789,39 +1873,59 @@ impl TranscriptView {
                                     prefix_len: split,
                                     prefix_hash,
                                     rendered_len,
+                                    paragraph,
                                     lines: Arc::clone(&wrapped),
                                 });
                                 (wrapped, rendered_len)
                             }
                         };
-                        lines.extend(prefix_lines.iter().cloned());
-                        // The split sits on a blank-line separator, but
-                        // rendering trims the prefix's trailing newlines
-                        // and the tail starts at the next paragraph, so
-                        // without a synthesized blank layout line the two
-                        // paragraphs merge. The whole-message render
-                        // separates them with two newlines: the first
-                        // ends the prefix line, the second is the blank.
-                        let separator_len = 2usize;
-                        lines.push(LayoutLine {
-                            spans: vec![Span::raw("  ")],
-                            start: rendered_len + 1,
-                            hit: None,
-                        });
-                        let tail = markdown::render(&source[split..], width_cells);
-                        let mut tail_lines =
-                            wrap_text(&tail.text, &tail.styles, width_cells, Some("  "));
-                        // Tail starts index into the rendered tail text;
-                        // rebase by the rendered prefix length plus the
-                        // synthesized separator, never by the source
-                        // split, or the starts go non-monotonic wherever
-                        // rendering changed the prefix length.
-                        for line in &mut tail_lines {
-                            line.start += rendered_len + separator_len;
+                        if paragraph {
+                            lines.extend(prefix_lines.iter().cloned());
+                            // The split sits on a blank-line separator, but
+                            // rendering trims the prefix's trailing newlines
+                            // and the tail starts at the next paragraph, so
+                            // without a synthesized blank layout line the two
+                            // paragraphs merge. The whole-message render
+                            // separates them with two newlines: the first
+                            // ends the prefix line, the second is the blank.
+                            let separator_len = 2usize;
+                            lines.push(LayoutLine {
+                                spans: vec![Span::raw("  ")],
+                                start: rendered_len + 1,
+                                hit: None,
+                            });
+                            let tail = markdown::render(&source[split..], width_cells);
+                            let mut tail_lines =
+                                wrap_text(&tail.text, &tail.styles, width_cells, Some("  "));
+                            // Tail starts index into the rendered tail text;
+                            // rebase by the rendered prefix length plus the
+                            // synthesized separator, never by the source
+                            // split, or the starts go non-monotonic wherever
+                            // rendering changed the prefix length.
+                            for line in &mut tail_lines {
+                                line.start += rendered_len + separator_len;
+                            }
+                            let rendered_total = rendered_len + separator_len + tail.text.len();
+                            lines.extend(tail_lines);
+                            rendered_total
+                        } else {
+                            // Fallback tail: the split is a word boundary
+                            // mid-paragraph, so the tail merges into the
+                            // last prefix line instead of starting a new
+                            // paragraph. Rewrapping only that seam keeps
+                            // the layout identical to the whole render.
+                            let tail = markdown::render(&source[split..], width_cells);
+                            let prefix_vec: Vec<LayoutLine> =
+                                prefix_lines.iter().cloned().collect();
+                            let (merged, added) = append_rendered_chunk(
+                                prefix_vec,
+                                &tail.text,
+                                &tail.styles,
+                                width_cells,
+                            );
+                            lines.extend(merged);
+                            rendered_len + added
                         }
-                        let rendered_total = rendered_len + separator_len + tail.text.len();
-                        lines.extend(tail_lines);
-                        rendered_total
                     } else {
                         let prose = markdown::render(&source, width_cells);
                         lines.extend(wrap_text(
@@ -2749,6 +2853,62 @@ fn live_lines(live: &LiveState, width: usize, wanted: usize) -> Vec<Line<'static
     }
     out
 }
+/// Appends an already-rendered chunk to laid-out lines at a
+/// mid-paragraph seam: the last line is merged with the chunk text
+/// (joined by the single space a source space or soft break renders
+/// to) and only that seam segment is rewrapped, so the result wraps
+/// exactly like rendering the joined text at once. Inline styles
+/// spanning the seam itself are the one known divergence: each side
+/// renders its own, so emphasis opened before the split does not
+/// carry into the chunk. Returns the new lines and how much rendered
+/// length the chunk added (join space plus chunk text).
+fn append_rendered_chunk(
+    mut lines: Vec<LayoutLine>,
+    chunk_text: &str,
+    chunk_styles: &[(std::ops::Range<usize>, Style)],
+    width: usize,
+) -> (Vec<LayoutLine>, usize) {
+    if chunk_text.is_empty() {
+        return (lines, 0);
+    }
+    let Some(last) = lines.pop() else {
+        let wrapped = wrap_text(chunk_text, chunk_styles, width, Some("\u{25cf} "));
+        return (wrapped, chunk_text.len());
+    };
+    let gutter = if lines.is_empty() { "\u{25cf} " } else { "  " };
+    let mut last_text = String::new();
+    let mut combined_styles: Vec<(std::ops::Range<usize>, Style)> = Vec::new();
+    for (index, span) in last.spans.iter().enumerate() {
+        if index == 0 && span.content.as_ref() == gutter {
+            continue;
+        }
+        let start = last_text.len();
+        last_text.push_str(span.content.as_ref());
+        if span.style != Style::default() && !span.content.is_empty() {
+            combined_styles.push((start..last_text.len(), span.style));
+        }
+    }
+    let join_space =
+        !last_text.is_empty() && !chunk_text.starts_with(' ') && !chunk_text.starts_with('\n');
+    let shift = last_text.len() + usize::from(join_space);
+    combined_styles.extend(
+        chunk_styles
+            .iter()
+            .map(|(range, style)| (range.start + shift..range.end + shift, *style)),
+    );
+    let mut combined = last_text.clone();
+    if join_space {
+        combined.push(' ');
+    }
+    combined.push_str(chunk_text);
+    let mut seam_lines = wrap_text(&combined, &combined_styles, width, Some(gutter));
+    for line in &mut seam_lines {
+        line.start += last.start;
+    }
+    lines.extend(seam_lines);
+    (lines, shift + chunk_text.len() - last_text.len())
+}
+
 fn wrap_text(
     text: &str,
     styles: &[(std::ops::Range<usize>, Style)],
@@ -4226,6 +4386,101 @@ line two"
         assert!(
             rendered < 4096,
             "one delta after an 8 KiB prefix rendered {rendered} source bytes"
+        );
+    }
+
+    #[test]
+    fn stream_split_fallback_bounds_the_tail_of_a_single_paragraph() {
+        // No blank line anywhere: the paragraph split cannot engage, so
+        // the fallback must pick a word boundary at least 2048 bytes in
+        // that leaves a byte-bounded tail, never cutting a word.
+        let body: String = (0..3000)
+            .map(|index| format!("w{index}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(
+            TranscriptView::stream_split(&body, 2048).is_none(),
+            "fixture has no blank-line split"
+        );
+        let split =
+            TranscriptView::stream_split_fallback(&body, 2048).expect("a fallback split exists");
+        assert!(split >= 2048, "prefix reaches the minimum: {split}");
+        let tail = body.len() - split;
+        assert!(
+            tail <= 4096 + 8,
+            "tail stays byte-bounded: {tail} bytes for a {}-byte body",
+            body.len()
+        );
+        assert_eq!(
+            body.as_bytes()[split],
+            b' ',
+            "split sits on a word boundary"
+        );
+        assert!(
+            !body[..split].ends_with(' '),
+            "prefix does not end mid-separator"
+        );
+    }
+
+    #[test]
+    fn streaming_single_paragraph_renders_only_a_bounded_delta() {
+        // A long single-paragraph reply (no blank lines) streams through
+        // the fallback split: after the prefix is established, one more
+        // small delta renders only the extension plus the bounded tail,
+        // and the composed lines equal the whole-message render.
+        let key = session("ses_stream_single");
+        let mut view = TranscriptView::new();
+        let body: String = (0..3000)
+            .map(|index| format!("w{index}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(body.len() > 16_384, "fixture is a long reply");
+        let mut step = 0usize;
+        let measure_at = 16_384usize;
+        let mut measured = None;
+        while step < body.len() {
+            let partial = &body[..step.min(body.len())];
+            let mut streamed = item("stream", partial);
+            Arc::get_mut(&mut streamed).expect("fresh item").content_rev = step as u64 + 1;
+            let full = conversation_items(key.clone(), vec![streamed]);
+            view.apply(Some(&full), false, &[]);
+            if step >= measure_at && measured.is_none() {
+                super::markdown::reset_rendered_source_bytes();
+                let _ = view.row_lines(0, 80);
+                measured = Some(super::markdown::rendered_source_bytes());
+            } else {
+                let _ = view.row_lines(0, 80);
+            }
+            step += 100;
+        }
+        let rendered = measured.expect("a delta past 16 KiB was measured");
+        assert!(
+            rendered < 8192,
+            "one delta after a 16 KiB single-paragraph prefix rendered              {rendered} source bytes"
+        );
+        {
+            let cache = view.stream_prefix.borrow();
+            let prefix = cache.as_ref().expect("fallback prefix is cached");
+            assert!(!prefix.paragraph, "the fallback split engaged");
+            assert!(prefix.prefix_len >= 2048, "prefix reaches the minimum");
+            assert!(
+                body.len() - prefix.prefix_len <= 8192,
+                "cached prefix leaves a byte-bounded tail"
+            );
+        }
+        // The fully streamed reply paints exactly like the
+        // whole-message render: the seam merges, it does not rewrap.
+        let mut final_item = item("stream", &body);
+        Arc::get_mut(&mut final_item)
+            .expect("fresh item")
+            .content_rev = u64::MAX - 1;
+        let full = conversation_items(key, vec![final_item]);
+        view.apply(Some(&full), false, &[]);
+        let lines = view.row_lines(0, 80);
+        assert_eq!(
+            line_facts(&lines),
+            line_facts(&whole_message_lines(&body, 80)),
+            "single-paragraph split render matches the whole-message render"
         );
     }
 

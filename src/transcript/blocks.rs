@@ -926,18 +926,17 @@ fn preview(
     width: usize,
     mode: Mode,
 ) {
-    let all: Vec<&str> = text.trim_end().lines().collect();
-    let show = if all.len().saturating_sub(budget) == 1 {
+    // Count and slice straight from the line iterator: collecting one
+    // entry per body line made preview cost grow with the body instead
+    // of the handful of lines actually shown.
+    let trimmed = text.trim_end();
+    let total = trimmed.lines().count();
+    let show = if total.saturating_sub(budget) == 1 {
         budget + 1
     } else {
         budget
     };
-    let shown_hidden = all.len().saturating_sub(show);
-    let shown = if tail {
-        &all[shown_hidden..]
-    } else {
-        &all[..all.len() - shown_hidden]
-    };
+    let shown_hidden = total.saturating_sub(show);
     let style = Style::default().fg(color);
     let note = if tail {
         (shown_hidden > 0).then(|| format!("     … +{shown_hidden} earlier lines"))
@@ -954,7 +953,11 @@ fn preview(
             push(lines, super::clip(note, width), style, None);
         }
     }
-    for (index, line) in shown.iter().enumerate() {
+    let shown = trimmed
+        .lines()
+        .skip(if tail { shown_hidden } else { 0 })
+        .take(if tail { usize::MAX } else { show });
+    for (index, line) in shown.enumerate() {
         let gutter = if index == 0 { "  ⎿  " } else { "     " };
         push(
             lines,
