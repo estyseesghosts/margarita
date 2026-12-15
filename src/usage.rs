@@ -54,12 +54,10 @@ pub fn lines(usage: &UsageSnapshot) -> Vec<Line<'static>> {
     lines.push(kv("Cache write", number(lifetime.cache_write)));
     lines.push(kv(
         "Cost",
-        if usage.cost.is_finite() && usage.cost > 0.0 {
-            format!("${:.4}", usage.cost)
-        } else if usage.cost == 0.0 {
-            "not reported".to_owned()
-        } else {
-            "unknown".to_owned()
+        match usage.cost {
+            Some(cost) if cost.is_finite() && cost >= 0.0 => format!("${cost:.4}"),
+            Some(_) => "unknown".to_owned(),
+            None => "not reported".to_owned(),
         },
     ));
     lines.push(kv(
@@ -220,7 +218,7 @@ mod tests {
                 cache_read: 45_000.0,
                 cache_write: 0.0,
             },
-            cost: 1.2345,
+            cost: Some(1.2345),
             context: Context::Measured {
                 tokens: 12_345.0,
                 limit: Some(200_000),
@@ -273,7 +271,7 @@ mod tests {
     fn unknown_values_are_never_shown_as_zero() {
         let usage = UsageSnapshot {
             lifetime: Usage::default(),
-            cost: 0.0,
+            cost: None,
             context: Context::Unknown,
             messages: MessageUsage::default(),
             loaded_only: false,
@@ -354,10 +352,35 @@ mod tests {
     }
 
     #[test]
+    fn a_reported_zero_cost_is_shown_as_zero_not_unreported() {
+        let usage = UsageSnapshot {
+            lifetime: Usage::default(),
+            cost: Some(0.0),
+            context: Context::Unknown,
+            messages: MessageUsage::default(),
+            loaded_only: false,
+            stale: false,
+        };
+        let text = lines(&usage)
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>();
+        assert!(
+            text.iter()
+                .any(|l| l.contains("Cost") && l.contains("$0.0000")),
+            "a reported zero is a real figure: {text:?}"
+        );
+        assert!(
+            !text.iter().any(|l| l.contains("not reported")),
+            "a reported zero must not read as unreported: {text:?}"
+        );
+    }
+
+    #[test]
     fn a_measured_step_without_a_catalog_limit_says_so() {
         let usage = UsageSnapshot {
             lifetime: Usage::default(),
-            cost: 0.0,
+            cost: None,
             context: Context::Measured {
                 tokens: 42.0,
                 limit: None,

@@ -160,6 +160,33 @@ pub(super) fn target_rewind_model(
 }
 
 impl App {
+    /// The tree root of `owner` in the current snapshot: the session a
+    /// reply may be prepared against. Core accepts a request owned by the
+    /// shown session or a descendant, so a picker row for a sibling or the
+    /// parent prepares against their shared root, never against the
+    /// sibling that happens to be displayed. An unknown owner anchors to
+    /// itself, which core then judges directly.
+    pub(super) fn ownership_anchor(
+        sessions: &[runtime::SessionSummary],
+        owner: &SessionKey,
+    ) -> SessionKey {
+        let mut current = owner.clone();
+        let mut visited = std::collections::BTreeSet::new();
+        loop {
+            if !visited.insert(current.clone()) {
+                return current;
+            }
+            let parent = sessions
+                .iter()
+                .find(|summary| summary.key == current)
+                .and_then(|summary| summary.parent.as_ref());
+            match parent {
+                Some(parent) => current = SessionKey::new(owner.server(), parent.clone()),
+                None => return current,
+            }
+        }
+    }
+
     pub(super) fn action(&self, steer: bool) -> client_core::ComposerAction {
         let busy = self.snapshot.as_ref().is_some_and(|snapshot| {
             snapshot.sessions.iter().any(|summary| {
@@ -2863,6 +2890,20 @@ impl App {
                     view.review().session().clone()
                 };
                 let rewind_model = target_rewind_model(service, &target_session);
+                {
+                    let Route::Rewind(view) = &mut self.route else {
+                        return Ok(());
+                    };
+                    if view.files_choice() == FilesChoice::ConversationOnly
+                        && rewind_model != harness_api::RewindModel::ForkCheckpoint
+                    {
+                        view.refuse_with_status(
+                            "Conversation-only rewind is available only on fork-checkpoint harnesses."
+                                .to_owned(),
+                        );
+                        return Ok(());
+                    }
+                }
                 if !client_core::RewindRoute::from_model(rewind_model).uses_backend_stage() {
                     if let Route::Rewind(view) = &mut self.route {
                         view.set_status(
@@ -2928,18 +2969,31 @@ impl App {
             RewindAction::ForceRetry => {
                 // Force, with the files mode the stage was made under:
                 // a conversation-only stage retries as conversation-only.
-                let options = {
+                let (options, owner) = {
                     let Route::Rewind(view) = &self.route else {
                         return Ok(());
                     };
-                    match view.staged_choice().unwrap_or_else(|| view.files_choice()) {
+                    let owner = view.review().session().clone();
+                    let options = match view.staged_choice().unwrap_or_else(|| view.files_choice())
+                    {
                         FilesChoice::Restore => harness_api::RewindOptions::restoring(true),
                         FilesChoice::ConversationOnly => harness_api::RewindOptions {
                             force: true,
                             files: harness_api::RewindFiles::ConversationOnly,
                         },
-                    }
+                    };
+                    (options, owner)
                 };
+                if target_rewind_model(service, &owner) != harness_api::RewindModel::ForkCheckpoint
+                {
+                    if let Route::Rewind(view) = &mut self.route {
+                        view.refuse_with_status(
+                            "Forced rewind retry is available only on fork-checkpoint harnesses."
+                                .to_owned(),
+                        );
+                    }
+                    return Ok(());
+                }
                 self.dispatch_rewind_commit(service, effects, Some(options))?;
             }
             RewindAction::Clear => {

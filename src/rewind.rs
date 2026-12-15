@@ -119,6 +119,7 @@ impl RewindView {
                 continue;
             }
             boundaries.push(Boundary {
+                session: session.clone(),
                 message,
                 text: item.body.chars().take(160).collect(),
                 created_ms: item.created_ms.unwrap_or_default(),
@@ -172,6 +173,12 @@ impl RewindView {
             self.staged_choice = None;
         }
         self.conflict = None;
+    }
+
+    /// Records a locally refused action without disturbing the staged
+    /// boundary or a recorded conflict.
+    pub fn refuse_with_status(&mut self, status: String) {
+        self.status = status;
     }
 
     /// Marks a stage dispatch in flight under the current files choice.

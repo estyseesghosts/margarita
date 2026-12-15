@@ -179,13 +179,13 @@ pub fn mention_items(
         " "
     };
     let row = |name: &str, glyph: char, is_folder: bool, is_path: bool| {
-        let token = client_core::mention_token(name);
+        let token = client_core::mention_token(name)?;
         let display_name = if is_folder && !name.ends_with('/') {
             format!("{name}/")
         } else {
             name.to_owned()
         };
-        Item {
+        Some(Item {
             label_match: None,
             detail_match: None,
             label: plain(&format!("{glyph} {display_name}")),
@@ -194,13 +194,13 @@ pub fn mention_items(
             insert: format!("{before}{token}{spacer}{after}"),
             selectable: true,
             is_path,
-        }
+        })
     };
     let mut items: Vec<Item> = client_core::mentionable_agents(agents, &mention.path)
         .into_iter()
-        .map(|agent| row(&agent.id, '*', false, false))
+        .filter_map(|agent| row(&agent.id, '*', false, false))
         .collect();
-    items.extend(files.iter().map(|entry| {
+    items.extend(files.iter().filter_map(|entry| {
         let is_folder = entry.kind == "directory";
         row(&entry.path, '+', is_folder, true)
     }));
