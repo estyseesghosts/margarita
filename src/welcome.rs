@@ -103,8 +103,14 @@ pub fn lines(facts: &Facts<'_>, width: usize) -> Vec<Line<'static>> {
     let dim = Style::default().fg(theme::DIM);
     let text_width = width.saturating_sub(CAT_WIDTH + 2).max(1);
     let rows: [(&str, Span<'static>); 4] = [
-        ("", Span::styled(facts.greeting.to_owned(), strong)),
-        (CAT[0], Span::styled(version, strong)),
+        (
+            "",
+            Span::styled(crate::ui::truncate_end(facts.greeting, text_width), strong),
+        ),
+        (
+            CAT[0],
+            Span::styled(crate::ui::truncate_end(&version, text_width), strong),
+        ),
         (
             CAT[1],
             Span::styled(crate::ui::truncate_end(&facts.detail, text_width), dim),
@@ -178,6 +184,24 @@ mod tests {
         for row in &rows {
             assert!(row.width() <= 30, "row fits 30: {row:?}");
         }
+    }
+
+    #[test]
+    fn greeting_and_version_truncate_at_narrow_widths() {
+        let facts = Facts {
+            greeting: "a very long greeting that keeps going and going",
+            detail: "build".to_owned(),
+            directory: "/work/project",
+        };
+        let rows: Vec<String> = lines(&facts, 24)
+            .iter()
+            .map(|line| line.to_string().trim_end().to_owned())
+            .collect();
+        for row in &rows {
+            assert!(row.width() <= 24, "row fits 24: {row:?}");
+        }
+        assert!(rows[0].ends_with('…'), "greeting truncated: {}", rows[0]);
+        assert!(rows[1].ends_with('…'), "version truncated: {}", rows[1]);
     }
 
     #[test]
