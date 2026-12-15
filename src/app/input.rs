@@ -41,11 +41,11 @@ impl App {
         if key.code != KeyCode::Esc {
             self.composer.esc_armed = None;
         }
-        let exporting = matches!(self.route, Route::Export(_));
-        if let Route::Search(editor) | Route::Export(editor) = &mut self.route {
+        let exporting = matches!(self.screen.route, Route::Export(_));
+        if let Route::Search(editor) | Route::Export(editor) = &mut self.screen.route {
             return match key.code {
                 KeyCode::Esc => {
-                    self.close_overlay();
+                    self.screen.close_overlay();
                     Ok(())
                 }
                 KeyCode::Enter if exporting => {
@@ -53,8 +53,8 @@ impl App {
                     self.export_to(service, effects, &destination)
                 }
                 KeyCode::Enter => {
-                    self.search = editor.text().to_owned();
-                    self.close_overlay();
+                    self.screen.search = editor.text().to_owned();
+                    self.screen.close_overlay();
                     self.find(false);
                     Ok(())
                 }
@@ -94,61 +94,65 @@ impl App {
                 _ => Ok(()),
             };
         }
-        if matches!(self.route, Route::Question(_)) {
+        if matches!(self.screen.route, Route::Question(_)) {
             return self.question_key(service, effects, key);
         }
-        if matches!(self.route, Route::Catalog(_)) {
+        if matches!(self.screen.route, Route::Catalog(_)) {
             return self.catalog_key(service, effects, key);
         }
-        if matches!(self.route, Route::Permission(_)) {
+        if matches!(self.screen.route, Route::Permission(_)) {
             return self.permission_key(service, effects, key);
         }
-        if matches!(self.route, Route::Requests) {
+        if matches!(self.screen.route, Route::Requests) {
             return self.requests_key(key);
         }
-        if matches!(self.route, Route::Queue) {
+        if matches!(self.screen.route, Route::Queue) {
             return self.queue_key(service, effects, key);
         }
-        if matches!(self.route, Route::Review(_)) {
+        if matches!(self.screen.route, Route::Review(_)) {
             return self.review_key(service, effects, key);
         }
-        if matches!(self.route, Route::Usage) {
+        if matches!(self.screen.route, Route::Usage) {
             if key.code == KeyCode::Esc {
-                self.close_overlay();
+                self.screen.close_overlay();
             }
             return Ok(());
         }
-        if matches!(self.route, Route::History(_)) {
+        if matches!(self.screen.route, Route::History(_)) {
             return self.history_key(service, key).await;
         }
-        if matches!(self.route, Route::Plan(_)) {
+        if matches!(self.screen.route, Route::Plan(_)) {
             if key.code == KeyCode::Esc {
-                self.close_overlay();
+                self.screen.close_overlay();
             }
             return Ok(());
         }
-        if matches!(self.route, Route::Rewind(_)) {
+        if matches!(self.screen.route, Route::Rewind(_)) {
             return self.rewind_key(service, effects, key).await;
         }
         if key.code == KeyCode::F(1) {
-            self.open_help();
+            self.screen.open_help();
             return Ok(());
         }
-        if matches!(self.route, Route::Help) {
+        if matches!(self.screen.route, Route::Help) {
             match key.code {
                 KeyCode::Esc => {
-                    self.close_overlay();
+                    self.screen.close_overlay();
                 }
-                KeyCode::Up => self.help_scroll = self.help_scroll.saturating_sub(1),
+                KeyCode::Up => self.screen.help_scroll = self.screen.help_scroll.saturating_sub(1),
                 KeyCode::Down => {
-                    self.help_scroll = self
+                    self.screen.help_scroll = self
+                        .screen
                         .help_scroll
                         .saturating_add(1)
                         .min(self.help_scroll_max());
                 }
-                KeyCode::PageUp => self.help_scroll = self.help_scroll.saturating_sub(10),
+                KeyCode::PageUp => {
+                    self.screen.help_scroll = self.screen.help_scroll.saturating_sub(10)
+                }
                 KeyCode::PageDown => {
-                    self.help_scroll = self
+                    self.screen.help_scroll = self
+                        .screen
                         .help_scroll
                         .saturating_add(10)
                         .min(self.help_scroll_max());
@@ -157,19 +161,25 @@ impl App {
             }
             return Ok(());
         }
-        if matches!(self.route, Route::Status) {
+        if matches!(self.screen.route, Route::Status) {
             match key.code {
-                KeyCode::Esc => self.close_overlay(),
-                KeyCode::Up => self.status_scroll = self.status_scroll.saturating_sub(1),
+                KeyCode::Esc => self.screen.close_overlay(),
+                KeyCode::Up => {
+                    self.screen.status_scroll = self.screen.status_scroll.saturating_sub(1)
+                }
                 KeyCode::Down => {
-                    self.status_scroll = self
+                    self.screen.status_scroll = self
+                        .screen
                         .status_scroll
                         .saturating_add(1)
                         .min(self.status_scroll_max());
                 }
-                KeyCode::PageUp => self.status_scroll = self.status_scroll.saturating_sub(10),
+                KeyCode::PageUp => {
+                    self.screen.status_scroll = self.screen.status_scroll.saturating_sub(10)
+                }
                 KeyCode::PageDown => {
-                    self.status_scroll = self
+                    self.screen.status_scroll = self
+                        .screen
                         .status_scroll
                         .saturating_add(10)
                         .min(self.status_scroll_max());
@@ -180,28 +190,29 @@ impl App {
         }
         if key.code == KeyCode::F(2) {
             self.conversation.initial = None;
-            self.fresh = false;
+            self.screen.fresh = false;
             let _ = service.coordinator_mut().invalidate_navigation();
-            self.route =
-                if matches!(self.route, Route::Overview) && self.conversation.session.is_some() {
-                    Route::Conversation
-                } else {
-                    if let Some(session) = &self.conversation.session {
-                        self.overview.select_session(session);
-                    }
-                    Route::Overview
-                };
+            self.screen.route = if matches!(self.screen.route, Route::Overview)
+                && self.conversation.session.is_some()
+            {
+                Route::Conversation
+            } else {
+                if let Some(session) = &self.conversation.session {
+                    self.overview.select_session(session);
+                }
+                Route::Overview
+            };
             return Ok(());
         }
-        if matches!(self.route, Route::Overview) {
+        if matches!(self.screen.route, Route::Overview) {
             return self
                 .overview_key(service, effects, server, location, key)
                 .await;
         }
-        if matches!(self.route, Route::Jobs) {
+        if matches!(self.screen.route, Route::Jobs) {
             match key.code {
                 KeyCode::Esc if self.jobs.detail_open() => self.jobs.set_detail_open(false),
-                KeyCode::Esc | KeyCode::F(12) => self.close_overlay(),
+                KeyCode::Esc | KeyCode::F(12) => self.screen.close_overlay(),
                 KeyCode::Enter if !self.jobs.detail_open() => {
                     // Enter opens detail; for a child job detail's Enter opens the child.
                     if self
@@ -244,7 +255,7 @@ impl App {
             return Ok(());
         }
         if self.agent_focus.is_some()
-            && matches!(self.route, Route::Conversation)
+            && matches!(self.screen.route, Route::Conversation)
             && self.agent_key(service, effects, key).await?
         {
             return Ok(());
@@ -262,7 +273,7 @@ impl App {
         // disambiguation flags in main.rs ask supporting terminals to
         // send). Plain Shift+Tab still cycles the agent below; where
         // the encoding cannot tell the two apart nothing changes.
-        if matches!(self.route, Route::Conversation)
+        if matches!(self.screen.route, Route::Conversation)
             && key.modifiers.contains(KeyModifiers::CONTROL)
             && (key.code == KeyCode::BackTab
                 || (key.code == KeyCode::Tab && key.modifiers.contains(KeyModifiers::SHIFT)))
@@ -270,7 +281,7 @@ impl App {
             self.cycle_permissions(service, effects)?;
             return Ok(());
         }
-        if matches!(self.route, Route::Conversation)
+        if matches!(self.screen.route, Route::Conversation)
             && (key.code == KeyCode::BackTab
                 || (key.code == KeyCode::Tab && key.modifiers.contains(KeyModifiers::SHIFT)))
         {
@@ -338,8 +349,8 @@ impl App {
             }
             KeyCode::Enter => self.submit(service, effects, false).await?,
             KeyCode::Char('f') if modifiers.contains(KeyModifiers::CONTROL) => {
-                self.base_for_overlay();
-                self.route = Route::Search(Editor::with_text(self.search.clone()));
+                self.screen.base_for_overlay();
+                self.screen.route = Route::Search(Editor::with_text(self.screen.search.clone()));
             }
             KeyCode::Char('g' | 'G') if modifiers.contains(KeyModifiers::CONTROL) => {
                 self.find(modifiers.contains(KeyModifiers::SHIFT));
@@ -409,14 +420,14 @@ impl App {
                 if let Some(session) = &self.conversation.session {
                     self.overview.select_session(session);
                 }
-                self.route = Route::Overview;
+                self.screen.route = Route::Overview;
             }
             KeyCode::F(3) => {
-                self.detailed = !self.detailed;
+                self.screen.detailed = !self.screen.detailed;
                 self.project();
             }
             KeyCode::Char('o') if modifiers.contains(KeyModifiers::CONTROL) => {
-                self.detailed = !self.detailed;
+                self.screen.detailed = !self.screen.detailed;
                 self.project();
             }
             KeyCode::Char('p') if modifiers.contains(KeyModifiers::ALT) => {
@@ -495,7 +506,7 @@ impl App {
                         .composer
                         .draft_is_empty(self.conversation.session.as_ref()) =>
             {
-                self.open_help();
+                self.screen.open_help();
             }
             KeyCode::Char('b') if modifiers == KeyModifiers::CONTROL => {
                 self.background_tools(service, effects)?;

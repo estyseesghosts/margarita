@@ -154,8 +154,8 @@ impl App {
             None => self.queue.reset(),
         }
         self.notice.clear();
-        self.base_for_overlay();
-        self.route = Route::Queue;
+        self.screen.base_for_overlay();
+        self.screen.route = Route::Queue;
     }
 
     /// The queue of the open session from whichever authority publishes it.
@@ -173,7 +173,7 @@ impl App {
     ) -> Result<()> {
         if key.code == KeyCode::Esc {
             if self.queue.take_confirmation().is_none() {
-                self.close_overlay();
+                self.screen.close_overlay();
             }
             return Ok(());
         }
@@ -187,7 +187,7 @@ impl App {
             return Ok(());
         };
         if !self.queue_visible(&snapshot, &projection) {
-            self.close_overlay();
+            self.screen.close_overlay();
             self.notice_error(
                 "Queue is not available on this harness · this harness does not support the action",
             );

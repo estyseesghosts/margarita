@@ -164,7 +164,10 @@ async fn catalog_popup_keeps_the_conversation_and_restores_it_on_escape() {
 
     app.open_catalog(crate::catalog::CatalogKind::Model)
         .expect("open bounded model picker");
-    assert_eq!(app.overlay_base, Some(super::OverlayBase::Conversation));
+    assert_eq!(
+        app.screen.overlay_base,
+        Some(super::OverlayBase::Conversation)
+    );
     let mut terminal =
         ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 24)).expect("test backend");
     terminal
@@ -198,7 +201,10 @@ async fn catalog_popup_keeps_the_conversation_and_restores_it_on_escape() {
         (0..24).any(|row| row_text(buffer, row).contains("DeepSeek")),
         "the bounded picker paints its rows"
     );
-    assert!(app.footer_hits.is_empty(), "footer clicks are disabled");
+    assert!(
+        app.screen.footer_hits.is_empty(),
+        "footer clicks are disabled"
+    );
 
     let mut tiny =
         ratatui::Terminal::new(ratatui::backend::TestBackend::new(24, 8)).expect("tiny backend");
@@ -222,8 +228,8 @@ async fn catalog_popup_keeps_the_conversation_and_restores_it_on_escape() {
     app.key(&mut service, &mut effects, server, &location, escape)
         .await
         .expect("dismiss picker");
-    assert!(matches!(app.route, Route::Conversation));
-    assert_eq!(app.overlay_base, None);
+    assert!(matches!(app.screen.route, Route::Conversation));
+    assert_eq!(app.screen.overlay_base, None);
     assert_eq!(
         app.composer
             .drafts
@@ -280,7 +286,7 @@ async fn refusing_a_permission_targets_the_exact_request_without_a_prompt() {
     .await
     .expect("focus the permission");
     assert!(
-        matches!(app.route, Route::Permission(_)),
+        matches!(app.screen.route, Route::Permission(_)),
         "the request needs deliberate focus"
     );
     app.key(
@@ -292,7 +298,7 @@ async fn refusing_a_permission_targets_the_exact_request_without_a_prompt() {
     )
     .await
     .expect("refuse the permission");
-    assert!(matches!(app.route, Route::Conversation));
+    assert!(matches!(app.screen.route, Route::Conversation));
     let interaction = tokio::time::timeout(Duration::from_secs(5), effects.join_next())
         .await
         .expect("permission settles")
@@ -360,7 +366,7 @@ async fn dismissing_a_form_sends_no_answer_and_keeps_the_composer() {
     .await
     .expect("focus the form");
     assert!(
-        matches!(app.route, Route::Question(_)),
+        matches!(app.screen.route, Route::Question(_)),
         "the form needs deliberate focus"
     );
     app.key(
@@ -372,7 +378,7 @@ async fn dismissing_a_form_sends_no_answer_and_keeps_the_composer() {
     )
     .await
     .expect("dismiss the form");
-    assert!(matches!(app.route, Route::Conversation));
+    assert!(matches!(app.screen.route, Route::Conversation));
     assert!(effects.is_empty(), "dismissing sends nothing");
     let state = fake.state();
     let state = state.lock().await;
@@ -406,7 +412,7 @@ async fn a_dismissed_form_reopens_from_f4_with_its_edits() {
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             app.refresh(&mut service, server).await;
-            if matches!(app.route, Route::Question(_)) {
+            if matches!(app.screen.route, Route::Question(_)) {
                 break;
             }
             updates.recv().await.expect("form update");
@@ -414,10 +420,10 @@ async fn a_dismissed_form_reopens_from_f4_with_its_edits() {
     })
     .await
     .expect("the first arrival presents the form");
-    if let Route::Question(question) = &mut app.route {
+    if let Route::Question(question) = &mut app.screen.route {
         question.insert_text("kept");
     }
-    app.overlay_base = Some(super::OverlayBase::Conversation);
+    app.screen.overlay_base = Some(super::OverlayBase::Conversation);
     let mut effects = JoinSet::new();
     app.key(
         &mut service,
@@ -428,9 +434,9 @@ async fn a_dismissed_form_reopens_from_f4_with_its_edits() {
     )
     .await
     .expect("dismiss the form");
-    assert!(matches!(app.route, Route::Conversation));
+    assert!(matches!(app.screen.route, Route::Conversation));
     assert_eq!(
-        app.overlay_base, None,
+        app.screen.overlay_base, None,
         "dismissing a question form must not leak the overlay base"
     );
     assert!(effects.is_empty(), "dismissing sends nothing");
@@ -444,7 +450,7 @@ async fn a_dismissed_form_reopens_from_f4_with_its_edits() {
     )
     .await
     .expect("open the request picker");
-    assert!(matches!(app.route, Route::Requests));
+    assert!(matches!(app.screen.route, Route::Requests));
     let form_index = app
         .permissions
         .requests
@@ -465,7 +471,7 @@ async fn a_dismissed_form_reopens_from_f4_with_its_edits() {
     )
     .await
     .expect("reopen the dismissed form");
-    let Route::Question(question) = &app.route else {
+    let Route::Question(question) = &app.screen.route else {
         panic!("the dismissed form reopens");
     };
     assert_eq!(
@@ -502,7 +508,7 @@ async fn f4_lists_a_child_permission_and_dismissal_is_per_instance() {
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             app.refresh(&mut service, server).await;
-            if matches!(app.route, Route::Permission(_)) {
+            if matches!(app.screen.route, Route::Permission(_)) {
                 break;
             }
             updates.recv().await.expect("permission update");
@@ -520,7 +526,7 @@ async fn f4_lists_a_child_permission_and_dismissal_is_per_instance() {
     )
     .await
     .expect("dismiss the permission");
-    assert!(matches!(app.route, Route::Conversation));
+    assert!(matches!(app.screen.route, Route::Conversation));
     let permission_index = app
         .permissions
         .requests
@@ -542,7 +548,7 @@ async fn f4_lists_a_child_permission_and_dismissal_is_per_instance() {
     )
     .await
     .expect("the picker keeps a dismissed request actionable");
-    assert!(matches!(app.route, Route::Requests));
+    assert!(matches!(app.screen.route, Route::Requests));
     app.permissions.requests.select(permission_index);
     app.key(
         &mut service,
@@ -553,7 +559,7 @@ async fn f4_lists_a_child_permission_and_dismissal_is_per_instance() {
     )
     .await
     .expect("reopen the dismissed permission");
-    assert!(matches!(app.route, Route::Permission(_)));
+    assert!(matches!(app.screen.route, Route::Permission(_)));
     assert!(effects.is_empty(), "reviewing sends nothing");
     service.shutdown().await.expect("shut down fixture client");
 }
@@ -583,7 +589,7 @@ async fn ctrl_x_cancels_the_exact_form_without_sending_an_answer() {
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             app.refresh(&mut service, server).await;
-            if matches!(app.route, Route::Question(_)) {
+            if matches!(app.screen.route, Route::Question(_)) {
                 break;
             }
             updates.recv().await.expect("form update");
@@ -601,7 +607,7 @@ async fn ctrl_x_cancels_the_exact_form_without_sending_an_answer() {
     )
     .await
     .expect("cancel the form");
-    assert!(matches!(app.route, Route::Conversation));
+    assert!(matches!(app.screen.route, Route::Conversation));
     assert!(app.permissions.interaction_pending.contains(&child));
     let interaction = tokio::time::timeout(Duration::from_secs(5), effects.join_next())
         .await
@@ -642,7 +648,7 @@ async fn a_failed_shell_stop_is_reported_not_claimed_as_killed() {
     app.open(&mut service, session)
         .await
         .expect("open the fixture conversation");
-    app.route = Route::Jobs;
+    app.screen.route = Route::Jobs;
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             app.refresh(&mut service, server).await;
@@ -962,7 +968,7 @@ async fn queue_mutation_refuses_a_row_that_is_no_longer_pending() {
     .await
     .expect("the queue publishes");
     app.open_queue();
-    assert!(matches!(app.route, Route::Queue));
+    assert!(matches!(app.screen.route, Route::Queue));
     let stale = crate::queues::QueueIdentity::Server(
         identity::MessageId::try_new("msg_gone").expect("stale id"),
     );
@@ -1192,7 +1198,7 @@ async fn busy_server_command_takes_the_composer_delivery_and_client_commands_run
     app.complete(&mut service, completion).await;
 
     // A client-side command never reaches the server, busy or not.
-    let detailed_before = app.detailed;
+    let detailed_before = app.screen.detailed;
     if let Some(draft) = app.composer.drafts.get_mut(&session) {
         draft.editor.set_text("/transcript".to_owned());
         draft.pending = false;
@@ -1200,7 +1206,10 @@ async fn busy_server_command_takes_the_composer_delivery_and_client_commands_run
     app.submit(&mut service, &mut effects, false)
         .await
         .expect("submit a client-side command while busy");
-    assert_ne!(app.detailed, detailed_before, "/transcript toggles at once");
+    assert_ne!(
+        app.screen.detailed, detailed_before,
+        "/transcript toggles at once"
+    );
 
     let state = fake.state();
     let state = state.lock().await;
@@ -1250,7 +1259,7 @@ async fn pending_permission_never_replaces_a_typed_draft() {
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             app.refresh(&mut service, server).await;
-            if matches!(app.route, Route::Permission(_)) {
+            if matches!(app.screen.route, Route::Permission(_)) {
                 break;
             }
             updates.recv().await.expect("permission update");
@@ -1270,7 +1279,7 @@ async fn pending_permission_never_replaces_a_typed_draft() {
     )
     .await
     .expect("dismiss the permission");
-    assert!(matches!(app.route, Route::Conversation));
+    assert!(matches!(app.screen.route, Route::Conversation));
     if let Some(draft) = app.composer.drafts.get_mut(&child) {
         draft.editor.set_text("half-written prompt".to_owned());
     }
@@ -1279,7 +1288,7 @@ async fn pending_permission_never_replaces_a_typed_draft() {
         app.refresh(&mut service, server).await;
     }
     assert!(
-        matches!(app.route, Route::Conversation),
+        matches!(app.screen.route, Route::Conversation),
         "a typed draft keeps the request out of the foreground"
     );
     assert_eq!(
@@ -1339,7 +1348,7 @@ async fn child_permission_auto_presents_while_parent_is_displayed() {
     .await
     .expect("the child's permission publishes");
     assert!(
-        matches!(app.route, Route::Conversation),
+        matches!(app.screen.route, Route::Conversation),
         "a typed draft keeps the request out of the foreground"
     );
     if let Some(draft) = app.composer.drafts.get_mut(&child) {
@@ -1351,7 +1360,7 @@ async fn child_permission_auto_presents_while_parent_is_displayed() {
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             app.refresh(&mut service, server).await;
-            if matches!(app.route, Route::Permission(_)) {
+            if matches!(app.screen.route, Route::Permission(_)) {
                 break;
             }
             updates.recv().await.expect("permission update");
@@ -1400,7 +1409,7 @@ async fn child_permission_auto_presents_while_child_is_displayed() {
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             app.refresh(&mut service, server).await;
-            if matches!(app.route, Route::Permission(_)) {
+            if matches!(app.screen.route, Route::Permission(_)) {
                 break;
             }
             updates.recv().await.expect("permission update");
@@ -1495,7 +1504,7 @@ async fn parent_permission_auto_presents_while_a_child_is_displayed() {
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             app.refresh(&mut service, server).await;
-            if matches!(app.route, Route::Permission(_)) {
+            if matches!(app.screen.route, Route::Permission(_)) {
                 break;
             }
             updates.recv().await.expect("permission update");
@@ -1504,7 +1513,7 @@ async fn parent_permission_auto_presents_while_a_child_is_displayed() {
     .await
     .expect("the parent permission presents over the child");
     assert_eq!(app.conversation.session, Some(child));
-    let Route::Permission(screen) = &app.route else {
+    let Route::Permission(screen) = &app.screen.route else {
         panic!("a permission is presented")
     };
     assert_eq!(screen.view.request.session_id.as_str(), "ses_accept");
@@ -1553,7 +1562,7 @@ async fn sibling_form_auto_presents_while_a_child_is_displayed() {
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             app.refresh(&mut service, server).await;
-            if matches!(app.route, Route::Question(_)) {
+            if matches!(app.screen.route, Route::Question(_)) {
                 break;
             }
             updates.recv().await.expect("form update");
@@ -1562,7 +1571,7 @@ async fn sibling_form_auto_presents_while_a_child_is_displayed() {
     .await
     .expect("the sibling form presents over the child");
     assert_eq!(app.conversation.session, Some(running));
-    let Route::Question(question) = &app.route else {
+    let Route::Question(question) = &app.screen.route else {
         panic!("a form is presented")
     };
     assert_eq!(question.form().session_id.as_str(), "ses_child_idle");
@@ -1611,7 +1620,7 @@ async fn sibling_form_double_submit_dispatches_once() {
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             app.refresh(&mut service, server).await;
-            if matches!(app.route, Route::Question(_)) {
+            if matches!(app.screen.route, Route::Question(_)) {
                 break;
             }
             updates.recv().await.expect("form update");
@@ -1620,7 +1629,7 @@ async fn sibling_form_double_submit_dispatches_once() {
     .await
     .expect("the sibling form presents over the child");
     assert_eq!(app.conversation.session, Some(running.clone()));
-    let Route::Question(question) = &mut app.route else {
+    let Route::Question(question) = &mut app.screen.route else {
         panic!("a form is presented");
     };
     question.insert_text("because cache");
@@ -1690,7 +1699,7 @@ async fn foreign_tree_request_never_presents_or_counts_for_this_tree() {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     assert!(
-        matches!(app.route, Route::Conversation),
+        matches!(app.screen.route, Route::Conversation),
         "the foreign prompt never presents"
     );
     assert!(!app.permissions.requests.needs_input(Some(&child)));
@@ -1717,7 +1726,7 @@ async fn foreign_tree_request_never_presents_or_counts_for_this_tree() {
     .await
     .expect("f4 with only a foreign request");
     assert!(
-        matches!(app.route, Route::Conversation),
+        matches!(app.screen.route, Route::Conversation),
         "f4 does not list another tree"
     );
     service.shutdown().await.expect("shut down fixture client");
@@ -1762,7 +1771,7 @@ async fn f4_lists_only_the_displayed_trees_requests() {
     )
     .await
     .expect("open the picker");
-    assert!(matches!(app.route, Route::Requests));
+    assert!(matches!(app.screen.route, Route::Requests));
     let listed: Vec<SessionKey> = app
         .permissions
         .requests
@@ -1801,7 +1810,7 @@ async fn f4_lists_only_the_displayed_trees_requests() {
     .await
     .expect("open the selected tree request");
     assert!(
-        matches!(app.route, Route::Permission(_) | Route::Question(_)),
+        matches!(app.screen.route, Route::Permission(_) | Route::Question(_)),
         "a tree request opens"
     );
     service.shutdown().await.expect("shut down fixture client");
@@ -2367,7 +2376,7 @@ async fn a_cross_host_child_is_refused_rather_than_opened_on_the_wrong_host() {
     app.open(&mut service, parent.clone())
         .await
         .expect("open the parent");
-    app.route = Route::Jobs;
+    app.screen.route = Route::Jobs;
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             app.refresh(&mut service, first_server).await;
@@ -2616,7 +2625,7 @@ mod amaretto_subagents {
         app.open(&mut service, parent.clone())
             .await
             .expect("open the parent");
-        app.route = Route::Jobs;
+        app.screen.route = Route::Jobs;
 
         jobs_until(&mut app, &mut service, server, |jobs| {
             lists_status(jobs, CANCEL, "running")
@@ -2677,7 +2686,7 @@ mod amaretto_subagents {
         app.open(&mut service, parent.clone())
             .await
             .expect("open the parent");
-        app.route = Route::Jobs;
+        app.screen.route = Route::Jobs;
         jobs_until(&mut app, &mut service, server, |jobs| {
             lists_status(jobs, CANCEL, "running")
         })
@@ -2756,7 +2765,7 @@ mod amaretto_subagents {
         app.open(service, parent.clone())
             .await
             .expect("open the parent");
-        app.route = Route::Jobs;
+        app.screen.route = Route::Jobs;
         jobs_until(app, service, server, |jobs| {
             lists_status(jobs, CANCEL, "running")
         })
@@ -2855,7 +2864,7 @@ mod amaretto_subagents {
         app.open(&mut service, parent.clone())
             .await
             .expect("open the parent");
-        app.route = Route::Jobs;
+        app.screen.route = Route::Jobs;
         jobs_until(&mut app, &mut service, server, |jobs| {
             lists_status(jobs, DONE, "completed")
         })
@@ -3098,7 +3107,7 @@ mod amaretto_subagents {
         app.open(&mut service, parent.clone())
             .await
             .expect("open the parent");
-        app.route = Route::Jobs;
+        app.screen.route = Route::Jobs;
         jobs_until(&mut app, &mut service, server, |jobs| {
             lists_status(jobs, DONE, "completed") && lists_status(jobs, CANCEL, "running")
         })
@@ -3222,7 +3231,7 @@ async fn usage_popup_reads_the_subscribed_detail_over_the_conversation() {
     app.key(&mut service, &mut effects, server, &location, escape)
         .await
         .expect("dismiss usage");
-    assert!(matches!(app.route, Route::Conversation));
+    assert!(matches!(app.screen.route, Route::Conversation));
     service.shutdown().await.expect("shut down fixture client");
 }
 
@@ -3739,8 +3748,8 @@ async fn a_revert_completion_for_another_session_leaves_the_open_picker_alone() 
     let mut view = crate::rewind::RewindView::new(review, crate::rewind::RewindMode::Staged);
     view.confirm_staged(boundary.clone());
     view.begin_commit();
-    app.overlay_base = Some(super::OverlayBase::Conversation);
-    app.route = Route::Rewind(Box::new(view));
+    app.screen.overlay_base = Some(super::OverlayBase::Conversation);
+    app.screen.route = Route::Rewind(Box::new(view));
     let other = SessionKey::new(server, SessionId::try_new("ses_other").expect("session id"));
     app.complete(
         &mut service,
@@ -3760,7 +3769,7 @@ async fn a_revert_completion_for_another_session_leaves_the_open_picker_alone() 
         },
     )
     .await;
-    let Route::Rewind(view) = &app.route else {
+    let Route::Rewind(view) = &app.screen.route else {
         panic!("the picker stays open");
     };
     assert!(
@@ -3794,7 +3803,7 @@ async fn a_settled_question_clears_the_overlay_base() {
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             app.refresh(&mut service, server).await;
-            if matches!(app.route, Route::Question(_)) {
+            if matches!(app.screen.route, Route::Question(_)) {
                 break;
             }
             updates.recv().await.expect("form update");
@@ -3802,7 +3811,7 @@ async fn a_settled_question_clears_the_overlay_base() {
     })
     .await
     .expect("the form presents");
-    app.overlay_base = Some(super::OverlayBase::Conversation);
+    app.screen.overlay_base = Some(super::OverlayBase::Conversation);
     app.complete(
         &mut service,
         Completion::Interaction {
@@ -3817,10 +3826,10 @@ async fn a_settled_question_clears_the_overlay_base() {
     )
     .await;
     assert!(
-        app.overlay_base.is_none(),
+        app.screen.overlay_base.is_none(),
         "settling must leave no overlay base"
     );
-    assert!(matches!(app.route, Route::Conversation));
+    assert!(matches!(app.screen.route, Route::Conversation));
     service.shutdown().await.expect("shut down fixture client");
 }
 
@@ -4149,7 +4158,7 @@ async fn readline_keys_edit_and_move_by_word() {
     )
     .await
     .expect("ctrl+left");
-    assert!(matches!(app.route, Route::Conversation));
+    assert!(matches!(app.screen.route, Route::Conversation));
     service.shutdown().await.expect("shut down fixture client");
 }
 
@@ -4291,8 +4300,8 @@ async fn question_help_requests_alias_and_ctrl_b_bindings() {
     )
     .await
     .expect("question mark help");
-    assert!(matches!(app.route, Route::Help));
-    app.route = Route::Conversation;
+    assert!(matches!(app.screen.route, Route::Help));
+    app.screen.route = Route::Conversation;
     // `?` on a non-empty draft types a question mark.
     app.edit(&mut service, |editor| {
         editor.set_text("draft".to_owned());
@@ -4307,7 +4316,7 @@ async fn question_help_requests_alias_and_ctrl_b_bindings() {
     )
     .await
     .expect("question mark typed");
-    assert!(matches!(app.route, Route::Conversation));
+    assert!(matches!(app.screen.route, Route::Conversation));
     assert_eq!(
         app.composer
             .drafts
@@ -4325,7 +4334,7 @@ async fn question_help_requests_alias_and_ctrl_b_bindings() {
     app.submit(&mut service, &mut effects, false)
         .await
         .expect("requests alias");
-    assert!(matches!(app.route, Route::Conversation));
+    assert!(matches!(app.screen.route, Route::Conversation));
     assert!(
         app.notice.text.contains("No request is waiting"),
         "{}",
@@ -4458,7 +4467,7 @@ async fn a_long_permission_can_be_answered_at_tiny_sizes() {
         mutated += 1;
     }
     assert!(mutated > 0, "at least one permission request was mutated");
-    let Route::Permission(screen) = &mut app.route else {
+    let Route::Permission(screen) = &mut app.screen.route else {
         panic!("the permission screen is open");
     };
     screen.view.request.action = long_action;
@@ -4488,7 +4497,7 @@ async fn a_long_permission_can_be_answered_at_tiny_sizes() {
     )
     .await
     .expect("refuse at tiny size");
-    assert!(matches!(app.route, Route::Conversation));
+    assert!(matches!(app.screen.route, Route::Conversation));
     let done = tokio::time::timeout(Duration::from_secs(5), effects.join_next())
         .await
         .expect("reply settles")
@@ -4916,11 +4925,12 @@ async fn footer_counts_click_opens_jobs() {
         "running shell count painted: {rows:?}"
     );
     assert!(
-        app.footer_hits
+        app.screen
+            .footer_hits
             .iter()
             .any(|(_, action)| *action == crate::footer::FooterAction::Jobs),
         "a footer hit rect routes to jobs: {:?}",
-        app.footer_hits
+        app.screen.footer_hits
     );
     let mut effects = JoinSet::new();
     app.footer_click(
@@ -4930,7 +4940,7 @@ async fn footer_counts_click_opens_jobs() {
     )
     .expect("footer jobs click");
     assert!(
-        matches!(app.route, Route::Jobs),
+        matches!(app.screen.route, Route::Jobs),
         "clicking the counts segment opens jobs"
     );
     service.shutdown().await.expect("shut down fixture client");
@@ -5181,8 +5191,11 @@ async fn help_scrolls_and_lists_generated_rows() {
     )
     .await
     .expect("open help");
-    assert!(matches!(app.route, Route::Help));
-    assert_eq!(app.overlay_base, Some(super::OverlayBase::Conversation));
+    assert!(matches!(app.screen.route, Route::Help));
+    assert_eq!(
+        app.screen.overlay_base,
+        Some(super::OverlayBase::Conversation)
+    );
     let mut terminal =
         ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).expect("test backend");
     terminal.draw(|frame| app.render(frame)).expect("draw help");
@@ -5209,9 +5222,9 @@ async fn help_scrolls_and_lists_generated_rows() {
         "  ↑/↓ to scroll · esc to close"
     );
     assert!(
-        app.overlay_area.y == 2 && app.overlay_area.height == 22,
+        app.screen.overlay_area.y == 2 && app.screen.overlay_area.height == 22,
         "{:?}",
-        app.overlay_area
+        app.screen.overlay_area
     );
     assert!(
         app.conversation.transcript_area.height <= 3,
@@ -5235,14 +5248,14 @@ async fn help_scrolls_and_lists_generated_rows() {
         .await
         .expect("scroll help");
     }
-    assert!(app.help_scroll > 0);
+    assert!(app.screen.help_scroll > 0);
     assert_eq!(
-        app.help_scroll,
+        app.screen.help_scroll,
         app.help_scroll_max(),
         "down keys clamp at the last useful offset"
     );
     let below_max = app.help_scroll_max().saturating_sub(10);
-    app.help_scroll = below_max;
+    app.screen.help_scroll = below_max;
     let wheel = crossterm::event::MouseEvent {
         // ScrollUp moves toward older content, i.e. down the help
         // list, by the wheel step, and clamps at the same maximum
@@ -5254,14 +5267,14 @@ async fn help_scrolls_and_lists_generated_rows() {
     };
     app.mouse(&mut service, &mut effects, wheel).await;
     assert_eq!(
-        app.help_scroll,
+        app.screen.help_scroll,
         (below_max + 3).min(app.help_scroll_max()),
         "wheel scrolling advances by the wheel step from below the maximum"
     );
-    app.help_scroll = app.help_scroll_max();
+    app.screen.help_scroll = app.help_scroll_max();
     app.mouse(&mut service, &mut effects, wheel).await;
     assert_eq!(
-        app.help_scroll,
+        app.screen.help_scroll,
         app.help_scroll_max(),
         "wheel scrolling clamps at the same offset"
     );
@@ -5288,8 +5301,8 @@ fn help_overlay_at_40x12_paints_rule_title_hints_and_nothing_below() {
         )),
         None,
     );
-    app.route = Route::Conversation;
-    app.open_help();
+    app.screen.route = Route::Conversation;
+    app.screen.open_help();
     let mut terminal =
         ratatui::Terminal::new(ratatui::backend::TestBackend::new(40, 12)).expect("test backend");
     terminal.draw(|frame| app.render(frame)).expect("draw help");
@@ -5312,7 +5325,7 @@ fn help_overlay_at_40x12_paints_rule_title_hints_and_nothing_below() {
     // Nothing paints below the hint row: the product pane ends at
     // the last screen row.
     assert_eq!(
-        app.overlay_area.y + app.overlay_area.height,
+        app.screen.overlay_area.y + app.screen.overlay_area.height,
         buffer.area.height,
         "the help pane ends at the last row, below which nothing paints"
     );
@@ -6387,7 +6400,7 @@ async fn modeled_initial_prompt_creates_one_session_and_sends_once() {
     app.new_choice_target = app.home.clone();
     app.overview_project = Some((location.clone(), server));
     app.overview_focused = true;
-    app.route = Route::Overview;
+    app.screen.route = Route::Overview;
     service
         .coordinator_mut()
         .select_server(server)
@@ -6441,7 +6454,7 @@ async fn modeled_initial_prompt_creates_one_session_and_sends_once() {
     .expect("created session publishes");
     app.complete(&mut service, created).await;
     assert!(
-        matches!(app.route, Route::Conversation),
+        matches!(app.screen.route, Route::Conversation),
         "created session did not open: {:?}",
         app.notice
     );
@@ -6502,7 +6515,7 @@ async fn unknown_create_with_a_concurrent_creation_opens_none_and_keeps_the_draf
     app.new_choice_target = app.home.clone();
     app.overview_project = Some((location.clone(), server));
     app.overview_focused = true;
-    app.route = Route::Overview;
+    app.screen.route = Route::Overview;
     app.refresh(&mut service, server).await;
     service
         .coordinator_mut()
@@ -6570,7 +6583,7 @@ async fn unknown_create_with_a_concurrent_creation_opens_none_and_keeps_the_draf
         "ambiguous candidates open nothing"
     );
     assert!(app.pending_unknown_create.is_none());
-    assert!(matches!(app.route, Route::Overview));
+    assert!(matches!(app.screen.route, Route::Overview));
     assert_eq!(
         app.overview_editor.text(),
         "my prompt here",
@@ -6676,7 +6689,7 @@ async fn history_retry_without_a_resolvable_target_says_why() {
         SessionId::try_new("ses_bogus").expect("fixture id"),
     );
     let mut app = App::new(None, None);
-    app.route = Route::Conversation;
+    app.screen.route = Route::Conversation;
     app.conversation.session = Some(bogus.clone());
     app.conversation.snapshot = service.snapshot(server);
     let snapshot = std::sync::Arc::make_mut(app.conversation.snapshot.as_mut().expect("snapshot"));
@@ -6779,7 +6792,7 @@ async fn unknown_create_lands_when_the_reconciled_listing_arrives() {
     app.new_choice_target = app.home.clone();
     app.overview_project = Some((location.clone(), server));
     app.overview_focused = true;
-    app.route = Route::Overview;
+    app.screen.route = Route::Overview;
     app.refresh(&mut service, server).await;
     service
         .coordinator_mut()
@@ -6837,7 +6850,7 @@ async fn unknown_create_lands_when_the_reconciled_listing_arrives() {
         "ses_long",
         "it opened the daemon-created session, not the baseline one"
     );
-    assert!(matches!(app.route, Route::Conversation));
+    assert!(matches!(app.screen.route, Route::Conversation));
     // Identity from a listing alone is not proof: the prompt was
     // kept in the draft, never staged into the candidate.
     assert_eq!(
@@ -6922,7 +6935,7 @@ async fn reentering_the_new_flow_retries_a_failed_catalog_slot() {
     let mut app = App::new(None, None);
     app.home = Some((location.clone(), server));
     app.new_choice_target = app.home.clone();
-    app.route = Route::Overview;
+    app.screen.route = Route::Overview;
     app.refresh(&mut service, server).await;
     let mut effects = JoinSet::new();
     app.drive_new_location(&service, &mut effects);
@@ -6953,12 +6966,12 @@ async fn reentering_the_new_flow_retries_a_failed_catalog_slot() {
     app.drive_new_location(&service, &mut effects);
     assert!(effects.is_empty(), "no retry while staying in the flow");
     // Leaving and re-entering is the retry point.
-    app.fresh = false;
-    app.route = Route::Conversation;
+    app.screen.fresh = false;
+    app.screen.route = Route::Conversation;
     app.drive_new_location(&service, &mut effects);
     assert!(effects.is_empty(), "no read outside the flow");
     fail_slot(&mut app);
-    app.route = Route::Overview;
+    app.screen.route = Route::Overview;
     app.drive_new_location(&service, &mut effects);
     assert_eq!(effects.len(), 1, "re-entering retries the failed slot");
     let retry = tokio::time::timeout(Duration::from_secs(5), effects.join_next())
@@ -7120,12 +7133,12 @@ async fn local_history_plan_and_rewind_use_bounded_views_without_prompt_admissio
     app.submit(&mut service, &mut effects, false)
         .await
         .expect("open history");
-    assert!(matches!(app.route, Route::History(_)));
+    assert!(matches!(app.screen.route, Route::History(_)));
     let escape = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
     app.key(&mut service, &mut effects, server, &location, escape)
         .await
         .expect("close history");
-    assert!(matches!(app.route, Route::Conversation));
+    assert!(matches!(app.screen.route, Route::Conversation));
 
     app.edit(&mut service, |editor| {
         editor.set_text("/plan".to_owned());
@@ -7140,7 +7153,7 @@ async fn local_history_plan_and_rewind_use_bounded_views_without_prompt_admissio
         .expect("plan effect")
         .expect("plan task");
     app.complete(&mut service, done).await;
-    assert!(matches!(app.route, Route::Plan(_)));
+    assert!(matches!(app.screen.route, Route::Plan(_)));
     app.key(&mut service, &mut effects, server, &location, escape)
         .await
         .expect("close plan");
@@ -7152,7 +7165,7 @@ async fn local_history_plan_and_rewind_use_bounded_views_without_prompt_admissio
     app.submit(&mut service, &mut effects, false)
         .await
         .expect("open rewind");
-    assert!(matches!(app.route, Route::Rewind(_)));
+    assert!(matches!(app.screen.route, Route::Rewind(_)));
     let preview = tokio::time::timeout(Duration::from_secs(5), effects.join_next())
         .await
         .expect("preview settles")
@@ -7169,7 +7182,7 @@ async fn local_history_plan_and_rewind_use_bounded_views_without_prompt_admissio
         .expect("stage effect")
         .expect("stage task");
     app.complete(&mut service, stage).await;
-    let staged = match &app.route {
+    let staged = match &app.screen.route {
         Route::Rewind(view) => view.staged().cloned(),
         _ => None,
     };
@@ -7280,7 +7293,7 @@ async fn conversation_only_is_not_offered_on_a_staged_files_harness() {
 
     let mut effects = JoinSet::new();
     submit_text(&mut app, &mut service, &mut effects, "/rewind").await;
-    assert!(matches!(app.route, Route::Rewind(_)));
+    assert!(matches!(app.screen.route, Route::Rewind(_)));
     drain_effects(&mut app, &mut service, &mut effects).await;
     let location = LocationKey::try_new("/srv/long").expect("fixture directory");
     let key = |character| KeyEvent::new(KeyCode::Char(character), KeyModifiers::NONE);
@@ -7288,7 +7301,7 @@ async fn conversation_only_is_not_offered_on_a_staged_files_harness() {
         .await
         .expect("toggle conversation-only scope");
     drain_effects(&mut app, &mut service, &mut effects).await;
-    let (conversation_only, offered) = match &app.route {
+    let (conversation_only, offered) = match &app.screen.route {
         Route::Rewind(view) => (view.conversation_only(), view.conversation_only_offered()),
         _ => (false, true),
     };
@@ -7348,7 +7361,7 @@ async fn conflict_then_force_retry_is_refused_on_a_staged_files_harness() {
         .await
         .expect("stage rewind");
     drain_effects(&mut app, &mut service, &mut effects).await;
-    let _first_boundary = match &app.route {
+    let _first_boundary = match &app.screen.route {
         Route::Rewind(view) => view.staged().cloned(),
         _ => None,
     }
@@ -7374,7 +7387,7 @@ async fn conflict_then_force_retry_is_refused_on_a_staged_files_harness() {
         .await
         .expect("stage rewind again");
     drain_effects(&mut app, &mut service, &mut effects).await;
-    let boundary = match &app.route {
+    let boundary = match &app.screen.route {
         Route::Rewind(view) => view.staged().cloned(),
         _ => None,
     }
@@ -7403,7 +7416,7 @@ async fn conflict_then_force_retry_is_refused_on_a_staged_files_harness() {
         },
     )
     .await;
-    let conflict = match &app.route {
+    let conflict = match &app.screen.route {
         Route::Rewind(view) => view.conflict().map(<[String]>::to_vec),
         _ => None,
     };
@@ -7426,7 +7439,7 @@ async fn conflict_then_force_retry_is_refused_on_a_staged_files_harness() {
         );
         assert!(state.admitted_prompts.is_empty());
     }
-    let conflict = match &app.route {
+    let conflict = match &app.screen.route {
         Route::Rewind(view) => view.conflict().map(<[String]>::to_vec),
         _ => None,
     };
@@ -7543,19 +7556,19 @@ async fn esc_esc_opens_rewind_when_idle_but_not_when_busy() {
     app.key(&mut service, &mut effects, server, &location, esc)
         .await
         .expect("first esc arms");
-    assert!(matches!(app.route, Route::Conversation));
+    assert!(matches!(app.screen.route, Route::Conversation));
     app.key(&mut service, &mut effects, server, &location, esc)
         .await
         .expect("second esc opens rewind");
     assert!(
-        matches!(app.route, Route::Rewind(_)),
+        matches!(app.screen.route, Route::Rewind(_)),
         "Esc Esc while idle opens the rewind picker"
     );
     drain_effects(&mut app, &mut service, &mut effects).await;
     app.key(&mut service, &mut effects, server, &location, esc)
         .await
         .expect("close rewind");
-    assert!(matches!(app.route, Route::Conversation));
+    assert!(matches!(app.screen.route, Route::Conversation));
 
     // Busy: Esc interrupts instead, and Esc Esc opens nothing.
     let mut updates = service.subscribe();
@@ -7588,7 +7601,7 @@ async fn esc_esc_opens_rewind_when_idle_but_not_when_busy() {
         .await
         .expect("second esc interrupts again");
     assert!(
-        matches!(app.route, Route::Conversation),
+        matches!(app.screen.route, Route::Conversation),
         "Esc Esc while busy never opens the rewind picker"
     );
     drain_effects(&mut app, &mut service, &mut effects).await;
@@ -8077,7 +8090,7 @@ async fn escape_closes_search_then_interrupts_the_busy_root_without_editing_draf
     let mut app = App::new(None, None);
     app.conversation.session = Some(session.clone());
     app.conversation.snapshot = Some(Arc::new(snapshot));
-    app.route = Route::Search(Editor::new());
+    app.screen.route = Route::Search(Editor::new());
     app.composer.drafts.insert(
         session.clone(),
         Draft {
@@ -8092,7 +8105,7 @@ async fn escape_closes_search_then_interrupts_the_busy_root_without_editing_draf
     app.key(&mut service, &mut effects, server, &location, escape)
         .await
         .expect("close search");
-    assert!(matches!(app.route, Route::Conversation));
+    assert!(matches!(app.screen.route, Route::Conversation));
     assert!(effects.is_empty(), "closing search must not interrupt");
 
     app.key(&mut service, &mut effects, server, &location, escape)
@@ -8161,7 +8174,7 @@ async fn native_goal_commands_use_prepared_operations_and_never_admit_a_prompt()
     let mut app = App::new(None, None);
     app.conversation.session = Some(session.clone());
     app.conversation.snapshot = Some(snapshot);
-    app.route = Route::Conversation;
+    app.screen.route = Route::Conversation;
     app.composer.drafts.insert(
         session.clone(),
         Draft {
@@ -8317,7 +8330,7 @@ async fn unsupported_queue_jobs_and_rewind_stay_hidden_with_a_reason() {
 
     app.open_queue();
     assert!(
-        !matches!(app.route, Route::Queue),
+        !matches!(app.screen.route, Route::Queue),
         "no queue panel without the inbox feature"
     );
     assert!(
@@ -8328,7 +8341,7 @@ async fn unsupported_queue_jobs_and_rewind_stay_hidden_with_a_reason() {
 
     app.open_jobs();
     assert!(
-        !matches!(app.route, Route::Jobs),
+        !matches!(app.screen.route, Route::Jobs),
         "no jobs panel without the jobs feature"
     );
     assert!(
@@ -8349,7 +8362,7 @@ async fn unsupported_queue_jobs_and_rewind_stay_hidden_with_a_reason() {
             .contains("rewind is unavailable"),
         "the rewind refusal names the missing feature"
     );
-    assert!(!matches!(app.route, Route::Rewind(_)));
+    assert!(!matches!(app.screen.route, Route::Rewind(_)));
 
     let removal = app.open_rewind(
         &mut service,
@@ -8360,7 +8373,7 @@ async fn unsupported_queue_jobs_and_rewind_stay_hidden_with_a_reason() {
         removal.is_err(),
         "turn removal is refused with neither feature"
     );
-    assert!(!matches!(app.route, Route::Rewind(_)));
+    assert!(!matches!(app.screen.route, Route::Rewind(_)));
     assert!(effects.is_empty(), "a hidden panel dispatches nothing");
     service.shutdown().await.expect("shut down fixture client");
 }
@@ -8428,14 +8441,14 @@ async fn wire_and_picker_follow_the_target_policy_not_the_visible_default() {
         crate::rewind::RewindMode::Staged,
     )
     .expect("the target policy opens staged rewind");
-    assert!(matches!(app.route, Route::Rewind(_)));
+    assert!(matches!(app.screen.route, Route::Rewind(_)));
     let preview = tokio::time::timeout(Duration::from_secs(5), effects.join_next())
         .await
         .expect("preview settles")
         .expect("preview effect")
         .expect("preview task");
     app.complete(&mut service, preview).await;
-    app.close_overlay();
+    app.screen.close_overlay();
 
     submit_text(
         &mut app,
@@ -8580,15 +8593,15 @@ async fn supported_queue_and_jobs_panels_open() {
 
     app.open_queue();
     assert!(
-        matches!(app.route, Route::Queue),
+        matches!(app.screen.route, Route::Queue),
         "the inbox feature keeps the queue panel: {:?}",
         app.notice
     );
-    app.close_overlay();
+    app.screen.close_overlay();
 
     app.open_jobs();
     assert!(
-        matches!(app.route, Route::Jobs),
+        matches!(app.screen.route, Route::Jobs),
         "the jobs feature keeps the jobs panel: {:?}",
         app.notice
     );
@@ -8634,7 +8647,7 @@ async fn a_bare_effort_on_a_model_without_variants_opens_no_picker() {
     let mut effects = JoinSet::new();
     submit_text(&mut app, &mut service, &mut effects, "/effort").await;
     assert!(
-        matches!(app.route, Route::Conversation),
+        matches!(app.screen.route, Route::Conversation),
         "no variant picker opens for a model with no variants"
     );
     assert!(
@@ -8980,7 +8993,7 @@ async fn unsupported_agent_and_model_cycling_stay_hidden() {
         hidden.notice.text
     );
     assert!(
-        !matches!(hidden.route, Route::Catalog(_)),
+        !matches!(hidden.screen.route, Route::Catalog(_)),
         "no picker opens without model selection"
     );
     assert!(
@@ -9042,7 +9055,7 @@ async fn unsupported_requests_and_file_search_stay_hidden() {
         hidden.notice.text
     );
     assert!(
-        !matches!(hidden.route, Route::Requests),
+        !matches!(hidden.screen.route, Route::Requests),
         "no request inbox opens without interactions"
     );
 
@@ -9121,7 +9134,7 @@ async fn unsupported_usage_limits_explain_without_dispatching() {
     hidden
         .open_usage(&service, &mut effects)
         .expect("the usage panel still opens for local token figures");
-    assert!(matches!(hidden.route, Route::Usage));
+    assert!(matches!(hidden.screen.route, Route::Usage));
     match hidden.usage_limits_now() {
         Some(Err(reason)) => assert!(
             reason.contains("does not support"),
@@ -9179,7 +9192,7 @@ async fn unsupported_new_session_catalogs_stay_hidden() {
         "the new-session cycle refusal names the missing feature"
     );
     assert!(
-        !matches!(hidden.route, Route::Catalog(_)),
+        !matches!(hidden.screen.route, Route::Catalog(_)),
         "no new-session picker opens without its feature"
     );
 
@@ -9190,7 +9203,7 @@ async fn unsupported_new_session_catalogs_stay_hidden() {
         .open_new_catalog(crate::catalog::CatalogKind::Model)
         .expect("the model feature keeps the new-session picker");
     assert!(
-        matches!(shown.route, Route::Catalog(_)),
+        matches!(shown.screen.route, Route::Catalog(_)),
         "the new-session model picker opens when supported"
     );
     service.shutdown().await.expect("shut down fixture client");
@@ -9247,7 +9260,7 @@ async fn hidden_queue_refuses_keys_steer_and_recall() {
     let mut app = open_app_without_visible_capabilities(&mut service, session).await;
     let mut effects = JoinSet::new();
 
-    app.route = Route::Queue;
+    app.screen.route = Route::Queue;
     app.queue_key(
         &mut service,
         &mut effects,
@@ -9255,7 +9268,7 @@ async fn hidden_queue_refuses_keys_steer_and_recall() {
     )
     .expect("a hidden queue key is handled by refusal");
     assert!(
-        matches!(app.route, Route::Conversation),
+        matches!(app.screen.route, Route::Conversation),
         "the hidden queue panel closes on its first key"
     );
     assert!(
@@ -9326,7 +9339,7 @@ async fn cycle_effort_refuses_a_model_without_variants() {
         !app.composer.pending_models.contains_key(&session),
         "no model change is deferred"
     );
-    assert!(matches!(app.route, Route::Conversation));
+    assert!(matches!(app.screen.route, Route::Conversation));
     service.shutdown().await.expect("shut down fixture client");
 }
 
@@ -9473,7 +9486,7 @@ async fn a_bare_effort_opens_the_existing_picker_on_the_current_model() {
     let mut effects = JoinSet::new();
     submit_text(&mut app, &mut service, &mut effects, "/effort").await;
     assert!(
-        matches!(&app.route, Route::Catalog(picker) if matches!(
+        matches!(&app.screen.route, Route::Catalog(picker) if matches!(
             picker.scope(),
             crate::catalog::PickerScope::Session(key) if key == &session
         )),
@@ -9950,7 +9963,7 @@ fn focus_events_and_draft_deadlines_stay_out_of_the_visual_wakeup() {
     assert!(event_needs_draw(&crossterm::event::Event::FocusGained));
     assert!(!event_needs_draw(&crossterm::event::Event::FocusLost));
     let mut app = App::new(None, None);
-    app.route = Route::Conversation;
+    app.screen.route = Route::Conversation;
     app.activity.started = Some(Instant::now());
     assert!(app.activity_redraw().is_some());
     assert!(app.next_wakeup().is_some());

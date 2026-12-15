@@ -77,15 +77,15 @@ impl App {
         {
             self.activity.counters.renders = self.activity.counters.renders.saturating_add(1);
         }
-        self.frame_queued = None;
-        self.frame_goal_badge = None;
+        self.screen.frame_queued = None;
+        self.screen.frame_goal_badge = None;
         // The agent list is drawn from the retained parent jobs while
         // a child is displayed; reconcile them first so this frame
         // never paints a finished child as running (or misses a new
         // sibling). No-op without a retained parent.
         self.refresh_parent_jobs();
         let area = frame.area();
-        self.overlay_area = Rect::default();
+        self.screen.overlay_area = Rect::default();
         // Build the overlay body once, before any base paint, and
         // compute its height from that body. The base route then
         // paints its transcript into the rect the pure layout leaves
@@ -114,16 +114,16 @@ impl App {
                     overlay_rows: Some(rows),
                 },
             );
-            self.overlay_area = areas.overlay;
+            self.screen.overlay_area = areas.overlay;
         }
         // The base route is named explicitly instead of swapping
-        // `self.route` for the duration of the base paint: the
+        // `self.screen.route` for the duration of the base paint: the
         // foreground route stays put, so nothing downstream has to
         // guess which route is really on screen.
-        let base_kind = match self.overlay_base {
+        let base_kind = match self.screen.overlay_base {
             Some(super::OverlayBase::Conversation) => BaseKind::Conversation,
             Some(super::OverlayBase::Overview | super::OverlayBase::Blank) => BaseKind::Overview,
-            None => match self.route {
+            None => match self.screen.route {
                 Route::Overview => BaseKind::Overview,
                 Route::Conversation => BaseKind::Conversation,
                 _ => BaseKind::Other,
@@ -138,11 +138,11 @@ impl App {
         };
         self.render_base(frame, area, base_kind, &agent_rows, overlay_rows);
         if let Some(content) = &overlay_content {
-            super::overlay::paint_overlay(frame, self.overlay_area, content);
+            super::overlay::paint_overlay(frame, self.screen.overlay_area, content);
         }
         if overlay_rows.is_some() {
             // Footer clicks must not fire through a foreground popup.
-            self.footer_hits.clear();
+            self.screen.footer_hits.clear();
         }
     }
 
@@ -177,7 +177,7 @@ impl App {
             }
             if overlay_rows.is_some() {
                 // Overlay over this base: no footer row paints.
-                self.footer_hits.clear();
+                self.screen.footer_hits.clear();
             } else {
                 let footer_row = Rect::new(footer.x, footer.y, footer.width, 1);
                 self.render_footer(frame, footer_row);
@@ -215,7 +215,7 @@ impl App {
             Constraint::Length(rows.saturating_add(2)),
         ])
         .areas(area);
-        if self.fresh {
+        if self.screen.fresh {
             let header = self.welcome_lines(usize::from(list.width.saturating_sub(2)));
             let inset = Rect::new(
                 list.x.saturating_add(1),
@@ -266,7 +266,7 @@ impl App {
         let offset = row.saturating_sub(usize::from(input.height.saturating_sub(1)));
         if self.overview_editor.text().is_empty() {
             frame.render_widget(
-                Line::from(if self.fresh {
+                Line::from(if self.screen.fresh {
                     format!("working in {directory} · ← overview")
                 } else {
                     format!("New session in {directory}")
@@ -656,14 +656,14 @@ impl App {
 
     fn render_footer(&mut self, frame: &mut Frame<'_>, area: Rect) {
         // A blank new session is a conversation-to-be, not the session list.
-        let fresh = matches!(self.route, Route::Overview) && self.fresh;
-        let overview = matches!(self.route, Route::Overview) && !fresh;
+        let fresh = matches!(self.screen.route, Route::Overview) && self.screen.fresh;
+        let overview = matches!(self.screen.route, Route::Overview) && !fresh;
         // On the overview the footer shows what a new session would start
         // with, not the last opened session.
         let summary = self
             .session_summary()
-            .filter(|_| !matches!(self.route, Route::Overview));
-        let choosing = matches!(self.route, Route::Overview);
+            .filter(|_| !matches!(self.screen.route, Route::Overview));
+        let choosing = matches!(self.screen.route, Route::Overview);
         let status = if choosing {
             &self.new_snapshot
         } else {
@@ -730,7 +730,7 @@ impl App {
                 .or_else(|| summary.and_then(|item| item.model.as_ref()))
                 .or_else(|| choosing.then_some(self.new_choice.model.as_ref()).flatten()),
             state,
-            queued: match &self.frame_queued {
+            queued: match &self.screen.frame_queued {
                 Some(queue) => queue.pending_count(),
                 None => self
                     .queued_projection()
@@ -750,7 +750,7 @@ impl App {
         let right_segments = crate::footer::footer_right(&facts, area.width, left_cells_est);
         let mut parts = vec![Span::raw(" ")];
         let mut column = area.x + 1;
-        self.footer_hits.clear();
+        self.screen.footer_hits.clear();
         for (index, segment) in segments.iter().enumerate() {
             if index > 0 {
                 parts.push(Span::raw(" · ").fg(margarita_ui::theme::DIM));
@@ -769,7 +769,8 @@ impl App {
                 _ => Style::default().fg(margarita_ui::theme::DIM),
             };
             if let Some(action) = segment.action {
-                self.footer_hits
+                self.screen
+                    .footer_hits
                     .push((Rect::new(column, area.y, width, 1), action));
             }
             parts.push(Span::styled(safe_text(&segment.text), style));
@@ -807,7 +808,9 @@ impl App {
                         _ => Style::default().fg(margarita_ui::theme::DIM),
                     };
                     if let Some(action) = seg.action {
-                        self.footer_hits.push((Rect::new(rx, area.y, w, 1), action));
+                        self.screen
+                            .footer_hits
+                            .push((Rect::new(rx, area.y, w, 1), action));
                     }
                     rparts.push(Span::styled(safe_text(&seg.text), style));
                     rx += w;
@@ -858,7 +861,7 @@ impl App {
             .or_else(|| summary.and_then(|item| item.pending_model.as_ref()))
             .or_else(|| summary.and_then(|item| item.model.as_ref()))
             .or_else(|| {
-                (summary.is_none() && self.fresh)
+                (summary.is_none() && self.screen.fresh)
                     .then_some(self.new_choice.model.as_ref())
                     .flatten()
             })
@@ -874,7 +877,7 @@ impl App {
             .and_then(|item| item.pending_agent.clone())
             .or_else(|| summary.and_then(|item| item.agent.clone()))
             .or_else(|| {
-                (summary.is_none() && self.fresh)
+                (summary.is_none() && self.screen.fresh)
                     .then(|| self.new_choice.agent.clone())
                     .flatten()
             });
@@ -918,7 +921,7 @@ impl App {
 
     /// Whether the bottom overlay slot is open over the base route.
     pub(super) fn overlay_active(&self) -> bool {
-        self.overlay_base.is_some() || self.route_is_overlay()
+        self.screen.overlay_base.is_some() || self.route_is_overlay()
     }
 
     /// Server commands for Help rows (same filter as completion).
@@ -938,7 +941,7 @@ impl App {
     /// `Route::Overview` (session list) stays full-screen, out of scope.
     fn route_is_overlay(&self) -> bool {
         matches!(
-            self.route,
+            self.screen.route,
             Route::Help
                 | Route::Usage
                 | Route::Status
@@ -960,7 +963,7 @@ impl App {
     /// Builds the overlay content for the current route (C1-06),
     /// once per frame in `render`. `overlay_height_hint` is the
     /// pane height the permission body should plan for (see
-    /// `render`); it is not read back from `self.overlay_area`.
+    /// `render`); it is not read back from `self.screen.overlay_area`.
     fn overlay_content(
         &self,
         width: u16,
@@ -978,7 +981,7 @@ impl App {
             lines,
             scroll,
         };
-        match &self.route {
+        match &self.screen.route {
             Route::Help => {
                 let (commands, keys) = self.help_unavailable();
                 let rows = crate::help::rows(
@@ -994,7 +997,7 @@ impl App {
                     None,
                     vec!["↑/↓ to scroll".to_owned(), "esc to close".to_owned()],
                     lines,
-                    self.help_scroll,
+                    self.screen.help_scroll,
                 ))
             }
             Route::Usage => {
@@ -1023,7 +1026,7 @@ impl App {
                 None,
                 vec!["↑/↓ to scroll".to_owned(), "esc to close".to_owned()],
                 self.status_lines(),
-                self.status_scroll,
+                self.screen.status_scroll,
             )),
             Route::Catalog(picker) => Some(picker.overlay_lines(width)),
             Route::History(view) => Some(view.overlay_lines()),
@@ -1796,13 +1799,13 @@ impl App {
         } else {
             self.goal_badge()
         };
-        self.frame_goal_badge = Some(goal_badge.clone());
+        self.screen.frame_goal_badge = Some(goal_badge.clone());
         let has_notice = !overlay_open && (self.has_notice() || goal_badge.is_some());
         let (queued_lines, queued_count, completions) = if overlay_open {
             (Vec::new(), 0, Vec::new())
         } else {
             let queued = self.queued_projection();
-            self.frame_queued = queued.clone();
+            self.screen.frame_queued = queued.clone();
             let queued_lines = queued_lines(&queued);
             let queued_count = queued.as_ref().map_or(0, QueueProjection::pending_count);
             (queued_lines, queued_count, self.completion_items())
@@ -2246,8 +2249,8 @@ impl App {
                 let escape = "esc return";
                 format!("Viewing {title} · {escape}")
             });
-        let waiting_permission = if self.overlay_base.is_none()
-            && matches!(self.route, Route::Conversation)
+        let waiting_permission = if self.screen.overlay_base.is_none()
+            && matches!(self.screen.route, Route::Conversation)
             && self
                 .permissions
                 .requests
@@ -2284,8 +2287,8 @@ impl App {
             area.width.saturating_sub(2),
             area.height,
         );
-        let badge = if matches!(self.route, Route::Conversation) {
-            match &self.frame_goal_badge {
+        let badge = if matches!(self.screen.route, Route::Conversation) {
+            match &self.screen.frame_goal_badge {
                 Some(badge) => badge.clone(),
                 None => self.goal_badge(),
             }
@@ -3007,7 +3010,7 @@ mod tests {
         let mut terminal = Terminal::new(TestBackend::new(136, 44)).expect("test backend");
         let mut app = App::new(None, None);
         app.working_directory = r"C:\work\margarita".to_owned();
-        app.route = Route::Conversation;
+        app.screen.route = Route::Conversation;
         app.fresh_greeting = "hey!".to_owned();
         terminal
             .draw(|frame| app.render(frame))
@@ -3124,7 +3127,7 @@ mod tests {
         let mut terminal = Terminal::new(TestBackend::new(100, 24)).expect("test backend");
         let mut app = App::new(None, None);
         app.working_directory = "/work/margarita".to_owned();
-        app.fresh = false;
+        app.screen.fresh = false;
         app.overview_focused = false;
         terminal
             .draw(|frame| app.render(frame))
@@ -3150,7 +3153,7 @@ mod tests {
             let mut terminal =
                 Terminal::new(TestBackend::new(width, height)).expect("test backend");
             let mut app = App::new(None, None);
-            app.route = Route::Conversation;
+            app.screen.route = Route::Conversation;
             app.working_directory = "/work/margarita".to_owned();
             app.fresh_greeting = "hey!".to_owned();
             terminal
@@ -3188,7 +3191,7 @@ mod tests {
         let mut summary = summary_for(&session, "pending agent");
         summary.pending_agent = Some("plan".to_owned());
         let mut app = App::new(None, None);
-        app.route = Route::Conversation;
+        app.screen.route = Route::Conversation;
         app.conversation.session = Some(session);
         app.conversation.snapshot = Some(snapshot_with(summary));
         let mut terminal = Terminal::new(TestBackend::new(120, 24)).expect("test backend");
@@ -3205,7 +3208,7 @@ mod tests {
     fn footer_stays_one_row_and_degrades_without_overflow() {
         let mut terminal = Terminal::new(TestBackend::new(120, 24)).expect("test backend");
         let mut app = App::new(None, None);
-        app.route = Route::Conversation;
+        app.screen.route = Route::Conversation;
         terminal.draw(|frame| app.render(frame)).expect("draw wide");
         let footer = screen_row(terminal.backend().buffer(), 23);
         assert!(
@@ -3217,13 +3220,13 @@ mod tests {
             "absent spend is explicit: {footer:?}"
         );
         assert!(
-            app.footer_hits.iter().all(|(rect, _)| rect.y == 23),
+            app.screen.footer_hits.iter().all(|(rect, _)| rect.y == 23),
             "footer actions must stay in the single footer row"
         );
 
         let mut narrow = Terminal::new(TestBackend::new(40, 12)).expect("test backend");
         let mut narrow_app = App::new(None, None);
-        narrow_app.route = Route::Conversation;
+        narrow_app.screen.route = Route::Conversation;
         narrow
             .draw(|frame| narrow_app.render(frame))
             .expect("draw narrow");
@@ -3317,7 +3320,7 @@ mod tests {
             SessionId::try_new("ses_composer").expect("session"),
         );
         let mut app = App::new(None, None);
-        app.route = Route::Conversation;
+        app.screen.route = Route::Conversation;
         app.conversation.session = Some(session.clone());
         app.conversation.snapshot = Some(snapshot_with(summary_for(&session, "margarita-redo")));
         app.composer.drafts.insert(
@@ -3553,7 +3556,7 @@ mod tests {
             ),
         ]);
         let mut app = App::new(None, None);
-        app.route = Route::Conversation;
+        app.screen.route = Route::Conversation;
         app.conversation.session = Some(root.clone());
         app.conversation.snapshot = Some(Arc::new(snap));
         app.composer.drafts.insert(root.clone(), Draft::default());
@@ -3966,7 +3969,7 @@ mod tests {
         );
         let mut app = App::new(None, None);
         app.conversation.session = Some(session.clone());
-        app.route = Route::Conversation;
+        app.screen.route = Route::Conversation;
         app.changes_open = true;
         app.composer.drafts.insert(
             session.clone(),

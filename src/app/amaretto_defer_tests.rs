@@ -669,7 +669,7 @@ async fn open_rewind_picker(
     .expect("both turns load");
     submit_text(app, service, effects, "/rewind").await;
     assert!(
-        matches!(app.route, Route::Rewind(_)),
+        matches!(app.screen.route, Route::Rewind(_)),
         "the rewind picker opens (notice: {})",
         app.notice.text
     );
@@ -720,7 +720,7 @@ async fn rewind_conflict_retries_with_typed_force_on_amaretto() {
         .await
         .expect("stage rewind");
     drain_rewind_effects(&mut app, &mut service, &mut effects).await;
-    let staged = match &app.route {
+    let staged = match &app.screen.route {
         Route::Rewind(view) => view.staged().cloned(),
         _ => None,
     };
@@ -733,7 +733,7 @@ async fn rewind_conflict_retries_with_typed_force_on_amaretto() {
         .await
         .expect("commit rewind");
     drain_rewind_effects(&mut app, &mut service, &mut effects).await;
-    let conflict = match &app.route {
+    let conflict = match &app.screen.route {
         Route::Rewind(view) => view.conflict().map(<[String]>::to_vec),
         _ => None,
     };
@@ -759,7 +759,7 @@ async fn rewind_conflict_retries_with_typed_force_on_amaretto() {
         serde_json::json!(true),
         "the force retry reached the daemon with force set"
     );
-    let conflict = match &app.route {
+    let conflict = match &app.screen.route {
         Route::Rewind(view) => view.conflict().map(<[String]>::to_vec),
         _ => None,
     };
@@ -818,7 +818,7 @@ async fn conversation_only_rewind_stages_and_forks_on_amaretto() {
         .await
         .expect("stage conversation-only");
     drain_rewind_effects(&mut app, &mut service, &mut effects).await;
-    let staged = match &app.route {
+    let staged = match &app.screen.route {
         Route::Rewind(view) => view.staged().cloned(),
         _ => None,
     };

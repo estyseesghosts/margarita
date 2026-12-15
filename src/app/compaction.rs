@@ -120,7 +120,7 @@ impl App {
             accepted && draft.revision == revision
         });
         if self.conversation.session.as_ref() == Some(&session)
-            && matches!(self.route, Route::Conversation)
+            && matches!(self.screen.route, Route::Conversation)
         {
             match outcome.result {
                 Ok(CommandOutcome::Succeeded) => {

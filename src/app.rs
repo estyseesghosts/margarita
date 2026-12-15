@@ -14,6 +14,7 @@ pub(crate) mod overlay;
 mod permissions;
 mod persistence;
 mod queue;
+pub(crate) mod screen;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -64,7 +65,6 @@ use tokio::task::JoinSet;
 
 use crate::catalog::CatalogKind;
 
-use crate::catalog::CatalogPicker;
 use crate::changes::ChangesPanel;
 use crate::draft_store;
 use crate::editor::Editor;
@@ -78,47 +78,11 @@ use conversation::ParentConversation;
 use harness_api::ModelRef;
 use permissions::PendingInterrupt;
 
+pub(crate) use screen::OverlayBase;
+pub(crate) use screen::Route;
+
 /// Frame cadence of the inline activity spinner (`margarita/src/domain/throbber.ts:8`).
 const SPINNER_FRAME_MS: u64 = 150;
-
-enum Route {
-    Overview,
-    Conversation,
-    Help,
-    Queue,
-    Status,
-    Usage,
-    Search(Editor),
-    Export(Editor),
-    Jobs,
-    Requests,
-    Question(Box<QuestionView>),
-    Catalog(Box<CatalogPicker>),
-    History(Box<crate::history::HistoryView>),
-    Plan(Box<crate::plan::PlanView>),
-    Rewind(Box<crate::rewind::RewindView>),
-    Review(Box<crate::review::ReviewPicker>),
-    Permission(Box<PermissionScreen>),
-}
-
-/// The route a temporary bounded popup was opened over. Closing the popup
-/// restores exactly this route, including a blank new session's focus.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum OverlayBase {
-    Conversation,
-    Overview,
-    Blank,
-}
-
-impl OverlayBase {
-    /// The background route this base paints.
-    const fn route(self) -> Route {
-        match self {
-            Self::Conversation => Route::Conversation,
-            Self::Overview | Self::Blank => Route::Overview,
-        }
-    }
-}
 
 enum Completion {
     Prompt {
@@ -603,14 +567,11 @@ struct NewLocationDefaults {
 
 struct App {
     composer: composer::Composer,
+    screen: screen::Screen,
     conversation: conversation::Conversation,
     persistence: persistence::Persistence,
     permissions: permissions::Permissions,
     activity: activity::Activity,
-    route: Route,
-    /// Set while a bounded popup owns the foreground; it names the route the
-    /// popup was opened over so Esc restores it exactly.
-    overlay_base: Option<OverlayBase>,
     working_directory: String,
     overview: SessionOverviewView,
     overview_editor: Editor,
@@ -618,10 +579,6 @@ struct App {
     overview_literal: bool,
     overview_project: Option<(LocationKey, ServerId)>,
     overview_focused: bool,
-    /// Launched without a session: show a blank new session in the launch
-    /// directory (welcome header and prompt) instead of the session list.
-    /// The session is only created on the server when the first prompt is sent.
-    fresh: bool,
     /// The agent and model a blank new session will start with: the last
     /// session's here (else on this server), or the server's own default
     /// when there is none. Changed with the usual keys before it exists.
@@ -665,12 +622,6 @@ struct App {
     /// was built from and the commands themselves.
     slash_cache_key: u64,
     slash_cache: Vec<String>,
-    /// Per-frame queued projection computed by the conversation paint,
-    /// reused by the footer segment in the same frame.
-    frame_queued: Option<crate::queues::QueueProjection>,
-    /// Per-frame goal badge computed by the conversation paint, reused
-    /// by the notice row in the same frame.
-    frame_goal_badge: Option<Option<(String, bool)>>,
     /// One stable greeting per session for the process lifetime, plus the
     /// recent picks it avoids repeating (`GreetingSelector`).
     greetings: BTreeMap<SessionKey, String>,
@@ -685,14 +636,6 @@ struct App {
     /// without a completion cannot name its session, so this is the only way
     /// to release the draft it holds.
     settling: BTreeMap<tokio::task::Id, Settling>,
-    /// The bottom overlay rect painted this frame (C1-05), or zero-sized
-    /// when no overlay is open. Mouse routing tests against it.
-    overlay_area: Rect,
-    /// Painted footer segments and the actions bound to them, rebuilt each
-    /// frame after width degradation so a click only hits what is visible.
-    footer_hits: Vec<(Rect, crate::footer::FooterAction)>,
-    detailed: bool,
-    search: String,
     changes: ChangesPanel,
     changes_open: bool,
     changes_focused: bool,
@@ -730,10 +673,6 @@ struct App {
     child_listing_failures: u32,
     /// The first idle Ctrl+C arms exit; only a second press quits.
     exit_armed: bool,
-    /// Scroll offset of the help list.
-    help_scroll: usize,
-    /// Scroll offset of the status overlay body.
-    status_scroll: usize,
 }
 
 fn arc_ptr_eq<T: ?Sized>(left: &Arc<T>, right: &Arc<T>) -> bool {
@@ -909,8 +848,8 @@ pub(crate) async fn run(
     // A blank launch still owns the selected server: overview creation and
     // restart recovery capture their navigation intent against it.
     if launch.overview {
-        app.route = Route::Overview;
-        app.fresh = false;
+        app.screen.route = Route::Overview;
+        app.screen.fresh = false;
     }
     if let Some(notice) = launch.notice {
         app.notice_info(notice);
@@ -1311,8 +1250,6 @@ impl App {
     fn new(initial: Option<SessionKey>, storage: Option<storage_redb::StorageHandle>) -> Self {
         let fresh = initial.is_none();
         Self {
-            route: Route::Overview,
-            overlay_base: None,
             working_directory: String::new(),
             overview: SessionOverviewView::new(),
             overview_editor: Editor::new(),
@@ -1320,7 +1257,6 @@ impl App {
             overview_literal: false,
             overview_project: None,
             overview_focused: fresh,
-            fresh,
             new_choice: NewChoice::default(),
             new_choice_target: None,
             new_choices: BTreeMap::new(),
@@ -1342,20 +1278,15 @@ impl App {
             changes_covering: false,
             slash_cache_key: 0,
             slash_cache: Vec::new(),
-            frame_queued: None,
-            frame_goal_badge: None,
             activity: activity::Activity::new(),
             permissions: permissions::Permissions::new(),
             persistence: persistence::Persistence::new(storage),
             conversation: conversation::Conversation::new(),
+            screen: screen::Screen::new(fresh),
             composer: composer::Composer::new(),
             submitted: BTreeMap::new(),
             compaction_requests: BTreeSet::new(),
             settling: BTreeMap::new(),
-            overlay_area: Rect::default(),
-            footer_hits: Vec::new(),
-            detailed: false,
-            search: String::new(),
             changes: ChangesPanel::new(),
             changes_open: false,
             changes_focused: false,
@@ -1363,8 +1294,6 @@ impl App {
             queue: queue::Queue::new(),
             notice: Notice::default(),
             exit_armed: false,
-            help_scroll: 0,
-            status_scroll: 0,
             notice_shown: None,
             greetings: BTreeMap::new(),
             recent_greetings: Vec::new(),
@@ -1433,7 +1362,7 @@ impl App {
         {
             self.permissions.pending_interrupts.clear();
             self.close_changes();
-            self.close_overlay();
+            self.screen.close_overlay();
             self.queue.reset();
         }
         if let Some(session) = &self.conversation.session {
@@ -1442,7 +1371,7 @@ impl App {
             if previous != current {
                 self.refresh_dirty = true;
             }
-            if previous != current && matches!(self.route, Route::Conversation) {
+            if previous != current && matches!(self.screen.route, Route::Conversation) {
                 if let Some(notice) = current.and_then(compaction::notice) {
                     if matches!(
                         current,
@@ -1484,14 +1413,14 @@ impl App {
         if resolved {
             self.refresh_dirty = true;
         }
-        if resolved && matches!(self.route, Route::Question(_) | Route::Permission(_)) {
-            self.close_overlay();
+        if resolved && matches!(self.screen.route, Route::Question(_) | Route::Permission(_)) {
+            self.screen.close_overlay();
         }
         // Present a foreground request when it first arrives, but never take
         // the reader out of a typed prompt or an open overlay.
         if !resolved
-            && matches!(self.route, Route::Conversation)
-            && self.overlay_base.is_none()
+            && matches!(self.screen.route, Route::Conversation)
+            && self.screen.overlay_base.is_none()
             && self
                 .composer
                 .draft_is_empty(self.conversation.session.as_ref())
@@ -1558,7 +1487,7 @@ impl App {
                 self.activity.done_line = self.make_done_line();
             }
         }
-        if matches!(self.route, Route::Jobs) {
+        if matches!(self.screen.route, Route::Jobs) {
             self.refresh_jobs();
         }
         self.sync_child_watch(service).await;
@@ -1598,7 +1527,7 @@ impl App {
         service: &mut ClientService,
         effects: &mut JoinSet<Completion>,
     ) -> Result<CtrlC> {
-        let conversation = matches!(self.route, Route::Conversation);
+        let conversation = matches!(self.screen.route, Route::Conversation);
         let running = conversation
             && matches!(
                 self.session_activity(),
@@ -1700,7 +1629,7 @@ impl App {
     /// Rows the overlay body can show this frame (five fixed chrome rows
     /// around it); one before the first paint, so clamps stay safe.
     fn overlay_body_rows(&self) -> usize {
-        usize::from(self.overlay_area.height.saturating_sub(5)).max(1)
+        usize::from(self.screen.overlay_area.height.saturating_sub(5)).max(1)
     }
 
     /// Highest useful Help scroll offset: last line at the body's bottom.
@@ -1722,8 +1651,8 @@ impl App {
                 keys: &hidden_keys,
             },
         );
-        let width = if self.overlay_area.width > 0 {
-            self.overlay_area.width
+        let width = if self.screen.overlay_area.width > 0 {
+            self.screen.overlay_area.width
         } else {
             self.conversation.transcript_area.width
         };
@@ -1847,35 +1776,35 @@ impl App {
                     }
                 }
                 (SettlingKind::RewindPreview { ticket }, Some(session)) => {
-                    if let Route::Rewind(view) = &mut self.route {
+                    if let Route::Rewind(view) = &mut self.screen.route {
                         if view.review().session() == session {
                             view.fail_preview(&ticket, "preview task failed".to_owned());
                         }
                     }
                 }
                 (SettlingKind::RewindStage, Some(session)) => {
-                    if let Route::Rewind(view) = &mut self.route {
+                    if let Route::Rewind(view) = &mut self.screen.route {
                         if view.review().session() == session {
                             view.finish_stage();
                         }
                     }
                 }
                 (SettlingKind::RewindCommit, Some(session)) => {
-                    if let Route::Rewind(view) = &mut self.route {
+                    if let Route::Rewind(view) = &mut self.screen.route {
                         if view.review().session() == session {
                             view.finish_commit();
                         }
                     }
                 }
                 (SettlingKind::RewindClear, Some(session)) => {
-                    if let Route::Rewind(view) = &mut self.route {
+                    if let Route::Rewind(view) = &mut self.screen.route {
                         if view.review().session() == session {
                             view.finish_clear();
                         }
                     }
                 }
                 (SettlingKind::RewindRemove, Some(session)) => {
-                    if let Route::Rewind(view) = &mut self.route {
+                    if let Route::Rewind(view) = &mut self.screen.route {
                         if view.review().session() == session {
                             view.finish_remove();
                         }
@@ -2019,21 +1948,23 @@ impl App {
         // the overlay owns the base) never reach the conversation.
         let at = ratatui::layout::Position::new(mouse.column, mouse.row);
         let in_overlay = self.overlay_active()
-            && !self.overlay_area.is_empty()
-            && self.overlay_area.contains(at);
+            && !self.screen.overlay_area.is_empty()
+            && self.screen.overlay_area.contains(at);
         if in_overlay {
             // C1-05: no row clicks yet (C3 adds them). Wheel inside the
             // overlay scrolls Help, the proving content.
             if let Some(rows) = wheel_rows(mouse.kind) {
                 self.conversation.selection = None;
-                if matches!(self.route, Route::Help) {
+                if matches!(self.screen.route, Route::Help) {
                     if rows > 0 {
-                        self.help_scroll = self
+                        self.screen.help_scroll = self
+                            .screen
                             .help_scroll
                             .saturating_add(rows as usize)
                             .min(self.help_scroll_max());
                     } else {
-                        self.help_scroll = self
+                        self.screen.help_scroll = self
+                            .screen
                             .help_scroll
                             .saturating_sub(rows.unsigned_abs() as usize);
                     }
@@ -2109,7 +2040,7 @@ impl App {
             }
             kind => {
                 if let Some(rows) = wheel_rows(kind) {
-                    if matches!(self.route, Route::Conversation) && !self.changes_focused {
+                    if matches!(self.screen.route, Route::Conversation) && !self.changes_focused {
                         self.conversation.selection = None;
                         self.conversation.transcript.scroll(
                             rows,
@@ -2166,6 +2097,7 @@ impl App {
             return;
         }
         let footer = self
+            .screen
             .footer_hits
             .iter()
             .find(|(rect, _)| {
@@ -2185,7 +2117,7 @@ impl App {
             && column < area.x.saturating_add(area.width)
             && row >= area.y
             && row < area.y.saturating_add(area.height);
-        if matches!(self.route, Route::Conversation) && !self.changes_focused && inside {
+        if matches!(self.screen.route, Route::Conversation) && !self.changes_focused && inside {
             if self.conversation.transcript.pill_at(column, row) {
                 self.conversation.transcript.jump_to_tail();
             } else {
@@ -2201,7 +2133,7 @@ impl App {
             .chars()
             .filter(|&ch| !ch.is_control() || ch == '\n' || ch == '\t')
             .collect();
-        match &mut self.route {
+        match &mut self.screen.route {
             Route::Search(editor) | Route::Export(editor) => {
                 editor.insert(&text.replace(['\n', '\t'], " "));
             }
@@ -2642,7 +2574,7 @@ impl App {
     /// smoothing step scales with the time since the last stall paint,
     /// so a stalled frame rate cannot stall the fade itself.
     fn activity_redraw(&self) -> Option<Duration> {
-        if !matches!(self.route, Route::Conversation)
+        if !matches!(self.screen.route, Route::Conversation)
             || !self.focused
             || self.changes_covering
             || self.permission().is_some()
@@ -2692,7 +2624,7 @@ impl App {
         let _ = self
             .conversation
             .transcript
-            .apply(active, self.detailed, outputs);
+            .apply(active, self.screen.detailed, outputs);
     }
 
     /// Synchronous part of opening a session: flush the draft being left,
@@ -2745,11 +2677,11 @@ impl App {
         self.close_changes();
         self.conversation.snapshot = service.snapshot(session.server());
         self.conversation.session = Some(session.clone());
-        self.search.clear();
+        self.screen.search.clear();
         // Opening a session leaves any overlay behind, Jobs panel
         // included: a stale base would keep the mouse gated forever.
-        self.overlay_base = None;
-        self.route = Route::Conversation;
+        self.screen.overlay_base = None;
+        self.screen.route = Route::Conversation;
         self.conversation.transcript.reset();
         self.project();
         self.notice.clear();
@@ -3160,12 +3092,12 @@ impl App {
             match key.code {
                 // `← overview`: leave the blank new session for the list.
                 KeyCode::Left | KeyCode::Esc | KeyCode::Up
-                    if self.fresh && self.overview_editor.text().is_empty() =>
+                    if self.screen.fresh && self.overview_editor.text().is_empty() =>
                 {
-                    self.fresh = false;
+                    self.screen.fresh = false;
                     self.overview_focused = false;
                 }
-                KeyCode::Esc | KeyCode::Up if !self.fresh => self.overview_focused = false,
+                KeyCode::Esc | KeyCode::Up if !self.screen.fresh => self.overview_focused = false,
                 KeyCode::Enter if key.modifiers.contains(KeyModifiers::SHIFT) => {
                     self.edit_overview(|editor| editor.insert("\n"));
                 }
@@ -3197,7 +3129,7 @@ impl App {
                 _ => {}
             }
         } else if key.code == KeyCode::Esc && self.conversation.session.is_some() {
-            self.route = Route::Conversation;
+            self.screen.route = Route::Conversation;
         } else if let KeyCode::Char(character) = key.code {
             if !key
                 .modifiers
@@ -3281,7 +3213,7 @@ impl App {
             return Ok(());
         };
         if self.conversation.session.as_ref() != Some(&initial.session)
-            || !matches!(self.route, Route::Conversation)
+            || !matches!(self.screen.route, Route::Conversation)
         {
             self.send_new_draft = None;
             return Ok(());
@@ -3597,17 +3529,20 @@ impl App {
     }
 
     fn find(&mut self, reverse: bool) {
-        if self.search.trim().is_empty() {
+        if self.screen.search.trim().is_empty() {
             return;
         }
         if self
             .conversation
             .transcript
-            .find_next(&self.search, reverse)
+            .find_next(&self.screen.search, reverse)
         {
             self.notice.clear();
         } else {
-            self.notice_info(format!("No match in loaded transcript · {}", self.search));
+            self.notice_info(format!(
+                "No match in loaded transcript · {}",
+                self.screen.search
+            ));
         }
     }
 
@@ -3827,7 +3762,7 @@ impl App {
         effects: &mut JoinSet<Completion>,
         key: KeyEvent,
     ) -> Result<()> {
-        let Route::Question(question) = &mut self.route else {
+        let Route::Question(question) = &mut self.screen.route else {
             return Ok(());
         };
         let action = question.handle_key(key);
@@ -3837,7 +3772,7 @@ impl App {
         match action {
             QuestionAction::DismissRequested => {
                 let Route::Question(question) =
-                    std::mem::replace(&mut self.route, Route::Conversation)
+                    std::mem::replace(&mut self.screen.route, Route::Conversation)
                 else {
                     return Ok(());
                 };
@@ -3847,7 +3782,7 @@ impl App {
                 // Dismissing closes the overlay like Esc on a permission:
                 // leaving the overlay base set would keep overlay_active
                 // true over the conversation and gate the mouse.
-                self.close_overlay();
+                self.screen.close_overlay();
             }
             QuestionAction::CancelRequested if key.kind == KeyEventKind::Press => {
                 // Guard on the form's own session, not the displayed
@@ -3877,7 +3812,7 @@ impl App {
                         .coordinator_mut()
                         .prepare_form_cancel(&displayed, form)?;
                     self.permissions.interaction_pending.insert(session.clone());
-                    self.close_overlay();
+                    self.screen.close_overlay();
                     self.permissions.requests.close();
                     let guard_session = session.clone();
                     let task = effects.spawn(async move {
@@ -3898,7 +3833,7 @@ impl App {
                         .coordinator_mut()
                         .prepare_location_form_cancel(form)?;
                     self.permissions.interaction_pending.insert(session.clone());
-                    self.close_overlay();
+                    self.screen.close_overlay();
                     self.permissions.requests.close();
                     let guard_session = session.clone();
                     let task = effects.spawn(async move {
@@ -4019,24 +3954,24 @@ impl App {
         let form = self.permissions.requests.form(key).cloned();
         let location = self.permissions.requests.location_form(key).cloned();
         if let Some(permission) = permission {
-            self.base_for_overlay();
-            self.route = Route::Permission(Box::new(PermissionScreen::new(permission)));
+            self.screen.base_for_overlay();
+            self.screen.route = Route::Permission(Box::new(PermissionScreen::new(permission)));
         } else if let Some(form) = form {
-            self.base_for_overlay();
+            self.screen.base_for_overlay();
             let question = self
                 .permissions
                 .requests
                 .take_question(key)
                 .unwrap_or_else(|| QuestionView::new(form));
-            self.route = Route::Question(Box::new(question));
+            self.screen.route = Route::Question(Box::new(question));
         } else if let Some(location) = location {
-            self.base_for_overlay();
+            self.screen.base_for_overlay();
             let question = self
                 .permissions
                 .requests
                 .take_question(key)
                 .unwrap_or_else(|| QuestionView::for_location(location));
-            self.route = Route::Question(Box::new(question));
+            self.screen.route = Route::Question(Box::new(question));
         }
     }
 
@@ -4045,7 +3980,7 @@ impl App {
         match key.code {
             KeyCode::Esc | KeyCode::F(4) => {
                 self.permissions.requests.close();
-                self.close_overlay();
+                self.screen.close_overlay();
             }
             KeyCode::Up => self
                 .permissions
@@ -4077,11 +4012,11 @@ impl App {
         key: KeyEvent,
     ) -> Result<()> {
         if key.code == KeyCode::Esc {
-            let Route::Permission(permission) = &self.route else {
+            let Route::Permission(permission) = &self.screen.route else {
                 return Ok(());
             };
             let key = crate::requests::permission_key(&permission.view);
-            self.close_overlay();
+            self.screen.close_overlay();
             self.permissions.requests.dismiss_key(key);
             return Ok(());
         }
@@ -4094,7 +4029,7 @@ impl App {
         if self.permissions.interaction_pending.contains(&session) {
             return Ok(());
         }
-        let Route::Permission(permission) = &mut self.route else {
+        let Route::Permission(permission) = &mut self.screen.route else {
             return Ok(());
         };
         let page = 10usize;
@@ -4145,7 +4080,7 @@ impl App {
                 !current.stale && current.target == view.target && current.request == view.request
             })
         }) {
-            self.close_overlay();
+            self.screen.close_overlay();
             anyhow::bail!("Permission request changed");
         }
         let anchor = Self::ownership_anchor(
@@ -4159,7 +4094,7 @@ impl App {
             .coordinator_mut()
             .prepare_permission_reply(&anchor, &view, reply)?;
         self.permissions.interaction_pending.insert(session.clone());
-        self.close_overlay();
+        self.screen.close_overlay();
         self.permissions.requests.close();
         let guard_session = session.clone();
         let task = effects.spawn(async move {

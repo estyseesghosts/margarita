@@ -325,7 +325,7 @@ impl App {
                 let mut defer_local_clear = false;
                 match command {
                     LocalInvocation::Transcript => {
-                        self.detailed = !self.detailed;
+                        self.screen.detailed = !self.screen.detailed;
                         self.project();
                     }
                     LocalInvocation::Diff => self.request_changes(service, effects, None)?,
@@ -345,13 +345,13 @@ impl App {
                     }
                     LocalInvocation::Sessions => {
                         self.overview.select_session(&session);
-                        self.route = Route::Overview;
+                        self.screen.route = Route::Overview;
                     }
-                    LocalInvocation::Help => self.open_help(),
+                    LocalInvocation::Help => self.screen.open_help(),
                     LocalInvocation::Queue => self.open_queue(),
                     LocalInvocation::Export => {
-                        self.base_for_overlay();
-                        self.route = Route::Export(Editor::new())
+                        self.screen.base_for_overlay();
+                        self.screen.route = Route::Export(Editor::new())
                     }
                     LocalInvocation::Status => self.open_status(service, effects)?,
                     LocalInvocation::Usage => self.open_usage(service, effects)?,
@@ -372,11 +372,11 @@ impl App {
                                 identity::LocationKey::try_new(summary.location.clone()).ok()
                             })
                             .map(|location| (location, session.server()));
-                        self.fresh = true;
+                        self.screen.fresh = true;
                         self.overview_focused = true;
                         self.fresh_greeting =
                             margarita_ui::welcome::greeting(&self.recent_greetings);
-                        self.route = Route::Overview;
+                        self.screen.route = Route::Overview;
                     }
                     LocalInvocation::Fork => {
                         self.mutate(
@@ -1406,8 +1406,8 @@ impl App {
             self.notice_info(reason);
             return Ok(());
         }
-        self.overlay_base = Some(super::OverlayBase::Conversation);
-        self.route = Route::Catalog(Box::new(picker));
+        self.screen.overlay_base = Some(super::OverlayBase::Conversation);
+        self.screen.route = Route::Catalog(Box::new(picker));
         Ok(())
     }
 
@@ -1437,7 +1437,7 @@ impl App {
             .context("the session’s server is detached")?
             .clone();
         let destination = PathBuf::from(path);
-        self.close_overlay();
+        self.screen.close_overlay();
         self.notice_info("Exporting transcript…");
         effects.spawn(async move {
             let text = match export::export(handle, target, destination).await {
@@ -1834,9 +1834,9 @@ impl App {
     /// Whether a new session's agent and model are being chosen: in the
     /// blank new session, or anywhere on the overview.
     pub(super) fn choosing_new(&self) -> bool {
-        self.fresh
-            || matches!(self.route, Route::Overview)
-            || matches!(&self.route, Route::Catalog(picker) if matches!(picker.scope(), PickerScope::New(_)))
+        self.screen.fresh
+            || matches!(self.screen.route, Route::Overview)
+            || matches!(&self.screen.route, Route::Catalog(picker) if matches!(picker.scope(), PickerScope::New(_)))
     }
 
     pub(super) fn sync_new_location(&mut self, service: &ClientService) {
@@ -2142,12 +2142,12 @@ impl App {
 
     pub(super) fn open_new_catalog(&mut self, kind: CatalogKind) -> Result<()> {
         let picker = self.new_picker(kind)?;
-        self.overlay_base = Some(if self.fresh {
+        self.screen.overlay_base = Some(if self.screen.fresh {
             super::OverlayBase::Blank
         } else {
             super::OverlayBase::Overview
         });
-        self.route = Route::Catalog(Box::new(picker));
+        self.screen.route = Route::Catalog(Box::new(picker));
         Ok(())
     }
 
@@ -2235,7 +2235,7 @@ impl App {
         effects: &mut JoinSet<Completion>,
         action: crate::footer::FooterAction,
     ) -> Result<()> {
-        if matches!(self.route, Route::Overview) {
+        if matches!(self.screen.route, Route::Overview) {
             return match action {
                 crate::footer::FooterAction::AgentPicker => {
                     self.open_new_catalog(CatalogKind::Agent)
@@ -2449,8 +2449,8 @@ impl App {
             return;
         }
         self.refresh_jobs();
-        self.base_for_overlay();
-        self.route = Route::Jobs;
+        self.screen.base_for_overlay();
+        self.screen.route = Route::Jobs;
     }
 
     /// Opens the request inbox (F4, `/requests`), or explains in one
@@ -2472,8 +2472,8 @@ impl App {
         {
             self.notice_info("No request is waiting for input.");
         } else {
-            self.base_for_overlay();
-            self.route = Route::Requests;
+            self.screen.base_for_overlay();
+            self.screen.route = Route::Requests;
         }
     }
 
@@ -2515,62 +2515,9 @@ impl App {
                 picker.select_agent(&pending);
             }
         }
-        self.overlay_base = Some(super::OverlayBase::Conversation);
-        self.route = Route::Catalog(Box::new(picker));
+        self.screen.overlay_base = Some(super::OverlayBase::Conversation);
+        self.screen.route = Route::Catalog(Box::new(picker));
         Ok(())
-    }
-
-    /// Opens Help on the bottom overlay slot over the current route.
-    /// Sets `overlay_base` from the current route if unset (C1-06).
-    pub(super) fn base_for_overlay(&mut self) {
-        if self.overlay_base.is_none() {
-            self.overlay_base = Some(match self.route {
-                Route::Conversation => super::OverlayBase::Conversation,
-                Route::Overview => {
-                    if self.fresh {
-                        super::OverlayBase::Blank
-                    } else {
-                        super::OverlayBase::Overview
-                    }
-                }
-                _ => super::OverlayBase::Conversation,
-            });
-        }
-    }
-
-    pub(super) fn open_help(&mut self) {
-        self.base_for_overlay();
-        self.help_scroll = 0;
-        self.route = Route::Help;
-    }
-
-    /// Restores the route a bounded popup was opened over.
-    pub(super) fn close_overlay(&mut self) {
-        let base = self.overlay_base.take();
-        if let Some(base) = base {
-            self.route = base.route();
-        } else if matches!(
-            self.route,
-            Route::Help
-                | Route::Usage
-                | Route::Status
-                | Route::Catalog(_)
-                | Route::History(_)
-                | Route::Plan(_)
-                | Route::Rewind(_)
-                | Route::Review(_)
-                | Route::Queue
-                | Route::Requests
-                | Route::Question(_)
-                | Route::Permission(_)
-                | Route::Jobs
-                | Route::Search(_)
-                | Route::Export(_)
-        ) {
-            // Directly-set overlay route (tests, foreground request):
-            // closing returns to the conversation.
-            self.route = Route::Conversation;
-        }
     }
 
     /// The authoritative usage projection for the open session, only while the
@@ -2635,9 +2582,9 @@ impl App {
             .session
             .clone()
             .context("select a session first")?;
-        self.overlay_base = Some(super::OverlayBase::Conversation);
-        self.status_scroll = 0;
-        self.route = Route::Status;
+        self.screen.overlay_base = Some(super::OverlayBase::Conversation);
+        self.screen.status_scroll = 0;
+        self.screen.route = Route::Status;
         let Some(snapshot) = service.snapshot(session.server()) else {
             return Ok(());
         };
@@ -2702,8 +2649,8 @@ impl App {
             }
             anyhow::bail!("native review is unavailable: {reason}");
         }
-        self.overlay_base = Some(super::OverlayBase::Conversation);
-        self.route = Route::Review(Box::default());
+        self.screen.overlay_base = Some(super::OverlayBase::Conversation);
+        self.screen.route = Route::Review(Box::default());
         Ok(true)
     }
 
@@ -2715,20 +2662,20 @@ impl App {
         key: KeyEvent,
     ) -> Result<()> {
         let action = {
-            let Route::Review(picker) = &mut self.route else {
+            let Route::Review(picker) = &mut self.screen.route else {
                 return Ok(());
             };
             picker.handle_key(key)
         };
         match action {
-            crate::review::ReviewAction::Cancel => self.close_overlay(),
+            crate::review::ReviewAction::Cancel => self.screen.close_overlay(),
             crate::review::ReviewAction::Unhandled | crate::review::ReviewAction::Moved => {}
             crate::review::ReviewAction::Accept => {
                 if key.kind != KeyEventKind::Press {
                     return Ok(());
                 }
                 let target = {
-                    let Route::Review(picker) = &self.route else {
+                    let Route::Review(picker) = &self.screen.route else {
                         return Ok(());
                     };
                     picker.target()
@@ -2764,7 +2711,7 @@ impl App {
                     .handle(session.server())
                     .cloned()
                     .context("the harness is not attached")?;
-                self.close_overlay();
+                self.screen.close_overlay();
                 self.notice_info("Starting native review…");
                 let target_session = session.clone();
                 effects.spawn(async move {
@@ -2804,8 +2751,8 @@ impl App {
             .session
             .clone()
             .context("open a session to read usage")?;
-        self.overlay_base = Some(super::OverlayBase::Conversation);
-        self.route = Route::Usage;
+        self.screen.overlay_base = Some(super::OverlayBase::Conversation);
+        self.screen.route = Route::Usage;
         self.conversation.usage_limits = None;
         if let Some(reason) = self.feature_reason(harness_api::Feature::UsageLimits) {
             self.conversation.usage_limits = Some(super::UsageLimitView {
@@ -2860,8 +2807,8 @@ impl App {
             .map(|item| item.body.clone())
             .collect();
         let title = active.key.session().as_str().to_owned();
-        self.overlay_base = Some(super::OverlayBase::Conversation);
-        self.route = Route::History(Box::new(HistoryView::new(entries, title)));
+        self.screen.overlay_base = Some(super::OverlayBase::Conversation);
+        self.screen.route = Route::History(Box::new(HistoryView::new(entries, title)));
         Ok(())
     }
 
@@ -2872,16 +2819,16 @@ impl App {
         key: KeyEvent,
     ) -> Result<()> {
         let action = {
-            let Route::History(view) = &mut self.route else {
+            let Route::History(view) = &mut self.screen.route else {
                 return Ok(());
             };
             view.handle_key(key)
         };
         match action {
-            HistoryAction::Cancel => self.close_overlay(),
+            HistoryAction::Cancel => self.screen.close_overlay(),
             HistoryAction::Accept if key.kind == KeyEventKind::Press => {
                 let selected = {
-                    let Route::History(view) = &self.route else {
+                    let Route::History(view) = &self.screen.route else {
                         return Ok(());
                     };
                     view.selected().map(str::to_owned)
@@ -2892,7 +2839,7 @@ impl App {
                         true
                     });
                 }
-                self.close_overlay();
+                self.screen.close_overlay();
             }
             _ => {}
         }
@@ -2970,8 +2917,8 @@ impl App {
         view.set_conversation_only_offered(
             target_rewind_model(service, &session) == harness_api::RewindModel::ForkCheckpoint,
         );
-        self.overlay_base = Some(super::OverlayBase::Conversation);
-        self.route = Route::Rewind(Box::new(view));
+        self.screen.overlay_base = Some(super::OverlayBase::Conversation);
+        self.screen.route = Route::Rewind(Box::new(view));
         self.start_rewind_preview(service, effects)?;
         Ok(())
     }
@@ -2985,12 +2932,12 @@ impl App {
         // Dispatch against the picker's session, as Stage does: the open
         // conversation is not proof the picker still reviews it.
         let session = {
-            let Route::Rewind(view) = &self.route else {
+            let Route::Rewind(view) = &self.screen.route else {
                 return Ok(());
             };
             view.review().session().clone()
         };
-        let Route::Rewind(view) = &mut self.route else {
+        let Route::Rewind(view) = &mut self.screen.route else {
             return Ok(());
         };
         if view.mode() != RewindMode::Staged {
@@ -3038,7 +2985,7 @@ impl App {
         key: KeyEvent,
     ) -> Result<()> {
         let action = {
-            let Route::Rewind(view) = &mut self.route else {
+            let Route::Rewind(view) = &mut self.screen.route else {
                 return Ok(());
             };
             view.handle_key(key)
@@ -3047,13 +2994,13 @@ impl App {
             RewindAction::Moved => self.start_rewind_preview(service, effects)?,
             RewindAction::Stage => {
                 let boundary = {
-                    let Route::Rewind(view) = &self.route else {
+                    let Route::Rewind(view) = &self.screen.route else {
                         return Ok(());
                     };
                     view.stageable_boundary()
                 };
                 let Some(boundary) = boundary else {
-                    if let Route::Rewind(view) = &mut self.route {
+                    if let Route::Rewind(view) = &mut self.screen.route {
                         view.set_status(
                             "The file preview must be shown before staging.".to_owned(),
                             None,
@@ -3062,14 +3009,14 @@ impl App {
                     return Ok(());
                 };
                 let target_session = {
-                    let Route::Rewind(view) = &self.route else {
+                    let Route::Rewind(view) = &self.screen.route else {
                         return Ok(());
                     };
                     view.review().session().clone()
                 };
                 let rewind_model = target_rewind_model(service, &target_session);
                 {
-                    let Route::Rewind(view) = &mut self.route else {
+                    let Route::Rewind(view) = &mut self.screen.route else {
                         return Ok(());
                     };
                     if view.files_choice() == FilesChoice::ConversationOnly
@@ -3083,7 +3030,7 @@ impl App {
                     }
                 }
                 if !client_core::RewindRoute::from_model(rewind_model).uses_backend_stage() {
-                    if let Route::Rewind(view) = &mut self.route {
+                    if let Route::Rewind(view) = &mut self.screen.route {
                         view.set_status(
                             "rewind is unavailable on this harness: it reports no staged rewind model"
                                 .to_owned(),
@@ -3093,7 +3040,7 @@ impl App {
                     return Ok(());
                 }
                 let prepared = {
-                    let Route::Rewind(view) = &mut self.route else {
+                    let Route::Rewind(view) = &mut self.screen.route else {
                         return Ok(());
                     };
                     let options = match view.files_choice() {
@@ -3123,11 +3070,11 @@ impl App {
                     }
                 };
                 if let Some(prepared) = prepared {
-                    let Route::Rewind(view) = &self.route else {
+                    let Route::Rewind(view) = &self.screen.route else {
                         return Ok(());
                     };
                     let session = view.review().session().clone();
-                    if let Route::Rewind(view) = &mut self.route {
+                    if let Route::Rewind(view) = &mut self.screen.route {
                         view.set_status("Staging the selected revert…".to_owned(), None);
                         view.begin_stage();
                     }
@@ -3156,7 +3103,7 @@ impl App {
                 // Force, with the files mode the stage was made under:
                 // a conversation-only stage retries as conversation-only.
                 let (options, owner) = {
-                    let Route::Rewind(view) = &self.route else {
+                    let Route::Rewind(view) = &self.screen.route else {
                         return Ok(());
                     };
                     let owner = view.review().session().clone();
@@ -3172,7 +3119,7 @@ impl App {
                 };
                 if target_rewind_model(service, &owner) != harness_api::RewindModel::ForkCheckpoint
                 {
-                    if let Route::Rewind(view) = &mut self.route {
+                    if let Route::Rewind(view) = &mut self.screen.route {
                         view.refuse_with_status(
                             "Forced rewind retry is available only on fork-checkpoint harnesses."
                                 .to_owned(),
@@ -3184,7 +3131,7 @@ impl App {
             }
             RewindAction::Clear => {
                 let session = {
-                    let Route::Rewind(view) = &self.route else {
+                    let Route::Rewind(view) = &self.screen.route else {
                         return Ok(());
                     };
                     view.review().session().clone()
@@ -3192,7 +3139,7 @@ impl App {
                 let prepared = service
                     .coordinator_mut()
                     .prepare_revert_clear_reported(&session)?;
-                if let Route::Rewind(view) = &mut self.route {
+                if let Route::Rewind(view) = &mut self.screen.route {
                     view.begin_clear();
                 }
                 let settling_session = session.clone();
@@ -3213,13 +3160,13 @@ impl App {
             }
             RewindAction::Remove => {
                 let session = {
-                    let Route::Rewind(view) = &self.route else {
+                    let Route::Rewind(view) = &self.screen.route else {
                         return Ok(());
                     };
                     view.review().session().clone()
                 };
                 let before = {
-                    let Route::Rewind(view) = &self.route else {
+                    let Route::Rewind(view) = &self.screen.route else {
                         return Ok(());
                     };
                     view.review()
@@ -3234,7 +3181,7 @@ impl App {
                     client_core::PendingHistoryRevert::new(target.clone(), before.clone())
                         .confirm(&target);
                 let Some((target, before)) = confirmed else {
-                    if let Route::Rewind(view) = &mut self.route {
+                    if let Route::Rewind(view) = &mut self.screen.route {
                         view.set_status(
                             "The conversation changed; nothing was removed.".to_owned(),
                             None,
@@ -3248,7 +3195,7 @@ impl App {
                     .handle(session.server())
                     .context("the session’s server is detached")?
                     .clone();
-                if let Route::Rewind(view) = &mut self.route {
+                if let Route::Rewind(view) = &mut self.screen.route {
                     view.set_status("Removing the selected turns…".to_owned(), None);
                     view.begin_remove();
                 }
@@ -3270,7 +3217,7 @@ impl App {
             }
             RewindAction::Cancel => {
                 let staged = {
-                    let Route::Rewind(view) = &self.route else {
+                    let Route::Rewind(view) = &self.screen.route else {
                         return Ok(());
                     };
                     view.staged().cloned()
@@ -3279,16 +3226,16 @@ impl App {
                     // A clear must not race an in-flight commit; keep
                     // the picker (and its stage) open instead.
                     let committing =
-                        matches!(&self.route, Route::Rewind(view) if view.committing());
+                        matches!(&self.screen.route, Route::Rewind(view) if view.committing());
                     if committing {
-                        if let Route::Rewind(view) = &mut self.route {
+                        if let Route::Rewind(view) = &mut self.screen.route {
                             let staged = staged.clone();
                             view.set_status("Committing the staged revert…".to_owned(), staged);
                         }
                         return Ok(());
                     }
                     let session = {
-                        let Route::Rewind(view) = &self.route else {
+                        let Route::Rewind(view) = &self.screen.route else {
                             return Ok(());
                         };
                         view.review().session().clone()
@@ -3299,7 +3246,7 @@ impl App {
                     let close_after = esc_clear_should_close(true, prepared.is_ok());
                     match prepared {
                         Ok(prepared) => {
-                            if let Route::Rewind(view) = &mut self.route {
+                            if let Route::Rewind(view) = &mut self.screen.route {
                                 view.begin_clear();
                             }
                             let settling_session = session.clone();
@@ -3322,7 +3269,7 @@ impl App {
                             // Preparation failed: keep the picker (and the
                             // staged revert) open and say why, instead of
                             // closing over a live stage with no notice.
-                            if let Route::Rewind(view) = &mut self.route {
+                            if let Route::Rewind(view) = &mut self.screen.route {
                                 let staged = staged.clone();
                                 view.set_status(error.to_string(), staged);
                             }
@@ -3331,7 +3278,7 @@ impl App {
                         Err(_) => {}
                     }
                 }
-                self.close_overlay();
+                self.screen.close_overlay();
             }
             RewindAction::Unhandled => {}
         }
@@ -3388,7 +3335,7 @@ impl App {
         options: Option<harness_api::RewindOptions>,
     ) -> Result<()> {
         let staged = {
-            let Route::Rewind(view) = &self.route else {
+            let Route::Rewind(view) = &self.screen.route else {
                 return Ok(());
             };
             view.staged().cloned()
@@ -3397,7 +3344,7 @@ impl App {
             return Ok(());
         };
         let session = {
-            let Route::Rewind(view) = &self.route else {
+            let Route::Rewind(view) = &self.screen.route else {
                 return Ok(());
             };
             view.review().session().clone()
@@ -3410,7 +3357,7 @@ impl App {
                 .coordinator_mut()
                 .prepare_revert_commit_reported(&session, boundary.clone())?,
         };
-        if let Route::Rewind(view) = &mut self.route {
+        if let Route::Rewind(view) = &mut self.screen.route {
             view.set_status(
                 "Committing the staged revert…".to_owned(),
                 Some(boundary.clone()),
@@ -3524,14 +3471,14 @@ Reply with the numbered steps only; do not start working yet.";
         session: &SessionKey,
         notice: Notice,
     ) {
-        self.overlay_base = Some(super::OverlayBase::Conversation);
-        self.route = Route::Plan(Box::new(PlanView::new(
+        self.screen.overlay_base = Some(super::OverlayBase::Conversation);
+        self.screen.route = Route::Plan(Box::new(PlanView::new(
             PlanState::Loading,
             self.session_summary()
                 .map_or_else(String::new, |summary| summary.title.clone()),
         )));
         let Some(storage) = self.persistence.storage.clone() else {
-            if let Route::Plan(view) = &mut self.route {
+            if let Route::Plan(view) = &mut self.screen.route {
                 view.set_state(PlanState::Missing);
             }
             return;
@@ -3646,25 +3593,25 @@ Reply with the numbered steps only; do not start working yet.";
         effects: &mut JoinSet<Completion>,
         key: KeyEvent,
     ) -> Result<()> {
-        let Route::Catalog(picker) = &mut self.route else {
+        let Route::Catalog(picker) = &mut self.screen.route else {
             return Ok(());
         };
         if let PickerScope::New(_) = picker.scope() {
             match picker.handle_key(key) {
-                PickerAction::Cancel => self.close_overlay(),
+                PickerAction::Cancel => self.screen.close_overlay(),
                 PickerAction::Accept if key.kind == KeyEventKind::Press => {
-                    let picker = std::mem::replace(&mut self.route, Route::Overview);
+                    let picker = std::mem::replace(&mut self.screen.route, Route::Overview);
                     if let Route::Catalog(picker) = picker {
                         self.choose_new(&picker)?;
                     }
-                    self.close_overlay();
+                    self.screen.close_overlay();
                 }
                 _ => {}
             }
             return Ok(());
         }
         match picker.handle_key(key) {
-            PickerAction::Cancel => self.close_overlay(),
+            PickerAction::Cancel => self.screen.close_overlay(),
             PickerAction::Accept if key.kind == KeyEventKind::Press => {
                 let PickerScope::Session(session) = picker.scope().clone() else {
                     return Ok(());
@@ -3694,7 +3641,7 @@ Reply with the numbered steps only; do not start working yet.";
                         });
                     }
                 }
-                self.close_overlay();
+                self.screen.close_overlay();
             }
             _ => {}
         }
@@ -3725,7 +3672,7 @@ Reply with the numbered steps only; do not start working yet.";
             if let Err(error) = self.open(service, session.clone()).await {
                 self.notice_error(error.to_string());
             } else {
-                self.fresh = false;
+                self.screen.fresh = false;
                 if let Some(draft) = draft {
                     match self
                         .stage_initial_prompt(
@@ -4009,7 +3956,7 @@ Reply with the numbered steps only; do not start working yet.";
                 notice,
             } => {
                 if self.conversation.session.as_ref() == Some(&session) {
-                    if let Route::Plan(view) = &mut self.route {
+                    if let Route::Plan(view) = &mut self.screen.route {
                         view.set_state(state);
                     } else if !notice.is_empty() {
                         self.notice = notice;
@@ -4017,7 +3964,7 @@ Reply with the numbered steps only; do not start working yet.";
                 }
             }
             Completion::RewindPreview { ticket, result } => {
-                if let Route::Rewind(view) = &mut self.route {
+                if let Route::Rewind(view) = &mut self.screen.route {
                     view.review_mut().finish_preview(&ticket, result);
                 }
             }
@@ -4053,9 +4000,9 @@ Reply with the numbered steps only; do not start working yet.";
                 // A completion answers the session it was dispatched for.
                 // Mutating another session's open picker would stage a
                 // foreign boundary there, or clear its in-flight commit.
-                let view_matches = matches!(&self.route, Route::Rewind(view) if view.review().session() == &session);
+                let view_matches = matches!(&self.screen.route, Route::Rewind(view) if view.review().session() == &session);
                 if view_matches {
-                    if let Route::Rewind(view) = &mut self.route {
+                    if let Route::Rewind(view) = &mut self.screen.route {
                         if commit_failed {
                             view.finish_commit();
                         }
@@ -4113,16 +4060,16 @@ Reply with the numbered steps only; do not start working yet.";
                 }
             }
             Completion::HistoryRevert { session, result } => {
-                if matches!(&self.route, Route::Rewind(view) if view.review().session() == &session)
+                if matches!(&self.screen.route, Route::Rewind(view) if view.review().session() == &session)
                 {
-                    if let Route::Rewind(view) = &mut self.route {
+                    if let Route::Rewind(view) = &mut self.screen.route {
                         view.finish_remove();
                     }
                 }
                 if self.conversation.session.as_ref() == Some(&session) {
                     match result {
                         Ok(runtime::SessionMutationOutcome::Succeeded) => {
-                            self.close_overlay();
+                            self.screen.close_overlay();
                             self.notice_info("Turns removed. Files were not changed.");
                         }
                         Ok(
@@ -4316,8 +4263,8 @@ Reply with the numbered steps only; do not start working yet.";
                 if self.conversation.session.as_ref() == Some(&session) {
                     match result.result {
                         Ok(InteractionReplyOutcome::Settled) => {
-                            if matches!(self.route, Route::Question(_)) {
-                                self.close_overlay();
+                            if matches!(self.screen.route, Route::Question(_)) {
+                                self.screen.close_overlay();
                             }
                             self.notice_info("Reply recorded");
                         }
