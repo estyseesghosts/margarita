@@ -94,8 +94,10 @@ or select a session in the overview. The legacy URL, directory and optional
 session ID positional form also works. Use the overview composer to start and
 send a prompt in the selected project. F7 opens an empty session there. For an explicitly trusted HTTP endpoint, add
 `--allow-plaintext` before the URL. Set `MARGARITA_PASSWORD` and optionally
-`MARGARITA_USERNAME` for Basic authentication on the primary endpoint. Repeat `--also <url>` before
-the primary URL to include other servers that do not require authentication.
+`MARGARITA_USERNAME` for Basic authentication: the same environment
+credential is attached to the primary endpoint and to every explicit
+`--also` endpoint. Repeat `--also <url>` before the primary URL to include
+additional servers alongside it.
 The overview groups their sessions by project.
 
 Use `--print "your prompt"` to print the confirmed response
@@ -231,9 +233,10 @@ application pin, an inherited model and the server default; an explicit CLI or
 picker choice is never replaced. Confirmed model choices are also appended to
 the shared per-server recent list, though Margarita does not bind a separate key
 to cycle it. A bare `/effort` opens the existing model picker on the current
-model's variants. `/diff` reads the whole session; `/diff turn` starts at the
-newest loaded user message and falls back to the whole session with a notice
-when there is none.
+model's variants. A bare `/diff` reads the server's newest turn; `/diff turn`
+starts at the newest loaded user message and falls back to the newest turn
+with a notice when there is none. `/diff working` and `/diff all` ask the
+server for that named scope instead.
 
 `/model` and `/agent` open bounded, searchable popups over the conversation.
 Typing narrows by provider, model, display name or variant; Enter applies only
