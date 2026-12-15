@@ -1,5 +1,11 @@
 # Repair docs: Amaretto documentation and honest capability gating
 
+Historical note, 2026-12-15 (audit2 #35): this note records the
+repair as it landed. Its capability claims about Amaretto are stale:
+the current backend advertises inbox, rewind and jobs. The gating it
+describes was and remains capability-driven, so read the harness
+names below as the shapes at repair time, not as current support.
+
 Margarita claimed OpenCode and Codex only, in the README, in BUILD.md
 and in the parity matrix, while `--harness amaretto` already attached to
 a running daemon. The UI also opened panels a harness could only
@@ -17,17 +23,20 @@ ephemerally to the daemon already running at its default socket
 set and is a directory, otherwise
 `<state dir>/run/amaretto-daemon.sock`). When no daemon is running the
 refusal names the socket it checked. Margarita never starts, stops or
-configures the daemon, and the ephemeral attachment persists nothing.
+configures the daemon. The ephemeral attachment saves no profile;
+its server identity is deterministic per socket path, so repeat
+launches reuse the same storage database instead of minting a fresh
+one each time.
 `--print` and `--json` stay OpenCode-only.
 
 ## What the UI now hides, and on what evidence
 
 The queue panel, preview, footer count and steer, recall and remove
 actions appear only under the server inbox feature, or from a
-published durable local queue. Amaretto advertises no server inbox,
-but the local queue is not Codex-specific: the runtime queues locally
+published durable local queue. A harness without a server inbox is
+not the only shape that queues locally: the runtime queues locally
 for every harness without an inbox (`queues_locally()` is exactly
-`!supports(Feature::Inbox)`), so a prompt sent while busy on Amaretto
+`!supports(Feature::Inbox)`), so a prompt sent while busy there
 can land in the durable local queue and the panel then correctly
 appears for it. Until a prompt has queued that way, `/queue` refuses
 in one line and nothing queue-shaped is painted.
@@ -36,13 +45,13 @@ in one line and nothing queue-shaped is painted.
 `/revert` is history-only turn removal and needs that operation:
 Codex advertises history revert, OpenCode advertises staged rewind
 instead, and the existing test pins `/revert` refusing on OpenCode.
-Amaretto advertises neither, so both pickers stay hidden there. The
+A harness advertising neither keeps both pickers hidden. The
 gate therefore follows the operation each mode performs, not one
 feature for both names.
 
 The jobs panel behind F12, the footer shell and agent counts and
-their manage action appear only under the jobs feature. Amaretto and
-Codex advertise no jobs, so none of that is painted there.
+their manage action appear only under the jobs feature. A harness
+without that feature paints none of that.
 
 The variant picker, a bare `/effort` and the effort keys appear only
 when the current model has variants in the loaded catalog. A model

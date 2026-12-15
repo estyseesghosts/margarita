@@ -1,10 +1,10 @@
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod amaretto_defer_tests;
 mod compaction;
 pub(crate) mod draw;
 mod input;
 mod layout;
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod live_tests;
 mod operations;
 pub(crate) mod overlay;
@@ -797,6 +797,11 @@ struct App {
     /// the catalog has not listed yet, so discovering one takes an
     /// explicit ask; this bounds how often refresh asks.
     parent_children_listed_at: Option<Instant>,
+    /// Consecutive `list_children` failures for the watched root,
+    /// reset on success (audit2 #109); logged on the first failure
+    /// and every 60th after that so a persistently failing listing
+    /// is visible without flooding the log.
+    child_listing_failures: u32,
     /// Server files matching the `@reference` being typed: the query they
     /// answer, the query last asked for, and the entries.
     mention_files: (String, String, Vec<harness_api::FsEntry>),
@@ -944,6 +949,19 @@ fn select_launch_server(app: &mut App, service: &mut ClientService, server: Serv
             "Could not select the launch server · {error} (details in margarita.log)"
         ));
     }
+}
+
+/// Grace granted to the exit flush before effects are aborted
+/// (audit2 #113): a 2-second base plus 50 ms per flushed draft/model
+/// write, capped at 10 seconds. A write blocked on the storage
+/// queue drains as the worker works through queued entries, so the
+/// budget scales with how much was flushed instead of being a flat
+/// 2 seconds that a full queue could outlast.
+fn exit_flush_grace(flushed_writes: usize) -> Duration {
+    let millis = 2_000u64
+        .saturating_add((flushed_writes as u64).saturating_mul(50))
+        .min(10_000);
+    Duration::from_millis(millis)
 }
 
 pub(crate) async fn run(
@@ -1134,13 +1152,25 @@ pub(crate) async fn run(
     crate::log::append(&format!("event loop ended: {loop_reason}"));
     // Flush pending drafts (bounded, so a quick exit cannot hang) before
     // retiring unfinished operations; the registry stops its client
-    // workers after the terminal is restored.
+    // workers after the terminal is restored. The grace scales with
+    // the number of writes flushed (see `exit_flush_grace`); writes
+    // already queued in storage survive an abort, but a write still
+    // blocked on sending into a full queue does not, so a timeout
+    // with writes outstanding is logged instead of silent.
+    let flushed_writes = app.draft_saves.len() + app.pending_model_saves.len();
     app.flush_due_drafts(&mut effects, true);
     app.flush_pending_models(&mut effects);
-    let _ = tokio::time::timeout(Duration::from_secs(2), async {
+    let grace = exit_flush_grace(flushed_writes);
+    let timed_out = tokio::time::timeout(grace, async {
         while effects.join_next().await.is_some() {}
     })
-    .await;
+    .await
+    .is_err();
+    if timed_out && flushed_writes > 0 {
+        crate::log::append(&format!(
+            "exit flush timed out after {grace:?} with {flushed_writes} draft/model writes outstanding; aborting remaining effects"
+        ));
+    }
     effects.abort_all();
     while effects.join_next().await.is_some() {}
     Ok(())
@@ -1406,6 +1436,7 @@ impl App {
             agent_hits: Vec::new(),
             watched_root: None,
             parent_children_listed_at: None,
+            child_listing_failures: 0,
         }
     }
 
@@ -1797,6 +1828,7 @@ impl App {
             + usize::from(
                 self.pending_models.contains_key(&summary.key) || summary.pending_model.is_some(),
             )
+            + usize::from(summary.pending_agent.is_some())
             + usize::from(
                 self.permission_policy
                     .as_ref()
@@ -1839,6 +1871,23 @@ impl App {
                 })
                 .and_then(|summary| summary.pending_model.clone())
         })
+    }
+
+    /// The agent that applies to `session`'s next message: the
+    /// daemon-reported pending agent (deferred mid-turn or recorded by
+    /// another client), else nothing. Mirrors
+    /// [`Self::effective_pending_model`]; there is no local deferred
+    /// agent choice to outrank it.
+    fn effective_pending_agent(&self, session: &SessionKey) -> Option<String> {
+        self.snapshot
+            .as_ref()
+            .and_then(|snapshot| {
+                snapshot
+                    .sessions
+                    .iter()
+                    .find(|summary| summary.key == *session)
+            })
+            .and_then(|summary| summary.pending_agent.clone())
     }
 
     /// Handles a failed background task: cancellations are expected
@@ -3401,7 +3450,26 @@ impl App {
     /// parent (Amaretto), and the runtime drops a listing that races a
     /// catalog refresh, so this asks again on each update until they appear.
     /// A harness that lists children in its main catalog never triggers it.
-    async fn list_missing_children(&self, service: &ClientService) {
+    /// Records one `list_children` outcome (audit2 #109). Failures are
+    /// counted and logged on the first and every 60th consecutive
+    /// failure; success resets the count. The listing is re-polled
+    /// regardless, so this only adds visibility.
+    fn record_child_listing(&mut self, root: &SessionKey, result: Result<(), String>) {
+        match result {
+            Ok(()) => self.child_listing_failures = 0,
+            Err(error) => {
+                self.child_listing_failures = self.child_listing_failures.saturating_add(1);
+                let count = self.child_listing_failures;
+                if count == 1 || count.is_multiple_of(60) {
+                    crate::log::append(&format!(
+                        "list_children failed for {root:?}: {error} ({count} consecutive)"
+                    ));
+                }
+            }
+        }
+    }
+
+    async fn list_missing_children(&mut self, service: &ClientService) {
         let Some(root) = self.watched_root.clone() else {
             return;
         };
@@ -3426,7 +3494,12 @@ impl App {
             .handle(root.server())
             .cloned()
         {
-            let _ = handle.list_children(root).await;
+            let result = handle
+                .list_children(root.clone())
+                .await
+                .map(|_| ())
+                .map_err(|error| error.to_string());
+            self.record_child_listing(&root, result);
         }
     }
 
@@ -3458,7 +3531,12 @@ impl App {
                             .handle(root.server())
                             .cloned()
                         {
-                            let _ = handle.list_children(root).await;
+                            let result = handle
+                                .list_children(root.clone())
+                                .await
+                                .map(|_| ())
+                                .map_err(|error| error.to_string());
+                            self.record_child_listing(&root, result);
                         }
                     }
                 }
@@ -3781,6 +3859,10 @@ impl App {
                     return Ok(());
                 };
                 self.requests.stash_question(request_key, *question);
+                // Dismissing closes the overlay like Esc on a permission:
+                // leaving the overlay base set would keep overlay_active
+                // true over the conversation and gate the mouse.
+                self.close_overlay();
             }
             QuestionAction::CancelRequested
                 if key.kind == KeyEventKind::Press
@@ -4502,6 +4584,7 @@ mod tests {
         if let Route::Question(question) = &mut app.route {
             question.insert_text("kept");
         }
+        app.overlay_base = Some(super::OverlayBase::Conversation);
         let mut effects = JoinSet::new();
         app.key(
             &mut service,
@@ -4513,6 +4596,10 @@ mod tests {
         .await
         .expect("dismiss the form");
         assert!(matches!(app.route, Route::Conversation));
+        assert_eq!(
+            app.overlay_base, None,
+            "dismissing a question form must not leak the overlay base"
+        );
         assert!(effects.is_empty(), "dismissing sends nothing");
 
         app.key(
@@ -7674,6 +7761,31 @@ mod tests {
     }
 
     #[test]
+    fn exit_flush_grace_scales_with_flushed_writes() {
+        assert_eq!(super::exit_flush_grace(0), Duration::from_secs(2));
+        assert_eq!(super::exit_flush_grace(20), Duration::from_secs(3));
+        assert_eq!(
+            super::exit_flush_grace(usize::MAX),
+            Duration::from_secs(10),
+            "the grace is capped so a quick exit still cannot hang"
+        );
+    }
+
+    #[test]
+    fn child_listing_failures_are_counted_and_reset() {
+        let session = SessionKey::new(
+            ServerId::new(),
+            SessionId::try_new("ses_listing").expect("fixture id"),
+        );
+        let mut app = App::new(None, None);
+        app.record_child_listing(&session, Err("boom".to_owned()));
+        app.record_child_listing(&session, Err("boom".to_owned()));
+        assert_eq!(app.child_listing_failures, 2);
+        app.record_child_listing(&session, Ok(()));
+        assert_eq!(app.child_listing_failures, 0, "success resets the count");
+    }
+
+    #[test]
     fn a_closed_update_channel_is_reported_not_silent() {
         let error = super::service_stopped_error();
         assert_eq!(error.to_string(), "the client service stopped unexpectedly");
@@ -8624,6 +8736,30 @@ mod tests {
             app.effective_pending_model(&session),
             Some(local),
             "a local deferred choice outranks the daemon record"
+        );
+    }
+
+    #[test]
+    fn the_daemon_pending_agent_is_read() {
+        let server = ServerId::new();
+        let session = SessionKey::new(
+            server,
+            SessionId::try_new("ses_pending_agent").expect("fixture id"),
+        );
+        let mut summary = pending_summary(&session, runtime::SessionActivity::Idle, None);
+        summary.agent = Some("build".to_owned());
+        summary.pending_agent = Some("plan".to_owned());
+        let mut app = App::new(None, None);
+        app.session = Some(session.clone());
+        app.snapshot = Some(pending_snapshot(
+            server,
+            identity::ConnectionEpoch::INITIAL,
+            vec![summary],
+        ));
+        assert_eq!(
+            app.effective_pending_agent(&session),
+            Some("plan".to_owned()),
+            "the daemon-reported pending agent is read"
         );
     }
 
@@ -11665,8 +11801,7 @@ mod tests {
         service.shutdown().await.expect("shut down fixture client");
     }
 
-    /// An app over the fake server with every capability unsupported,
-    /// the Amaretto shape for inbox, rewind and jobs.
+    /// An app over the fake server with every capability unsupported.
     async fn app_without_capabilities(service: &ClientService, session: SessionKey) -> super::App {
         let snapshot = service
             .ready_snapshot(session.server())
@@ -12040,7 +12175,7 @@ mod tests {
         unsupported.capabilities = runtime::Capabilities::default();
         assert!(
             App::queue_shown(&unsupported, &local),
-            "a published durable local queue stays visible with no inbox feature (the Codex and busy-Amaretto shape)"
+            "a published durable local queue stays visible with no inbox feature"
         );
         assert!(
             !App::queue_shown(&unsupported, &server),

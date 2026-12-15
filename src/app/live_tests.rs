@@ -1,6 +1,13 @@
 //! Live streaming and command-output surfaces over the fake Amaretto
 //! daemon: frames broadcast on the wire fold into the snapshot live
 //! state, paint in the conversation, and clear when the turn ends.
+//!
+//! Windows waiver (2026-12-15, audit2 #41): every test here drives
+//! the fake daemon over a Unix-domain socket, and the Amaretto
+//! backend transport is Unix-only, so the whole module is gated to
+//! Unix at the top of this file. Windows therefore runs none of
+//! these tests. Revisit when fake-amaretto grows a Windows transport.
+#![cfg(unix)]
 
 use std::time::Duration;
 

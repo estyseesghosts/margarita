@@ -1487,6 +1487,9 @@ impl App {
             .snapshot(session.server())
             .context("waiting for the server snapshot")?;
         let mut picker = CatalogPicker::from_snapshot(&snapshot, &session, CatalogKind::Agent)?;
+        if let Some(pending) = self.effective_pending_agent(&session) {
+            picker.select_agent(&pending);
+        }
         picker.step(delta);
         let CatalogChoice::Agent { id, .. } = picker
             .selected_if_current(&snapshot, Some(&session))
@@ -2432,6 +2435,11 @@ impl App {
         let mut picker = CatalogPicker::from_snapshot(snapshot, session, kind)?;
         if let Some(pending) = self.effective_pending_model(session) {
             picker.select_model(&pending);
+        }
+        if kind == CatalogKind::Agent {
+            if let Some(pending) = self.effective_pending_agent(session) {
+                picker.select_agent(&pending);
+            }
         }
         self.overlay_base = Some(super::OverlayBase::Conversation);
         self.route = Route::Catalog(Box::new(picker));

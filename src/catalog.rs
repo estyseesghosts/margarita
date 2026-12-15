@@ -223,6 +223,18 @@ impl CatalogPicker {
         }
     }
 
+    /// Starts the selection on `agent`, e.g. a deferred switch waiting
+    /// for the next message, so the picker and agent cycling continue
+    /// from it.
+    pub fn select_agent(&mut self, agent: &str) {
+        if let Some(index) = self.entries.iter().position(
+            |entry| matches!(&entry.choice, CatalogChoice::Agent { id, .. } if id == agent),
+        ) {
+            self.selected = Some(index);
+            self.reveal();
+        }
+    }
+
     /// Starts the selection on `model` with its variants visible, for a bare
     /// `/effort`. The model's default row (`variant: None`) clears an explicit
     /// override exactly as it does in the shared catalog.
