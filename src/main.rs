@@ -327,7 +327,25 @@ async fn main() -> Result<()> {
     }
     .await;
     let shutdown = service.shutdown().await;
-    result.and(shutdown.map(|_| ()))
+    let (result, shutdown_error) = combine_run_and_shutdown(result, shutdown);
+    if let Some(error) = shutdown_error {
+        crate::log::append(&format!("shutdown failed after the run failed: {error}"));
+    }
+    result
+}
+
+/// Combines the run outcome with the shutdown outcome without discarding
+/// either: a shutdown failure is always returned alongside (as the
+/// secondary error) so the caller can report it even when the run
+/// already failed, instead of Result::and dropping it.
+fn combine_run_and_shutdown<T>(
+    result: Result<()>,
+    shutdown: Result<T>,
+) -> (Result<()>, Option<anyhow::Error>) {
+    match (result, shutdown) {
+        (Err(run_error), Err(shutdown_error)) => (Err(run_error), Some(shutdown_error)),
+        (run_result, shutdown_result) => (run_result.and(shutdown_result.map(|_| ())), None),
+    }
 }
 
 fn primary_is_remote(locality: client_core::ServerLocality) -> bool {
@@ -361,18 +379,21 @@ fn endpoint_id(endpoint: &ServerEndpoint) -> ServerId {
 
 pub(crate) fn state_directory() -> Result<PathBuf> {
     if let Some(directory) = env::var_os("MARGARITA_STATE_DIR") {
-        return Ok(PathBuf::from(directory));
+        return startup::require_absolute_path(PathBuf::from(directory), "MARGARITA_STATE_DIR");
     }
     if cfg!(windows) {
-        return env::var_os("LOCALAPPDATA")
-            .map(|path| PathBuf::from(path).join("margarita"))
-            .context("set LOCALAPPDATA or MARGARITA_STATE_DIR");
+        let base =
+            env::var_os("LOCALAPPDATA").context("set LOCALAPPDATA or MARGARITA_STATE_DIR")?;
+        return startup::require_absolute_path(PathBuf::from(base), "LOCALAPPDATA")
+            .map(|path| path.join("margarita"));
     }
-    env::var_os("XDG_STATE_HOME")
-        .map(PathBuf::from)
-        .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/state")))
-        .map(|path| path.join("margarita"))
-        .context("set XDG_STATE_HOME, HOME, or MARGARITA_STATE_DIR")
+    if let Some(base) = env::var_os("XDG_STATE_HOME") {
+        return startup::require_absolute_path(PathBuf::from(base), "XDG_STATE_HOME")
+            .map(|path| path.join("margarita"));
+    }
+    let home = env::var_os("HOME").context("set XDG_STATE_HOME, HOME, or MARGARITA_STATE_DIR")?;
+    startup::require_absolute_path(PathBuf::from(home), "HOME")
+        .map(|path| path.join(".local/state").join("margarita"))
 }
 
 async fn run_terminal(
@@ -411,17 +432,25 @@ async fn run_terminal(
         Ok(true)
     );
     if enhanced {
-        crossterm::execute!(
-            io::stdout(),
-            crossterm::event::PushKeyboardEnhancementFlags(
-                crossterm::event::KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES,
-            )
-        )?;
-        guard.enhanced = true;
+        push_keyboard_enhancement(&mut guard)?;
     }
     let result = app::run(&mut terminal, service, server, location, launch, storage).await;
     drop(guard);
     result
+}
+
+/// Records the push on the guard before writing it, so a write that lands
+/// but fails to flush still pops the flags on drop instead of leaking
+/// them into the shell. The caller still propagates the write error;
+/// the guard's drop is what repairs the terminal.
+fn push_keyboard_enhancement<W: io::Write>(guard: &mut TerminalGuard<W>) -> io::Result<()> {
+    guard.enhanced = true;
+    crossterm::execute!(
+        guard.writer,
+        crossterm::event::PushKeyboardEnhancementFlags(
+            crossterm::event::KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES,
+        )
+    )
 }
 
 struct TerminalGuard<W: io::Write> {
@@ -452,8 +481,10 @@ impl<W: io::Write> Drop for TerminalGuard<W> {
 
 #[cfg(test)]
 mod tests {
+    use super::combine_run_and_shutdown;
     use super::credential_from_password;
     use super::primary_is_remote;
+    use super::push_keyboard_enhancement;
     use super::TerminalGuard;
     use super::PRINT_UNSUPPORTED_MESSAGE;
     use client_core::ServerLocality;
@@ -499,6 +530,82 @@ mod tests {
         .expect("expected sequences encode");
         assert_eq!(*written.borrow(), expected, "teardown sequences in order");
         assert!(restored.get(), "the restore hook ran on drop");
+    }
+
+    struct FailingFlushWriter(Rc<RefCell<Vec<u8>>>);
+
+    impl io::Write for FailingFlushWriter {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.borrow_mut().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Err(io::Error::other("flush refused"))
+        }
+    }
+
+    #[test]
+    fn a_failed_keyboard_push_flush_still_pops_on_drop() {
+        let written = Rc::new(RefCell::new(Vec::new()));
+        let mut guard = TerminalGuard {
+            writer: FailingFlushWriter(written.clone()),
+            enhanced: false,
+            restore: None,
+        };
+        let result = push_keyboard_enhancement(&mut guard);
+        assert!(result.is_err(), "the flush failure propagates");
+        assert!(guard.enhanced, "the attempt is recorded before writing");
+        drop(guard);
+        let mut expected: Vec<u8> = Vec::new();
+        crossterm::execute!(
+            expected,
+            crossterm::event::PushKeyboardEnhancementFlags(
+                crossterm::event::KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES,
+            ),
+            crossterm::event::PopKeyboardEnhancementFlags,
+            DisableMouseCapture,
+            DisableBracketedPaste
+        )
+        .expect("expected sequences encode");
+        assert_eq!(
+            *written.borrow(),
+            expected,
+            "drop pops the flags the failed push may have landed"
+        );
+    }
+
+    #[test]
+    fn a_shutdown_error_survives_an_already_failed_run() {
+        let (result, shutdown_error) = combine_run_and_shutdown::<Vec<String>>(
+            Err(anyhow::anyhow!("run failed")),
+            Err(anyhow::anyhow!("shutdown failed")),
+        );
+        assert_eq!(
+            result.expect_err("the run error stays primary").to_string(),
+            "run failed"
+        );
+        assert_eq!(
+            shutdown_error
+                .expect("the shutdown error is kept")
+                .to_string(),
+            "shutdown failed"
+        );
+        let (result, shutdown_error) = combine_run_and_shutdown::<Vec<String>>(
+            Ok(()),
+            Err(anyhow::anyhow!("shutdown failed")),
+        );
+        assert_eq!(
+            result
+                .expect_err("a lone shutdown failure is the result")
+                .to_string(),
+            "shutdown failed"
+        );
+        assert!(shutdown_error.is_none());
+        let (result, shutdown_error) =
+            combine_run_and_shutdown::<Vec<String>>(Ok(()), Ok(Vec::new()));
+        assert!(result.is_ok());
+        assert!(shutdown_error.is_none());
     }
 
     #[test]

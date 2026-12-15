@@ -39,6 +39,7 @@ arboard = { version = "3", default-features = false, features = ["wayland-data-c
 client-core = { git = "https://github.com/estyseesghosts/openclient", rev = "b91dade34fa73c393a3fb71cbf916371df780493" }
 crossterm = { version = "0.29", features = ["event-stream"] }
 fastrand = "2"
+fs2 = "0.4"
 futures-util = "0.3"
 harness-api = { git = "https://github.com/estyseesghosts/openclient", rev = "b91dade34fa73c393a3fb71cbf916371df780493" }
 identity = { git = "https://github.com/estyseesghosts/openclient", rev = "b91dade34fa73c393a3fb71cbf916371df780493" }
@@ -74,6 +75,9 @@ fake-opencode = { git = "https://github.com/estyseesghosts/openclient", rev = "b
 # checkout geometry and must become git dependencies on the same
 # pushed OpenClient revision as the pin above before a standalone
 # release. See docs/dependency-development.md.
+[target.'cfg(unix)'.dependencies]
+socket2 = "0.6"
+
 [target.'cfg(unix)'.dev-dependencies]
 amaretto-proto = { package = "proto", path = "/home/terezi/workdir/amaretto/crates/proto" }
 fake-amaretto = { path = "/home/terezi/workdir/opencode-stuff/openclient/tools/fake-amaretto" }

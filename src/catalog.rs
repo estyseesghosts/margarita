@@ -750,14 +750,47 @@ fn model_entries(models: &[ModelInfo]) -> Vec<PickerEntry> {
             });
         }
     }
-    if !skipped_kinds.is_empty() {
+    note_skipped_models(&skipped_kinds);
+    entries
+}
+
+/// The distinct skipped-kind set most recently logged, so rebuilding
+/// the picker repeatedly does not repeat the same line on every open.
+static LAST_LOGGED_SKIPPED: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// Logs one skipped-models line per distinct skipped-kind set, and
+/// again when that set changes.
+fn note_skipped_models(skipped_kinds: &[String]) {
+    if skipped_kinds.is_empty() {
+        return;
+    }
+    let mut distinct: Vec<String> = skipped_kinds.to_vec();
+    distinct.sort();
+    distinct.dedup();
+    let signature = distinct.join("\u{1f}");
+    let should_log = {
+        let mut last = LAST_LOGGED_SKIPPED
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        should_log_skipped(&mut last, &signature)
+    };
+    if should_log {
         crate::log::append(&format!(
             "catalog: skipped {} enabled models whose kind is not chat: {}",
             skipped_kinds.len(),
-            skipped_kinds.join(", ")
+            distinct.join(", ")
         ));
     }
-    entries
+}
+
+/// Records `signature` as the last logged set and returns whether it
+/// differs from the previously logged one.
+fn should_log_skipped(last: &mut Option<String>, signature: &str) -> bool {
+    if last.as_deref() == Some(signature) {
+        return false;
+    }
+    *last = Some(signature.to_owned());
+    true
 }
 
 fn agent_entries(agents: &[AgentInfo]) -> Vec<PickerEntry> {
@@ -892,6 +925,20 @@ mod tests {
         );
     }
 
+    #[test]
+    fn skipped_kind_logging_dedupes_until_the_set_changes() {
+        let mut last: Option<String> = None;
+        assert!(super::should_log_skipped(&mut last, "embedding"));
+        assert!(!super::should_log_skipped(&mut last, "embedding"));
+        assert!(super::should_log_skipped(
+            &mut last,
+            "embedding\u{1f}rerank"
+        ));
+        assert!(!super::should_log_skipped(
+            &mut last,
+            "embedding\u{1f}rerank"
+        ));
+    }
     #[test]
     fn model_kinds_match_case_insensitively_and_non_chat_kinds_are_excluded() {
         let wire: Vec<protocol_v2::ModelInfo> = serde_json::from_str(

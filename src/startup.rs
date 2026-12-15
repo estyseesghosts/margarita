@@ -317,41 +317,132 @@ pub(crate) struct SavedProfile {
     pub(crate) connector: Arc<dyn Connector>,
     pub(crate) locality: ServerLocality,
     /// True when discovered from the running Amaretto daemon rather than
-    /// read from the profile database. Nothing is persisted for it.
+    /// read from the profile database. Nothing is persisted for it. A
+    /// saved profile that fell back to the live daemon keeps its saved
+    /// identity and is not ephemeral, so it stays selectable.
     pub(crate) ephemeral: bool,
     /// Set when a dead saved Amaretto socket was replaced by the live
     /// daemon. The text is the one-line status shown at startup.
     pub(crate) notice: Option<String>,
 }
 
-/// How long a saved Amaretto socket may take to accept a connection before
-/// it counts as dead. The window is deliberately generous: the probe
-/// proves only that some listener accepts, not that it is the Amaretto
-/// daemon (that identity is confirmed by the hello exchange when the
-/// connector joins, and a mismatch fails there), so a too-short window
-/// would turn a busy daemon into a false "dead" and silently switch to
-/// the default daemon. Two seconds keeps that false negative rare; the
-/// fallback notice names both sockets when it does happen.
+/// How long one Amaretto hello probe may take, connect included,
+/// before the socket counts as not answering. The window is
+/// deliberately generous: the probe performs the real hello
+/// exchange, so a too-short window would turn a busy daemon into a
+/// false "dead" and silently switch to the default daemon. Two
+/// seconds keeps that false negative rare; the fallback notice
+/// names both sockets when it does happen.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// True when a listener accepts a plain connection on `path` within
-/// `timeout`. Nothing is sent: the probe connects and drops the stream.
+/// The wire protocol version this build speaks in its hello,
+/// mirroring the shared proto crate's PROTOCOL_VERSION. The probe
+/// only identifies a daemon; the connector still performs its own
+/// handshake on the real connection and refuses a mismatch there.
 #[cfg(unix)]
-fn socket_accepts(path: &Path, timeout: Duration) -> bool {
-    let (sender, receiver) = std::sync::mpsc::channel();
-    let path = path.to_path_buf();
-    // The connect runs on its own thread so a wedged socket cannot stall
-    // startup past the timeout. A thread stuck in connect is left behind.
-    std::thread::spawn(move || {
-        let accepted = std::os::unix::net::UnixStream::connect(&path).is_ok();
-        let _ = sender.send(accepted);
-    });
-    receiver.recv_timeout(timeout).unwrap_or(false)
+const AMARETTO_PROTOCOL_VERSION: u64 = 1;
+
+/// True when the socket at `path` answers an Amaretto hello within
+/// `timeout`: a length-prefixed JSON hello goes out and a hello
+/// reply (protocol version matching, daemon naming itself an
+/// Amaretto daemon) must come back. Any accepting listener that
+/// does not speak the protocol counts as not answering, so a stale
+/// or foreign socket can neither pose as the daemon nor keep a
+/// dead saved profile from falling back. The connect itself is
+/// nonblocking with the same deadline, so no probe thread is left
+/// behind wedged in a connect; the read and write that follow are
+/// bounded by the time remaining.
+#[cfg(unix)]
+fn daemon_answers(path: &Path, timeout: Duration) -> bool {
+    use std::io::Read;
+    use std::io::Write;
+
+    let started = std::time::Instant::now();
+    let Ok(address) = socket2::SockAddr::unix(path) else {
+        return false;
+    };
+    let Ok(socket) = socket2::Socket::new(socket2::Domain::UNIX, socket2::Type::STREAM, None)
+    else {
+        return false;
+    };
+    if socket.connect_timeout(&address, timeout).is_err() {
+        return false;
+    }
+    let mut stream = std::os::unix::net::UnixStream::from(socket);
+    let Some(remaining) = timeout.checked_sub(started.elapsed()) else {
+        return false;
+    };
+    if remaining.is_zero()
+        || stream.set_read_timeout(Some(remaining)).is_err()
+        || stream.set_write_timeout(Some(remaining)).is_err()
+        || stream.write_all(&hello_frame()).is_err()
+    {
+        return false;
+    }
+    let mut header = [0u8; 4];
+    if stream.read_exact(&mut header).is_err() {
+        return false;
+    }
+    let length = usize::try_from(u32::from_be_bytes(header)).unwrap_or(usize::MAX);
+    if length == 0 || length > 8 * 1024 * 1024 {
+        return false;
+    }
+    let mut payload = vec![0u8; length];
+    stream.read_exact(&mut payload).is_ok() && is_amaretto_hello_reply(&payload)
 }
 
+/// The framed hello request the probe sends: protocol version and
+/// client name, request id 1, like every other client's first frame.
+#[cfg(unix)]
+fn hello_frame() -> Vec<u8> {
+    let payload = serde_json::json!({
+        "t": "hello",
+        "id": 1,
+        "body": { "protocol": AMARETTO_PROTOCOL_VERSION, "client": "margarita" },
+    })
+    .to_string();
+    let mut framed = Vec::with_capacity(4 + payload.len());
+    framed.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+    framed.extend_from_slice(payload.as_bytes());
+    framed
+}
+
+/// True when `payload` is a successful hello reply from an
+/// Amaretto daemon speaking this build's protocol version.
+#[cfg(unix)]
+fn is_amaretto_hello_reply(payload: &[u8]) -> bool {
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(payload) else {
+        return false;
+    };
+    if value.get("t").and_then(serde_json::Value::as_str) != Some("reply")
+        || value.get("id").and_then(serde_json::Value::as_u64) != Some(1)
+    {
+        return false;
+    }
+    let Some(body) = value.get("body") else {
+        return false;
+    };
+    if body.get("ok").and_then(serde_json::Value::as_bool) != Some(true) {
+        return false;
+    }
+    let Some(result) = body.get("result") else {
+        return false;
+    };
+    result.get("protocol").and_then(serde_json::Value::as_u64) == Some(AMARETTO_PROTOCOL_VERSION)
+        && result
+            .get("daemon")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|daemon| daemon.starts_with("amaretto-daemon/"))
+}
+
+/// Amaretto sockets are Unix-only (the connector refuses them
+/// elsewhere), so on non-Unix no socket path can answer a hello.
+/// Refusing here keeps a stale regular file, or any other path,
+/// from passing discovery and failing later at dial time with a
+/// message that never named the real problem.
 #[cfg(not(unix))]
-fn socket_accepts(path: &Path, _timeout: Duration) -> bool {
-    path.exists()
+fn daemon_answers(_path: &Path, _timeout: Duration) -> bool {
+    false
 }
 
 /// The shared profile database and the platform credential store.
@@ -555,7 +646,7 @@ impl SavedProfiles {
 fn discovered_amaretto(amaretto_socket: &dyn Fn() -> Result<PathBuf>) -> Result<SavedProfile> {
     let path = live_daemon_socket(amaretto_socket)?;
     let server = deterministic_server_id(&path);
-    Ok(attached_amaretto(&path, None, server))
+    Ok(attached_amaretto(&path, None, server, true))
 }
 
 /// The default daemon socket, when a live daemon is accepting there.
@@ -574,7 +665,7 @@ fn live_daemon_socket(amaretto_socket: &dyn Fn() -> Result<PathBuf>) -> Result<P
         "no saved Amaretto profile exists and the resolved Amaretto socket path {} is relative; the XDG basedirectory specification requires absolute paths, so set an absolute XDG_RUNTIME_DIR, XDG_STATE_HOME or HOME",
         path.display()
     );
-    if !is_socket(&path) || !socket_accepts(&path, PROBE_TIMEOUT) {
+    if !is_socket(&path) || !daemon_answers(&path, PROBE_TIMEOUT) {
         anyhow::bail!(
             "no saved Amaretto profile exists and no running Amaretto daemon was found at {}; start the amaretto daemon, or create/pair a saved Amaretto profile first",
             path.display()
@@ -582,13 +673,18 @@ fn live_daemon_socket(amaretto_socket: &dyn Fn() -> Result<PathBuf>) -> Result<P
     }
     Ok(path)
 }
-fn attached_amaretto(path: &Path, notice: Option<String>, server: ServerId) -> SavedProfile {
+fn attached_amaretto(
+    path: &Path,
+    notice: Option<String>,
+    server: ServerId,
+    ephemeral: bool,
+) -> SavedProfile {
     SavedProfile {
         server,
         harness: HarnessKind::Amaretto,
         connector: profiles::amaretto_socket_connector(path),
         locality: ServerLocality::Local,
-        ephemeral: true,
+        ephemeral,
         notice,
     }
 }
@@ -624,19 +720,23 @@ fn live_daemon_fallback(
         return None;
     }
     let saved = PathBuf::from(saved);
-    if socket_accepts(&saved, PROBE_TIMEOUT) {
+    if daemon_answers(&saved, PROBE_TIMEOUT) {
         return None;
     }
+    // live_daemon_socket already probed the live socket with a hello;
+    // trusting that one result avoids probing it a second time.
     let live = live_daemon_socket(amaretto_socket).ok()?;
-    if !socket_accepts(&live, PROBE_TIMEOUT) {
-        return None;
-    }
     let notice = format!(
         "Saved amaretto daemon at {} is not running; connected to the live daemon at {}.",
         saved.display(),
         live.display()
     );
-    Some(attached_amaretto(&live, Some(notice), server.server()))
+    Some(attached_amaretto(
+        &live,
+        Some(notice),
+        server.server(),
+        false,
+    ))
 }
 
 fn is_socket(path: &Path) -> bool {
@@ -647,7 +747,11 @@ fn is_socket(path: &Path) -> bool {
     }
     #[cfg(not(unix))]
     {
-        path.exists()
+        // No Unix sockets exist off Unix, so no path is a socket:
+        // refusing here is what keeps a stale regular file from
+        // passing discovery on non-Unix builds.
+        let _ = path;
+        false
     }
 }
 
@@ -739,19 +843,38 @@ fn setup_reason(server: &profiles::StoredServer) -> String {
 /// see the same saved profiles.
 pub(crate) fn profile_database_path() -> Result<PathBuf> {
     if let Some(path) = env::var_os("MARGARITA_PROFILE_DB").filter(|value| !value.is_empty()) {
-        return Ok(PathBuf::from(path));
+        return require_absolute_path(PathBuf::from(path), "MARGARITA_PROFILE_DB");
     }
     let base = if cfg!(windows) {
-        env::var_os("LOCALAPPDATA")
-            .or_else(|| env::var_os("APPDATA"))
-            .map(PathBuf::from)
+        match env::var_os("LOCALAPPDATA").or_else(|| env::var_os("APPDATA")) {
+            Some(base) => require_absolute_path(PathBuf::from(base), "LOCALAPPDATA")?,
+            None => anyhow::bail!(
+                "set MARGARITA_PROFILE_DB when no platform data directory is available"
+            ),
+        }
+    } else if let Some(base) = env::var_os("XDG_DATA_HOME") {
+        require_absolute_path(PathBuf::from(base), "XDG_DATA_HOME")?
+    } else if let Some(home) = env::var_os("HOME") {
+        require_absolute_path(PathBuf::from(home), "HOME")?.join(".local/share")
     } else {
-        env::var_os("XDG_DATA_HOME")
-            .map(PathBuf::from)
-            .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share")))
-    }
-    .context("set MARGARITA_PROFILE_DB when no platform data directory is available")?;
+        anyhow::bail!("set MARGARITA_PROFILE_DB when no platform data directory is available");
+    };
     Ok(base.join("sandcat").join("profiles.redb"))
+}
+
+/// Returns the path unchanged when it is absolute, and refuses a relative
+/// one naming the variable it came from. State identity must not change
+/// with the working directory, and the XDG basedirectory specification
+/// requires absolute paths; the same rule is applied to the explicit
+/// Margarita overrides so a relative value can never silently mean
+/// wherever the process happened to start.
+pub(crate) fn require_absolute_path(path: PathBuf, variable: &str) -> Result<PathBuf> {
+    anyhow::ensure!(
+        path.is_absolute(),
+        "the {variable} directory {} is relative; the XDG basedirectory specification requires absolute paths, so set an absolute {variable}",
+        path.display()
+    );
+    Ok(path)
 }
 
 #[cfg(test)]
@@ -762,6 +885,24 @@ mod saved_profile_tests {
 
     use super::SavedProfiles;
     use crate::cli::Harness;
+
+    #[test]
+    fn relative_state_paths_are_refused_and_absolute_ones_pass() {
+        let err = super::require_absolute_path(
+            std::path::PathBuf::from("relative/state"),
+            "MARGARITA_STATE_DIR",
+        )
+        .expect_err("a relative state path must be refused");
+        let message = err.to_string();
+        assert!(message.contains("MARGARITA_STATE_DIR"), "{message}");
+        assert!(message.contains("relative"), "{message}");
+        let absolute = super::require_absolute_path(
+            std::path::PathBuf::from("/tmp/margarita-state"),
+            "MARGARITA_PROFILE_DB",
+        )
+        .expect("an absolute path passes unchanged");
+        assert_eq!(absolute, std::path::PathBuf::from("/tmp/margarita-state"));
+    }
 
     fn open(directory: &std::path::Path) -> (Store, Box<dyn platform_api::SecretStore>) {
         let store = Store::open(&directory.join("profiles.redb")).expect("profile store");
@@ -864,7 +1005,7 @@ mod saved_profile_tests {
         let (store, secrets) = open(directory.path());
         let socket = directory.path().join("amaretto.sock");
         // A live saved socket keeps the profile; no discovery of the real daemon.
-        let _daemon = std::os::unix::net::UnixListener::bind(&socket).expect("live socket");
+        let _daemon = hello_daemon(&socket);
         let amaretto = profiles::add_amaretto_profile(&store, &socket, directory.path())
             .expect("saved Amaretto profile");
         let saved = SavedProfiles::with(store, secrets);
@@ -897,7 +1038,7 @@ mod saved_profile_tests {
         let (store, secrets) = open(directory.path());
         let saved = SavedProfiles::with(store, secrets);
         let socket = directory.path().join("amaretto-daemon.sock");
-        let _listener = tokio::net::UnixListener::bind(&socket).expect("bind daemon socket");
+        let _listener = hello_daemon(&socket);
         let found = socket.clone();
         let resolved = saved
             .resolve_with_amaretto_socket(&[], Some(Harness::Amaretto), &|| Ok(found.clone()))
@@ -993,7 +1134,7 @@ mod saved_profile_tests {
         let (store, secrets) = open(directory.path());
         let saved = SavedProfiles::with(store, secrets);
         let socket = directory.path().join("amaretto-daemon.sock");
-        let _listener = tokio::net::UnixListener::bind(&socket).expect("bind daemon socket");
+        let _listener = hello_daemon(&socket);
         let found = socket.clone();
         let first = saved
             .resolve_with_amaretto_socket(&[], Some(Harness::Amaretto), &|| Ok(found.clone()))
@@ -1037,7 +1178,7 @@ mod saved_profile_tests {
         let directory = tempfile::tempdir().expect("temporary profile directory");
         let (store, secrets) = open(directory.path());
         let socket = directory.path().join("saved.sock");
-        let _daemon = std::os::unix::net::UnixListener::bind(&socket).expect("live socket");
+        let _daemon = hello_daemon(&socket);
         let amaretto = profiles::add_amaretto_profile(&store, &socket, directory.path())
             .expect("saved Amaretto profile");
         let saved = SavedProfiles::with(store, secrets);
@@ -1088,10 +1229,125 @@ mod saved_profile_tests {
         );
     }
 
-    /// Binds a socket that accepts connections for as long as the guard lives.
+    /// A test daemon that answers the Amaretto hello on its socket
+    /// for as long as the guard lives, counting the connections it
+    /// accepted so a test can prove a socket was probed exactly once.
     #[cfg(unix)]
-    fn live_socket(path: &std::path::Path) -> std::os::unix::net::UnixListener {
-        std::os::unix::net::UnixListener::bind(path).expect("bind a live socket")
+    struct HelloDaemon {
+        stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        connections: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    #[cfg(unix)]
+    impl HelloDaemon {
+        fn connections(&self) -> usize {
+            self.connections.load(std::sync::atomic::Ordering::Relaxed)
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for HelloDaemon {
+        fn drop(&mut self) {
+            self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    fn hello_daemon(path: &std::path::Path) -> HelloDaemon {
+        use std::io::Read;
+        use std::io::Write;
+
+        let listener =
+            std::os::unix::net::UnixListener::bind(path).expect("bind a hello daemon socket");
+        listener
+            .set_nonblocking(true)
+            .expect("daemon listener is nonblocking");
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let connections = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let thread_stop = stop.clone();
+        let thread_connections = connections.clone();
+        let handle = std::thread::spawn(move || loop {
+            if thread_stop.load(std::sync::atomic::Ordering::Relaxed) {
+                break;
+            }
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    thread_connections.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                    let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(2)));
+                    let mut header = [0u8; 4];
+                    if stream.read_exact(&mut header).is_ok() {
+                        let length = usize::try_from(u32::from_be_bytes(header)).unwrap_or(0);
+                        if length > 0 && length <= 8 * 1024 * 1024 {
+                            let mut frame = vec![0u8; length];
+                            if stream.read_exact(&mut frame).is_ok() {
+                                let payload = concat!(
+                                    "{\"t\":\"reply\",\"id\":1,\"body\":{\"ok\":true,",
+                                    "\"result\":{\"protocol\":1,",
+                                    "\"daemon\":\"amaretto-daemon/test\"}}}",
+                                );
+                                let mut reply = Vec::with_capacity(4 + payload.len());
+                                reply.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+                                reply.extend_from_slice(payload.as_bytes());
+                                let _ = stream.write_all(&reply);
+                            }
+                        }
+                    }
+                }
+                Err(_) => std::thread::sleep(std::time::Duration::from_millis(5)),
+            }
+        });
+        HelloDaemon {
+            stop,
+            connections,
+            handle: Some(handle),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_hello_speaking_socket_answers_the_probe_exactly_once() {
+        let directory = tempfile::tempdir().expect("temporary profile directory");
+        let socket = directory.path().join("amaretto-daemon.sock");
+        let daemon = hello_daemon(&socket);
+        assert!(super::daemon_answers(&socket, super::PROBE_TIMEOUT));
+        assert_eq!(daemon.connections(), 1, "one probe connection");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_listener_that_does_not_speak_hello_does_not_count_as_a_daemon() {
+        let directory = tempfile::tempdir().expect("temporary profile directory");
+        let socket = directory.path().join("silent.sock");
+        let listener =
+            std::os::unix::net::UnixListener::bind(&socket).expect("bind a silent socket");
+        std::thread::spawn(move || {
+            if let Ok((_stream, _)) = listener.accept() {
+                std::thread::sleep(std::time::Duration::from_secs(1));
+            }
+        });
+        assert!(!super::daemon_answers(
+            &socket,
+            std::time::Duration::from_millis(300),
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hello_reply_validation_requires_a_real_amaretto_answer() {
+        let good = br#"{"t":"reply","id":1,"body":{"ok":true,"result":{"protocol":1,"daemon":"amaretto-daemon/1.0"}}}"#;
+        assert!(super::is_amaretto_hello_reply(good));
+        let wrong_daemon = br#"{"t":"reply","id":1,"body":{"ok":true,"result":{"protocol":1,"daemon":"something-else/1.0"}}}"#;
+        assert!(!super::is_amaretto_hello_reply(wrong_daemon));
+        let wrong_protocol = br#"{"t":"reply","id":1,"body":{"ok":true,"result":{"protocol":99,"daemon":"amaretto-daemon/1.0"}}}"#;
+        assert!(!super::is_amaretto_hello_reply(wrong_protocol));
+        let refused = br#"{"t":"reply","id":1,"body":{"ok":false,"result":{"protocol":1,"daemon":"amaretto-daemon/1.0"}}}"#;
+        assert!(!super::is_amaretto_hello_reply(refused));
+        assert!(!super::is_amaretto_hello_reply(b"not json"));
     }
 
     #[cfg(unix)]
@@ -1103,14 +1359,22 @@ mod saved_profile_tests {
         let amaretto = profiles::add_amaretto_profile(&store, &dead, directory.path())
             .expect("saved Amaretto profile");
         let live = directory.path().join("amaretto-daemon.sock");
-        let _daemon = live_socket(&live);
+        let daemon = hello_daemon(&live);
         let saved = SavedProfiles::with(store, secrets);
         let found = live.clone();
         let resolved = saved
             .resolve_with_amaretto_socket(&[], Some(Harness::Amaretto), &|| Ok(found.clone()))
             .expect("the live daemon is attached in place of the dead saved socket");
         assert_eq!(resolved.len(), 1);
-        assert!(resolved[0].ephemeral, "the fallback persists nothing");
+        assert!(
+            !resolved[0].ephemeral,
+            "the fallback keeps the saved profile, so it stays selectable"
+        );
+        assert_eq!(
+            daemon.connections(),
+            1,
+            "the live socket is probed once, not twice"
+        );
         assert_eq!(
             resolved[0].server, amaretto,
             "the saved profile keeps its identity on the live daemon, so its pins and drafts carry over"
@@ -1139,7 +1403,7 @@ mod saved_profile_tests {
         let directory = tempfile::tempdir().expect("temporary profile directory");
         let (store, secrets) = open(directory.path());
         let saved_socket = directory.path().join("saved.sock");
-        let _daemon = live_socket(&saved_socket);
+        let _daemon = hello_daemon(&saved_socket);
         let amaretto = profiles::add_amaretto_profile(&store, &saved_socket, directory.path())
             .expect("saved Amaretto profile");
         let saved = SavedProfiles::with(store, secrets);
@@ -1181,7 +1445,7 @@ mod saved_profile_tests {
             .expect("saved Amaretto profile");
         // A socket file with no listener is still a socket to the file system.
         let stale = directory.path().join("stale.sock");
-        drop(live_socket(&stale));
+        drop(hello_daemon(&stale));
         let saved = SavedProfiles::with(store, secrets);
         let found = stale.clone();
         let resolved = saved
