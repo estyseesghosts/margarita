@@ -7,6 +7,7 @@
 //! This module performs that fold locally and paints each node the way
 //! `margarita/src/ui/transcript-view.tsx` does, one blank row before each.
 
+use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 
 use presentation::PresentationRow;
@@ -55,11 +56,14 @@ pub(super) struct Context<'a> {
     pub groups: &'a BTreeSet<TranscriptItemId>,
     /// Calls the user opened.
     pub tools: &'a BTreeSet<TranscriptItemId>,
-    /// Selected nested-child page for this row, when the user paged
+    /// Selected nested-child page per folded group, keyed by the group's
+    /// first call, when the user paged explicitly with `[`/`]`. No entry
+    /// keeps the default page (first page holding a running call, else
+    /// page 0).
     /// explicitly with `[`/`]`. `None` keeps the default page (first page
     /// holding a running call, else page 0; failed calls never reach a
     /// group page — `is_foldable` excludes them and they paint standalone).
-    pub child_page: Option<usize>,
+    pub child_pages: &'a BTreeMap<TranscriptItemId, usize>,
     /// Whether the live shell call has run long enough to be backgrounded.
     pub background_hint: bool,
     /// Whether running dots must not blink (reduced motion).
@@ -226,6 +230,65 @@ pub(super) fn locally_expanded(row: &PresentationRow, context: &Context<'_>) -> 
         .any(|child| context.groups.contains(&child.id) || context.tools.contains(&child.id))
 }
 
+/// One painted folded group: consecutive children in `range` that
+/// `fold` emits as a single `Group` node. `edit` is the edit flag of
+/// the first constituent run; a group whose first run is an edit run is
+/// a diff group for accordion purposes. Segments are the one definition
+/// of group boundaries shared by the painter (`fold`) and the nested
+/// pager, so the two cannot disagree about what a group is.
+#[derive(Clone, Debug)]
+pub(super) struct Segment {
+    pub range: std::ops::Range<usize>,
+    pub edit: bool,
+}
+
+/// The painted group boundaries of one routine burst, in order. A lone
+/// edit keeps its own row and is no group; neighbouring groups with
+/// nothing between them merge into one segment. Detailed mode paints
+/// no groups.
+#[must_use]
+pub(super) fn segments(children: &[ToolChild], mode: Mode) -> Vec<Segment> {
+    if mode == Mode::Detailed {
+        return Vec::new();
+    }
+    // Raw foldable runs, split where the edit flag flips and interrupted
+    // by delegations and failures.
+    let mut runs: Vec<Segment> = Vec::new();
+    let mut index = 0usize;
+    while index < children.len() {
+        if !is_foldable(&children[index]) || is_delegate(&children[index]) {
+            index += 1;
+            continue;
+        }
+        let edit = projection::classify(&children[index].name) == ToolCategory::Edit;
+        let start = index;
+        while index < children.len()
+            && is_foldable(&children[index])
+            && !is_delegate(&children[index])
+            && (projection::classify(&children[index].name) == ToolCategory::Edit) == edit
+        {
+            index += 1;
+        }
+        runs.push(Segment {
+            range: start..index,
+            edit,
+        });
+    }
+    let mut grouped: Vec<Segment> = Vec::new();
+    for run in runs {
+        if run.edit && run.range.end - run.range.start == 1 {
+            continue;
+        }
+        match grouped.last_mut() {
+            Some(previous) if previous.range.end == run.range.start => {
+                previous.range.end = run.range.end;
+            }
+            _ => grouped.push(run),
+        }
+    }
+    grouped
+}
+
 fn fold(children: &[ToolChild], mode: Mode) -> Vec<Node<'_>> {
     let mut nodes = Vec::new();
     if mode == Mode::Detailed {
@@ -234,10 +297,19 @@ fn fold(children: &[ToolChild], mode: Mode) -> Vec<Node<'_>> {
         }
         return nodes;
     }
-    let mut segment: Vec<&ToolChild> = Vec::new();
-    let mut segment_edit = false;
+    let grouped = segments(children, Mode::Compact);
+    let mut segment = 0usize;
     let mut index = 0usize;
     while index < children.len() {
+        if let Some(group) = grouped
+            .get(segment)
+            .filter(|group| group.range.start == index)
+        {
+            nodes.push(Node::Group(children[group.range.clone()].iter().collect()));
+            index = group.range.end;
+            segment += 1;
+            continue;
+        }
         let child = &children[index];
         if is_delegate(child) {
             let start = index;
@@ -245,7 +317,6 @@ fn fold(children: &[ToolChild], mode: Mode) -> Vec<Node<'_>> {
                 index += 1;
             }
             let run = &children[start..index];
-            emit_segment(&mut nodes, &mut segment, segment_edit);
             if run.len() == 1 {
                 nodes.push(Node::Tool(&run[0]));
             } else {
@@ -253,20 +324,9 @@ fn fold(children: &[ToolChild], mode: Mode) -> Vec<Node<'_>> {
             }
             continue;
         }
+        nodes.push(Node::Tool(child));
         index += 1;
-        if !is_foldable(child) {
-            emit_segment(&mut nodes, &mut segment, segment_edit);
-            nodes.push(Node::Tool(child));
-            continue;
-        }
-        let is_edit = projection::classify(&child.name) == ToolCategory::Edit;
-        if !segment.is_empty() && is_edit != segment_edit {
-            emit_segment(&mut nodes, &mut segment, segment_edit);
-        }
-        segment_edit = is_edit;
-        segment.push(child);
     }
-    emit_segment(&mut nodes, &mut segment, segment_edit);
     merge_adjacent_groups(nodes)
 }
 
@@ -281,16 +341,6 @@ fn merge_adjacent_groups(nodes: Vec<Node<'_>>) -> Vec<Node<'_>> {
         }
     }
     merged
-}
-
-/// A lone edit keeps its own row; every other run folds into one summary.
-fn emit_segment<'a>(nodes: &mut Vec<Node<'a>>, segment: &mut Vec<&'a ToolChild>, edit: bool) {
-    match segment.len() {
-        0 => {}
-        1 if edit => nodes.push(Node::Tool(segment[0])),
-        _ => nodes.push(Node::Group(std::mem::take(segment))),
-    }
-    segment.clear();
 }
 
 /// `isFoldable`: failed calls and delegations are never folded away.
@@ -550,7 +600,11 @@ fn group_block(lines: &mut Vec<LayoutLine>, children: &[&ToolChild], context: &C
     }
     let page_size = super::CHILD_PAGE_SIZE.max(1);
     let pages = children.len().div_ceil(page_size).max(1);
-    let page = displayed_child_page(children.iter().copied(), page_size, context.child_page);
+    let page = displayed_child_page(
+        children.iter().copied(),
+        page_size,
+        context.child_pages.get(&first.id).copied(),
+    );
     let start = page * page_size;
     let page_children = &children[start..(start + page_size).min(children.len())];
     let mut body_rows = 0usize;
@@ -1697,6 +1751,7 @@ mod tests {
         child_page: Option<usize>,
         open: &[usize],
     ) -> String {
+        use std::collections::BTreeMap;
         use std::collections::BTreeSet;
         use std::collections::HashMap;
 
@@ -1708,13 +1763,17 @@ mod tests {
             .iter()
             .map(|index| children[*index].id.clone())
             .collect();
+        let mut child_pages: BTreeMap<TranscriptItemId, usize> = BTreeMap::new();
+        if let Some(page) = child_page {
+            child_pages.insert(children.first().expect("group children").id.clone(), page);
+        }
         let running_seen: HashMap<TranscriptItemId, std::time::Instant> = HashMap::new();
         let context = super::Context {
             width: 80,
             mode: Mode::Compact,
             groups: &groups,
             tools: &tools,
-            child_page,
+            child_pages: &child_pages,
             background_hint: false,
             reduced_motion: true,
             running_seen: &running_seen,

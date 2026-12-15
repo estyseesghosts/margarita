@@ -149,7 +149,7 @@ struct LayoutCacheKey {
     revision: u64,
     width: u16,
     detailed: bool,
-    child_page: Option<usize>,
+    child_pages: Vec<(TranscriptItemId, Option<usize>)>,
     shell_size: Option<u64>,
     background_hint: bool,
     reduced_motion: bool,
@@ -247,14 +247,14 @@ pub struct TranscriptView {
     running_seen: HashMap<TranscriptItemId, Instant>,
     /// Retained shell sizes by shell id, for the shell entry status line.
     shell_sizes: HashMap<String, u64>,
-    /// Selected nested-child page per activity box, keyed by presentation
-    /// identity so a stale selection cannot follow a group into another row.
-    /// Entries for rows that shrink or vanish are not pruned incrementally:
-    /// `blocks::displayed_child_page` clamps the selection to the current
-    /// page count both when painting and when paging, so a stale entry can
-    /// land on the last page but never out of range, and the map is cleared
-    /// whole on session change and reset.
-    child_pages: BTreeMap<PresentationId, usize>,
+    /// Selected nested-child page per folded group, keyed by the group's
+    /// first call so each group pages independently of its row-mates.
+    /// Entries for groups that shrink or vanish are not pruned
+    /// incrementally: `blocks::displayed_child_page` clamps the selection
+    /// to the current page count both when painting and when paging, so a
+    /// stale entry can land on the last page but never out of range, and
+    /// the map is cleared whole on session change and reset.
+    child_pages: BTreeMap<TranscriptItemId, usize>,
     /// Running-turn label owned by the live turn and painted as a transcript
     /// row. It is never a notice and never reserves composer space.
     activity: Option<crate::throbber::Facts>,
@@ -658,7 +658,7 @@ impl TranscriptView {
     fn toggle_hit(&mut self, hit: Hit) -> bool {
         let index = match hit {
             Hit::Group(id) => {
-                toggle(&mut self.expanded_groups, id);
+                self.toggle_group(id);
                 return true;
             }
             Hit::Tool(id) => {
@@ -682,32 +682,110 @@ impl TranscriptView {
         true
     }
 
-    /// Pages the nested calls of the row at the reading anchor. Only a group
-    /// with more than one page reacts; otherwise the key remains plain text.
+    /// Opens or closes one folded group, accordion style: opening an
+    /// ordinary group closes every other ordinary group, while diff
+    /// (edit) groups are exempt — opening one collapses nothing, and
+    /// opening an ordinary group leaves diff groups expanded. Agent
+    /// groups key no segment and count as ordinary.
+    fn toggle_group(&mut self, id: TranscriptItemId) {
+        if self.expanded_groups.remove(&id) {
+            return;
+        }
+        let mut target_edit = false;
+        let mut edit_groups: BTreeSet<TranscriptItemId> = BTreeSet::new();
+        for row_index in 0..self.state.ids().len() {
+            let Some(row) = self.state.row(row_index) else {
+                continue;
+            };
+            for segment in blocks::segments(&row.children, blocks::Mode::Compact) {
+                if !segment.edit {
+                    continue;
+                }
+                let group_id = row.children[segment.range.start].id.clone();
+                if group_id == id {
+                    target_edit = true;
+                }
+                edit_groups.insert(group_id);
+            }
+        }
+        self.expanded_groups.insert(id.clone());
+        if target_edit {
+            return;
+        }
+        self.expanded_groups
+            .retain(|group_id| group_id == &id || edit_groups.contains(group_id));
+    }
+
+    /// Pages the nested calls of one folded group. The target is the
+    /// expanded group at the reading anchor's row, else the first
+    /// expanded group after the anchor, else the last expanded group;
+    /// with none expanded the key remains plain text. Only a group with
+    /// more than one page reacts. Detailed mode paints no groups.
     pub fn page_children(&mut self, delta: isize) -> bool {
+        if self.detailed {
+            return false;
+        }
         let page_size = CHILD_PAGE_SIZE;
-        let Some(index) = self.focused_index() else {
+        let Some(anchor_index) = self.focused_index() else {
             return false;
         };
-        let Some(row) = self.state.row(index) else {
+        let Some((row_index, group_id, range)) = self.paging_target(anchor_index) else {
             return false;
         };
-        let pages = child_pages(row, page_size);
+        let Some(row) = self.state.row(row_index) else {
+            return false;
+        };
+        let pages = range.len().div_ceil(page_size.max(1)).max(1);
         if pages <= 1 {
             return false;
         }
-        // Move from the page on screen (the running-call default when
-        // nothing was paged explicitly), not from an assumed page 0.
+        // Move from the page on screen for this group (its running-call
+        // default when nothing was paged explicitly), not from page 0.
         let current = blocks::displayed_child_page(
-            row.children.iter(),
+            row.children[range.clone()].iter(),
             page_size,
-            self.child_pages.get(&row.id).copied(),
+            self.child_pages.get(&group_id).copied(),
         );
         let current = isize::try_from(current).unwrap_or(isize::MAX);
         let length = isize::try_from(pages).unwrap_or(isize::MAX);
         let next = usize::try_from((current + delta).rem_euclid(length)).unwrap_or(0);
-        self.child_pages.insert(row.id.clone(), next);
+        self.child_pages.insert(group_id, next);
         true
+    }
+
+    /// The group `page_children` acts on: the first expanded segment at
+    /// or after the anchor row, else the last expanded segment overall.
+    fn paging_target(
+        &self,
+        anchor_index: usize,
+    ) -> Option<(usize, TranscriptItemId, std::ops::Range<usize>)> {
+        let expanded_in = |row_index: usize| {
+            let row = self.state.row(row_index)?;
+            blocks::segments(&row.children, blocks::Mode::Compact)
+                .into_iter()
+                .find(|segment| {
+                    self.expanded_groups
+                        .contains(&row.children[segment.range.start].id)
+                })
+                .map(|segment| {
+                    (
+                        row_index,
+                        row.children[segment.range.start].id.clone(),
+                        segment.range,
+                    )
+                })
+        };
+        for row_index in anchor_index..self.state.ids().len() {
+            if let Some(target) = expanded_in(row_index) {
+                return Some(target);
+            }
+        }
+        for row_index in (0..anchor_index).rev() {
+            if let Some(target) = expanded_in(row_index) {
+                return Some(target);
+            }
+        }
+        None
     }
 
     fn focused_index(&self) -> Option<usize> {
@@ -1303,7 +1381,7 @@ impl TranscriptView {
             },
             groups: &self.expanded_groups,
             tools: &self.expanded_tools,
-            child_page: self.child_pages.get(&row.id).copied(),
+            child_pages: &self.child_pages,
             background_hint: self.background_hint(),
             reduced_motion: self.reduced_motion,
             running_seen: &self.running_seen,
@@ -1319,7 +1397,17 @@ impl TranscriptView {
                 child.status == ItemStatus::Running
                     && projection::classify(&child.name) == ToolCategory::Shell
             });
-        let child_page = self.child_pages.get(&row.id).copied();
+        // One Context serves every segment on the row, so the key carries
+        // each painted segment's page, in segment order.
+        let child_pages: Vec<(TranscriptItemId, Option<usize>)> =
+            blocks::segments(&row.children, context.mode)
+                .iter()
+                .map(|segment| {
+                    let group_id = row.children[segment.range.start].id.clone();
+                    let page = self.child_pages.get(&group_id).copied();
+                    (group_id, page)
+                })
+                .collect();
         // The complete cache key covers every Context input that can change
         // the layout. The lookup runs before any content work (including
         // sanitize) for cacheable rows.
@@ -1328,7 +1416,7 @@ impl TranscriptView {
             revision: row.content_rev,
             width,
             detailed: self.detailed,
-            child_page,
+            child_pages,
             shell_size,
             background_hint: context.background_hint,
             reduced_motion: self.reduced_motion,
@@ -1751,12 +1839,6 @@ fn toggle(set: &mut BTreeSet<TranscriptItemId>, id: TranscriptItemId) {
 /// interruption or compaction notice is part of the conversation's evidence.
 fn is_noisy_detailed_row(kind: ItemKind) -> bool {
     matches!(kind, ItemKind::System | ItemKind::Skill)
-}
-
-/// Number of child pages. Core keeps every routine child on the row, so this
-/// is the true total rather than a client-side sample.
-fn child_pages(row: &PresentationRow, page_size: usize) -> usize {
-    row.children.len().div_ceil(page_size.max(1)).max(1)
 }
 
 /// Very long user prompts show at most the first 2,500 and the last 2,500
@@ -4656,6 +4738,7 @@ line two"
     fn explicit_page_zero_is_distinct_from_the_running_default() {
         let mut view = expanded_reads_view(27, Some(12));
         let row_id = view.state.row(0).expect("row").id.clone();
+        let group_id = TranscriptItemId::from_encoded("c00");
 
         // The layout cache key must not conflate the implicit default
         // with an explicit page 0.
@@ -4664,13 +4747,13 @@ line two"
             revision: 1,
             width: 80,
             detailed: false,
-            child_page: None,
+            child_pages: vec![(group_id.clone(), None)],
             shell_size: None,
             background_hint: false,
             reduced_motion: false,
         };
         let explicit_zero_key = super::LayoutCacheKey {
-            child_page: Some(0),
+            child_pages: vec![(group_id.clone(), Some(0))],
             ..default_key.clone()
         };
         assert_ne!(default_key, explicit_zero_key);
@@ -4678,13 +4761,13 @@ line two"
         let default = rendered(&view.row_lines(0, 80));
         assert!(default.contains("page 2/3"), "{default}");
 
-        view.child_pages.insert(row_id.clone(), 0);
+        view.child_pages.insert(group_id.clone(), 0);
         let first = rendered(&view.row_lines(0, 80));
         assert!(first.contains("page 1/3"), "{first}");
         assert!(first.contains("file-00"), "{first}");
         assert!(!first.contains("file-12"), "{first}");
 
-        view.child_pages.remove(&row_id);
+        view.child_pages.remove(&group_id);
         let again = rendered(&view.row_lines(0, 80));
         assert!(again.contains("page 2/3"), "{again}");
     }
@@ -4731,6 +4814,209 @@ line two"
         // never expanded), but the standalone failure still shows.
         assert!(last.contains("Read 5 files"), "{last}");
         assert!(last.contains("boom at 21"), "{last}");
+    }
+
+    fn read_range(prefix: &str, start: usize, count: usize) -> Vec<ToolChild> {
+        (start..start + count)
+            .map(|index| {
+                let mut entry = child(
+                    &format!("{prefix}{index:02}"),
+                    &format!("Read file-{prefix}{index:02}.rs"),
+                    ItemStatus::Completed,
+                );
+                entry.name = "read".to_owned();
+                entry
+            })
+            .collect()
+    }
+
+    fn failed_bash(id: &str) -> ToolChild {
+        let mut entry = child(id, "Shell boom", ItemStatus::Failed);
+        entry.name = "bash".to_owned();
+        entry.body = "boom".to_owned();
+        entry
+    }
+
+    #[test]
+    fn two_segments_on_one_row_page_independently() {
+        let key = session("ses_a");
+        let mut children = read_range("c", 0, 25);
+        children.push(failed_bash("c25"));
+        children.extend(read_range("c", 26, 15));
+        let full = conversation_items(key, vec![group_item("g", children)]);
+        let mut view = TranscriptView::new();
+        view.apply(Some(&full), false, &[]);
+        view.expanded_groups
+            .insert(TranscriptItemId::from_encoded("c00"));
+        view.expanded_groups
+            .insert(TranscriptItemId::from_encoded("c26"));
+
+        // The anchor row's first expanded group is segment 1 (25 calls).
+        assert!(view.page_children(1));
+        let text = rendered(&view.row_lines(0, 80));
+        assert!(
+            text.contains("showing 10 of 25 nested calls · page 2/3"),
+            "{text}"
+        );
+        assert!(text.contains("file-c10.rs"), "{text}");
+        assert!(!text.contains("file-c00.rs"), "{text}");
+        // Segment 2 (15 calls) keeps its own page and footer.
+        assert!(
+            text.contains("showing 10 of 15 nested calls · page 1/2"),
+            "{text}"
+        );
+        assert!(text.contains("file-c26.rs"), "{text}");
+        assert!(!text.contains("file-c36.rs"), "{text}");
+    }
+
+    #[test]
+    fn page_children_noops_without_an_expanded_group_or_in_detailed() {
+        let mut view = expanded_reads_view(27, None);
+        view.expanded_groups.clear();
+        assert!(!view.page_children(1));
+        assert!(!view.page_children(-1));
+
+        let mut detailed = expanded_reads_view(27, None);
+        detailed.detailed = true;
+        assert!(!detailed.page_children(1));
+    }
+
+    #[test]
+    fn paging_targets_first_expanded_after_the_anchor() {
+        let key = session("ses_a");
+        let full = conversation_items(
+            key,
+            vec![
+                group_item("ga", read_range("a", 0, 27)),
+                item("sep1", "break"),
+                group_item("gb", read_range("b", 0, 27)),
+                item("sep2", "break"),
+                group_item("gc", read_range("c", 0, 27)),
+            ],
+        );
+        let mut view = TranscriptView::new();
+        view.apply(Some(&full), false, &[]);
+        view.expanded_groups
+            .insert(TranscriptItemId::from_encoded("b00"));
+        view.expanded_groups
+            .insert(TranscriptItemId::from_encoded("c00"));
+        view.anchor = view.anchor_at(0);
+
+        assert!(view.page_children(1));
+        let middle = rendered(&view.row_lines(2, 80));
+        assert!(middle.contains("page 2/3"), "{middle}");
+        assert!(middle.contains("file-b10.rs"), "{middle}");
+        let last = rendered(&view.row_lines(4, 80));
+        assert!(last.contains("page 1/3"), "{last}");
+        assert!(last.contains("file-c00.rs"), "{last}");
+
+        // With the anchor on the last row, paging falls back to the last
+        // expanded group overall (here still the middle row's group is
+        // the only other candidate after row 2 is collapsed).
+        view.expanded_groups
+            .remove(&TranscriptItemId::from_encoded("c00"));
+        view.anchor = view.anchor_at(4);
+        assert!(view.page_children(1));
+        let middle = rendered(&view.row_lines(2, 80));
+        assert!(middle.contains("page 3/3"), "{middle}");
+    }
+
+    #[test]
+    fn opening_a_second_ordinary_group_collapses_the_first_but_not_diffs() {
+        let key = session("ses_a");
+        let mut children = read_range("a", 0, 3);
+        children.push(failed_bash("f1"));
+        for id in ["e1", "e2"] {
+            let mut entry = child(id, &format!("Edit {id}.rs"), ItemStatus::Completed);
+            entry.name = "edit".to_owned();
+            children.push(entry);
+        }
+        children.push(failed_bash("f2"));
+        children.extend(read_range("b", 0, 3));
+        let full = conversation_items(key, vec![group_item("g", children)]);
+        let mut view = TranscriptView::new();
+        view.apply(Some(&full), false, &[]);
+        let open = |view: &mut TranscriptView, id: &str| {
+            assert!(view.toggle_hit(super::Hit::Group(TranscriptItemId::from_encoded(id))));
+        };
+        let expanded = |view: &TranscriptView| -> Vec<String> {
+            view.expanded_groups
+                .iter()
+                .map(|id| id.to_string())
+                .collect()
+        };
+
+        open(&mut view, "a00");
+        assert_eq!(expanded(&view), ["a00"]);
+        // Opening the diff group collapses nothing.
+        open(&mut view, "e1");
+        assert_eq!(expanded(&view), ["a00", "e1"]);
+        // Opening a second ordinary group collapses the first ordinary
+        // group but leaves the diff group expanded.
+        open(&mut view, "b00");
+        assert_eq!(expanded(&view), ["b00", "e1"]);
+        let text = rendered(&view.row_lines(0, 80));
+        assert!(text.contains("Edit(e1.rs)"), "{text}");
+        assert!(text.contains("file-b00.rs"), "{text}");
+        assert!(!text.contains("file-a00.rs"), "{text}");
+    }
+
+    #[test]
+    fn keys_move_from_the_expanded_segments_displayed_page() {
+        // 25 reads, a failure, then 25 reads with the Running call last:
+        // the row-level default would be the final page, but the expanded
+        // first segment displays page 1 and keys move from there.
+        let build = || {
+            let key = session("ses_a");
+            let mut children = read_range("c", 0, 25);
+            children.push(failed_bash("c25"));
+            let mut second = read_range("c", 26, 25);
+            second[24].status = ItemStatus::Running;
+            children.extend(second);
+            let full = conversation_items(key, vec![group_item("g", children)]);
+            let mut view = TranscriptView::new();
+            view.apply(Some(&full), false, &[]);
+            view.expanded_groups
+                .insert(TranscriptItemId::from_encoded("c00"));
+            view
+        };
+
+        let mut view = build();
+        let first = rendered(&view.row_lines(0, 80));
+        assert!(
+            first.contains("showing 10 of 25 nested calls · page 1/3"),
+            "{first}"
+        );
+        assert!(view.page_children(1));
+        let second = rendered(&view.row_lines(0, 80));
+        assert!(second.contains("page 2/3"), "{second}");
+        assert!(second.contains("file-c10.rs"), "{second}");
+
+        let mut backwards = build();
+        assert!(backwards.page_children(-1));
+        let wrapped = rendered(&backwards.row_lines(0, 80));
+        assert!(wrapped.contains("page 3/3"), "{wrapped}");
+        assert!(wrapped.contains("file-c20.rs"), "{wrapped}");
+    }
+
+    #[test]
+    fn stale_page_for_a_shrunk_group_is_clamped() {
+        let mut view = expanded_reads_view(27, None);
+        let group_id = TranscriptItemId::from_encoded("c00");
+        view.child_pages.insert(group_id.clone(), 99);
+        let text = rendered(&view.row_lines(0, 80));
+        assert!(
+            text.contains("showing 7 of 27 nested calls · page 3/3"),
+            "{text}"
+        );
+        assert!(text.contains("file-20"), "{text}");
+        assert!(!text.contains("file-00"), "{text}");
+
+        // Paging also starts from the clamped displayed page.
+        assert!(view.page_children(1));
+        assert_eq!(view.child_pages.get(&group_id), Some(&0));
+        let first = rendered(&view.row_lines(0, 80));
+        assert!(first.contains("page 1/3"), "{first}");
     }
 
     #[test]
