@@ -65,24 +65,6 @@ impl Cell {
     }
 }
 
-fn grapheme_width(grapheme: &str) -> usize {
-    if grapheme == "\t" {
-        return 0;
-    }
-    unicode_width::UnicodeWidthStr::width(grapheme)
-}
-
-fn display_width(text: &str) -> usize {
-    let mut column = 0usize;
-    for grapheme in text.graphemes(true) {
-        if grapheme == "\t" {
-            column += 4 - (column % 4);
-        } else {
-            column += grapheme_width(grapheme);
-        }
-    }
-    column
-}
 fn inline_style(tag: &Tag<'_>) -> Option<Style> {
     let style = match tag {
         Tag::Heading { level, .. } => {
@@ -105,7 +87,26 @@ fn code_style() -> Style {
     Style::new().fg(crate::theme::CODE)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Source bytes handed to Markdown rendering on this thread, so a
+    /// test can assert per-delta work stays bounded instead of timing it.
+    static RENDERED_SOURCE_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(super) fn reset_rendered_source_bytes() {
+    RENDERED_SOURCE_BYTES.with(|counter| counter.set(0));
+}
+
+#[cfg(test)]
+pub(super) fn rendered_source_bytes() -> usize {
+    RENDERED_SOURCE_BYTES.with(std::cell::Cell::get)
+}
+
 pub(super) fn render(source: &str, width: usize) -> Markdown {
+    #[cfg(test)]
+    RENDERED_SOURCE_BYTES.with(|counter| counter.set(counter.get() + source.len()));
     let parser = Parser::new_ext(source, Options::ENABLE_TABLES);
     let mut output = Markdown::default();
     let mut states = Vec::new();
@@ -188,7 +189,16 @@ pub(super) fn render(source: &str, width: usize) -> Markdown {
                         append_table(&mut output, &rows, width);
                     }
                 }
-                style = states.pop().unwrap_or_default();
+                // pulldown-cmark pairs Start/End events, so an unmatched
+                // End means the stack is already empty: reset loudly in
+                // debug instead of silently swallowing the imbalance.
+                match states.pop() {
+                    Some(popped) => style = popped,
+                    None => {
+                        debug_assert!(false, "unbalanced Markdown end event: {tag:?}");
+                        style = Style::default();
+                    }
+                }
                 match tag {
                     TagEnd::Paragraph if !lists.is_empty() => output.break_with(1),
                     TagEnd::Item => output.break_with(1),
@@ -253,6 +263,11 @@ pub(super) fn render(source: &str, width: usize) -> Markdown {
             _ => {}
         }
     }
+    debug_assert!(
+        states.is_empty(),
+        "Markdown style stack unbalanced at end of render: {} open",
+        states.len()
+    );
     output
         .text
         .truncate(output.text.trim_end_matches('\n').len());
@@ -288,7 +303,7 @@ fn append_table(output: &mut Markdown, rows: &[Vec<Cell>], width: usize) {
     let mut widths = vec![1usize; columns];
     for row in rows {
         for (index, cell) in row.iter().take(real_columns).enumerate() {
-            widths[index] = widths[index].max(display_width(&cell.text));
+            widths[index] = widths[index].max(super::display_width(&cell.text));
         }
     }
     let mut total = widths.iter().sum::<usize>();
@@ -360,13 +375,13 @@ fn clip_line_to_width(
     output: &mut Markdown,
     styles_before: usize,
 ) -> String {
-    if display_width(&line) <= width {
+    if super::display_width(&line) <= width {
         return line;
     }
     let mut used = 0usize;
     let mut cut = line.len();
     for (offset, grapheme) in line.grapheme_indices(true) {
-        let grapheme_width = grapheme_width(grapheme);
+        let grapheme_width = super::grapheme_width(grapheme);
         if used + grapheme_width > width {
             cut = offset;
             break;
@@ -393,7 +408,7 @@ fn clip_cell_styled(
     if cells == 0 {
         return (String::new(), Vec::new());
     }
-    let fits = display_width(text) <= cells;
+    let fits = super::display_width(text) <= cells;
     let limit = if fits { cells } else { cells.saturating_sub(1) };
     let mut out = String::new();
     let mut segments: Vec<(Range<usize>, Style)> = Vec::new();
@@ -414,7 +429,7 @@ fn clip_cell_styled(
         let token_width = if grapheme == "\t" {
             4 - (column % 4)
         } else {
-            grapheme_width(grapheme)
+            super::grapheme_width(grapheme)
         };
         if column + token_width > limit {
             omitted = true;
@@ -440,7 +455,7 @@ fn clip_cell_styled(
         out.push('…');
         push_segment(&mut segments, out.len(), segment_start, Style::default());
     }
-    let used = display_width(&out);
+    let used = super::display_width(&out);
     if used < cells {
         out.push_str(&" ".repeat(cells - used));
     }
@@ -641,9 +656,20 @@ mod tests {
         for line in rendered.text.lines() {
             assert!(line.width() <= 24, "row fits its rectangle: {line:?}");
         }
+        // Every man-glyph occurrence must be the head of a whole ZWJ
+        // sequence, and clipping must leave evidence behind: either a
+        // surviving whole cluster or the ellipsis that replaced one.
         assert!(
-            !rendered.text.contains('👨') || rendered.text.contains(family),
+            rendered
+                .text
+                .match_indices('👨')
+                .all(|(index, _)| { rendered.text[index..].starts_with(family) }),
             "zwj sequence never split: {}",
+            rendered.text
+        );
+        assert!(
+            rendered.text.contains(family) || rendered.text.contains('\u{2026}'),
+            "a whole cluster or the clipping ellipsis survives: {}",
             rendered.text
         );
     }

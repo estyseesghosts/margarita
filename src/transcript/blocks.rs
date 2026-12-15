@@ -91,8 +91,6 @@ fn elapsed_label(seen: Option<std::time::Instant>) -> String {
 
 /// Live tail rows for a running tool-call shell seen for at least 2 s:
 /// last five non-empty body lines, a status row, and the background hint.
-/// Live tail rows for a running tool-call shell seen for at least 2 s:
-/// last five non-empty body lines, a status row, and the background hint.
 /// Only the budgeted tail lines are sanitized; the count walks raw lines.
 fn shell_tail_lines(lines: &mut Vec<LayoutLine>, child: &ToolChild, context: &Context<'_>) {
     if projection::classify(&child.name) != ToolCategory::Shell {
@@ -104,9 +102,9 @@ fn shell_tail_lines(lines: &mut Vec<LayoutLine>, child: &ToolChild, context: &Co
         return;
     }
     let dim = Style::default().fg(theme::DIM);
-    let raw_lines: Vec<&str> = child.body.lines().collect();
-    let filled_count = raw_lines
-        .iter()
+    let filled_count = child
+        .body
+        .lines()
         .filter(|line| !line.trim().is_empty())
         .count();
     let elapsed = elapsed_label(Some(seen));
@@ -119,7 +117,7 @@ fn shell_tail_lines(lines: &mut Vec<LayoutLine>, child: &ToolChild, context: &Co
         );
     } else {
         let mut tail: Vec<String> = Vec::new();
-        for line in raw_lines.iter().rev() {
+        for line in child.body.lines().rev() {
             if tail.len() >= 5 {
                 break;
             }
@@ -329,20 +327,10 @@ fn fold(children: &[ToolChild], mode: Mode) -> Vec<Node<'_>> {
         nodes.push(Node::Tool(child));
         index += 1;
     }
-    merge_adjacent_groups(nodes)
-}
-
-/// `mergeAdjacentGroups`: neighbouring groups read as one activity segment,
-/// so an inspection run and an edit run share a single summary line.
-fn merge_adjacent_groups(nodes: Vec<Node<'_>>) -> Vec<Node<'_>> {
-    let mut merged: Vec<Node<'_>> = Vec::new();
-    for node in nodes {
-        match (merged.last_mut(), node) {
-            (Some(Node::Group(previous)), Node::Group(next)) => previous.extend(next),
-            (_, node) => merged.push(node),
-        }
-    }
-    merged
+    // No merge pass follows: `segments` already merges neighbouring
+    // runs, and `fold` emits a Tool or Agents node for everything
+    // between segments, so two Group nodes can never be adjacent here.
+    nodes
 }
 
 /// `isFoldable`: failed calls and delegations are never folded away.
@@ -420,27 +408,9 @@ fn summary_spans(children: &[&ToolChild], running: bool, width: usize) -> Vec<Sp
     if running {
         spans.push(Span::styled("…", dim));
     }
-    // Clip the joined text to the width without splitting a span's style away
-    // from its characters: repaint by walking spans cell by cell.
-    let mut fitted: Vec<Span<'static>> = Vec::with_capacity(spans.len());
-    let mut used = 0usize;
-    for span in spans {
-        if used >= width {
-            break;
-        }
-        let room = width - used;
-        let content = span.content.as_ref();
-        let cells = super::display_width(content);
-        if cells <= room {
-            used += cells;
-            fitted.push(span);
-        } else {
-            let clipped = super::clip(content, room);
-            fitted.push(Span::styled(clipped, span.style));
-            break;
-        }
-    }
-    fitted
+    // Clip the joined text to the width without splitting a span's style
+    // away from its characters.
+    super::fit_spans(spans, width)
 }
 
 fn status_label(status: ItemStatus) -> &'static str {
@@ -957,8 +927,11 @@ fn preview(
     mode: Mode,
 ) {
     let all: Vec<&str> = text.trim_end().lines().collect();
-    let hidden = all.len().saturating_sub(budget);
-    let show = if hidden == 1 { budget + 1 } else { budget };
+    let show = if all.len().saturating_sub(budget) == 1 {
+        budget + 1
+    } else {
+        budget
+    };
     let shown_hidden = all.len().saturating_sub(show);
     let shown = if tail {
         &all[shown_hidden..]
@@ -995,7 +968,6 @@ fn preview(
             push(lines, super::clip(note, width), style, None);
         }
     }
-    let _ = hidden;
 }
 
 fn noun(count: usize) -> &'static str {
@@ -1797,10 +1769,48 @@ mod tests {
 
     #[test]
     fn word_pair_over_two_hundred_words_is_skipped() {
-        let old: String = (0..201).map(|i| format!("w{i} ")).collect();
-        let new: String = (0..201).map(|i| format!("x{i} ")).collect();
+        // Mostly-equal lines whose common words sit in the middle: the
+        // LCS cap path keeps only the common prefix/suffix (here none),
+        // so everything counts as changed and the 40% rule empties the
+        // result. True LCS would keep the shared middle and return
+        // ranges, so an empty result here can only come from the cap.
+        let common: Vec<String> = (0..141).map(|i| format!("c{i}")).collect();
+        let old_parts: Vec<String> = (0..30)
+            .map(|i| format!("o{i}"))
+            .chain(common.iter().cloned())
+            .chain((0..30).map(|i| format!("t{i}")))
+            .collect();
+        let new_parts: Vec<String> = (0..30)
+            .map(|i| format!("n{i}"))
+            .chain(common.iter().cloned())
+            .chain((0..30).map(|i| format!("u{i}")))
+            .collect();
+        let old = format!("{} ", old_parts.join(" "));
+        let new = format!("{} ", new_parts.join(" "));
         let (o, n) = pair_word_ranges(&old, &new);
-        assert!(o.is_empty() && n.is_empty());
+        assert!(
+            o.is_empty() && n.is_empty(),
+            "cap path over 200 words reports nothing: {o:?} {n:?}"
+        );
+        // The cap path still marks a single changed middle word in an
+        // otherwise equal over-cap pair, via its prefix/suffix trim.
+        let mut changed = old_parts.clone();
+        changed[100] = "changed".to_owned();
+        let changed = format!("{} ", changed.join(" "));
+        let (o, n) = pair_word_ranges(&old, &changed);
+        assert_eq!(
+            o.iter()
+                .map(|r| old[r.clone()].to_owned())
+                .collect::<Vec<_>>(),
+            vec!["c70".to_owned()],
+            "the one changed word is marked through the cap path"
+        );
+        assert_eq!(
+            n.iter()
+                .map(|r| changed[r.clone()].to_owned())
+                .collect::<Vec<_>>(),
+            vec!["changed".to_owned()]
+        );
     }
     #[test]
     fn word_ranges_land_on_the_painted_multibyte_text() {

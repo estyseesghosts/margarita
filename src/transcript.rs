@@ -84,7 +84,10 @@ enum Hit {
 
 // Keep idle and animation redraws from wrapping the same visible rows again.
 const LAYOUT_CACHE_ROWS: usize = 128;
-const MAX_CACHED_ROW_BYTES: usize = 16_384;
+/// Total laid-out span bytes the layout cache may hold. Rows past the
+/// old per-row gate are cached too, up to this total, so a long
+/// finished reply is not re-sanitized and re-wrapped on every repaint.
+const MAX_LAYOUT_CACHE_BYTES: usize = 2 * 1024 * 1024;
 /// A hint about a long-running shell is meaningless before it has had time to
 /// run; the reference threshold is two seconds (C2-09).
 const BACKGROUND_HINT_AFTER: Duration = Duration::from_secs(2);
@@ -167,12 +170,22 @@ struct LayoutCache {
     /// the hit path stays a plain hash lookup.
     map: HashMap<LayoutCacheKey, (Arc<[LayoutLine]>, u64)>,
     tick: u64,
+    bytes: usize,
+}
+
+fn layout_lines_bytes(lines: &[LayoutLine]) -> usize {
+    lines
+        .iter()
+        .flat_map(|line| &line.spans)
+        .map(|span| span.content.len())
+        .sum()
 }
 
 impl LayoutCache {
     fn clear(&mut self) {
         self.map.clear();
         self.tick = 0;
+        self.bytes = 0;
     }
 
     fn get(&mut self, key: &LayoutCacheKey) -> Option<Arc<[LayoutLine]>> {
@@ -187,21 +200,29 @@ impl LayoutCache {
     fn insert(&mut self, key: LayoutCacheKey, lines: Arc<[LayoutLine]>) {
         self.tick = self.tick.saturating_add(1);
         let tick = self.tick;
-        if let Some(existing) = self.map.get_mut(&key) {
-            *existing = (lines, tick);
+        let entry_bytes = layout_lines_bytes(&lines);
+        if let Some((existing, _)) = self.map.remove(&key) {
+            self.bytes = self.bytes.saturating_sub(layout_lines_bytes(&existing));
+        }
+        if entry_bytes > MAX_LAYOUT_CACHE_BYTES {
             return;
         }
-        while self.map.len() >= LAYOUT_CACHE_ROWS {
+        while !self.map.is_empty()
+            && (self.map.len() >= LAYOUT_CACHE_ROWS
+                || self.bytes + entry_bytes > MAX_LAYOUT_CACHE_BYTES)
+        {
             let Some(oldest) = self
                 .map
                 .iter()
                 .min_by_key(|(_, (_, last_used))| *last_used)
-                .map(|(key, _)| key.clone())
+                .map(|entry| (entry.0.clone(), layout_lines_bytes(&entry.1 .0)))
             else {
                 break;
             };
-            self.map.remove(&oldest);
+            self.map.remove(&oldest.0);
+            self.bytes = self.bytes.saturating_sub(oldest.1);
         }
+        self.bytes += entry_bytes;
         self.map.insert(key, (lines, tick));
     }
 }
@@ -932,13 +953,6 @@ impl TranscriptView {
         }
     }
 
-    /// Elapsed since a child was first seen Running, if tracked.
-    #[must_use]
-    #[allow(dead_code)]
-    pub fn running_elapsed(&self, id: &TranscriptItemId) -> Option<Duration> {
-        self.running_seen.get(id).map(|seen| seen.elapsed())
-    }
-
     /// Tracks the currently live shell by presentation identity so the hint
     /// follows that exact call rather than whichever row looks tool-shaped.
     fn track_live_shell(&mut self) {
@@ -1526,15 +1540,18 @@ impl TranscriptView {
         };
         // Local disclosures and live hints change the layout without changing
         // the row's content revision, so those layouts are never cached.
+        // Any running child can paint time-varying facts (the blink dot,
+        // a shell-tail elapsed label) even when the row status itself is
+        // not Running, so no row with a running child is cacheable.
         let cacheable = !row
             .first_source()
             .is_some_and(|source| self.state.is_expanded(source))
             && !blocks::locally_expanded(row, &context)
             && row.status != ItemStatus::Running
-            && !row.children.iter().any(|child| {
-                child.status == ItemStatus::Running
-                    && projection::classify(&child.name) == ToolCategory::Shell
-            });
+            && !row
+                .children
+                .iter()
+                .any(|child| child.status == ItemStatus::Running);
         // The complete cache key covers every Context input that can change
         // the layout. It is built only on the cacheable path so a hit stays
         // cheap; the lookup still runs before any content work (including
@@ -1566,7 +1583,7 @@ impl TranscriptView {
                 return lines;
             }
         }
-        let (lines, length) = match row.kind {
+        let (lines, _length) = match row.kind {
             PresentationKind::Shell => {
                 let source = self.source_item(row);
                 let expanded = row
@@ -1589,28 +1606,13 @@ impl TranscriptView {
             }
             _ => self.content_lines(row, item, context.width),
         };
-        // Shell/routine rows report no source length; measure the
-        // laid-out lines so the per-row byte bound covers them too.
-        let length = if length == 0 {
-            lines
-                .iter()
-                .map(|line| {
-                    line.spans
-                        .iter()
-                        .map(|span| span.content.len())
-                        .sum::<usize>()
-                })
-                .sum()
-        } else {
-            length
-        };
         let lines = Arc::from(lines);
-        if length <= MAX_CACHED_ROW_BYTES {
-            if let Some(cache_key) = cache_key {
-                self.layout_cache
-                    .borrow_mut()
-                    .insert(cache_key, Arc::clone(&lines));
-            }
+        // The cache itself enforces the total byte bound; a long row is
+        // cached on repaint instead of being re-laid out every frame.
+        if let Some(cache_key) = cache_key {
+            self.layout_cache
+                .borrow_mut()
+                .insert(cache_key, Arc::clone(&lines));
         }
         lines
     }
@@ -1676,8 +1678,16 @@ impl TranscriptView {
             start: 0,
             hit: None,
         }];
-        let length = match item {
-            Some(item) if matches!(item.kind, ItemKind::AssistantText | ItemKind::UserText) => {
+        // Parse the background notice once and match on it directly, so
+        // the arm neither re-checks nor re-parses what its guard proved.
+        let system_notice = match item {
+            Some(item) if item.kind == ItemKind::System => background_notice(item),
+            _ => None,
+        };
+        let length = match (item, &system_notice) {
+            (Some(item), _)
+                if matches!(item.kind, ItemKind::AssistantText | ItemKind::UserText) =>
+            {
                 let source = sanitize(if item.body.is_empty() {
                     &item.heading
                 } else {
@@ -1689,22 +1699,79 @@ impl TranscriptView {
                 if item.kind == ItemKind::AssistantText {
                     if let Some(split) = Self::stream_split(&source, 2048) {
                         let prefix_hash = Self::stream_hash(&source.as_bytes()[..split]);
-                        let cached: Option<(Arc<[LayoutLine]>, usize)> = {
+                        // Reuse the cached prefix on an exact hash hit, or
+                        // extend it by rendering only the delta when the
+                        // stream appended past the cached split (same id,
+                        // width and mode, and the cached prefix bytes are
+                        // unchanged). A moved split otherwise re-renders
+                        // the whole prefix on every delta, so per-delta
+                        // work grew with the message instead of the delta.
+                        let cached: Option<(Arc<[LayoutLine]>, usize, Option<usize>)> = {
                             let cache = self.stream_prefix.borrow();
-                            cache
-                                .as_ref()
-                                .filter(|entry| {
-                                    entry.id == row.id
-                                        && entry.width == width_cells as u16
-                                        && entry.detailed == self.detailed
-                                        && entry.prefix_len == split
-                                        && entry.prefix_hash == prefix_hash
-                                })
-                                .map(|entry| (Arc::clone(&entry.lines), entry.rendered_len))
+                            let entry = cache.as_ref().filter(|entry| {
+                                entry.id == row.id
+                                    && entry.width == width_cells as u16
+                                    && entry.detailed == self.detailed
+                            });
+                            match entry {
+                                Some(entry)
+                                    if entry.prefix_len == split
+                                        && entry.prefix_hash == prefix_hash =>
+                                {
+                                    Some((Arc::clone(&entry.lines), entry.rendered_len, None))
+                                }
+                                Some(entry)
+                                    if entry.prefix_len < split
+                                        && Self::stream_hash(
+                                            &source.as_bytes()[..entry.prefix_len],
+                                        ) == entry.prefix_hash =>
+                                {
+                                    Some((
+                                        Arc::clone(&entry.lines),
+                                        entry.rendered_len,
+                                        Some(entry.prefix_len),
+                                    ))
+                                }
+                                _ => None,
+                            }
                         };
                         let (prefix_lines, rendered_len): (Arc<[LayoutLine]>, usize) = match cached
                         {
-                            Some(pair) => pair,
+                            Some((lines, rendered_len, None)) => (lines, rendered_len),
+                            Some((old_lines, old_rendered_len, Some(old_split_len))) => {
+                                // The cached split was a blank-line split, so
+                                // the delta starts at a paragraph boundary
+                                // outside any fence, exactly like the tail:
+                                // rendering it alone matches the whole render.
+                                let delta =
+                                    markdown::render(&source[old_split_len..split], width_cells);
+                                let delta_len = delta.text.len();
+                                let mut extended: Vec<LayoutLine> =
+                                    old_lines.iter().cloned().collect();
+                                extended.push(LayoutLine {
+                                    spans: vec![Span::raw("  ")],
+                                    start: old_rendered_len + 1,
+                                    hit: None,
+                                });
+                                let mut delta_lines =
+                                    wrap_text(&delta.text, &delta.styles, width_cells, Some("  "));
+                                for line in &mut delta_lines {
+                                    line.start += old_rendered_len + 2;
+                                }
+                                extended.extend(delta_lines);
+                                let rendered_len = old_rendered_len + 2 + delta_len;
+                                let wrapped = Arc::from(extended);
+                                *self.stream_prefix.borrow_mut() = Some(StreamPrefix {
+                                    id: row.id.clone(),
+                                    width: width_cells as u16,
+                                    detailed: self.detailed,
+                                    prefix_len: split,
+                                    prefix_hash,
+                                    rendered_len,
+                                    lines: Arc::clone(&wrapped),
+                                });
+                                (wrapped, rendered_len)
+                            }
                             None => {
                                 let prefix = markdown::render(&source[..split], width_cells);
                                 let rendered_len = prefix.text.len();
@@ -1777,8 +1844,7 @@ impl TranscriptView {
                     prose.text.len()
                 }
             }
-            Some(item) if item.kind == ItemKind::System && background_notice(item).is_some() => {
-                let notice = background_notice(item).expect("guard parsed the notice");
+            (Some(item), Some(notice)) => {
                 let bullet_color = if notice.failed {
                     crate::theme::ERROR
                 } else if notice.finished {
@@ -1819,7 +1885,7 @@ impl TranscriptView {
                 ));
                 text.len()
             }
-            Some(item) if item.kind == ItemKind::Reasoning => {
+            (Some(item), _) if item.kind == ItemKind::Reasoning => {
                 // `strings.transcript.reasoning`: the heading, then the
                 // supplied text within the mode's reasoning budget.
                 let style = Style::default()
@@ -1861,7 +1927,7 @@ impl TranscriptView {
             // The reference notice node: two-space indent, toned by status.
             // Marker rows (interrupted turns) keep the result gutter in both
             // modes now that A7 publishes them in Compact too.
-            _ => {
+            (item, _) => {
                 let source = item.map_or(row.heading.as_str(), |item| {
                     if item.body.is_empty() {
                         item.heading.as_str()
@@ -2091,7 +2157,7 @@ fn byte_of_char(source: &str, index: usize) -> usize {
 
 /// Display width of one extended grapheme cluster. A tab is handled by
 /// callers, which know the current column.
-fn grapheme_width(grapheme: &str) -> usize {
+pub(super) fn grapheme_width(grapheme: &str) -> usize {
     if grapheme == "\t" {
         return 0;
     }
@@ -2187,6 +2253,15 @@ fn sanitize(text: &str) -> String {
     let mut chars = text.chars().peekable();
     while let Some(character) = chars.next() {
         match character {
+            '\r' => {
+                // CRLF (and lone CR) is a line ending, not a control to
+                // paint: normalize to '\n' here, before any downstream
+                // lines() split could lose the pairing.
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                safe.push('\n');
+            }
             '\n' | '\t' => safe.push(character),
             '\u{1b}' => {
                 consume_escape_sequence(&mut chars);
@@ -2944,6 +3019,47 @@ mod tests {
             .collect()
     }
 
+    /// Flattened per-line comparison data: start offset plus every
+    /// span's text and style, so seam drift in style or offset cannot
+    /// hide behind equal joined text.
+    fn line_facts(lines: &[LayoutLine]) -> Vec<(usize, Vec<(String, ratatui::style::Style)>)> {
+        lines
+            .iter()
+            .map(|line| {
+                (
+                    line.start,
+                    line.spans
+                        .iter()
+                        .map(|span| (span.content.as_ref().to_owned(), span.style))
+                        .collect(),
+                )
+            })
+            .collect()
+    }
+
+    /// The whole-message assistant render, built directly from the
+    /// Markdown + wrap pipeline the no-split branch uses, with the
+    /// blank separator line and the +1 start shift content_lines adds.
+    fn whole_message_lines(body: &str, width: usize) -> Vec<LayoutLine> {
+        let source = super::sanitize(body);
+        let prose = super::markdown::render(&source, width);
+        let mut lines = vec![LayoutLine {
+            spans: vec![ratatui::text::Span::raw(String::new())],
+            start: 0,
+            hit: None,
+        }];
+        lines.extend(super::wrap_text(
+            &prose.text,
+            &prose.styles,
+            width,
+            Some("\u{25cf} "),
+        ));
+        for line in lines.iter_mut().skip(1) {
+            line.start += 1;
+        }
+        lines
+    }
+
     fn rendered(lines: &[LayoutLine]) -> String {
         lines.iter().map(line_text).collect::<Vec<_>>().join("\n")
     }
@@ -3153,30 +3269,6 @@ line two"
         let style = view.row_style(row);
         assert_eq!(style.fg, Some(crate::theme::USER_FG));
         assert_eq!(style.bg, Some(crate::theme::USER_BG));
-    }
-
-    #[test]
-    #[ignore = "manual performance measurement on this machine"]
-    fn measure_paint_with_many_loaded_items() {
-        let key = session("ses_a");
-        let mut view = TranscriptView::new();
-        let items: Vec<_> = (0..5_000)
-            .map(|index| item(&format!("a{index}"), "assistant text"))
-            .collect();
-        let full = conversation_items(key, items);
-        view.apply(Some(&full), false, &[]);
-        let mut terminal = Terminal::new(TestBackend::new(120, 36)).expect("terminal");
-        terminal
-            .draw(|frame| view.render(frame, ratatui::layout::Rect::new(0, 0, 120, 36)))
-            .expect("warmup");
-        let started = Instant::now();
-        terminal
-            .draw(|frame| view.render(frame, ratatui::layout::Rect::new(0, 0, 120, 36)))
-            .expect("draw");
-        println!(
-            "margarita paint with 5000 loaded items (120x36): {:?}",
-            started.elapsed()
-        );
     }
 
     #[test]
@@ -4073,23 +4165,16 @@ line two"
         let full = conversation(key, &[("stream", &body)]);
         fresh.apply(Some(&full), false, &[]);
         let once = fresh.row_lines(0, 80);
-        let rendered = |lines: &Arc<[LayoutLine]>| {
-            lines
-                .iter()
-                .map(|line| {
-                    line.spans
-                        .iter()
-                        .map(|span| span.content.as_ref())
-                        .collect::<String>()
-                })
-                .collect::<Vec<_>>()
-        };
-        let streamed = rendered(&incremental.expect("streamed lines"));
-        let whole = rendered(&once);
-        for (index, (left, right)) in streamed.iter().zip(whole.iter()).enumerate() {
-            assert_eq!(left, right, "line {index} differs");
-        }
-        assert_eq!(streamed.len(), whole.len(), "same line count");
+        // Full span text, styles and start offsets, not joined text
+        // alone: a seam that drifted in style or offset must fail here,
+        // against both the fresh split render and the whole-message one.
+        let streamed = line_facts(&incremental.expect("streamed lines"));
+        assert_eq!(streamed, line_facts(&once), "incremental vs fresh");
+        assert_eq!(
+            streamed,
+            line_facts(&whole_message_lines(&body, 80)),
+            "incremental vs whole-message render"
+        );
     }
 
     #[test]
@@ -4105,30 +4190,84 @@ line two"
     }
 
     #[test]
-    #[ignore = "manual performance measurement on this machine"]
-    fn measure_streaming_delta_time_stays_flat() {
+    fn streaming_delta_renders_only_a_bounded_delta() {
+        // Per-delta work is measured in source bytes handed to the
+        // Markdown renderer, not wall time: once the stream prefix is
+        // established, one more small delta must render only the delta
+        // plus the bounded tail, never the whole message again.
         let key = session("ses_stream");
         let mut view = TranscriptView::new();
-        let body: String = (0..600)
+        let body: String = (0..400)
             .map(|paragraph| format!("Paragraph {paragraph} has several ordinary words in it."))
             .collect::<Vec<_>>()
             .join("\n\n");
-        let mut samples = Vec::new();
         let mut step = 0usize;
-        while step <= body.len() {
+        while step < 8192 {
             let partial = &body[..step.min(body.len())];
-            let full = conversation(key.clone(), &[("stream", partial)]);
+            let mut streamed = item("stream", partial);
+            Arc::get_mut(&mut streamed).expect("fresh item").content_rev = step as u64 + 1;
+            let full = conversation_items(key.clone(), vec![streamed]);
             view.apply(Some(&full), false, &[]);
-            let started = Instant::now();
             let _ = view.row_lines(0, 80);
-            samples.push(started.elapsed());
             step += 100;
         }
-        let first = samples.first().copied().unwrap_or_default();
-        let last = samples.last().copied().unwrap_or_default();
-        println!(
-            "margarita streaming delta: first={first:?} last={last:?} samples={}",
-            samples.len()
+        assert!(
+            view.stream_prefix.borrow().is_some(),
+            "the stream prefix cache engages on a long reply"
+        );
+        super::markdown::reset_rendered_source_bytes();
+        let partial = &body[..step.min(body.len())];
+        let mut streamed = item("stream", partial);
+        Arc::get_mut(&mut streamed).expect("fresh item").content_rev = step as u64 + 1;
+        let full = conversation_items(key.clone(), vec![streamed]);
+        view.apply(Some(&full), false, &[]);
+        let _ = view.row_lines(0, 80);
+        let rendered = super::markdown::rendered_source_bytes();
+        assert!(
+            rendered < 4096,
+            "one delta after an 8 KiB prefix rendered {rendered} source bytes"
+        );
+    }
+
+    #[test]
+    fn a_long_finished_row_is_layout_cached_on_repaint() {
+        // Past the old 16 KiB per-row gate a finished row was never
+        // cached and re-sanitized/re-wrapped on every repaint; the
+        // cache now bounds total bytes instead of refusing long rows.
+        let key = session("ses_long_row");
+        let body = "word ".repeat(6000);
+        assert!(body.len() > 16_384, "fixture past the old per-row gate");
+        let conv = conversation_items(key, vec![item("a0", &body)]);
+        let mut view = TranscriptView::new();
+        view.apply(Some(&conv), false, &[]);
+        let first = view.row_lines(0, 80);
+        assert!(!first.is_empty());
+        assert!(
+            !view.layout_cache.borrow().map.is_empty(),
+            "a long finished row enters the layout cache"
+        );
+        assert!(
+            view.layout_cache.borrow().bytes > 16_384,
+            "the cached entry covers the long row"
+        );
+    }
+
+    #[test]
+    fn a_row_with_a_running_non_shell_child_is_not_layout_cached() {
+        // The running dot blink is painted for a running child even
+        // when the row status is Completed, so caching that layout
+        // would freeze a time-varying glyph at first paint.
+        let key = session("ses_running_child");
+        let running = child("c1", "Read a.rs", ItemStatus::Running);
+        let group = group_item("g0", vec![running]);
+        let conv = conversation_items(key, vec![group]);
+        let mut view = TranscriptView::new();
+        view.apply(Some(&conv), false, &[]);
+        let lines = view.row_lines(0, 80);
+        assert!(!lines.is_empty(), "the routine row still paints");
+        assert!(
+            view.layout_cache.borrow().map.is_empty(),
+            "no layout is cached while a child is running"
         );
     }
 
@@ -4264,6 +4403,14 @@ line two"
             );
             let _ = super::line_index_at(&lines, lines[tail_index].start);
         }
+        // Equality with the whole-message render, styles and starts
+        // included, on both the first and the cached-prefix pass.
+        let lines = view.row_lines(0, 80);
+        assert_eq!(
+            line_facts(&lines),
+            line_facts(&whole_message_lines(&body, 80)),
+            "split render matches the whole-message render"
+        );
     }
 
     #[test]
@@ -4304,6 +4451,12 @@ line two"
                 "monotonic starts across the seam: {starts:?}"
             );
         }
+        let lines = view.row_lines(0, 80);
+        assert_eq!(
+            line_facts(&lines),
+            line_facts(&whole_message_lines(&body, 80)),
+            "split render matches the whole-message render"
+        );
     }
 
     #[test]
@@ -5892,10 +6045,11 @@ line two"
         let family = "👨‍👩‍👧‍👦";
         let clipped = super::clip(&format!("ab{family}cd"), 4);
         assert!(super::display_width(&clipped) <= 4, "{clipped:?}");
-        assert!(
-            clipped.contains(family) || !clipped.contains('👨'),
-            "family emoji is kept whole or dropped whole: {clipped:?}"
-        );
+        // The 2-cell cluster cannot fit after "ab" in a 4-cell budget
+        // that reserves one cell for the ellipsis, so it drops whole
+        // and the ellipsis survives: never a split cluster, never a
+        // vacuous pass from clipping everything away.
+        assert_eq!(clipped, "ab\u{2026}", "whole cluster dropped: {clipped:?}");
         let combined = "e\u{301}clair";
         let clipped = super::clip(combined, 3);
         assert_eq!(clipped, "e\u{301}c…", "{clipped:?}");
@@ -5907,6 +6061,17 @@ line two"
         assert_eq!(super::clip("a\tb", 12), "a   b");
         assert_eq!(super::clip("abcd\tb", 12), "abcd    b");
         assert_eq!(super::clip("\tb", 12), "    b");
+    }
+
+    #[test]
+    fn sanitize_normalizes_crlf_and_lone_cr() {
+        assert_eq!(super::sanitize("one\r\ntwo\r\nthree"), "one\ntwo\nthree");
+        assert_eq!(super::sanitize("one\rtwo"), "one\ntwo");
+        assert_eq!(super::sanitize("trailing\r\n"), "trailing\n");
+        assert!(
+            !super::sanitize("a\r\nb").contains('\u{240d}'),
+            "no control-picture glyph for carriage returns"
+        );
     }
 
     #[test]
