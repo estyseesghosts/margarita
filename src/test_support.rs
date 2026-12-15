@@ -125,6 +125,18 @@ impl Fixture {
             .as_u64()
             .expect("max_rows") as usize
     }
+
+    /// Detailed listings show every child of a group on purpose, so
+    /// their largest-row budget is the case's own recorded logical
+    /// row count, not the compact budget times a child count (which
+    /// made the bound vacuous: 120 times 400 children for large-diff).
+    /// Cases without an explicit detailed budget share the compact one.
+    pub(crate) fn detailed_max_rows(&self) -> usize {
+        self.value["expected"]["detailed_max_rows"]
+            .as_u64()
+            .map(|rows| rows as usize)
+            .unwrap_or_else(|| self.max_rows())
+    }
 }
 
 fn session_key() -> SessionKey {
@@ -448,6 +460,18 @@ pub(crate) fn largest_row_rows(
     view.largest_row_line_count(width)
 }
 
+/// Per-row laid-out line counts for the whole conversation, in order.
+#[must_use]
+pub(crate) fn row_line_counts(
+    conversation: &ActiveConversation,
+    detailed: bool,
+    width: u16,
+) -> Vec<usize> {
+    let mut view = TranscriptView::new();
+    view.apply(Some(conversation), detailed, &[]);
+    view.row_line_counts(width)
+}
+
 /// Joins captured cells back into row strings, skipping wide continuations.
 #[must_use]
 pub(crate) fn captured_text(rows: &[Vec<CapturedCell>]) -> Vec<String> {
@@ -478,6 +502,7 @@ mod tests {
     use super::captured_text;
     use super::expand;
     use super::largest_row_rows;
+    use super::row_line_counts;
     use super::Fixture;
 
     const SIZES: [(u16, u16); 6] = [
@@ -500,24 +525,15 @@ mod tests {
                     // Rendering must not panic at any target size.
                     let _rows = capture(&conversation, detailed, width, height);
                     // The budget bounds one row's laid-out lines before
-                    // clipping, not rows painted inside a `height`-row
+                    // clipping, not rows painted inside a height-row
                     // buffer (which cannot exceed the buffer by
-                    // construction). Compact summaries are bounded
-                    // previews, so the budget applies per row there.
-                    // Detailed listings intentionally show every child,
-                    // so there it applies per child in the largest row;
-                    // a single child wrapping without bound (the
-                    // huge-minified-json defect) still fails.
+                    // construction). Each mode uses its own recorded
+                    // logical-row budget for the case; multiplying the
+                    // compact budget by a child count made the Detailed
+                    // bound vacuous (48,000 lines for large-diff).
                     let largest = largest_row_rows(&conversation, detailed, width);
                     let bound = if detailed {
-                        let children = conversation
-                            .items
-                            .iter()
-                            .map(|item| item.children.len())
-                            .max()
-                            .unwrap_or(0)
-                            .max(1);
-                        fixture.max_rows() * children
+                        fixture.detailed_max_rows()
                     } else {
                         fixture.max_rows()
                     };
@@ -695,6 +711,43 @@ mod tests {
             Some(3000.0),
             "post-compaction context is the small reset figure, not a lifetime total"
         );
+    }
+
+    #[test]
+    fn ten_thousand_messages_resolve_every_row_and_paint_the_middle() {
+        let fixture = fixture("ten-thousand-short-messages");
+        let conversation = fixture.conversation();
+        assert_eq!(
+            conversation.items.len(),
+            10_000,
+            "the case loads every message"
+        );
+        for detailed in [false, true] {
+            let bound = if detailed {
+                fixture.detailed_max_rows()
+            } else {
+                fixture.max_rows()
+            };
+            // Source-lookup guard over the full history, run in the
+            // default suite: every one of the 10,000 rows must resolve
+            // its source item (a missed lookup lays out as zero lines)
+            // and stay inside the per-row budget. An O(n) rescan per row
+            // would make this pass very slowly rather than fail, so the
+            // painted check below is the correctness half of the guard.
+            let counts = row_line_counts(&conversation, detailed, 80);
+            assert_eq!(counts.len(), 10_000, "every message became a row");
+            assert!(
+                counts.iter().all(|&lines| (1..=bound).contains(&lines)),
+                "detailed={detailed} row line counts left the 1..={bound} budget"
+            );
+            let rows = capture(&conversation, detailed, 80, 30_000);
+            for marker in ["short 00", "short 5000", "short 9999"] {
+                assert!(
+                    rows.iter().any(|row| row.contains(marker)),
+                    "detailed={detailed} did not paint the row for {marker}",
+                );
+            }
+        }
     }
 
     #[test]

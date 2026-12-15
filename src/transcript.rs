@@ -1058,10 +1058,20 @@ impl TranscriptView {
     #[cfg(test)]
     #[must_use]
     pub(crate) fn largest_row_line_count(&self, width: u16) -> usize {
+        self.row_line_counts(width).into_iter().max().unwrap_or(0)
+    }
+
+    /// Laid-out line count of every presentation row, in row order.
+    /// A non-ignored complexity guard can assert over the whole vector:
+    /// every row resolved its source item (a missed lookup lays out as
+    /// zero lines) without paying for a buffer tall enough to paint
+    /// the full history.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn row_line_counts(&self, width: u16) -> Vec<usize> {
         (0..self.state.ids().len())
             .map(|index| self.row_lines(index, width).len())
-            .max()
-            .unwrap_or(0)
+            .collect()
     }
 
     /// While reading history, rows that arrived since leaving the tail are
