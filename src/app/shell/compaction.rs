@@ -1,19 +1,19 @@
 //! Compaction admission and notices for the qualified conversation.
 
+use crate::app::shell::effects::Effects;
 use anyhow::{ensure, Result};
 use client_core::OperationOutcome;
 use identity::SessionKey;
 use runtime::{CommandOutcome, CompactionPhase, ConnectionStatus, ServerSnapshot};
-use tokio::task::JoinSet;
 
-use super::{App, Completion, Route};
+use super::{App, Route};
 use crate::service::ClientService;
 
 impl App {
     pub(super) fn request_compaction(
         &mut self,
         service: &mut ClientService,
-        effects: &mut JoinSet<Completion>,
+        effects: &mut Effects,
         session: &SessionKey,
         revision: u64,
     ) -> Result<()> {
@@ -32,13 +32,7 @@ impl App {
         let prepared = service.coordinator_mut().prepare_compaction(session)?;
         self.compaction_requests.insert(session.clone());
         let tracked_session = session.clone();
-        let task = effects.spawn(async move {
-            Completion::Compaction {
-                result: prepared.dispatch().await,
-                revision,
-                session: tracked_session,
-            }
-        });
+        let task = effects.compaction(prepared, revision, tracked_session);
         // `track_settling` clears the notice, so the progress text follows it.
         self.track_settling(task.id(), session, true);
         self.notice_info("Requesting compaction…");
@@ -53,7 +47,7 @@ impl App {
     pub(super) fn request_compaction_with_args(
         &mut self,
         service: &mut ClientService,
-        effects: &mut JoinSet<Completion>,
+        effects: &mut Effects,
         session: &SessionKey,
         revision: u64,
         arguments: String,
@@ -82,17 +76,7 @@ impl App {
         )?;
         self.compaction_requests.insert(session.clone());
         let tracked_session = session.clone();
-        let task = effects.spawn(async move {
-            // A compaction outcome, not a plain command: only the
-            // compaction arm clears `compaction_requests`. Emitting
-            // `Command` here wedged every later `/compact` for the
-            // session behind the guard.
-            Completion::Compaction {
-                result: prepared.dispatch().await,
-                revision,
-                session: tracked_session,
-            }
-        });
+        let task = effects.compaction_command(prepared, revision, tracked_session);
         self.track_settling(task.id(), session, true);
         self.notice_info("Requesting compaction…");
         Ok(())

@@ -12,6 +12,7 @@
 
 use std::time::Duration;
 
+use crate::app::shell::effects::Effects;
 use amaretto_proto::client::CorePresence;
 use amaretto_proto::client::ModelStatus;
 use amaretto_proto::client::ProviderStatus;
@@ -37,10 +38,8 @@ use identity::SessionId;
 use identity::SessionKey;
 use runtime::SessionActivity;
 use storage_redb::StorageConfig;
-use tokio::task::JoinSet;
 
 use super::App;
-use super::Completion;
 use super::Route;
 use crate::service::ClientService;
 
@@ -111,7 +110,7 @@ fn amaretto_service(
 async fn submit_text(
     app: &mut App,
     service: &mut ClientService,
-    effects: &mut JoinSet<super::Completion>,
+    effects: &mut Effects,
     text: &str,
 ) {
     app.edit(service, |editor| {
@@ -191,7 +190,7 @@ async fn mid_turn_model_and_effort_defer_until_the_next_message() {
     .await
     .expect("the conversation becomes active");
 
-    let mut effects = JoinSet::new();
+    let mut effects = Effects::new();
     // Both choices are typed while the turn is running.
     submit_text(
         &mut app,
@@ -342,7 +341,7 @@ async fn mid_turn_steer_leaves_the_deferred_model_pending() {
     .await
     .expect("the conversation becomes active");
 
-    let mut effects = JoinSet::new();
+    let mut effects = Effects::new();
     submit_text(
         &mut app,
         &mut service,
@@ -483,7 +482,7 @@ async fn ctrl_shift_tab_cycles_permissions_and_shift_tab_still_cycles_the_agent(
     .expect("the conversation becomes active");
     let location =
         identity::LocationKey::try_new(directory.path().to_str().expect("path")).expect("location");
-    let mut effects = JoinSet::new();
+    let mut effects = Effects::new();
     // Plain Shift+Tab is the agent cycle and must not touch permissions.
     // The key result is propagated and the dispatched effect is required:
     // deleting the agent cycle must fail here, not pass on the absence
@@ -612,11 +611,7 @@ fn rewind_scenario(directory: &std::path::Path) -> SessionScenario {
         })
 }
 
-async fn drain_rewind_effects(
-    app: &mut App,
-    service: &mut ClientService,
-    effects: &mut JoinSet<Completion>,
-) {
+async fn drain_rewind_effects(app: &mut App, service: &mut ClientService, effects: &mut Effects) {
     while !effects.is_empty() {
         let done = tokio::time::timeout(WAIT, effects.join_next())
             .await
@@ -630,7 +625,7 @@ async fn drain_rewind_effects(
 async fn open_rewind_picker(
     app: &mut App,
     service: &mut ClientService,
-    effects: &mut JoinSet<Completion>,
+    effects: &mut Effects,
     server: ServerId,
     session: &SessionKey,
     daemon: &FakeDaemon,
@@ -705,7 +700,7 @@ async fn rewind_conflict_retries_with_typed_force_on_amaretto() {
     let location = LocationKey::try_new(directory.path().to_str().expect("temporary path is text"))
         .expect("fixture directory");
     let key = |character| KeyEvent::new(KeyCode::Char(character), KeyModifiers::NONE);
-    let mut effects = JoinSet::new();
+    let mut effects = Effects::new();
     open_rewind_picker(
         &mut app,
         &mut service,
@@ -799,7 +794,7 @@ async fn conversation_only_rewind_stages_and_forks_on_amaretto() {
     let location = LocationKey::try_new(directory.path().to_str().expect("temporary path is text"))
         .expect("fixture directory");
     let key = |character| KeyEvent::new(KeyCode::Char(character), KeyModifiers::NONE);
-    let mut effects = JoinSet::new();
+    let mut effects = Effects::new();
     open_rewind_picker(
         &mut app,
         &mut service,

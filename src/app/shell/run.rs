@@ -1,0 +1,347 @@
+//! The event loop: select on input, updates, effects and deadlines,
+//! then update and draw.
+
+use super::super::screen::Route;
+
+use std::sync::Arc;
+
+use std::time::Duration;
+
+use std::time::Instant;
+
+use anyhow::Context;
+
+use anyhow::Result;
+
+use crossterm::event::Event;
+
+use crossterm::event::EventStream;
+
+use crossterm::event::KeyCode;
+
+use crossterm::event::KeyEvent;
+
+use crossterm::event::KeyEventKind;
+
+use crossterm::event::KeyModifiers;
+
+use crossterm::event::MouseEventKind;
+
+use identity::LocationKey;
+
+use identity::ServerId;
+
+use identity::SessionKey;
+
+use ratatui::DefaultTerminal;
+
+use runtime::ServerSnapshot;
+
+use tokio::sync::broadcast::error::RecvError;
+
+use tokio::sync::broadcast::error::TryRecvError;
+
+use crate::service::ClientService;
+
+use super::draw;
+use super::effects::Effects;
+use super::event_needs_draw;
+use super::flush_on_exit;
+use super::select_launch_server;
+use super::App;
+use super::CtrlC;
+use super::NewModelSource;
+
+/// Outcome for a closed update channel: a stopped client service is an
+/// error, not a silent exit. `main` prints it after the terminal drops.
+pub(super) fn service_stopped_error() -> anyhow::Error {
+    crate::log::append("event loop ended: update stream closed");
+    anyhow::anyhow!("the client service stopped unexpectedly")
+}
+
+/// Grace granted to the exit flush before effects are aborted
+/// (audit2 #113): a 2-second base plus 50 ms per flushed draft/model
+/// write, capped at 10 seconds. A write blocked on the storage
+/// queue drains as the worker works through queued entries, so the
+/// budget scales with how much was flushed instead of being a flat
+/// 2 seconds that a full queue could outlast.
+pub(super) fn exit_flush_grace(flushed_writes: usize) -> Duration {
+    let millis = 2_000u64
+        .saturating_add((flushed_writes as u64).saturating_mul(50))
+        .min(10_000);
+    Duration::from_millis(millis)
+}
+
+pub(crate) async fn run(
+    terminal: &mut DefaultTerminal,
+    service: &mut ClientService,
+    server: ServerId,
+    location: LocationKey,
+    launch: crate::startup::Conversation,
+    storage: storage_redb::StorageHandle,
+) -> Result<()> {
+    let mut app = App::new(launch.session.clone(), Some(storage));
+    app.working_directory = location.as_str().to_owned();
+    app.catalog.home = Some((location.clone(), server));
+    app.catalog.new_choice_target = app.catalog.home.clone();
+    // A blank launch still owns the selected server: overview creation and
+    // restart recovery capture their navigation intent against it.
+    if launch.overview {
+        app.screen.route = Route::Overview;
+        app.screen.fresh = false;
+    }
+    if let Some(notice) = launch.notice {
+        app.notice_info(notice);
+    }
+    select_launch_server(&mut app, service, server);
+    if let Some(model) = launch.model {
+        if let Some(session) = &launch.session {
+            app.composer.pending_model_saves.insert(session.clone());
+            app.composer.pending_models.insert(session.clone(), model);
+        } else {
+            app.catalog.new_choice.model = Some(model);
+            app.catalog.new_choice.model_source = NewModelSource::Cli;
+        }
+    }
+    let mut events = EventStream::new();
+    let mut updates = service.subscribe();
+    let mut effects = Effects::new();
+    run_loop(
+        &mut app,
+        terminal,
+        service,
+        server,
+        location,
+        launch.prompt.map(|prompt| (launch.session.clone(), prompt)),
+        &mut events,
+        &mut updates,
+        &mut effects,
+    )
+    .await
+}
+
+/// The event loop behind `run`, over an injected event stream and
+/// update receiver so tests can drive a real error exit (a closed
+/// update channel) with a draft outstanding. `run` supplies the
+/// terminal's crossterm event stream and the service subscription.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn run_loop<B, E>(
+    app: &mut App,
+    terminal: &mut ratatui::Terminal<B>,
+    service: &mut ClientService,
+    server: ServerId,
+    location: LocationKey,
+    launched_prompt: Option<(Option<SessionKey>, String)>,
+    events: &mut E,
+    updates: &mut tokio::sync::broadcast::Receiver<Arc<ServerSnapshot>>,
+    effects: &mut Effects,
+) -> Result<()>
+where
+    B: ratatui::backend::Backend + std::io::Write,
+    B::Error: std::error::Error + Send + Sync + 'static,
+    E: futures_util::StreamExt<Item = std::io::Result<Event>> + Unpin,
+{
+    app.refresh(service, server).await;
+    let mut resumed_prompt = None;
+    if let Some((session, prompt)) = launched_prompt {
+        if let Some(session) = session {
+            resumed_prompt = Some((session, prompt));
+        } else {
+            app.overview.editor.set_text(prompt);
+            app.overview.literal = true;
+            app.overview.focused = true;
+            if let Err(error) = app
+                .overview_key(
+                    service,
+                    effects,
+                    server,
+                    &location,
+                    KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+                )
+                .await
+            {
+                app.notice_error(error.to_string());
+            }
+        }
+    }
+    let mut needs_draw = true;
+    let mut loop_reason = "user exit";
+    let mut exit_error: Option<anyhow::Error> = None;
+    loop {
+        app.flush_due_drafts(effects, false);
+        app.flush_pending_models(effects);
+        app.drive_new_location(service, effects);
+        if resumed_prompt
+            .as_ref()
+            .is_some_and(|(session, _)| app.conversation.session.as_ref() == Some(session))
+        {
+            if let Some((session, prompt)) = resumed_prompt.take() {
+                if let Some(epoch) = app
+                    .conversation
+                    .snapshot
+                    .as_ref()
+                    .map(|snapshot| snapshot.epoch)
+                {
+                    if let Err(error) = app
+                        .stage_initial_prompt(service, session, epoch, prompt, true)
+                        .await
+                    {
+                        app.notice_error(error.to_string());
+                    }
+                }
+            }
+        }
+        if let Err(error) = app.send_new_prompt(service, effects).await {
+            app.notice_error(error.to_string());
+            needs_draw = true;
+        }
+        app.retire_notice();
+        if std::mem::take(&mut needs_draw) {
+            if let Err(error) = draw(terminal, app) {
+                loop_reason = "draw failed";
+                exit_error = Some(error);
+                break;
+            }
+        }
+        tokio::select! {
+            () = live_redraw(app.next_wakeup()) => {
+                needs_draw = true;
+            }
+            () = draft_deadline(app.persistence.next_draft_deadline()) => {
+                // The loop top flushes due drafts; a draft deadline is
+                // storage work, never a reason to repaint by itself.
+            }
+            event = events.next() => {
+                let Some(event) = event else {
+                    loop_reason = "input stream ended";
+                    break;
+                };
+                let event = match event.context("read terminal input") {
+                    Ok(event) => event,
+                    Err(error) => {
+                        loop_reason = "input read failed";
+                        exit_error = Some(error);
+                        break;
+                    }
+                };
+                if event_needs_draw(&event) {
+                    needs_draw = true;
+                }
+                match event {
+                    Event::Key(key) if key.kind != KeyEventKind::Release => {
+                        if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
+                            match app.ctrl_c(service, effects).await {
+                                Ok(CtrlC::Exit) => break,
+                                Ok(CtrlC::Handled) => {}
+                                Err(error) => app.notice_error(error.to_string()),
+                            }
+                            continue;
+                        }
+                        app.disarm_exit();
+                        if let Err(error) = app.key(service, effects, server, &location, key).await {
+                            app.notice_error(error.to_string());
+                        }
+                        app.request_mention_files(service, effects);
+                    }
+                    Event::Mouse(mouse) if mouse.kind != MouseEventKind::Moved => {
+                        app.mouse(service, effects, mouse).await;
+                    }
+                    Event::Paste(text) => app.paste(service, &text).await,
+                    Event::FocusGained => {
+                        app.connection.focused = true;
+                        needs_draw = true;
+                    }
+                    Event::FocusLost => {
+                        app.connection.focused = false;
+                    }
+                    Event::Resize(..) => {
+                        app.conversation.selection = None;
+                    }
+                    _ => {}
+                }
+            }
+            update = updates.recv() => {
+                match update {
+                    Ok(_) | Err(RecvError::Lagged(_)) => {
+                        // A streaming turn emits bursts of updates. Every one
+                        // already queued describes state the next refresh
+                        // reads anyway, so one refresh and one frame cover
+                        // them all instead of a repaint per delta.
+                        let mut closed = false;
+                        loop {
+                            match updates.try_recv() {
+                                Ok(_) | Err(TryRecvError::Lagged(_)) => {}
+                                Err(TryRecvError::Empty) => break,
+                                Err(TryRecvError::Closed) => {
+                                    closed = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if closed {
+                            loop_reason = "update stream closed";
+                            exit_error = Some(service_stopped_error());
+                            break;
+                        }
+                        app.refresh(service, server).await;
+                        if std::mem::take(&mut app.connection.refresh_dirty) {
+                            needs_draw = true;
+                        }
+                    }
+                    Err(RecvError::Closed) => {
+                        loop_reason = "update stream closed";
+                        exit_error = Some(service_stopped_error());
+                        break;
+                    }
+                }
+            }
+            Some(result) = effects.join_next_with_id(), if !effects.is_empty() => {
+                match result {
+                    Ok((task, completion)) => {
+                        app.settling.remove(&task);
+                        app.complete(service, completion).await;
+                        needs_draw = true;
+                    }
+                    Err(error) => {
+                        app.task_failed(error);
+                        // A failed effect may only have changed the notice,
+                        // but that notice must reach the screen.
+                        needs_draw = true;
+                    }
+                }
+                app.refresh(service, server).await;
+            }
+        }
+    }
+    crate::log::append(&format!("event loop ended: {loop_reason}"));
+    // Flush pending drafts (bounded, so a quick exit cannot hang) before
+    // retiring unfinished operations; the registry stops its client
+    // workers after the terminal is restored. The grace scales with
+    // the number of writes flushed (see `exit_flush_grace`); writes
+    // already queued in storage survive an abort, but a write still
+    // blocked on sending into a full queue does not, so a timeout
+    // with writes outstanding is logged instead of silent. Every exit
+    // reaches this flush, including failure exits carrying an error.
+    flush_on_exit(app, effects).await;
+    match exit_error {
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
+}
+
+/// Waits for the next draft-save deadline, or forever when none is due.
+/// Kept separate from `live_redraw` so a storage deadline never forces
+/// a repaint the way a visual wakeup does.
+async fn draft_deadline(deadline: Option<Instant>) {
+    match deadline {
+        Some(deadline) => tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await,
+        None => std::future::pending().await,
+    }
+}
+
+async fn live_redraw(interval: Option<Duration>) {
+    match interval {
+        Some(interval) => tokio::time::sleep(interval).await,
+        None => std::future::pending().await,
+    }
+}

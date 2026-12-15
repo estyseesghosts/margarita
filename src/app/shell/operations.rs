@@ -4,24 +4,20 @@ use std::path::PathBuf;
 
 use anyhow::Context;
 
+use crate::app::shell::effects::Effects;
 use anyhow::Result;
 use client_core::ComposerIntent;
 use client_core::LocalInvocation;
 use client_core::OperationOutcome;
 use client_core::SessionMutation;
 use client_core::{CommandCatalog, IntentContext};
-use crossterm::event::KeyEvent;
-use crossterm::event::KeyEventKind;
 use harness_api::ModelRef;
 use harness_api::PromptDraft;
 use identity::SessionId;
 use identity::SessionKey;
 use runtime::CommandOutcome;
-use runtime::CreateSessionOutcome;
 use runtime::DiffOutcome;
-use runtime::InteractionReplyOutcome;
 use runtime::SubmissionOutcome;
-use tokio::task::JoinSet;
 
 use crate::catalog::CatalogChoice;
 
@@ -29,7 +25,6 @@ use crate::catalog::CatalogKind;
 
 use crate::catalog::CatalogPicker;
 
-use crate::catalog::PickerAction;
 use crate::catalog::PickerScope;
 use identity::LocationKey;
 use identity::ServerId;
@@ -41,7 +36,6 @@ use super::{
 use crate::draft_store;
 use crate::editor::Editor;
 use crate::export;
-use crate::history::HistoryAction;
 use crate::history::HistoryView;
 use crate::local_extension::LocalExtension;
 use crate::model_defaults;
@@ -49,8 +43,6 @@ use crate::model_defaults::DefaultScope;
 use crate::model_defaults::ModelDefaultAction;
 use crate::plan::PlanState;
 use crate::plan::PlanView;
-use crate::rewind::FilesChoice;
-use crate::rewind::RewindAction;
 use crate::rewind::RewindMode;
 use crate::rewind::RewindView;
 use crate::service::ClientService;
@@ -58,7 +50,6 @@ use crate::service::ClientService;
 use super::App;
 
 use super::Completion;
-use super::RevertStep;
 
 use super::Route;
 use super::Settling;
@@ -200,7 +191,7 @@ impl App {
     pub(super) async fn submit(
         &mut self,
         service: &mut ClientService,
-        effects: &mut JoinSet<Completion>,
+        effects: &mut Effects,
         steer: bool,
     ) -> Result<()> {
         self.submit_with_intent(service, effects, steer, false)
@@ -210,7 +201,7 @@ impl App {
     pub(super) async fn submit_with_intent(
         &mut self,
         service: &mut ClientService,
-        effects: &mut JoinSet<Completion>,
+        effects: &mut Effects,
         steer: bool,
         literal: bool,
     ) -> Result<()> {
@@ -475,7 +466,7 @@ impl App {
     fn server_command(
         &mut self,
         service: &mut ClientService,
-        effects: &mut JoinSet<Completion>,
+        effects: &mut Effects,
         session: &SessionKey,
         revision: u64,
         name: &str,
@@ -503,7 +494,7 @@ impl App {
     async fn local_extension(
         &mut self,
         service: &mut ClientService,
-        effects: &mut JoinSet<Completion>,
+        effects: &mut Effects,
         session: &SessionKey,
         revision: u64,
         extension: LocalExtension,
@@ -909,7 +900,7 @@ impl App {
     async fn dispatch_prompt(
         &mut self,
         service: &mut ClientService,
-        effects: &mut JoinSet<Completion>,
+        effects: &mut Effects,
         session: &SessionKey,
         input: String,
         text: String,
@@ -984,12 +975,7 @@ impl App {
             );
         }
         let dispatch = prepared.dispatch();
-        let task = effects.spawn(async move {
-            Completion::Prompt {
-                result: Box::new(dispatch.await),
-                revision,
-            }
-        });
+        let task = effects.send_prompt(dispatch, revision);
         self.track_settling(task.id(), session, false);
         Ok(())
     }
@@ -1002,7 +988,7 @@ impl App {
     async fn native_goal(
         &mut self,
         service: &mut ClientService,
-        effects: &mut JoinSet<Completion>,
+        effects: &mut Effects,
         session: &SessionKey,
         parsed: Result<crate::goal::GoalCommand, String>,
     ) -> Result<()> {
@@ -1119,7 +1105,7 @@ impl App {
         self.mark_pending(session);
     }
 
-    async fn finish_command_draft(
+    pub(super) async fn finish_command_draft(
         &mut self,
         service: &mut ClientService,
         session: &SessionKey,
@@ -1139,7 +1125,7 @@ impl App {
         Ok(())
     }
 
-    async fn finish_prompt_draft(
+    pub(super) async fn finish_prompt_draft(
         &mut self,
         session: &SessionKey,
         revision: u64,
@@ -1192,7 +1178,7 @@ impl App {
     pub(super) fn interrupt(
         &mut self,
         service: &mut ClientService,
-        effects: &mut JoinSet<Completion>,
+        effects: &mut Effects,
         session: SessionKey,
     ) -> Result<()> {
         // Prepared first: a prepare failure must leave no pending
@@ -1223,7 +1209,7 @@ impl App {
     pub(super) fn stop_selected_child(
         &self,
         service: &ClientService,
-        effects: &mut JoinSet<Completion>,
+        effects: &mut Effects,
     ) -> Result<()> {
         let Some(job) = self.root_jobs().selected_job() else {
             return Ok(());
@@ -1264,7 +1250,7 @@ impl App {
     /// child, the session the user is looking at.
     pub(super) fn stop_viewed_child(
         service: &ClientService,
-        effects: &mut JoinSet<Completion>,
+        effects: &mut Effects,
         child: SessionKey,
     ) -> Result<()> {
         Self::spawn_child_interrupt(service, effects, child.clone(), child)
@@ -1272,7 +1258,7 @@ impl App {
 
     fn spawn_child_interrupt(
         service: &ClientService,
-        effects: &mut JoinSet<Completion>,
+        effects: &mut Effects,
         child: SessionKey,
         notice_session: SessionKey,
     ) -> Result<()> {
@@ -1295,7 +1281,7 @@ impl App {
     pub(super) fn kill_shell(
         &self,
         service: &ClientService,
-        effects: &mut JoinSet<Completion>,
+        effects: &mut Effects,
         job: &runtime::JobInfo,
     ) -> Result<()> {
         let shell_id = job.shell_id.clone().context("this job has no shell")?;
@@ -1328,7 +1314,7 @@ impl App {
     pub(super) fn request_changes(
         &mut self,
         service: &ClientService,
-        effects: &mut JoinSet<Completion>,
+        effects: &mut Effects,
         from: Option<identity::MessageId>,
     ) -> Result<()> {
         let session = self
@@ -1346,9 +1332,9 @@ impl App {
             .handle(session.server())
             .context("the session's server is detached")?
             .clone();
-        let ticket = self.changes.begin_turn(session, from.clone());
-        self.changes_open = true;
-        self.changes_focused = true;
+        let ticket = self.changes.panel.begin_turn(session, from.clone());
+        self.changes.open = true;
+        self.changes.focused = true;
         effects.spawn(async move {
             let outcome = handle
                 .session_diff(target, from, None, None)
@@ -1414,16 +1400,10 @@ impl App {
         Ok(())
     }
 
-    pub(super) fn close_changes(&mut self) {
-        self.changes.close();
-        self.changes_open = false;
-        self.changes_focused = false;
-    }
-
     pub(super) fn export_to(
         &mut self,
         service: &ClientService,
-        effects: &mut JoinSet<Completion>,
+        effects: &mut Effects,
         path: &str,
     ) -> Result<()> {
         anyhow::ensure!(!path.trim().is_empty(), "enter a local export destination");
@@ -1461,7 +1441,7 @@ impl App {
     pub(super) fn maybe_load_older(
         &mut self,
         service: &ClientService,
-        effects: &mut JoinSet<Completion>,
+        effects: &mut Effects,
     ) -> Result<()> {
         if self.conversation.loading_older || !self.conversation.transcript.at_oldest() {
             return Ok(());
@@ -1475,7 +1455,7 @@ impl App {
     pub(super) fn load_older_now(
         &mut self,
         service: &ClientService,
-        effects: &mut JoinSet<Completion>,
+        effects: &mut Effects,
     ) -> Result<()> {
         if self.conversation.loading_older {
             return Ok(());
@@ -1514,7 +1494,7 @@ impl App {
     pub(super) fn cycle_agent(
         &self,
         service: &mut ClientService,
-        effects: &mut JoinSet<Completion>,
+        effects: &mut Effects,
         delta: isize,
     ) -> Result<()> {
         let session = self
@@ -1559,7 +1539,7 @@ impl App {
     pub(super) fn cycle_permissions(
         &self,
         service: &mut ClientService,
-        effects: &mut JoinSet<Completion>,
+        effects: &mut Effects,
     ) -> Result<()> {
         let session = self
             .conversation
@@ -1703,7 +1683,7 @@ impl App {
     fn mutate(
         &mut self,
         service: &mut ClientService,
-        effects: &mut JoinSet<Completion>,
+        effects: &mut Effects,
         session: &SessionKey,
         mutation: SessionMutation,
     ) -> Result<()> {
@@ -1731,7 +1711,7 @@ impl App {
 
     /// Records a model choice for the next message instead of switching the
     /// session now. Choosing the session's current model drops the change.
-    fn defer_model(
+    pub(super) fn defer_model(
         &mut self,
         snapshot: &runtime::ServerSnapshot,
         session: SessionKey,
@@ -1756,7 +1736,7 @@ impl App {
     /// Flushes pending-model changes to local storage, one write per
     /// dirty session. A deferred choice must survive a quit or crash
     /// before the next message, not live only in this map.
-    pub(super) fn flush_pending_models(&mut self, effects: &mut JoinSet<Completion>) {
+    pub(super) fn flush_pending_models(&mut self, effects: &mut Effects) {
         let Some(storage) = self.persistence.storage.clone() else {
             return;
         };
@@ -1779,21 +1759,7 @@ impl App {
                 .pending_model_save_inflight
                 .insert(session.clone());
             let model = self.composer.pending_models.get(&session).cloned();
-            let key = pending_model_key(&session);
-            let storage = storage.clone();
-            effects.spawn(async move {
-                let result = match model {
-                    Some(model) => match encode_pending_model(&model) {
-                        Some(value) => storage.write_preference(key, value).await,
-                        None => storage.update_preference(key, |_| None).await.map(|_| ()),
-                    },
-                    None => storage.update_preference(key, |_| None).await.map(|_| ()),
-                };
-                Completion::PendingModelSaved {
-                    session,
-                    result: result.map_err(|error| error.to_string()),
-                }
-            });
+            effects.save_pending_model(storage.clone(), session, model);
         }
     }
 
@@ -1802,7 +1768,7 @@ impl App {
     /// again when the session returns.
     pub(super) fn schedule_pending_model_load(
         &mut self,
-        effects: &mut JoinSet<Completion>,
+        effects: &mut Effects,
         session: &SessionKey,
     ) {
         let Some(storage) = self.persistence.storage.clone() else {
@@ -1811,18 +1777,7 @@ impl App {
         if !self.composer.pending_model_loads.insert(session.clone()) {
             return;
         }
-        let key = pending_model_key(session);
-        let session = session.clone();
-        effects.spawn(async move {
-            let result = match storage.read_preference(key).await {
-                Ok(Some(value)) => decode_pending_model(&value)
-                    .map(Some)
-                    .ok_or_else(|| "stored pending model is corrupt".to_owned()),
-                Ok(None) => Ok(None),
-                Err(error) => Err(error.to_string()),
-            };
-            Completion::PendingModelLoaded { session, result }
-        });
+        effects.load_pending_model(storage, session.clone());
     }
 
     /// The location and server a blank new session will be created at.
@@ -1948,11 +1903,7 @@ impl App {
         self.catalog.new_choice.seeded = true;
     }
 
-    pub(super) fn drive_new_location(
-        &mut self,
-        service: &ClientService,
-        effects: &mut JoinSet<Completion>,
-    ) {
+    pub(super) fn drive_new_location(&mut self, service: &ClientService, effects: &mut Effects) {
         // Failed catalog slots in the snapshot this drive inherited.
         // The sync below replaces that snapshot, so capture the scopes
         // worth retrying on re-entry before it runs.
@@ -2179,7 +2130,7 @@ impl App {
     }
 
     /// Keeps a picker's choice for the blank session; nothing is sent.
-    fn choose_new(&mut self, picker: &CatalogPicker) -> Result<()> {
+    pub(super) fn choose_new(&mut self, picker: &CatalogPicker) -> Result<()> {
         let snapshot = self
             .catalog
             .new_snapshot
@@ -2248,7 +2199,7 @@ impl App {
     pub(super) fn footer_click(
         &mut self,
         service: &mut ClientService,
-        effects: &mut JoinSet<Completion>,
+        effects: &mut Effects,
         action: crate::footer::FooterAction,
     ) -> Result<()> {
         if matches!(self.screen.route, Route::Overview) {
@@ -2591,7 +2542,7 @@ impl App {
     pub(super) fn open_status(
         &mut self,
         service: &ClientService,
-        effects: &mut JoinSet<Completion>,
+        effects: &mut Effects,
     ) -> Result<()> {
         let session = self
             .conversation
@@ -2670,97 +2621,10 @@ impl App {
         Ok(true)
     }
 
-    /// Keys owned by the native review target picker.
-    pub(super) fn review_key(
-        &mut self,
-        service: &mut ClientService,
-        effects: &mut JoinSet<Completion>,
-        key: KeyEvent,
-    ) -> Result<()> {
-        let action = {
-            let Route::Review(picker) = &mut self.screen.route else {
-                return Ok(());
-            };
-            picker.handle_key(key)
-        };
-        match action {
-            crate::review::ReviewAction::Cancel => self.screen.close_overlay(),
-            crate::review::ReviewAction::Unhandled | crate::review::ReviewAction::Moved => {}
-            crate::review::ReviewAction::Accept => {
-                if key.kind != KeyEventKind::Press {
-                    return Ok(());
-                }
-                let target = {
-                    let Route::Review(picker) = &self.screen.route else {
-                        return Ok(());
-                    };
-                    picker.target()
-                };
-                let target = match target {
-                    Ok(target) => target,
-                    Err(reason) => {
-                        self.notice_error(reason);
-                        return Ok(());
-                    }
-                };
-                let session = self
-                    .conversation
-                    .session
-                    .clone()
-                    .context("select a session first")?;
-                let snapshot = service
-                    .snapshot(session.server())
-                    .context("waiting for the server snapshot")?;
-                anyhow::ensure!(
-                    snapshot.status == runtime::ConnectionStatus::Ready,
-                    "the harness is not connected"
-                );
-                let captured = snapshot
-                    .active
-                    .as_ref()
-                    .filter(|active| active.key == session)
-                    .map(|active| active.target.clone())
-                    .context("the session is not the loaded conversation")?;
-                let handle = service
-                    .coordinator()
-                    .servers()
-                    .handle(session.server())
-                    .cloned()
-                    .context("the harness is not attached")?;
-                self.screen.close_overlay();
-                self.notice_info("Starting native review…");
-                let target_session = session.clone();
-                effects.spawn(async move {
-                    let text = match handle.start_confirmed_review(captured, target).await {
-                        Ok(CommandOutcome::Succeeded) => Notice::info("Review started".to_owned()),
-                        Ok(
-                            CommandOutcome::Rejected { reason }
-                            | CommandOutcome::NotAdmitted { reason }
-                            | CommandOutcome::LocalOverload { reason }
-                            | CommandOutcome::Stale { reason },
-                        ) => Notice::error(format!("Review not started · {reason}")),
-                        Ok(CommandOutcome::Unknown { reason }) => {
-                            Notice::error(format!("Review start unknown · {reason}"))
-                        }
-                        Ok(_) => Notice::error("Review start not confirmed".to_owned()),
-                        Err(error) => Notice::error(format!("Review failed · {error}")),
-                    };
-                    Completion::Notice {
-                        session: Some(target_session),
-                        text,
-                    }
-                });
-            }
-        }
-        Ok(())
-    }
-
-    /// Opens the bounded usage popup over the current conversation and reads
-    /// the account's own usage windows without changing anything.
     pub(super) fn open_usage(
         &mut self,
         service: &ClientService,
-        effects: &mut JoinSet<Completion>,
+        effects: &mut Effects,
     ) -> Result<()> {
         let session = self
             .conversation
@@ -2828,54 +2692,10 @@ impl App {
         Ok(())
     }
 
-    /// Handles one key while the history picker owns the foreground.
-    pub(super) async fn history_key(
-        &mut self,
-        service: &mut ClientService,
-        key: KeyEvent,
-    ) -> Result<()> {
-        let action = {
-            let Route::History(view) = &mut self.screen.route else {
-                return Ok(());
-            };
-            view.handle_key(key)
-        };
-        match action {
-            HistoryAction::Cancel => self.screen.close_overlay(),
-            HistoryAction::Accept if key.kind == KeyEventKind::Press => {
-                let selected = {
-                    let Route::History(view) = &self.screen.route else {
-                        return Ok(());
-                    };
-                    view.selected().map(str::to_owned)
-                };
-                if let (Some(text), Some(session)) = (selected, self.conversation.session.clone()) {
-                    self.edit_session(service, &session, |editor| {
-                        editor.set_text(text);
-                        true
-                    });
-                }
-                self.screen.close_overlay();
-            }
-            _ => {}
-        }
-        Ok(())
-    }
-
-    /// Opens the staged rewind or turn-removal picker at the loaded history.
-    ///
-    /// The two modes are different operations with different gates.
-    /// Staged rewind needs `Feature::Rewind` and a reported rewind
-    /// model that goes through the backend stage (staged files or
-    /// fork checkpoint); turn removal needs `Feature::HistoryRevert`
-    /// and the reported history-revert model. No harness offers turn
-    /// removal through rewind alone, and help hides `/revert` on
-    /// exactly that rule. A harness that reports no rewind model
-    /// opens neither picker, and the refusal names the missing gate.
     pub(super) fn open_rewind(
         &mut self,
         service: &mut ClientService,
-        effects: &mut JoinSet<Completion>,
+        effects: &mut Effects,
         mode: RewindMode,
     ) -> Result<()> {
         let session = self
@@ -2940,10 +2760,10 @@ impl App {
     }
 
     /// Reads the read-only diff after the selected turn; never stages.
-    fn start_rewind_preview(
+    pub(super) fn start_rewind_preview(
         &mut self,
         service: &ClientService,
-        effects: &mut JoinSet<Completion>,
+        effects: &mut Effects,
     ) -> Result<()> {
         // Dispatch against the picker's session, as Stage does: the open
         // conversation is not proof the picker still reviews it.
@@ -2993,320 +2813,7 @@ impl App {
         Ok(())
     }
 
-    /// Handles one key while the rewind/revert picker owns the foreground.
-    pub(super) async fn rewind_key(
-        &mut self,
-        service: &mut ClientService,
-        effects: &mut JoinSet<Completion>,
-        key: KeyEvent,
-    ) -> Result<()> {
-        let action = {
-            let Route::Rewind(view) = &mut self.screen.route else {
-                return Ok(());
-            };
-            view.handle_key(key)
-        };
-        match action {
-            RewindAction::Moved => self.start_rewind_preview(service, effects)?,
-            RewindAction::Stage => {
-                let boundary = {
-                    let Route::Rewind(view) = &self.screen.route else {
-                        return Ok(());
-                    };
-                    view.stageable_boundary()
-                };
-                let Some(boundary) = boundary else {
-                    if let Route::Rewind(view) = &mut self.screen.route {
-                        view.set_status(
-                            "The file preview must be shown before staging.".to_owned(),
-                            None,
-                        );
-                    }
-                    return Ok(());
-                };
-                let target_session = {
-                    let Route::Rewind(view) = &self.screen.route else {
-                        return Ok(());
-                    };
-                    view.review().session().clone()
-                };
-                let rewind_model = target_rewind_model(service, &target_session);
-                {
-                    let Route::Rewind(view) = &mut self.screen.route else {
-                        return Ok(());
-                    };
-                    if view.files_choice() == FilesChoice::ConversationOnly
-                        && rewind_model != harness_api::RewindModel::ForkCheckpoint
-                    {
-                        view.refuse_with_status(
-                            "Conversation-only rewind is available only on fork-checkpoint harnesses."
-                                .to_owned(),
-                        );
-                        return Ok(());
-                    }
-                }
-                if !client_core::RewindRoute::from_model(rewind_model).uses_backend_stage() {
-                    if let Route::Rewind(view) = &mut self.screen.route {
-                        view.set_status(
-                            "rewind is unavailable on this harness: it reports no staged rewind model"
-                                .to_owned(),
-                            None,
-                        );
-                    }
-                    return Ok(());
-                }
-                let prepared = {
-                    let Route::Rewind(view) = &mut self.screen.route else {
-                        return Ok(());
-                    };
-                    let options = match view.files_choice() {
-                        FilesChoice::Restore => harness_api::RewindOptions::default(),
-                        FilesChoice::ConversationOnly => {
-                            harness_api::RewindOptions::conversation_only()
-                        }
-                    };
-                    match service.coordinator_mut().prepare_revert_stage_with_options(
-                        view.review(),
-                        boundary.clone(),
-                        rewind_model,
-                        options,
-                    ) {
-                        Some(Ok(prepared)) => Some(prepared),
-                        Some(Err(error)) => {
-                            view.set_status(error.to_string(), None);
-                            None
-                        }
-                        None => {
-                            view.set_status(
-                                "The selection changed after its preview.".to_owned(),
-                                None,
-                            );
-                            None
-                        }
-                    }
-                };
-                if let Some(prepared) = prepared {
-                    let Route::Rewind(view) = &self.screen.route else {
-                        return Ok(());
-                    };
-                    let session = view.review().session().clone();
-                    if let Route::Rewind(view) = &mut self.screen.route {
-                        view.set_status("Staging the selected revert…".to_owned(), None);
-                        view.begin_stage();
-                    }
-                    let settling_session = session.clone();
-                    let task = effects.spawn(async move {
-                        Completion::Revert {
-                            session,
-                            step: super::RevertStep::Stage(boundary),
-                            result: prepared.dispatch().await,
-                        }
-                    });
-                    self.settling.insert(
-                        task.id(),
-                        Settling {
-                            session: Some(settling_session),
-                            kind: SettlingKind::RewindStage,
-                        },
-                    );
-                }
-            }
-            RewindAction::ScopeToggled => self.start_rewind_preview(service, effects)?,
-            RewindAction::Commit => {
-                self.dispatch_rewind_commit(service, effects, None)?;
-            }
-            RewindAction::ForceRetry => {
-                // Force, with the files mode the stage was made under:
-                // a conversation-only stage retries as conversation-only.
-                let (options, owner) = {
-                    let Route::Rewind(view) = &self.screen.route else {
-                        return Ok(());
-                    };
-                    let owner = view.review().session().clone();
-                    let options = match view.staged_choice().unwrap_or_else(|| view.files_choice())
-                    {
-                        FilesChoice::Restore => harness_api::RewindOptions::restoring(true),
-                        FilesChoice::ConversationOnly => harness_api::RewindOptions {
-                            force: true,
-                            files: harness_api::RewindFiles::ConversationOnly,
-                        },
-                    };
-                    (options, owner)
-                };
-                if target_rewind_model(service, &owner) != harness_api::RewindModel::ForkCheckpoint
-                {
-                    if let Route::Rewind(view) = &mut self.screen.route {
-                        view.refuse_with_status(
-                            "Forced rewind retry is available only on fork-checkpoint harnesses."
-                                .to_owned(),
-                        );
-                    }
-                    return Ok(());
-                }
-                self.dispatch_rewind_commit(service, effects, Some(options))?;
-            }
-            RewindAction::Clear => {
-                let session = {
-                    let Route::Rewind(view) = &self.screen.route else {
-                        return Ok(());
-                    };
-                    view.review().session().clone()
-                };
-                let prepared = service
-                    .coordinator_mut()
-                    .prepare_revert_clear_reported(&session)?;
-                if let Route::Rewind(view) = &mut self.screen.route {
-                    view.begin_clear();
-                }
-                let settling_session = session.clone();
-                let task = effects.spawn(async move {
-                    Completion::Revert {
-                        session,
-                        step: super::RevertStep::Clear,
-                        result: prepared.dispatch().await,
-                    }
-                });
-                self.settling.insert(
-                    task.id(),
-                    Settling {
-                        session: Some(settling_session),
-                        kind: SettlingKind::RewindClear,
-                    },
-                );
-            }
-            RewindAction::Remove => {
-                let session = {
-                    let Route::Rewind(view) = &self.screen.route else {
-                        return Ok(());
-                    };
-                    view.review().session().clone()
-                };
-                let before = {
-                    let Route::Rewind(view) = &self.screen.route else {
-                        return Ok(());
-                    };
-                    view.review()
-                        .selected()
-                        .map(|boundary| boundary.message.clone())
-                };
-                let Some(before) = before else {
-                    return Ok(());
-                };
-                let target = service.coordinator().action_target(&session)?;
-                let confirmed =
-                    client_core::PendingHistoryRevert::new(target.clone(), before.clone())
-                        .confirm(&target);
-                let Some((target, before)) = confirmed else {
-                    if let Route::Rewind(view) = &mut self.screen.route {
-                        view.set_status(
-                            "The conversation changed; nothing was removed.".to_owned(),
-                            None,
-                        );
-                    }
-                    return Ok(());
-                };
-                let handle = service
-                    .coordinator()
-                    .servers()
-                    .handle(session.server())
-                    .context("the session’s server is detached")?
-                    .clone();
-                if let Route::Rewind(view) = &mut self.screen.route {
-                    view.set_status("Removing the selected turns…".to_owned(), None);
-                    view.begin_remove();
-                }
-                let settling_session = session.clone();
-                let task = effects.spawn(async move {
-                    let result = handle
-                        .revert_history(target, before)
-                        .await
-                        .map_err(|error| error.to_string());
-                    Completion::HistoryRevert { session, result }
-                });
-                self.settling.insert(
-                    task.id(),
-                    Settling {
-                        session: Some(settling_session),
-                        kind: SettlingKind::RewindRemove,
-                    },
-                );
-            }
-            RewindAction::Cancel => {
-                let staged = {
-                    let Route::Rewind(view) = &self.screen.route else {
-                        return Ok(());
-                    };
-                    view.staged().cloned()
-                };
-                if staged.is_some() {
-                    // A clear must not race an in-flight commit; keep
-                    // the picker (and its stage) open instead.
-                    let committing =
-                        matches!(&self.screen.route, Route::Rewind(view) if view.committing());
-                    if committing {
-                        if let Route::Rewind(view) = &mut self.screen.route {
-                            let staged = staged.clone();
-                            view.set_status("Committing the staged revert…".to_owned(), staged);
-                        }
-                        return Ok(());
-                    }
-                    let session = {
-                        let Route::Rewind(view) = &self.screen.route else {
-                            return Ok(());
-                        };
-                        view.review().session().clone()
-                    };
-                    let prepared = service
-                        .coordinator_mut()
-                        .prepare_revert_clear_reported(&session);
-                    let close_after = esc_clear_should_close(true, prepared.is_ok());
-                    match prepared {
-                        Ok(prepared) => {
-                            if let Route::Rewind(view) = &mut self.screen.route {
-                                view.begin_clear();
-                            }
-                            let settling_session = session.clone();
-                            let task = effects.spawn(async move {
-                                Completion::Revert {
-                                    session,
-                                    step: super::RevertStep::Clear,
-                                    result: prepared.dispatch().await,
-                                }
-                            });
-                            self.settling.insert(
-                                task.id(),
-                                Settling {
-                                    session: Some(settling_session),
-                                    kind: SettlingKind::RewindClear,
-                                },
-                            );
-                        }
-                        Err(error) if !close_after => {
-                            // Preparation failed: keep the picker (and the
-                            // staged revert) open and say why, instead of
-                            // closing over a live stage with no notice.
-                            if let Route::Rewind(view) = &mut self.screen.route {
-                                let staged = staged.clone();
-                                view.set_status(error.to_string(), staged);
-                            }
-                            return Ok(());
-                        }
-                        Err(_) => {}
-                    }
-                }
-                self.screen.close_overlay();
-            }
-            RewindAction::Unhandled => {}
-        }
-        Ok(())
-    }
-
-    /// Parks a just-forked session to open once the listing names it.
-    /// A fork outcome settles before the refreshed catalog publishes,
-    /// so one immediate open can lose that race. Parking instead of
-    /// polling keeps completion handling off the event loop: refresh
-    /// lands the fork on a later tick.
-    fn park_forked(&mut self, session: SessionKey) {
+    pub(super) fn park_forked(&mut self, session: SessionKey) {
         self.catalog.pending_fork = Some(super::PendingForkLanding { session, checks: 0 });
     }
 
@@ -3344,10 +2851,10 @@ impl App {
     /// plain (no options: the staged mode applies) or with explicit
     /// options for a force retry. The commit is marked in flight so
     /// its keys stay disarmed until the completion settles.
-    fn dispatch_rewind_commit(
+    pub(super) fn dispatch_rewind_commit(
         &mut self,
         service: &mut ClientService,
-        effects: &mut JoinSet<Completion>,
+        effects: &mut Effects,
         options: Option<harness_api::RewindOptions>,
     ) -> Result<()> {
         let staged = {
@@ -3401,7 +2908,7 @@ impl App {
     fn criteria_command(
         &mut self,
         _service: &mut ClientService,
-        effects: &mut JoinSet<Completion>,
+        effects: &mut Effects,
         session: &SessionKey,
         text: Option<String>,
     ) -> Result<()> {
@@ -3421,7 +2928,7 @@ impl App {
     async fn plan_command(
         &mut self,
         service: &mut ClientService,
-        effects: &mut JoinSet<Completion>,
+        effects: &mut Effects,
         session: &SessionKey,
         request: client_core::PlanRequest,
     ) -> Result<()> {
@@ -3481,12 +2988,7 @@ Reply with the numbered steps only; do not start working yet.";
         Ok(())
     }
 
-    fn request_plan_read(
-        &mut self,
-        effects: &mut JoinSet<Completion>,
-        session: &SessionKey,
-        notice: Notice,
-    ) {
+    fn request_plan_read(&mut self, effects: &mut Effects, session: &SessionKey, notice: Notice) {
         self.screen.overlay_base = Some(super::OverlayBase::Conversation);
         self.screen.route = Route::Plan(Box::new(PlanView::new(
             PlanState::Loading,
@@ -3522,7 +3024,7 @@ Reply with the numbered steps only; do not start working yet.";
 
     fn request_plan_save(
         &mut self,
-        effects: &mut JoinSet<Completion>,
+        effects: &mut Effects,
         session: &SessionKey,
         edit: client_core::PlanEdit,
         done: String,
@@ -3603,71 +3105,7 @@ Reply with the numbered steps only; do not start working yet.";
         Ok(steps)
     }
 
-    pub(super) fn catalog_key(
-        &mut self,
-        service: &mut ClientService,
-        effects: &mut JoinSet<Completion>,
-        key: KeyEvent,
-    ) -> Result<()> {
-        let Route::Catalog(picker) = &mut self.screen.route else {
-            return Ok(());
-        };
-        if let PickerScope::New(_) = picker.scope() {
-            match picker.handle_key(key) {
-                PickerAction::Cancel => self.screen.close_overlay(),
-                PickerAction::Accept if key.kind == KeyEventKind::Press => {
-                    let picker = std::mem::replace(&mut self.screen.route, Route::Overview);
-                    if let Route::Catalog(picker) = picker {
-                        self.choose_new(&picker)?;
-                    }
-                    self.screen.close_overlay();
-                }
-                _ => {}
-            }
-            return Ok(());
-        }
-        match picker.handle_key(key) {
-            PickerAction::Cancel => self.screen.close_overlay(),
-            PickerAction::Accept if key.kind == KeyEventKind::Press => {
-                let PickerScope::Session(session) = picker.scope().clone() else {
-                    return Ok(());
-                };
-                let snapshot = service
-                    .snapshot(session.server())
-                    .context("waiting for the server snapshot")?;
-                let current = self
-                    .conversation
-                    .session
-                    .as_ref()
-                    .context("select a session first")?;
-                let choice = picker
-                    .selected_if_current(&snapshot, Some(current))
-                    .context("the selected catalog entry is unavailable")?;
-                match choice {
-                    CatalogChoice::Model(model) => self.defer_model(&snapshot, session, model),
-                    CatalogChoice::Agent { id, name: _ } => {
-                        let action = service
-                            .coordinator_mut()
-                            .prepare_switch_agent(&session, id)?;
-                        effects.spawn(async move {
-                            Completion::Notice {
-                                session: Some(session),
-                                text: switch_notice(action.dispatch().await),
-                            }
-                        });
-                    }
-                }
-                self.screen.close_overlay();
-            }
-            _ => {}
-        }
-        Ok(())
-    }
-
-    /// Lands on a session this dispatch created: opens it when the
-    /// captured navigation intent is still eligible and stages the
-    /// initial draft exactly as a confirmed creation does.
-    async fn land_created(
+    pub(super) async fn land_created(
         &mut self,
         service: &mut ClientService,
         session: SessionKey,
@@ -3810,637 +3248,6 @@ Reply with the numbered steps only; do not start working yet.";
             }
         }
     }
-
-    pub(super) async fn complete(&mut self, service: &mut ClientService, completion: Completion) {
-        match completion {
-            Completion::Prompt { result, revision } => {
-                let session = result.session.clone();
-                let current = session.is_some() && self.conversation.session == session;
-                let mut notice = match &result.result {
-                    Ok(SubmissionOutcome::Accepted { .. }) => {
-                        Notice::info("Prompt accepted".to_owned())
-                    }
-                    Ok(SubmissionOutcome::NotAdmitted { reason, .. }) => {
-                        Notice::error(format!("Prompt kept · {reason}"))
-                    }
-                    Ok(SubmissionOutcome::Unknown { reason, .. }) => {
-                        Notice::error(format!("Admission unknown · {reason}"))
-                    }
-                    Err(error) => Notice::error(format!("Prompt kept · {error}")),
-                };
-                if let Some(session) = &session {
-                    if let Err(error) = self.finish_prompt_draft(session, revision, &result).await {
-                        notice = Notice::error(format!(
-                            "Prompt · could not reconcile saved draft · {error}"
-                        ));
-                    }
-                }
-                let _ = service.coordinator_mut().settle_prompt(
-                    *result,
-                    self.conversation.session.as_ref(),
-                    false,
-                );
-                if current {
-                    self.notice = notice;
-                }
-            }
-            Completion::Created {
-                result,
-                intent,
-                draft,
-            } => {
-                self.creating = false;
-                match result.result {
-                    Ok(CreateSessionOutcome::Created { session }) => {
-                        self.catalog.create_baseline = None;
-                        self.land_created(service, session, &intent, draft).await;
-                    }
-                    Ok(CreateSessionOutcome::Unknown { reason }) => {
-                        // The daemon may have created the session even
-                        // though the outcome is unknown (for example an
-                        // agent-set failure after creation). The listing
-                        // that proves it reconciles asynchronously, so
-                        // act on this snapshot only when it already
-                        // shows the candidate; otherwise park the
-                        // outcome and let each refresh re-check. The
-                        // initial prompt is never staged into a merely
-                        // candidate session: identity is not proven.
-                        let baseline = self.catalog.create_baseline.take();
-                        let location =
-                            draft
-                                .as_ref()
-                                .map(|draft| draft.target.0.clone())
-                                .or_else(|| {
-                                    self.catalog
-                                        .new_choice_target
-                                        .as_ref()
-                                        .map(|(location, _)| location.clone())
-                                });
-                        match (baseline, location) {
-                            (Some(baseline), Some(location)) => {
-                                let candidates = Self::unknown_candidates(
-                                    &baseline, service, &intent, &location,
-                                );
-                                match candidates.len() {
-                                    1 => {
-                                        let session =
-                                            candidates.into_iter().next().expect("one candidate");
-                                        if service
-                                            .coordinator()
-                                            .navigation_eligible(&intent, session.server())
-                                        {
-                                            self.land_created(service, session, &intent, None)
-                                                .await;
-                                            self.notice_error(format!(
-                                                "{reason} · opened the new session; initial prompt kept, not sent, because creation was unconfirmed"
-                                            ));
-                                        } else {
-                                            self.notice_error(reason);
-                                        }
-                                    }
-                                    0 => {
-                                        let sessions_revision = service
-                                            .snapshot(intent.server)
-                                            .map(|snapshot| snapshot.sessions_revision)
-                                            .unwrap_or(0);
-                                        self.catalog.pending_unknown_create =
-                                            Some(super::PendingUnknownCreate {
-                                                baseline,
-                                                intent,
-                                                location,
-                                                reason: reason.clone(),
-                                                sessions_revision,
-                                                listings_without_candidate: 0,
-                                            });
-                                        self.notice_error(reason);
-                                    }
-                                    count => {
-                                        self.notice_error(format!(
-                                            "{reason} · {count} new sessions appeared at this location, so none was opened and the draft was kept"
-                                        ));
-                                    }
-                                }
-                            }
-                            _ => self.notice_error(reason),
-                        }
-                    }
-                    Ok(
-                        CreateSessionOutcome::Rejected { reason }
-                        | CreateSessionOutcome::Stale { reason }
-                        | CreateSessionOutcome::LocalOverload { reason },
-                    ) => {
-                        self.catalog.create_baseline = None;
-                        self.notice_error(reason);
-                    }
-                    Ok(_) => self.notice_error("Session creation could not be confirmed"),
-                    Err(error) => self.notice_error(error.to_string()),
-                }
-            }
-            Completion::Mutation { result, intent } => match result.result {
-                Ok(runtime::SessionMutationOutcome::Forked { session }) => {
-                    let current = intent.as_ref().is_none_or(|intent| {
-                        service
-                            .coordinator()
-                            .navigation_eligible(intent, session.server())
-                    });
-                    if current {
-                        self.park_forked(session);
-                    }
-                }
-                Ok(runtime::SessionMutationOutcome::Succeeded) => {}
-                Ok(
-                    runtime::SessionMutationOutcome::Failed { reason }
-                    | runtime::SessionMutationOutcome::Unknown { reason },
-                ) => {
-                    if result.session == self.conversation.session {
-                        self.notice_error(reason);
-                    }
-                }
-                Ok(runtime::SessionMutationOutcome::LocalOverload { reason }) => {
-                    if result.session == self.conversation.session {
-                        self.notice_error(reason);
-                    }
-                }
-                Err(error) => {
-                    if result.session == self.conversation.session {
-                        self.notice_error(error.to_string());
-                    }
-                }
-            },
-            Completion::Plan {
-                session,
-                state,
-                notice,
-            } => {
-                if self.conversation.session.as_ref() == Some(&session) {
-                    if let Route::Plan(view) = &mut self.screen.route {
-                        view.set_state(state);
-                    } else if !notice.is_empty() {
-                        self.notice = notice;
-                    }
-                }
-            }
-            Completion::RewindPreview { ticket, result } => {
-                if let Route::Rewind(view) = &mut self.screen.route {
-                    view.review_mut().finish_preview(&ticket, result);
-                }
-            }
-            Completion::Revert {
-                session,
-                step,
-                result,
-            } => {
-                let forked = result
-                    .result
-                    .as_ref()
-                    .ok()
-                    .and_then(|outcome| outcome.forked.clone());
-                let typed_conflicts = result.result.as_ref().ok().and_then(|outcome| {
-                    (!outcome.conflicts.is_empty()).then(|| outcome.conflicts.clone())
-                });
-                let result: Result<runtime::CommandOutcome, runtime::RuntimeError> =
-                    result.result.map(|outcome| outcome.command);
-                let succeeded = matches!(result, Ok(runtime::CommandOutcome::Succeeded));
-                let reason = match &result {
-                    Ok(runtime::CommandOutcome::Succeeded) => String::new(),
-                    Ok(
-                        runtime::CommandOutcome::Rejected { reason }
-                        | runtime::CommandOutcome::NotAdmitted { reason }
-                        | runtime::CommandOutcome::LocalOverload { reason }
-                        | runtime::CommandOutcome::Unknown { reason }
-                        | runtime::CommandOutcome::Stale { reason },
-                    ) => reason.clone(),
-                    Ok(_) => "The revert result is unknown".to_owned(),
-                    Err(error) => error.to_string(),
-                };
-                let commit_failed = matches!(step, super::RevertStep::Commit(_));
-                // A completion answers the session it was dispatched for.
-                // Mutating another session's open picker would stage a
-                // foreign boundary there, or clear its in-flight commit.
-                let view_matches = matches!(&self.screen.route, Route::Rewind(view) if view.review().session() == &session);
-                if view_matches {
-                    if let Route::Rewind(view) = &mut self.screen.route {
-                        if commit_failed {
-                            view.finish_commit();
-                        }
-                        if matches!(step, RevertStep::Stage(_)) && !succeeded {
-                            view.finish_stage();
-                        }
-                        if matches!(step, RevertStep::Clear) {
-                            view.finish_clear();
-                        }
-                        match step {
-                            RevertStep::Stage(boundary) if succeeded => {
-                                view.confirm_staged(boundary.clone());
-                                view.set_status(
-                                    "Files staged reversibly. C commit · X clear.".to_owned(),
-                                    Some(boundary),
-                                );
-                            }
-                            RevertStep::Commit(_) if succeeded => {
-                                view.set_status("Revert committed.".to_owned(), None);
-                            }
-                            RevertStep::Clear if succeeded => {
-                                view.set_status("Staged revert cancelled.".to_owned(), None);
-                            }
-                            _ => {
-                                if commit_failed {
-                                    // Typed conflicts from the runtime outcome win;
-                                    // the message parse is only a display fallback
-                                    // for outcomes that carry no typed files.
-                                    if let Some(files) = typed_conflicts
-                                        .clone()
-                                        .or_else(|| rewind_conflict_files(&reason))
-                                    {
-                                        view.record_conflict(files);
-                                    } else {
-                                        let staged = view.staged().cloned();
-                                        view.set_status(reason.clone(), staged);
-                                    }
-                                } else {
-                                    let staged = view.staged().cloned();
-                                    view.set_status(reason.clone(), staged);
-                                }
-                            }
-                        }
-                    }
-                }
-                if !reason.is_empty() && self.conversation.session.as_ref() == Some(&session) {
-                    self.notice_error(reason);
-                }
-                // A committed fork-checkpoint rewind left the source live;
-                // land in the fork the way a fork mutation does.
-                if let Some(fork) = forked {
-                    if self.conversation.session.as_ref() == Some(&session) {
-                        self.park_forked(fork);
-                    }
-                }
-            }
-            Completion::HistoryRevert { session, result } => {
-                if matches!(&self.screen.route, Route::Rewind(view) if view.review().session() == &session)
-                {
-                    if let Route::Rewind(view) = &mut self.screen.route {
-                        view.finish_remove();
-                    }
-                }
-                if self.conversation.session.as_ref() == Some(&session) {
-                    match result {
-                        Ok(runtime::SessionMutationOutcome::Succeeded) => {
-                            self.screen.close_overlay();
-                            self.notice_info("Turns removed. Files were not changed.");
-                        }
-                        Ok(
-                            runtime::SessionMutationOutcome::Failed { reason }
-                            | runtime::SessionMutationOutcome::Unknown { reason }
-                            | runtime::SessionMutationOutcome::LocalOverload { reason },
-                        ) => self.notice_error(reason),
-                        Ok(_) => self.notice_error("The turns were not removed."),
-                        Err(error) => self.notice_error(error),
-                    }
-                }
-            }
-            Completion::PermissionPolicy {
-                session,
-                location,
-                result,
-            } => {
-                if self.conversation.session.as_ref() == Some(&session) {
-                    self.permissions.policy = Some(super::PolicyView {
-                        session,
-                        location,
-                        result,
-                    });
-                }
-            }
-            Completion::PermissionCycle {
-                session,
-                location,
-                dispatch,
-                policy,
-            } => {
-                if self.conversation.session.as_ref() == Some(&session) {
-                    let notice = match (&dispatch, &policy) {
-                        (Ok(()), Ok(reported)) => Notice::info(format!(
-                            "Permissions · {}",
-                            super::draw::policy_text(*reported)
-                        )),
-                        (Ok(()), Err(_)) => Notice::info("Permissions cycled".to_owned()),
-                        (Err(reason), _) => Notice::error(reason.clone()),
-                    };
-                    self.permissions.policy = Some(super::PolicyView {
-                        session,
-                        location,
-                        result: policy,
-                    });
-                    self.notice = notice;
-                }
-            }
-            Completion::UsageLimits { session, result } => {
-                if self.conversation.session.as_ref() == Some(&session) {
-                    self.conversation.usage_limits =
-                        Some(super::UsageLimitView { session, result });
-                }
-            }
-            Completion::Compaction {
-                result,
-                revision,
-                session,
-            } => {
-                self.finish_compaction(service, result, revision, &session)
-                    .await;
-            }
-            Completion::NewLocationRead { scope, result } => {
-                if result.is_err() {
-                    // Off the active reads, onto the retry set: the
-                    // scope must not wedge this epoch, nor hot-retry.
-                    self.catalog.new_location_reads.remove(&scope);
-                    self.catalog.new_location_failed_reads.insert(scope.clone());
-                } else {
-                    self.catalog.new_location_failed_reads.remove(&scope);
-                }
-                let current_epoch = service
-                    .snapshot(scope.server)
-                    .map(|snapshot| snapshot.epoch);
-                let target = (scope.location.clone(), scope.server);
-                if current_epoch == Some(scope.epoch) {
-                    let models = self
-                        .catalog
-                        .new_snapshot
-                        .as_ref()
-                        .filter(|snapshot| snapshot.server == target.1)
-                        .and_then(|snapshot| snapshot.catalog_for_location(&target.0))
-                        .and_then(|catalog| catalog.models.loaded());
-                    let choice = if self.catalog.new_choice_target.as_ref() == Some(&target) {
-                        Some(&mut self.catalog.new_choice)
-                    } else {
-                        self.catalog.new_choices.get_mut(&target)
-                    };
-                    match result {
-                        Ok(defaults) => {
-                            // A pin is a chosen default, so it outranks both
-                            // inheritance from the newest session and the
-                            // server's value. An explicit CLI or picker choice
-                            // is never replaced.
-                            let pinned = [defaults.project_pin, defaults.application_pin]
-                                .into_iter()
-                                .flatten()
-                                .filter_map(|preference| preference.model)
-                                .find(|model| pin_applies(model, models));
-                            if let Some(choice) = choice.filter(|choice| {
-                                matches!(
-                                    choice.model_source,
-                                    NewModelSource::ServerDefault
-                                        | NewModelSource::Inherited
-                                        | NewModelSource::Pin
-                                )
-                            }) {
-                                if let Some(model) = pinned {
-                                    choice.model = Some(model);
-                                    choice.model_source = NewModelSource::Pin;
-                                } else if matches!(
-                                    choice.model_source,
-                                    NewModelSource::ServerDefault | NewModelSource::Pin
-                                ) {
-                                    choice.model = defaults.server_default;
-                                    choice.model_source = NewModelSource::ServerDefault;
-                                }
-                            }
-                        }
-                        Err(error)
-                            if self.choosing_new()
-                                && self.catalog.new_choice_target.as_ref() == Some(&target) =>
-                        {
-                            self.notice_error(format!(
-                                "Could not read new-session defaults · {error}"
-                            ));
-                        }
-                        Err(_) => {} // A detached target cannot replace the visible notice.
-                    }
-                }
-            }
-            Completion::Command { result, revision } => {
-                let accepted = matches!(result.result, Ok(CommandOutcome::Succeeded));
-                let mut notice = match result.result {
-                    // Success shows in the transcript; only refusals need words.
-                    Ok(CommandOutcome::Succeeded) => Notice::info(String::new()),
-                    Ok(
-                        CommandOutcome::Rejected { reason }
-                        | CommandOutcome::NotAdmitted { reason }
-                        | CommandOutcome::LocalOverload { reason }
-                        | CommandOutcome::Unknown { reason }
-                        | CommandOutcome::Stale { reason },
-                    ) => Notice::error(reason),
-                    Ok(_) => Notice::error("The command's result is unknown".to_owned()),
-                    Err(error) => Notice::error(error.to_string()),
-                };
-                if let Some(session) = &result.session {
-                    if let Err(error) = self
-                        .finish_command_draft(service, session, revision, accepted)
-                        .await
-                    {
-                        notice = Notice::error(format!(
-                            "Command · could not reconcile saved draft · {error}"
-                        ));
-                    }
-                }
-                if result.session == self.conversation.session {
-                    self.notice = notice;
-                }
-            }
-            Completion::Diff { ticket, outcome } => {
-                let _ = self.changes.apply_result(ticket, outcome);
-            }
-            Completion::Queue {
-                session,
-                text,
-                recalled,
-            } => {
-                self.queue.set_pending(false);
-                // The captured session owns the recalled text even when the
-                // reader has since switched routes or conversations.
-                if let Some(recalled) = recalled {
-                    self.edit_session(service, &session, |editor| {
-                        // A draft typed while the cancel ran is kept; the
-                        // recalled prompt follows it rather than replacing
-                        // it.
-                        let joined = if editor.text().is_empty() {
-                            recalled
-                        } else {
-                            format!("{}\n{recalled}", editor.text())
-                        };
-                        editor.set_text(joined);
-                        true
-                    });
-                }
-                if self.conversation.session.as_ref() == Some(&session) {
-                    self.notice = text;
-                }
-            }
-            Completion::Interaction { session, result } => {
-                self.permissions.interaction_pending.remove(&session);
-                if self.conversation.session.as_ref() == Some(&session) {
-                    match result.result {
-                        Ok(InteractionReplyOutcome::Settled) => {
-                            if matches!(self.screen.route, Route::Question(_)) {
-                                self.screen.close_overlay();
-                            }
-                            self.notice_info("Reply recorded");
-                        }
-                        Ok(InteractionReplyOutcome::Stale { .. }) => {
-                            self.notice_error("The request changed; the reply was not applied");
-                        }
-                        Ok(
-                            InteractionReplyOutcome::Unavailable { reason }
-                            | InteractionReplyOutcome::Rejected { reason }
-                            | InteractionReplyOutcome::Unknown { reason }
-                            | InteractionReplyOutcome::LocalOverload { reason },
-                        ) => self.notice_error(reason),
-                        Ok(_) => self.notice_error("The reply outcome is unknown"),
-                        Err(error) => self.notice_error(error.to_string()),
-                    }
-                }
-            }
-            Completion::GoalChange {
-                session,
-                text,
-                restore,
-            } => {
-                if let Some(restore) = restore {
-                    self.edit_session(service, &session, |editor| {
-                        // Text typed while the change ran is kept; the command
-                        // follows it, as a recalled queue prompt does.
-                        let joined = if editor.text().is_empty() {
-                            restore
-                        } else {
-                            format!("{}\n{restore}", editor.text())
-                        };
-                        editor.set_text(joined);
-                        true
-                    });
-                }
-                if self.conversation.session.as_ref() == Some(&session) {
-                    self.notice = text;
-                }
-            }
-            Completion::Notice { session, text } => {
-                if session == self.conversation.session {
-                    self.notice = text;
-                }
-            }
-            Completion::AgentSwitch {
-                session,
-                revision,
-                text,
-                succeeded,
-            } => {
-                let _ = self
-                    .finish_command_draft(service, &session, revision, succeeded)
-                    .await;
-                if self.conversation.session.as_ref() == Some(&session) {
-                    self.notice = text;
-                }
-            }
-            Completion::Interrupt {
-                session,
-                press,
-                result,
-            } => {
-                if let Err(error) = result {
-                    // Settle only this press. A snapshot may already
-                    // have confirmed it (the entry is gone, and its
-                    // notice must not be overwritten by this late
-                    // failure), or a newer press may have replaced it
-                    // (its entry and pending outcome stay untouched).
-                    let own_press = self
-                        .permissions
-                        .pending_interrupts
-                        .get(&session)
-                        .is_some_and(|pending| pending.press == press);
-                    if own_press {
-                        self.permissions.pending_interrupts.remove(&session);
-                        if self.conversation.session.as_ref() == Some(&session) {
-                            self.notice = Notice::error(error);
-                        }
-                    }
-                }
-                // Ok: the daemon accepted the interrupt. Say
-                // nothing yet; refresh confirms or refuses the
-                // outcome from the next snapshot.
-            }
-            Completion::MentionFiles {
-                session,
-                query,
-                result,
-            } => {
-                if self.conversation.session.as_ref() == Some(&session)
-                    && query == self.composer.mention_files.1
-                {
-                    self.composer.mention_lookup = None;
-                    match result {
-                        Ok(entries) => {
-                            self.composer.mention_error = None;
-                            self.composer.mention_files = (query.clone(), query, entries);
-                        }
-                        Err(message) => {
-                            self.composer.mention_error = Some((query, message));
-                        }
-                    }
-                }
-            }
-            Completion::OlderLoaded { session, text } => {
-                self.conversation.loading_older = false;
-                if Some(session) == self.conversation.session {
-                    self.notice = text;
-                }
-            }
-            Completion::Opened { .. } => {
-                self.complete_opened(service, completion).await;
-            }
-            Completion::PendingModelSaved { session, result } => {
-                self.composer.pending_model_save_inflight.remove(&session);
-                if let Err(error) = result {
-                    self.composer.pending_model_saves.insert(session.clone());
-                    if self.conversation.session.as_ref() == Some(&session) {
-                        self.notice_error(format!(
-                            "Pending model could not be saved \u{b7} {error}"
-                        ));
-                    }
-                }
-            }
-            Completion::PendingModelLoaded { session, result } => {
-                // The load is finished either way: leaving the session in
-                // the set would drop its deferred model for the process
-                // lifetime after one transient failure.
-                self.composer.pending_model_loads.remove(&session);
-                match result {
-                    Ok(Some(model)) => {
-                        // A choice deferred after the load was scheduled
-                        // wins: never overwrite a live pending entry with
-                        // the loaded one.
-                        self.composer.pending_models.entry(session).or_insert(model);
-                    }
-                    Ok(None) => {}
-                    Err(error) => {
-                        if self.conversation.session.as_ref() == Some(&session) {
-                            self.notice_error(format!(
-                                "Stored pending model could not be loaded \u{b7} {error}"
-                            ));
-                        }
-                    }
-                }
-            }
-            Completion::DraftSaved { result, session } => {
-                if result.is_ok() {
-                    self.evict_saved_draft(&session);
-                }
-                if self.conversation.session.as_ref() == Some(&session) {
-                    if let Err(error) = result {
-                        self.notice_error(format!("Draft could not be saved · {error}"));
-                    }
-                }
-            }
-        }
-    }
 }
 
 /// Applies one edit to whatever plan document is newest on disk. The flag
@@ -4545,7 +3352,7 @@ async fn bounded_read<T>(
 
 /// Whether Esc may close the rewind picker after a cancel. A staged
 /// revert whose clear could not be prepared keeps the picker open.
-fn esc_clear_should_close(staged: bool, prepared_ok: bool) -> bool {
+pub(super) fn esc_clear_should_close(staged: bool, prepared_ok: bool) -> bool {
     !staged || prepared_ok
 }
 
@@ -4567,29 +3374,13 @@ fn fork_landing_step(known: bool, checks: u8) -> ForkLanding {
     }
 }
 
-/// The storage key of one session's persisted pending model.
-fn pending_model_key(session: &SessionKey) -> String {
-    format!(
-        "pending-model:{}:{}",
-        session.server(),
-        session.session().as_str()
-    )
-}
-
-/// Encodes a pending model for storage.
-fn encode_pending_model(model: &harness_api::ModelRef) -> Option<String> {
-    serde_json::to_string(model).ok()
-}
-
-/// Decodes a persisted pending model. A corrupt record reads as none.
-fn decode_pending_model(value: &str) -> Option<harness_api::ModelRef> {
-    serde_json::from_str(value).ok()
-}
-
 /// Whether a pinned model may be applied. An unloaded catalog cannot
 /// prove a pin invalid, so it never drops one; creation re-checks the
 /// model against the loaded catalog before dispatch.
-fn pin_applies(model: &harness_api::ModelRef, models: Option<&[harness_api::ModelInfo]>) -> bool {
+pub(super) fn pin_applies(
+    model: &harness_api::ModelRef,
+    models: Option<&[harness_api::ModelInfo]>,
+) -> bool {
     models.is_none_or(|catalog| harness_api::check_model(model, Some(catalog)).is_ok())
 }
 
@@ -4613,7 +3404,7 @@ fn child_interrupt_success_notice() -> Notice {
     Notice::info("Child interrupt requested".to_owned())
 }
 
-fn switch_notice(result: OperationOutcome<Result<(), String>>) -> Notice {
+pub(super) fn switch_notice(result: OperationOutcome<Result<(), String>>) -> Notice {
     match result.result {
         Ok(Ok(())) => Notice::info("Selection applied".to_owned()),
         Ok(Err(reason)) => Notice::error(reason),
@@ -4629,16 +3420,16 @@ mod tests {
     use identity::SessionId;
     use identity::SessionKey;
 
+    use super::super::effects::handle::decode_pending_model;
+    use super::super::effects::handle::encode_pending_model;
+    use super::super::effects::handle::pending_model_key;
     use super::accept_already_applied;
     use super::bounded_read;
     use super::child_interrupt_success_notice;
-    use super::decode_pending_model;
     use super::effective_project;
-    use super::encode_pending_model;
     use super::esc_clear_should_close;
     use super::fork_landing_step;
     use super::newest_user_message_from;
-    use super::pending_model_key;
     use super::pin_applies;
     use super::ForkLanding;
 

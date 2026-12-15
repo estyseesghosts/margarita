@@ -1,0 +1,110 @@
+//! Command completions: the arms that settle command-owned work.
+//!
+//! Each arm carries the session, revision or ticket it was dispatched with,
+//! so a reply settles exactly what it was about, never the current route.
+
+use super::super::App;
+use super::super::Completion;
+use super::super::Notice;
+use super::super::Route;
+use crate::service::ClientService;
+use runtime::CommandOutcome;
+
+impl App {
+    #[allow(clippy::collapsible_match)] // arms moved verbatim; the family match needs its wildcard
+    pub(super) async fn complete_command(
+        &mut self,
+        service: &mut ClientService,
+        completion: Completion,
+    ) {
+        match completion {
+            Completion::Plan {
+                session,
+                state,
+                notice,
+            } => {
+                if self.conversation.session.as_ref() == Some(&session) {
+                    if let Route::Plan(view) = &mut self.screen.route {
+                        view.set_state(state);
+                    } else if !notice.is_empty() {
+                        self.notice = notice;
+                    }
+                }
+            }
+            Completion::UsageLimits { session, result } => {
+                if self.conversation.session.as_ref() == Some(&session) {
+                    self.conversation.usage_limits =
+                        Some(super::super::UsageLimitView { session, result });
+                }
+            }
+            Completion::Compaction {
+                result,
+                revision,
+                session,
+            } => {
+                self.finish_compaction(service, result, revision, &session)
+                    .await;
+            }
+            Completion::Command { result, revision } => {
+                let accepted = matches!(result.result, Ok(CommandOutcome::Succeeded));
+                let mut notice = match result.result {
+                    // Success shows in the transcript; only refusals need words.
+                    Ok(CommandOutcome::Succeeded) => Notice::info(String::new()),
+                    Ok(
+                        CommandOutcome::Rejected { reason }
+                        | CommandOutcome::NotAdmitted { reason }
+                        | CommandOutcome::LocalOverload { reason }
+                        | CommandOutcome::Unknown { reason }
+                        | CommandOutcome::Stale { reason },
+                    ) => Notice::error(reason),
+                    Ok(_) => Notice::error("The command's result is unknown".to_owned()),
+                    Err(error) => Notice::error(error.to_string()),
+                };
+                if let Some(session) = &result.session {
+                    if let Err(error) = self
+                        .finish_command_draft(service, session, revision, accepted)
+                        .await
+                    {
+                        notice = Notice::error(format!(
+                            "Command · could not reconcile saved draft · {error}"
+                        ));
+                    }
+                }
+                if result.session == self.conversation.session {
+                    self.notice = notice;
+                }
+            }
+            Completion::Diff { ticket, outcome } => {
+                let _ = self.changes.panel.apply_result(ticket, outcome);
+            }
+            Completion::GoalChange {
+                session,
+                text,
+                restore,
+            } => {
+                if let Some(restore) = restore {
+                    self.edit_session(service, &session, |editor| {
+                        // Text typed while the change ran is kept; the command
+                        // follows it, as a recalled queue prompt does.
+                        let joined = if editor.text().is_empty() {
+                            restore
+                        } else {
+                            format!("{}\n{restore}", editor.text())
+                        };
+                        editor.set_text(joined);
+                        true
+                    });
+                }
+                if self.conversation.session.as_ref() == Some(&session) {
+                    self.notice = text;
+                }
+            }
+            Completion::Notice { session, text } => {
+                if session == self.conversation.session {
+                    self.notice = text;
+                }
+            }
+            _ => {}
+        }
+    }
+}

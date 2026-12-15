@@ -1,0 +1,83 @@
+//! Interaction completions: the arms that settle interaction-owned work.
+//!
+//! Each arm carries the session, revision or ticket it was dispatched with,
+//! so a reply settles exactly what it was about, never the current route.
+
+use super::super::App;
+use super::super::Completion;
+use super::super::Notice;
+use super::super::Route;
+use crate::service::ClientService;
+use runtime::InteractionReplyOutcome;
+
+impl App {
+    pub(super) async fn complete_interaction(
+        &mut self,
+        _service: &mut ClientService,
+        completion: Completion,
+    ) {
+        match completion {
+            Completion::PermissionPolicy {
+                session,
+                location,
+                result,
+            } => {
+                if self.conversation.session.as_ref() == Some(&session) {
+                    self.permissions.policy = Some(super::super::PolicyView {
+                        session,
+                        location,
+                        result,
+                    });
+                }
+            }
+            Completion::PermissionCycle {
+                session,
+                location,
+                dispatch,
+                policy,
+            } => {
+                if self.conversation.session.as_ref() == Some(&session) {
+                    let notice = match (&dispatch, &policy) {
+                        (Ok(()), Ok(reported)) => Notice::info(format!(
+                            "Permissions · {}",
+                            super::super::draw::policy_text(*reported)
+                        )),
+                        (Ok(()), Err(_)) => Notice::info("Permissions cycled".to_owned()),
+                        (Err(reason), _) => Notice::error(reason.clone()),
+                    };
+                    self.permissions.policy = Some(super::super::PolicyView {
+                        session,
+                        location,
+                        result: policy,
+                    });
+                    self.notice = notice;
+                }
+            }
+            Completion::Interaction { session, result } => {
+                self.permissions.interaction_pending.remove(&session);
+                if self.conversation.session.as_ref() == Some(&session) {
+                    match result.result {
+                        Ok(InteractionReplyOutcome::Settled) => {
+                            if matches!(self.screen.route, Route::Question(_)) {
+                                self.screen.close_overlay();
+                            }
+                            self.notice_info("Reply recorded");
+                        }
+                        Ok(InteractionReplyOutcome::Stale { .. }) => {
+                            self.notice_error("The request changed; the reply was not applied");
+                        }
+                        Ok(
+                            InteractionReplyOutcome::Unavailable { reason }
+                            | InteractionReplyOutcome::Rejected { reason }
+                            | InteractionReplyOutcome::Unknown { reason }
+                            | InteractionReplyOutcome::LocalOverload { reason },
+                        ) => self.notice_error(reason),
+                        Ok(_) => self.notice_error("The reply outcome is unknown"),
+                        Err(error) => self.notice_error(error.to_string()),
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}

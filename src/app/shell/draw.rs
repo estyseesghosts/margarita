@@ -1763,7 +1763,7 @@ impl App {
         agent_rows: &[AgentRowData],
         overlay_rows: Option<u16>,
     ) {
-        if !self.changes_open {
+        if !self.changes.open {
             self.render_conversation(frame, area, agent_rows, overlay_rows);
         } else if area.width >= 112 {
             let [conversation, changes] = Layout::horizontal([
@@ -1772,11 +1772,11 @@ impl App {
             ])
             .areas(area);
             self.render_conversation(frame, conversation, agent_rows, overlay_rows);
-            self.changes.render(frame, changes);
+            self.changes.panel.render(frame, changes);
         } else {
             self.conversation.transcript_area = Rect::default();
-            self.changes_focused = true;
-            self.changes.render(frame, area);
+            self.changes.focused = true;
+            self.changes.panel.render(frame, area);
         }
     }
 
@@ -1998,7 +1998,7 @@ impl App {
                 }
             }
         }
-        if !self.changes_focused {
+        if !self.changes.focused {
             self.composer.soft_cursor =
                 cursor_pos(input, cursor_col, cursor_row.saturating_sub(offset));
         }
@@ -2813,9 +2813,9 @@ mod tests {
     use super::running_activity;
     use super::safe_text;
     use super::ComposerLayout;
-    use crate::app::App;
+    use crate::app::screen::Route;
+    use crate::app::shell::App;
     use crate::app::Draft;
-    use crate::app::Route;
     use crate::editor::Editor;
     use crate::queues::QueueProjection;
     use harness_api::InboxUser;
@@ -3984,7 +3984,7 @@ mod tests {
         let mut app = App::new(None, None);
         app.conversation.session = Some(session.clone());
         app.screen.route = Route::Conversation;
-        app.changes_open = true;
+        app.changes.open = true;
         app.composer.drafts.insert(
             session.clone(),
             Draft {

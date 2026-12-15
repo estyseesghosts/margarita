@@ -7,6 +7,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crate::app::shell::effects::Effects;
 use crossterm::event::MouseButton;
 use crossterm::event::MouseEventKind;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -15,7 +16,6 @@ use fake_opencode::FakeServer;
 use identity::{LocationKey, ServerId, SessionId, SessionKey};
 use profiles::{ServerEndpoint, TransportSecurity};
 use runtime::SessionActivity;
-use tokio::task::JoinSet;
 
 use super::event_needs_draw;
 use super::wheel_rows;
@@ -52,7 +52,7 @@ fn connect_fake(fake: &FakeServer) -> (tempfile::TempDir, ClientService, Session
 async fn submit_text(
     app: &mut App,
     service: &mut ClientService,
-    effects: &mut JoinSet<super::Completion>,
+    effects: &mut Effects,
     text: &str,
 ) {
     app.edit(service, |editor| {
@@ -224,7 +224,7 @@ async fn catalog_popup_keeps_the_conversation_and_restores_it_on_escape() {
     );
 
     let escape = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
-    let mut effects = JoinSet::new();
+    let mut effects = Effects::new();
     app.key(&mut service, &mut effects, server, &location, escape)
         .await
         .expect("dismiss picker");
@@ -275,7 +275,7 @@ async fn refusing_a_permission_targets_the_exact_request_without_a_prompt() {
     })
     .await
     .expect("the child permission publishes");
-    let mut effects = JoinSet::new();
+    let mut effects = Effects::new();
     app.key(
         &mut service,
         &mut effects,
@@ -355,7 +355,7 @@ async fn dismissing_a_form_sends_no_answer_and_keeps_the_composer() {
     .expect("the child form publishes");
     let form = app.form().cloned().expect("form");
     assert!(!form.stale);
-    let mut effects = JoinSet::new();
+    let mut effects = Effects::new();
     app.key(
         &mut service,
         &mut effects,
@@ -424,7 +424,7 @@ async fn a_dismissed_form_reopens_from_f4_with_its_edits() {
         question.insert_text("kept");
     }
     app.screen.overlay_base = Some(super::OverlayBase::Conversation);
-    let mut effects = JoinSet::new();
+    let mut effects = Effects::new();
     app.key(
         &mut service,
         &mut effects,
@@ -516,7 +516,7 @@ async fn f4_lists_a_child_permission_and_dismissal_is_per_instance() {
     })
     .await
     .expect("the first arrival presents the permission");
-    let mut effects = JoinSet::new();
+    let mut effects = Effects::new();
     app.key(
         &mut service,
         &mut effects,
@@ -597,7 +597,7 @@ async fn ctrl_x_cancels_the_exact_form_without_sending_an_answer() {
     })
     .await
     .expect("the first arrival presents the form");
-    let mut effects = JoinSet::new();
+    let mut effects = Effects::new();
     app.key(
         &mut service,
         &mut effects,
@@ -662,7 +662,7 @@ async fn a_failed_shell_stop_is_reported_not_claimed_as_killed() {
     .expect("the shell job publishes");
     let job = app.jobs.selected_job().cloned().expect("running shell");
     fake.shutdown();
-    let mut effects = JoinSet::new();
+    let mut effects = Effects::new();
     app.kill_shell(&service, &mut effects, &job)
         .expect("dispatch the stop");
     let completion = tokio::time::timeout(Duration::from_secs(5), effects.join_next())
@@ -899,7 +899,7 @@ async fn a_fork_completion_does_not_open_over_a_newer_navigation() {
         editor.insert("/fork");
         true
     });
-    let mut effects = JoinSet::new();
+    let mut effects = Effects::new();
     app.submit(&mut service, &mut effects, false)
         .await
         .expect("dispatch the fork");
@@ -973,7 +973,7 @@ async fn queue_mutation_refuses_a_row_that_is_no_longer_pending() {
         identity::MessageId::try_new("msg_gone").expect("stale id"),
     );
     app.queue.select(Some(stale.clone()));
-    let mut effects = JoinSet::new();
+    let mut effects = Effects::new();
     let steal = app.queue_key(
         &mut service,
         &mut effects,
@@ -1023,7 +1023,7 @@ async fn busy_enter_queues_and_f6_steers_explicitly() {
     app.composer
         .drafts
         .insert(session.clone(), Draft::default());
-    let mut effects = JoinSet::new();
+    let mut effects = Effects::new();
 
     submit_text(&mut app, &mut service, &mut effects, "queued follow-up").await;
     let completion = tokio::time::timeout(Duration::from_secs(5), effects.join_next())
@@ -1079,7 +1079,7 @@ async fn a_dead_dispatch_releases_its_draft_so_enter_sends_again() {
     app.composer
         .drafts
         .insert(session.clone(), Draft::default());
-    let mut effects: JoinSet<Completion> = JoinSet::new();
+    let mut effects: Effects = Effects::new();
 
     // A dispatch that dies never sends its completion.
     let task = effects.spawn(async move { panic!("dispatch died before settling") });
@@ -1171,7 +1171,7 @@ async fn busy_server_command_takes_the_composer_delivery_and_client_commands_run
     app.composer
         .drafts
         .insert(session.clone(), Draft::default());
-    let mut effects = JoinSet::new();
+    let mut effects = Effects::new();
 
     // A busy Enter on a server command queues it behind the turn.
     submit_text(&mut app, &mut service, &mut effects, "/review now").await;
@@ -1268,7 +1268,7 @@ async fn pending_permission_never_replaces_a_typed_draft() {
     .await
     .expect("the first arrival presents the permission");
 
-    let mut effects = JoinSet::new();
+    let mut effects = Effects::new();
     app.key(
         &mut service,
         &mut effects,
@@ -1637,7 +1637,7 @@ async fn sibling_form_double_submit_dispatches_once() {
     question.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
     question.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
     question.handle_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
-    let mut effects = JoinSet::new();
+    let mut effects = Effects::new();
     let submit = KeyEvent::new(KeyCode::F(6), KeyModifiers::NONE);
     app.question_key(&mut service, &mut effects, submit)
         .expect("first submit dispatches");
@@ -1715,7 +1715,7 @@ async fn foreign_tree_request_never_presents_or_counts_for_this_tree() {
         .requests
         .pending_for_tree(Some(&child))
         .is_empty());
-    let mut effects = JoinSet::new();
+    let mut effects = Effects::new();
     app.key(
         &mut service,
         &mut effects,
@@ -1761,7 +1761,7 @@ async fn f4_lists_only_the_displayed_trees_requests() {
     app.open(&mut service, running.clone())
         .await
         .expect("open the running child");
-    let mut effects = JoinSet::new();
+    let mut effects = Effects::new();
     app.key(
         &mut service,
         &mut effects,
@@ -1854,7 +1854,7 @@ async fn queue_overlay_cancels_the_exact_second_entry() {
     .expect("both queued prompts publish");
 
     app.open_queue();
-    let mut effects = JoinSet::new();
+    let mut effects = Effects::new();
     app.key(
         &mut service,
         &mut effects,
@@ -2090,7 +2090,7 @@ async fn an_unsupported_native_review_explains_itself() {
             ..Draft::default()
         },
     );
-    let mut effects = JoinSet::new();
+    let mut effects = Effects::new();
     let error = app
         .submit(&mut service, &mut effects, false)
         .await
@@ -2145,7 +2145,7 @@ async fn review_falls_back_to_an_advertised_server_command() {
             ..Draft::default()
         },
     );
-    let mut effects = JoinSet::new();
+    let mut effects = Effects::new();
     app.submit(&mut service, &mut effects, false)
         .await
         .expect("fall through to the advertised command");
@@ -2207,7 +2207,7 @@ async fn two_pending_interactions_settle_out_of_order_by_session() {
     })
     .await
     .expect("the first permission publishes");
-    let mut effects = JoinSet::new();
+    let mut effects = Effects::new();
     app.key(
         &mut service,
         &mut effects,
@@ -2430,6 +2430,7 @@ async fn a_cross_host_child_is_refused_rather_than_opened_on_the_wrong_host() {
 mod amaretto_subagents {
     use std::time::Duration;
 
+    use crate::app::shell::effects::Effects;
     use amaretto_proto::client::CorePresence;
     use amaretto_proto::client::SessionMeta;
     use amaretto_proto::client::SessionState;
@@ -2443,7 +2444,6 @@ mod amaretto_subagents {
     use fake_amaretto::SessionScenario;
     use identity::{ServerId, SessionId, SessionKey};
     use serde_json::json;
-    use tokio::task::JoinSet;
 
     use super::{App, Route};
     use crate::service::ClientService;
@@ -2733,7 +2733,7 @@ mod amaretto_subagents {
         // child session, and the panel shows it cancelled.
         wait_for_session(&mut app, &mut service, server, &child_key(server, CANCEL)).await;
         app.jobs.select(CANCEL);
-        let mut effects = JoinSet::new();
+        let mut effects = Effects::new();
         app.stop_selected_child(&service, &mut effects)
             .expect("stop the selected child");
         effects
@@ -2809,7 +2809,7 @@ mod amaretto_subagents {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         let location = identity::LocationKey::try_new("/srv/child-esc").expect("fixture directory");
-        let mut effects = JoinSet::new();
+        let mut effects = Effects::new();
         app.key(
             &mut service,
             &mut effects,
@@ -2836,7 +2836,7 @@ mod amaretto_subagents {
             .await
             .expect("the interrupt was started")
             .expect("the interrupt task finishes");
-        let crate::app::Completion::Notice { session, text } = completion else {
+        let super::Completion::Notice { session, text } = completion else {
             panic!("the child's esc completes as the child interrupt notice");
         };
         assert_eq!(session, Some(child.clone()), "the notice names the child");
@@ -2877,7 +2877,7 @@ mod amaretto_subagents {
         assert_eq!(app.conversation.session, Some(child));
         let location =
             identity::LocationKey::try_new("/srv/child-idle-esc").expect("fixture directory");
-        let mut effects = JoinSet::new();
+        let mut effects = Effects::new();
         app.key(
             &mut service,
             &mut effects,
@@ -2918,7 +2918,7 @@ mod amaretto_subagents {
         let child = open_running_child(&mut app, &mut service, server, &parent).await;
         let location =
             identity::LocationKey::try_new("/srv/child-menu").expect("fixture directory");
-        let mut effects = JoinSet::new();
+        let mut effects = Effects::new();
         app.key(
             &mut service,
             &mut effects,
@@ -3085,7 +3085,7 @@ mod amaretto_subagents {
         );
         // And the finished child's row no longer offers stop.
         app.root_jobs_mut().select(CANCEL);
-        let mut effects = JoinSet::new();
+        let mut effects = Effects::new();
         app.stop_selected_child(&service, &mut effects)
             .expect("stop on a finished child is a no-op");
         assert!(
@@ -3178,7 +3178,7 @@ async fn usage_popup_reads_the_subscribed_detail_over_the_conversation() {
     })
     .await
     .expect("usage detail publishes");
-    let mut effects = JoinSet::new();
+    let mut effects = Effects::new();
     app.open_usage(&service, &mut effects)
         .expect("open usage popup");
     while let Some(completion) = tokio::time::timeout(Duration::from_secs(5), effects.join_next())
@@ -3231,7 +3231,7 @@ async fn usage_popup_reads_the_subscribed_detail_over_the_conversation() {
         "  esc to close"
     );
     let escape = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
-    let mut effects = JoinSet::new();
+    let mut effects = Effects::new();
     app.key(&mut service, &mut effects, server, &location, escape)
         .await
         .expect("dismiss usage");
@@ -3323,7 +3323,7 @@ async fn measure_long_session_draw_latency() {
     // Key+draw together: the latency a keystroke actually costs,
     // repaint included.
     let mut input_samples = Vec::with_capacity(80);
-    let mut effects = JoinSet::new();
+    let mut effects = Effects::new();
     let location = LocationKey::try_new("/srv/long").expect("location");
     for _ in 0..80 {
         let started = std::time::Instant::now();
@@ -3436,7 +3436,7 @@ async fn a_service_stop_exit_flushes_the_outstanding_draft() {
     let (sender, mut updates) = tokio::sync::broadcast::channel::<Arc<runtime::ServerSnapshot>>(1);
     drop(sender);
     let mut events = futures_util::stream::pending::<std::io::Result<crossterm::event::Event>>();
-    let mut effects = JoinSet::new();
+    let mut effects = Effects::new();
     let location = LocationKey::try_new("/srv/long").expect("fixture directory");
     let result = tokio::time::timeout(
         Duration::from_secs(5),
@@ -3496,7 +3496,7 @@ async fn a_large_paste_shows_a_placeholder_and_submits_the_full_text() {
         .to_owned();
     assert_eq!(shown, "[Pasted text #1 · 50,000 chars]");
     // The stored draft holds the full text, not the placeholder.
-    let mut effects = JoinSet::new();
+    let mut effects = Effects::new();
     app.flush_due_drafts(&mut effects, true);
     while let Some(done) = tokio::time::timeout(Duration::from_secs(5), effects.join_next())
         .await
@@ -3514,7 +3514,7 @@ async fn a_large_paste_shows_a_placeholder_and_submits_the_full_text() {
         .expect("stored draft");
     assert_eq!(stored.text, big, "the stored draft holds the full text");
     // Submitting sends the full text whole.
-    let mut effects = JoinSet::new();
+    let mut effects = Effects::new();
     app.submit(&mut service, &mut effects, false)
         .await
         .expect("submit the collapsed paste");
@@ -3583,7 +3583,7 @@ async fn a_panicking_task_sets_a_notice_instead_of_exiting() {
         .await
         .expect("fake server ready");
     let mut app = App::new(None, Some(service.storage()));
-    let mut effects = JoinSet::new();
+    let mut effects = Effects::new();
     effects.spawn(async {
         panic!("intentional task panic for the failure-handling test");
         #[allow(unreachable_code)]
@@ -3607,8 +3607,8 @@ async fn a_panicking_task_sets_a_notice_instead_of_exiting() {
         app.notice
     );
     // A cancelled task is expected and stays silent.
-    let mut effects = JoinSet::new();
-    // The JoinSet owns the task; its AbortHandle is discarded on
+    let mut effects = Effects::new();
+    // The effects set owns the task; its AbortHandle is discarded on
     // purpose because dropping a handle does not abort the task.
     // `abort_all` below is what cancels it.
     effects.spawn(async move {
@@ -3916,7 +3916,7 @@ async fn opening_a_then_b_quickly_ignores_the_late_completion() {
         .expect("fake server ready");
     let other = SessionKey::new(server, SessionId::try_new("ses_second").expect("id"));
     let mut app = App::new(None, Some(service.storage()));
-    let mut effects = JoinSet::new();
+    let mut effects = Effects::new();
     // Open A, then B before A's background work finishes.
     app.begin_open(&mut service, &mut effects, session.clone())
         .await
@@ -3980,7 +3980,7 @@ async fn up_moves_within_the_draft_before_recalling_history() {
         true
     });
     let location = LocationKey::try_new("/srv/long").expect("fixture directory");
-    let mut effects = JoinSet::new();
+    let mut effects = Effects::new();
     let draft = |app: &App| {
         app.composer
             .drafts
@@ -4034,7 +4034,7 @@ async fn readline_keys_edit_and_move_by_word() {
         .await
         .expect("open fixture conversation");
     let location = LocationKey::try_new("/srv/long").expect("fixture directory");
-    let mut effects = JoinSet::new();
+    let mut effects = Effects::new();
     let press = |code: KeyCode, modifiers: KeyModifiers| KeyEvent::new(code, modifiers);
     let text = |app: &App| {
         app.composer
@@ -4188,7 +4188,7 @@ async fn space_is_never_swallowed_by_a_focused_group() {
         .transcript
         .move_focus(margarita_transcript::FocusStep::Previous, 80, 24);
     let location = LocationKey::try_new("/srv/long").expect("fixture directory");
-    let mut effects = JoinSet::new();
+    let mut effects = Effects::new();
     app.key(
         &mut service,
         &mut effects,
@@ -4227,7 +4227,7 @@ async fn double_esc_clears_the_draft_within_the_window() {
         .await
         .expect("open fixture conversation");
     let location = LocationKey::try_new("/srv/long").expect("fixture directory");
-    let mut effects = JoinSet::new();
+    let mut effects = Effects::new();
     let esc = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
     let text = |app: &App| {
         app.composer
@@ -4296,7 +4296,7 @@ async fn question_help_requests_alias_and_ctrl_b_bindings() {
         .await
         .expect("open fixture conversation");
     let location = LocationKey::try_new("/srv/long").expect("fixture directory");
-    let mut effects = JoinSet::new();
+    let mut effects = Effects::new();
     // `?` on an empty draft opens help.
     app.key(
         &mut service,
@@ -4444,7 +4444,7 @@ async fn a_long_permission_can_be_answered_at_tiny_sizes() {
     })
     .await
     .expect("the child permission publishes");
-    let mut effects = JoinSet::new();
+    let mut effects = Effects::new();
     app.key(
         &mut service,
         &mut effects,
@@ -4547,7 +4547,7 @@ async fn accepting_a_mention_mid_draft_keeps_the_caret_after_the_token() {
         true
     });
     let location = LocationKey::try_new("/srv/long").expect("fixture directory");
-    let mut effects = JoinSet::new();
+    let mut effects = Effects::new();
     app.key(
         &mut service,
         &mut effects,
@@ -4780,7 +4780,7 @@ async fn a_dead_guarded_task_releases_its_flag() {
                 .interaction_pending
                 .insert(case_session.clone());
         }
-        let mut effects: JoinSet<Completion> = JoinSet::new();
+        let mut effects: Effects = Effects::new();
         let task = effects.spawn(async move {
             panic!("guarded dispatch died");
             #[allow(unreachable_code)]
@@ -4869,7 +4869,7 @@ async fn a_saved_background_draft_is_evicted_after_a_switch() {
     app.catalog
         .greetings
         .insert(session.clone(), "hello".to_owned());
-    let mut effects = JoinSet::new();
+    let mut effects = Effects::new();
     app.begin_open(&mut service, &mut effects, other.clone())
         .await
         .expect("begin open second");
@@ -4941,7 +4941,7 @@ async fn footer_counts_click_opens_jobs() {
         "a footer hit rect routes to jobs: {:?}",
         app.screen.footer_hits
     );
-    let mut effects = JoinSet::new();
+    let mut effects = Effects::new();
     app.footer_click(
         &mut service,
         &mut effects,
@@ -4981,7 +4981,7 @@ async fn a_failed_pending_model_load_clears_the_guard_and_can_retry() {
         "the failure surfaces instead of vanishing: {}",
         app.notice.text
     );
-    let mut effects = JoinSet::new();
+    let mut effects = Effects::new();
     app.schedule_pending_model_load(&mut effects, &session);
     assert_eq!(effects.len(), 1, "the next open may retry the load");
     service.shutdown().await.expect("shut down fixture client");
@@ -5006,7 +5006,7 @@ async fn a_second_pending_model_flush_waits_for_the_write_in_flight() {
     };
     app.composer.pending_models.insert(session.clone(), first);
     app.composer.pending_model_saves.insert(session.clone());
-    let mut effects = JoinSet::new();
+    let mut effects = Effects::new();
     app.flush_pending_models(&mut effects);
     assert_eq!(effects.len(), 1, "first flush spawns one write");
     // A newer choice lands while that write is in flight.
@@ -5190,7 +5190,7 @@ async fn help_scrolls_and_lists_generated_rows() {
         .await
         .expect("open fixture conversation");
     let location = LocationKey::try_new("/srv/long").expect("fixture directory");
-    let mut effects = JoinSet::new();
+    let mut effects = Effects::new();
     app.key(
         &mut service,
         &mut effects,
@@ -5776,7 +5776,7 @@ async fn a_failed_interrupt_prepare_leaves_no_pending_entry() {
         ServerId::new(),
         SessionId::try_new("ses_foreign").expect("fixture id"),
     );
-    let mut effects = JoinSet::new();
+    let mut effects = Effects::new();
     let result = app.interrupt(&mut service, &mut effects, foreign);
     assert!(result.is_err(), "preparing an unknown server must fail");
     assert!(
@@ -6069,7 +6069,7 @@ async fn typing_does_not_wait_for_storage() {
     app.open(&mut service, session.clone())
         .await
         .expect("open fixture conversation");
-    let mut effects = JoinSet::new();
+    let mut effects = Effects::new();
     for _ in 0..50 {
         app.key(
             &mut service,
@@ -6147,7 +6147,7 @@ async fn a_submit_is_never_resurrected_by_a_late_draft_save() {
         true
     });
     assert_eq!(app.persistence.draft_saves.len(), 1);
-    let mut effects = JoinSet::new();
+    let mut effects = Effects::new();
     app.submit(&mut service, &mut effects, false)
         .await
         .expect("submit the typed prompt");
@@ -6202,7 +6202,7 @@ async fn exit_flushes_pending_drafts() {
         true
     });
     assert_eq!(app.persistence.draft_saves.len(), 1);
-    let mut effects = JoinSet::new();
+    let mut effects = Effects::new();
     app.flush_due_drafts(&mut effects, true);
     while let Some(done) = tokio::time::timeout(Duration::from_secs(5), effects.join_next())
         .await
@@ -6257,7 +6257,7 @@ async fn measure_key_latency_with_storage() {
     .await
     .expect("long history loads");
     let location = LocationKey::try_new("/srv/long").expect("location");
-    let mut effects = JoinSet::new();
+    let mut effects = Effects::new();
     let mut samples = Vec::with_capacity(100);
     for _ in 0..100 {
         let started = std::time::Instant::now();
@@ -6423,7 +6423,7 @@ async fn modeled_initial_prompt_creates_one_session_and_sends_once() {
     app.catalog.new_choice.model = Some(model.clone());
     app.catalog.new_choice.model_source = super::NewModelSource::Cli;
     app.edit_overview(|editor| editor.insert("my prompt here"));
-    let mut effects = JoinSet::new();
+    let mut effects = Effects::new();
     app.drive_new_location(&service, &mut effects);
     let read = tokio::time::timeout(Duration::from_secs(5), effects.join_next())
         .await
@@ -6531,7 +6531,7 @@ async fn unknown_create_with_a_concurrent_creation_opens_none_and_keeps_the_draf
         .select_server(server)
         .expect("select the launch server");
     app.edit_overview(|editor| editor.insert("my prompt here"));
-    let mut effects = JoinSet::new();
+    let mut effects = Effects::new();
     app.overview_key(
         &mut service,
         &mut effects,
@@ -6650,7 +6650,7 @@ async fn ctrl_page_up_retries_a_failed_history_load_and_clears_the_error() {
         app.session_history_error().is_some(),
         "still failing before the retry key"
     );
-    let mut effects = JoinSet::new();
+    let mut effects = Effects::new();
     app.key(
         &mut service,
         &mut effects,
@@ -6719,7 +6719,7 @@ async fn history_retry_without_a_resolvable_target_says_why() {
     });
     snapshot.resources = std::sync::Arc::from(resources);
     assert!(app.session_history_error().is_some());
-    let mut effects = JoinSet::new();
+    let mut effects = Effects::new();
     app.key(
         &mut service,
         &mut effects,
@@ -6808,7 +6808,7 @@ async fn unknown_create_lands_when_the_reconciled_listing_arrives() {
         .select_server(server)
         .expect("select the launch server");
     app.edit_overview(|editor| editor.insert("my prompt here"));
-    let mut effects = JoinSet::new();
+    let mut effects = Effects::new();
     app.overview_key(
         &mut service,
         &mut effects,
@@ -6899,7 +6899,7 @@ async fn delayed_new_catalogs_coalesce_and_keep_keys_responsive() {
     app.catalog.home = Some((location.clone(), server));
     app.catalog.new_choice_target = app.catalog.home.clone();
     app.refresh(&mut service, server).await;
-    let mut effects = JoinSet::new();
+    let mut effects = Effects::new();
     app.drive_new_location(&service, &mut effects);
     app.drive_new_location(&service, &mut effects);
     assert_eq!(effects.len(), 1, "one in-flight read per target and epoch");
@@ -6946,7 +6946,7 @@ async fn reentering_the_new_flow_retries_a_failed_catalog_slot() {
     app.catalog.new_choice_target = app.catalog.home.clone();
     app.screen.route = Route::Overview;
     app.refresh(&mut service, server).await;
-    let mut effects = JoinSet::new();
+    let mut effects = Effects::new();
     app.drive_new_location(&service, &mut effects);
     assert_eq!(effects.len(), 1, "entering the flow reads once");
     let read = tokio::time::timeout(Duration::from_secs(5), effects.join_next())
@@ -7029,7 +7029,7 @@ async fn busy_send_queues_and_explicit_steer_steers_exactly_once() {
     .await
     .expect("busy state publishes");
 
-    let mut effects = JoinSet::new();
+    let mut effects = Effects::new();
     app.edit(&mut service, |editor| {
         editor.set_text("queued while busy".to_owned());
         true
@@ -7135,7 +7135,7 @@ async fn local_history_plan_and_rewind_use_bounded_views_without_prompt_admissio
     .await
     .expect("idle state publishes");
 
-    let mut effects = JoinSet::new();
+    let mut effects = Effects::new();
     app.edit(&mut service, |editor| {
         editor.set_text("/history".to_owned());
         true
@@ -7268,11 +7268,7 @@ async fn open_loaded_idle(
 }
 
 /// Drains every pending fixture effect into the app under test.
-async fn drain_effects(
-    app: &mut App,
-    service: &mut ClientService,
-    effects: &mut JoinSet<Completion>,
-) {
+async fn drain_effects(app: &mut App, service: &mut ClientService, effects: &mut Effects) {
     while !effects.is_empty() {
         match tokio::time::timeout(Duration::from_secs(5), effects.join_next()).await {
             Ok(Some(done)) => app.complete(service, done.expect("effect task")).await,
@@ -7301,7 +7297,7 @@ async fn conversation_only_is_not_offered_on_a_staged_files_harness() {
     open_loaded_idle(&fake, &mut app, &mut service, server).await;
     let sessions_before = fake.state().lock().await.config.sessions.len();
 
-    let mut effects = JoinSet::new();
+    let mut effects = Effects::new();
     submit_text(&mut app, &mut service, &mut effects, "/rewind").await;
     assert!(matches!(app.screen.route, Route::Rewind(_)));
     drain_effects(&mut app, &mut service, &mut effects).await;
@@ -7362,7 +7358,7 @@ async fn conflict_then_force_retry_is_refused_on_a_staged_files_harness() {
         .expect("open fixture conversation");
     open_loaded_idle(&fake, &mut app, &mut service, server).await;
 
-    let mut effects = JoinSet::new();
+    let mut effects = Effects::new();
     submit_text(&mut app, &mut service, &mut effects, "/rewind").await;
     drain_effects(&mut app, &mut service, &mut effects).await;
     let location = LocationKey::try_new("/srv/long").expect("fixture directory");
@@ -7495,7 +7491,7 @@ async fn undo_and_redo_dispatch_as_server_commands() {
         .expect("open fixture conversation");
     open_loaded_idle(&fake, &mut app, &mut service, server).await;
 
-    let mut effects = JoinSet::new();
+    let mut effects = Effects::new();
     // Malformed arguments are screened before dispatch: nothing
     // reaches the server for either command.
     submit_text(&mut app, &mut service, &mut effects, "/undo soon").await;
@@ -7560,7 +7556,7 @@ async fn esc_esc_opens_rewind_when_idle_but_not_when_busy() {
     open_loaded_idle(&fake, &mut app, &mut service, server).await;
     let location = LocationKey::try_new("/srv/long").expect("fixture directory");
     let esc = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
-    let mut effects = JoinSet::new();
+    let mut effects = Effects::new();
 
     // Idle, empty draft: the second Esc opens the rewind picker.
     app.key(&mut service, &mut effects, server, &location, esc)
@@ -7634,7 +7630,7 @@ async fn revert_requires_the_history_only_operation() {
         .await
         .expect("open fixture conversation");
     app.refresh(&mut service, server).await;
-    let mut effects = JoinSet::new();
+    let mut effects = Effects::new();
     app.edit(&mut service, |editor| {
         editor.set_text("/revert".to_owned());
         true
@@ -7669,7 +7665,7 @@ async fn criteria_and_plan_are_saved_on_this_device_only() {
         .await
         .expect("open fixture conversation");
     app.refresh(&mut service, server).await;
-    let mut effects = JoinSet::new();
+    let mut effects = Effects::new();
     app.edit(&mut service, |editor| {
         editor.set_text("/criteria the build is green; tests pass".to_owned());
         true
@@ -7730,7 +7726,7 @@ async fn changed_initial_draft_never_sends_automatically() {
         editor.set_text("newer draft".to_owned());
         true
     });
-    let mut effects = JoinSet::new();
+    let mut effects = Effects::new();
     let error = app
         .send_new_prompt(&mut service, &mut effects)
         .await
@@ -7794,7 +7790,7 @@ async fn new_session_reads_follow_the_selected_host_and_restore_its_draft() {
     app.sync_new_location(&service);
     app.edit_overview(|editor| editor.insert("primary draft"));
     app.overview.project = Some((location, remote));
-    let mut effects = JoinSet::new();
+    let mut effects = Effects::new();
     app.drive_new_location(&service, &mut effects);
     app.drive_new_location(&service, &mut effects);
     assert_eq!(effects.len(), 1, "one read effect for the target epoch");
@@ -7846,7 +7842,7 @@ async fn compaction_acknowledgement_reports_pending_and_blocks_duplicates() {
     app.open(&mut service, session.clone())
         .await
         .expect("open fixture conversation");
-    let mut effects = JoinSet::new();
+    let mut effects = Effects::new();
     app.edit(&mut service, |editor| {
         editor.set_text("/compact".to_owned());
         true
@@ -7972,7 +7968,7 @@ async fn compaction_lost_acknowledgement_preserves_newer_draft_and_never_retries
         editor.set_text("/compact".to_owned());
         true
     });
-    let mut effects = JoinSet::new();
+    let mut effects = Effects::new();
     app.submit(&mut service, &mut effects, false)
         .await
         .expect("request compaction");
@@ -8026,7 +8022,7 @@ async fn ctrl_j_and_backslash_enter_insert_newlines() {
         .await
         .expect("open fixture conversation");
     let location = LocationKey::try_new("/srv/long").expect("fixture directory");
-    let mut effects = JoinSet::new();
+    let mut effects = Effects::new();
     app.edit(&mut service, |editor| {
         editor.set_text("line one".to_owned());
         true
@@ -8113,7 +8109,7 @@ async fn escape_closes_search_then_interrupts_the_busy_root_without_editing_draf
     );
     let location = LocationKey::try_new("/srv/long").expect("fixture directory");
     let escape = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
-    let mut effects = JoinSet::new();
+    let mut effects = Effects::new();
     let entered = gate.entered.notified();
     app.key(&mut service, &mut effects, server, &location, escape)
         .await
@@ -8199,7 +8195,7 @@ async fn native_goal_commands_use_prepared_operations_and_never_admit_a_prompt()
         .completion_items()
         .iter()
         .any(|item| item.label == "/goal"));
-    let mut effects = JoinSet::new();
+    let mut effects = Effects::new();
 
     // `/goal` alone reads the badge state and dispatches nothing.
     app.edit(&mut service, |editor| {
@@ -8278,7 +8274,7 @@ async fn an_unsupported_native_goal_explains_itself_and_sends_nothing() {
             ..Draft::default()
         },
     );
-    let mut effects = JoinSet::new();
+    let mut effects = Effects::new();
     let error = app
         .submit(&mut service, &mut effects, false)
         .await
@@ -8339,7 +8335,7 @@ async fn unsupported_queue_jobs_and_rewind_stay_hidden_with_a_reason() {
         .expect("fake OpenCode");
     let (_state, mut service, session) = connect_fake(&fake);
     let mut app = app_without_capabilities(&service, session.clone()).await;
-    let mut effects = JoinSet::new();
+    let mut effects = Effects::new();
 
     app.open_queue();
     assert!(
@@ -8447,7 +8443,7 @@ async fn wire_and_picker_follow_the_target_policy_not_the_visible_default() {
         harness_api::RewindModel::StagedFiles,
         "the target harness reports staged-files rewind"
     );
-    let mut effects = JoinSet::new();
+    let mut effects = Effects::new();
     app.open_rewind(
         &mut service,
         &mut effects,
@@ -8657,7 +8653,7 @@ async fn a_bare_effort_on_a_model_without_variants_opens_no_picker() {
     })
     .await
     .expect("the conversation becomes active");
-    let mut effects = JoinSet::new();
+    let mut effects = Effects::new();
     submit_text(&mut app, &mut service, &mut effects, "/effort").await;
     assert!(
         matches!(app.screen.route, Route::Conversation),
@@ -8849,7 +8845,7 @@ async fn unsupported_diff_background_and_compaction_stay_hidden() {
         .expect("fake OpenCode");
     let (_state, mut service, session) = connect_fake(&fake);
     let mut hidden = app_without_capabilities(&service, session.clone()).await;
-    let mut effects = JoinSet::new();
+    let mut effects = Effects::new();
 
     let diff = hidden.request_changes(&service, &mut effects, None);
     assert!(
@@ -8858,7 +8854,7 @@ async fn unsupported_diff_background_and_compaction_stay_hidden() {
             .contains("unavailable on this harness"),
         "the diff refusal names the missing feature"
     );
-    assert!(!hidden.changes_open, "no changes panel opens");
+    assert!(!hidden.changes.open, "no changes panel opens");
     assert!(effects.is_empty(), "a hidden diff dispatches nothing");
 
     hidden
@@ -8891,7 +8887,7 @@ async fn unsupported_diff_background_and_compaction_stay_hidden() {
     shown
         .request_changes(&service, &mut effects, None)
         .expect("the diff feature keeps the changes panel");
-    assert!(shown.changes_open, "the changes panel opens when supported");
+    assert!(shown.changes.open, "the changes panel opens when supported");
     assert!(!effects.is_empty(), "a supported diff dispatches its read");
 
     shown
@@ -8922,7 +8918,7 @@ async fn unsupported_fork_and_rename_stay_hidden() {
             ..Draft::default()
         },
     );
-    let mut effects = JoinSet::new();
+    let mut effects = Effects::new();
     let fork = hidden.submit(&mut service, &mut effects, false).await;
     assert!(
         fork.expect_err("unsupported fork is refused")
@@ -8970,7 +8966,7 @@ async fn unsupported_agent_and_model_cycling_stay_hidden() {
         .expect("fake OpenCode");
     let (_state, mut service, session) = connect_fake(&fake);
     let mut hidden = app_without_capabilities(&service, session.clone()).await;
-    let mut effects = JoinSet::new();
+    let mut effects = Effects::new();
 
     let agent = hidden.cycle_agent(&mut service, &mut effects, 1);
     assert!(
@@ -9098,7 +9094,7 @@ async fn unsupported_requests_and_file_search_stay_hidden() {
             .any(|item| item.label.contains("Searching files")),
         "a hidden file search shows no searching row: {items:?}"
     );
-    let mut effects = JoinSet::new();
+    let mut effects = Effects::new();
     hidden.request_mention_files(&service, &mut effects);
     assert!(
         effects.is_empty(),
@@ -9143,7 +9139,7 @@ async fn unsupported_usage_limits_explain_without_dispatching() {
         .expect("fake OpenCode");
     let (_state, service, session) = connect_fake(&fake);
     let mut hidden = app_without_capabilities(&service, session.clone()).await;
-    let mut effects = JoinSet::new();
+    let mut effects = Effects::new();
     hidden
         .open_usage(&service, &mut effects)
         .expect("the usage panel still opens for local token figures");
@@ -9271,7 +9267,7 @@ async fn hidden_queue_refuses_keys_steer_and_recall() {
         .expect("fake OpenCode");
     let (_state, mut service, session) = connect_fake(&fake);
     let mut app = open_app_without_visible_capabilities(&mut service, session).await;
-    let mut effects = JoinSet::new();
+    let mut effects = Effects::new();
 
     app.screen.route = Route::Queue;
     app.queue_key(
@@ -9375,7 +9371,7 @@ fn the_throbber_holds_a_named_activity_through_short_gaps() {
     );
     // After the hold it follows the agent again.
     if let Some(held) = app.activity.held.as_mut() {
-        held.since -= super::ACTIVITY_HOLD;
+        held.since -= super::activity::ACTIVITY_HOLD;
     }
     assert_eq!(
         app.activity.steady_activity(Some(Activity::Read)),
@@ -9398,7 +9394,7 @@ async fn model_default_pins_and_clears_the_confirmed_model() {
     app.open(&mut service, session.clone())
         .await
         .expect("open fixture conversation");
-    let mut effects = JoinSet::new();
+    let mut effects = Effects::new();
     let key = crate::model_defaults::key(
         crate::model_defaults::DefaultScope::Project,
         server,
@@ -9496,7 +9492,7 @@ async fn a_bare_effort_opens_the_existing_picker_on_the_current_model() {
     })
     .await
     .expect("the conversation becomes active");
-    let mut effects = JoinSet::new();
+    let mut effects = Effects::new();
     submit_text(&mut app, &mut service, &mut effects, "/effort").await;
     assert!(
         matches!(&app.screen.route, Route::Catalog(picker) if matches!(
@@ -9706,7 +9702,7 @@ async fn diff_turn_uses_the_newest_user_message_boundary() {
     })
     .await
     .expect("the newest user message loads");
-    let mut effects = JoinSet::new();
+    let mut effects = Effects::new();
     submit_text(&mut app, &mut service, &mut effects, "/diff turn").await;
     let completion = tokio::time::timeout(Duration::from_secs(5), effects.join_next())
         .await
@@ -9714,9 +9710,13 @@ async fn diff_turn_uses_the_newest_user_message_boundary() {
         .expect("diff effect")
         .expect("diff task");
     app.complete(&mut service, completion).await;
-    assert!(app.changes_open);
+    assert!(app.changes.open);
     assert_eq!(
-        app.changes.files().first().map(|file| file.file.as_str()),
+        app.changes
+            .panel
+            .files()
+            .first()
+            .map(|file| file.file.as_str()),
         Some("turn-only.rs"),
         "the request names the newest user message, not the whole session"
     );
@@ -9740,7 +9740,7 @@ async fn diff_working_and_all_dispatch_as_server_commands() {
         .expect("open fixture conversation");
     open_loaded_idle(&fake, &mut app, &mut service, server).await;
 
-    let mut effects = JoinSet::new();
+    let mut effects = Effects::new();
     submit_text(&mut app, &mut service, &mut effects, "/diff working").await;
     drain_effects(&mut app, &mut service, &mut effects).await;
     submit_text(&mut app, &mut service, &mut effects, "/diff all").await;
@@ -9791,7 +9791,7 @@ async fn compact_with_arguments_dispatches_once_and_malformed_ones_do_not() {
         .expect("open fixture conversation");
     open_loaded_idle(&fake, &mut app, &mut service, server).await;
 
-    let mut effects = JoinSet::new();
+    let mut effects = Effects::new();
     submit_text(
         &mut app,
         &mut service,
@@ -9858,7 +9858,7 @@ async fn children_switches_to_the_only_child_and_parent_returns() {
         SessionId::try_new("ses_kid").expect("child session"),
     );
 
-    let mut effects = JoinSet::new();
+    let mut effects = Effects::new();
     submit_text(&mut app, &mut service, &mut effects, "/children").await;
     assert_eq!(
         app.conversation.session,
@@ -9904,7 +9904,7 @@ async fn attach_by_unique_prefix_ambiguous_prefix_and_info() {
         .await
         .expect("open the parent");
 
-    let mut effects = JoinSet::new();
+    let mut effects = Effects::new();
     submit_text(&mut app, &mut service, &mut effects, "/info").await;
     for fact in [
         "ses_accept",
@@ -10071,7 +10071,7 @@ async fn wheel_scroll_and_completed_copy_clear_the_selection() {
     app.open(&mut service, session.clone())
         .await
         .expect("open fixture conversation");
-    let mut effects = JoinSet::new();
+    let mut effects = Effects::new();
     app.conversation.transcript_area = ratatui::layout::Rect::new(0, 0, 80, 20);
     let begin = ratatui::layout::Position::new(0, 0);
     app.conversation.selection = Some(crate::selection::Selection::begin(begin));

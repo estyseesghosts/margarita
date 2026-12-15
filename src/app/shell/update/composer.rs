@@ -1,312 +1,38 @@
-//! Terminal input routing: one key reaches the route that owns it.
-//!
-//! The router translates a key or mouse event into exactly one route
-//! handler. It owns no presentation state and never looks up a completion's
-//! target from the current route.
+//! Composer keys: editing, submission, steering, history and the
+//! conversation-wide shortcuts that act on the draft.
 
+use std::time::Duration;
+use std::time::Instant;
+
+use crate::app::shell::effects::Effects;
 use anyhow::Result;
 use crossterm::event::KeyCode;
 use crossterm::event::KeyEvent;
 use crossterm::event::KeyEventKind;
 use crossterm::event::KeyModifiers;
-use identity::LocationKey;
-use identity::ServerId;
+use margarita_transcript::FocusStep;
 use runtime::SessionActivity;
-use std::time::Duration;
-use std::time::Instant;
-use tokio::task::JoinSet;
 
+use crate::app::screen::Route;
 use crate::catalog::CatalogKind;
 use crate::editor::Editor;
 use crate::rewind::RewindMode;
 use crate::service::ClientService;
-use margarita_transcript::FocusStep;
 
-use super::App;
-use super::Completion;
-use super::Route;
+use super::super::paste_placeholder;
+use super::super::App;
+use super::super::PASTE_COLLAPSE_CHARS;
+use identity::SessionKey;
 
 impl App {
-    pub(super) async fn key(
+    /// Handles a key for the conversation: the composer first, then
+    /// transcript navigation.
+    pub(in crate::app::shell) async fn composer_key(
         &mut self,
         service: &mut ClientService,
-        effects: &mut JoinSet<Completion>,
-        server: ServerId,
-        location: &LocationKey,
+        effects: &mut Effects,
         key: KeyEvent,
     ) -> Result<()> {
-        // Any key other than Esc disarms double-esc draft clearing. The
-        // loop's disarm_exit also covers this, but direct key() callers
-        // (tests, ctrl_c path) need the same rule here.
-        if key.code != KeyCode::Esc {
-            self.composer.esc_armed = None;
-        }
-        let exporting = matches!(self.screen.route, Route::Export(_));
-        if let Route::Search(editor) | Route::Export(editor) = &mut self.screen.route {
-            return match key.code {
-                KeyCode::Esc => {
-                    self.screen.close_overlay();
-                    Ok(())
-                }
-                KeyCode::Enter if exporting => {
-                    let destination = editor.text().to_owned();
-                    self.export_to(service, effects, &destination)
-                }
-                KeyCode::Enter => {
-                    self.screen.search = editor.text().to_owned();
-                    self.screen.close_overlay();
-                    self.find(false);
-                    Ok(())
-                }
-                KeyCode::Backspace => {
-                    editor.backspace();
-                    Ok(())
-                }
-                KeyCode::Delete => {
-                    editor.delete();
-                    Ok(())
-                }
-                KeyCode::Left => {
-                    editor.move_left();
-                    Ok(())
-                }
-                KeyCode::Right => {
-                    editor.move_right();
-                    Ok(())
-                }
-                KeyCode::Home => {
-                    editor.home();
-                    Ok(())
-                }
-                KeyCode::End => {
-                    editor.end();
-                    Ok(())
-                }
-                KeyCode::Char(ch)
-                    if !ch.is_control()
-                        && !key
-                            .modifiers
-                            .intersects(KeyModifiers::ALT | KeyModifiers::CONTROL) =>
-                {
-                    editor.insert(ch.encode_utf8(&mut [0; 4]));
-                    Ok(())
-                }
-                _ => Ok(()),
-            };
-        }
-        if matches!(self.screen.route, Route::Question(_)) {
-            return self.question_key(service, effects, key);
-        }
-        if matches!(self.screen.route, Route::Catalog(_)) {
-            return self.catalog_key(service, effects, key);
-        }
-        if matches!(self.screen.route, Route::Permission(_)) {
-            return self.permission_key(service, effects, key);
-        }
-        if matches!(self.screen.route, Route::Requests) {
-            return self.requests_key(key);
-        }
-        if matches!(self.screen.route, Route::Queue) {
-            return self.queue_key(service, effects, key);
-        }
-        if matches!(self.screen.route, Route::Review(_)) {
-            return self.review_key(service, effects, key);
-        }
-        if matches!(self.screen.route, Route::Usage) {
-            if key.code == KeyCode::Esc {
-                self.screen.close_overlay();
-            }
-            return Ok(());
-        }
-        if matches!(self.screen.route, Route::History(_)) {
-            return self.history_key(service, key).await;
-        }
-        if matches!(self.screen.route, Route::Plan(_)) {
-            if key.code == KeyCode::Esc {
-                self.screen.close_overlay();
-            }
-            return Ok(());
-        }
-        if matches!(self.screen.route, Route::Rewind(_)) {
-            return self.rewind_key(service, effects, key).await;
-        }
-        if key.code == KeyCode::F(1) {
-            self.screen.open_help();
-            return Ok(());
-        }
-        if matches!(self.screen.route, Route::Help) {
-            match key.code {
-                KeyCode::Esc => {
-                    self.screen.close_overlay();
-                }
-                KeyCode::Up => self.screen.help_scroll = self.screen.help_scroll.saturating_sub(1),
-                KeyCode::Down => {
-                    self.screen.help_scroll = self
-                        .screen
-                        .help_scroll
-                        .saturating_add(1)
-                        .min(self.help_scroll_max());
-                }
-                KeyCode::PageUp => {
-                    self.screen.help_scroll = self.screen.help_scroll.saturating_sub(10)
-                }
-                KeyCode::PageDown => {
-                    self.screen.help_scroll = self
-                        .screen
-                        .help_scroll
-                        .saturating_add(10)
-                        .min(self.help_scroll_max());
-                }
-                _ => {}
-            }
-            return Ok(());
-        }
-        if matches!(self.screen.route, Route::Status) {
-            match key.code {
-                KeyCode::Esc => self.screen.close_overlay(),
-                KeyCode::Up => {
-                    self.screen.status_scroll = self.screen.status_scroll.saturating_sub(1)
-                }
-                KeyCode::Down => {
-                    self.screen.status_scroll = self
-                        .screen
-                        .status_scroll
-                        .saturating_add(1)
-                        .min(self.status_scroll_max());
-                }
-                KeyCode::PageUp => {
-                    self.screen.status_scroll = self.screen.status_scroll.saturating_sub(10)
-                }
-                KeyCode::PageDown => {
-                    self.screen.status_scroll = self
-                        .screen
-                        .status_scroll
-                        .saturating_add(10)
-                        .min(self.status_scroll_max());
-                }
-                _ => {}
-            }
-            return Ok(());
-        }
-        if key.code == KeyCode::F(2) {
-            self.conversation.initial = None;
-            self.screen.fresh = false;
-            let _ = service.coordinator_mut().invalidate_navigation();
-            self.screen.route = if matches!(self.screen.route, Route::Overview)
-                && self.conversation.session.is_some()
-            {
-                Route::Conversation
-            } else {
-                if let Some(session) = &self.conversation.session {
-                    self.overview.view.select_session(session);
-                }
-                Route::Overview
-            };
-            return Ok(());
-        }
-        if matches!(self.screen.route, Route::Overview) {
-            return self
-                .overview_key(service, effects, server, location, key)
-                .await;
-        }
-        if matches!(self.screen.route, Route::Jobs) {
-            match key.code {
-                KeyCode::Esc if self.jobs.detail_open() => self.jobs.set_detail_open(false),
-                KeyCode::Esc | KeyCode::F(12) => self.screen.close_overlay(),
-                KeyCode::Enter if !self.jobs.detail_open() => {
-                    // Enter opens detail; for a child job detail's Enter opens the child.
-                    if self
-                        .jobs
-                        .selected_job()
-                        .is_some_and(|j| j.kind == "subagent" && j.child_session_id.is_some())
-                    {
-                        self.open_child(service).await?;
-                    } else {
-                        self.jobs.set_detail_open(true);
-                    }
-                }
-                KeyCode::Enter => {
-                    if self
-                        .jobs
-                        .selected_job()
-                        .is_some_and(|j| j.kind == "subagent" && j.child_session_id.is_some())
-                    {
-                        self.open_child(service).await?;
-                    }
-                }
-                KeyCode::Char('x' | 'X') => {
-                    let job = self.jobs.selected_job().cloned();
-                    let result = match &job {
-                        Some(job) if crate::jobs::can_kill_shell(job) => {
-                            self.kill_shell(service, effects, job)
-                        }
-                        _ => self.stop_selected_child(service, effects),
-                    };
-                    if let Err(error) = result {
-                        self.notice_error(error.to_string());
-                    }
-                }
-                KeyCode::Up => self.jobs.move_selection(-1),
-                KeyCode::Down => self.jobs.move_selection(1),
-                KeyCode::PageUp => self.jobs.scroll_output(-10),
-                KeyCode::PageDown => self.jobs.scroll_output(10),
-                _ => {}
-            }
-            return Ok(());
-        }
-        if self.catalog.agent_focus.is_some()
-            && matches!(self.screen.route, Route::Conversation)
-            && self.agent_key(service, effects, key).await?
-        {
-            return Ok(());
-        }
-        if key.code == KeyCode::F(9) {
-            if self.changes_open {
-                self.close_changes();
-            } else {
-                self.request_changes(service, effects, None)?;
-            }
-            return Ok(());
-        }
-        // Ctrl+Shift+Tab cycles the permission mode where the terminal
-        // reports it distinctly (BackTab carrying CONTROL, which the
-        // disambiguation flags in main.rs ask supporting terminals to
-        // send). Plain Shift+Tab still cycles the agent below; where
-        // the encoding cannot tell the two apart nothing changes.
-        if matches!(self.screen.route, Route::Conversation)
-            && key.modifiers.contains(KeyModifiers::CONTROL)
-            && (key.code == KeyCode::BackTab
-                || (key.code == KeyCode::Tab && key.modifiers.contains(KeyModifiers::SHIFT)))
-        {
-            self.cycle_permissions(service, effects)?;
-            return Ok(());
-        }
-        if matches!(self.screen.route, Route::Conversation)
-            && (key.code == KeyCode::BackTab
-                || (key.code == KeyCode::Tab && key.modifiers.contains(KeyModifiers::SHIFT)))
-        {
-            let backwards = key.modifiers.contains(KeyModifiers::ALT);
-            self.cycle_agent(service, effects, if backwards { -1 } else { 1 })?;
-            return Ok(());
-        }
-        if self.changes_open
-            && key.code == KeyCode::Tab
-            && self.conversation.transcript_area.width > 0
-        {
-            self.changes_focused = !self.changes_focused;
-            return Ok(());
-        }
-        if self.changes_open && self.changes_focused {
-            match key.code {
-                KeyCode::Esc => self.close_changes(),
-                KeyCode::Up => self.changes.move_file(-1),
-                KeyCode::Down => self.changes.move_file(1),
-                KeyCode::PageUp => self.changes.scroll_hunks(-10),
-                KeyCode::PageDown => self.changes.scroll_hunks(10),
-                _ => {}
-            }
-            return Ok(());
-        }
         let modifiers = key.modifiers;
         if self.completion_key(service, key).await {
             return Ok(());
@@ -353,7 +79,12 @@ impl App {
                 self.screen.route = Route::Search(Editor::with_text(self.screen.search.clone()));
             }
             KeyCode::Char('g' | 'G') if modifiers.contains(KeyModifiers::CONTROL) => {
-                self.find(modifiers.contains(KeyModifiers::SHIFT));
+                super::session::find(
+                    &self.screen,
+                    &mut self.conversation,
+                    &mut self.notice,
+                    modifiers.contains(KeyModifiers::SHIFT),
+                );
             }
             KeyCode::Esc if key.kind == KeyEventKind::Press && modifiers.is_empty() => {
                 // A working session, root or child, is stopped first. The
@@ -492,10 +223,20 @@ impl App {
                         .draft_is_empty(self.conversation.session.as_ref())
                     && self.recall_newest_queued(service, effects)? => {}
             KeyCode::Up | KeyCode::Down if modifiers.is_empty() => {
-                self.history(key.code == KeyCode::Up).await?;
+                super::session::history(
+                    &mut self.composer,
+                    &mut self.conversation,
+                    &mut self.persistence,
+                    key.code == KeyCode::Up,
+                );
             }
             KeyCode::Char('p' | 'n') if modifiers == KeyModifiers::CONTROL => {
-                self.history(key.code == KeyCode::Char('p')).await?;
+                super::session::history(
+                    &mut self.composer,
+                    &mut self.conversation,
+                    &mut self.persistence,
+                    key.code == KeyCode::Char('p'),
+                );
             }
             KeyCode::F(8) => self.conversation.transcript.toggle_top(),
             KeyCode::F(10) => self.open_catalog(CatalogKind::Model)?,
@@ -543,16 +284,7 @@ impl App {
                             );
                         }
                         if let (Some(handle), Some(target)) = (handle, target) {
-                            effects.spawn(async move {
-                                let text = match handle.refresh_session(target).await {
-                                    Ok(_) => super::Notice::info(String::new()),
-                                    Err(error) => super::Notice::error(error.to_string()),
-                                };
-                                Completion::Notice {
-                                    session: Some(session),
-                                    text,
-                                }
-                            });
+                            effects.refresh_session(handle, target, session);
                         }
                     } else {
                         // The shared guarded path, not a bare load: one
@@ -649,5 +381,219 @@ impl App {
             _ => {}
         }
         Ok(())
+    }
+    /// `routeCompletion`: Up/Down move, Tab or Enter accept, Esc dismisses.
+    pub(in crate::app::shell) async fn completion_key(
+        &mut self,
+        service: &mut ClientService,
+        key: KeyEvent,
+    ) -> bool {
+        let items = self.completion_items();
+        if items.is_empty() {
+            self.composer.completion_index = 0;
+            return false;
+        }
+        let selectable: Vec<usize> = items
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| item.selectable)
+            .map(|(index, _)| index)
+            .collect();
+        let count = items.len();
+        let plain = !key
+            .modifiers
+            .intersects(KeyModifiers::SHIFT | KeyModifiers::CONTROL | KeyModifiers::ALT);
+        match key.code {
+            KeyCode::Up | KeyCode::Down => {
+                if selectable.is_empty() {
+                    return true;
+                }
+                let position = selectable
+                    .iter()
+                    .position(|index| *index >= self.composer.completion_index.min(count - 1))
+                    .unwrap_or(0);
+                let next = if key.code == KeyCode::Up {
+                    selectable[(position + selectable.len() - 1) % selectable.len()]
+                } else {
+                    selectable[(position + 1) % selectable.len()]
+                };
+                // Up from index 0 wraps via the position math above; when
+                // the current row is the status row, Down lands on the
+                // first selectable row.
+                self.composer.completion_index = next;
+            }
+            KeyCode::Esc => {
+                self.composer.completion_dismissed = self
+                    .conversation
+                    .session
+                    .as_ref()
+                    .and_then(|session| self.composer.drafts.get(session))
+                    .map(|draft| draft.editor.text().to_owned());
+            }
+            KeyCode::Tab | KeyCode::Enter if plain => {
+                let Some(item) = selectable
+                    .iter()
+                    .find_map(|index| {
+                        items.get(*index).filter(|_| {
+                            *index >= self.composer.completion_index || selectable.len() == 1
+                        })
+                    })
+                    .or_else(|| {
+                        items
+                            .get(self.composer.completion_index.min(count - 1))
+                            .filter(|item| item.selectable)
+                    })
+                else {
+                    return true;
+                };
+                let insert = item.insert.clone();
+                let caret = item.cursor;
+                self.composer.completion_index = 0;
+                self.edit(service, |editor| {
+                    *editor = Editor::new();
+                    editor.insert(&insert);
+                    editor.set_cursor(caret);
+                    true
+                });
+            }
+            _ => return false,
+        }
+        true
+    }
+    pub(in crate::app::shell) fn edit(
+        &mut self,
+        service: &mut ClientService,
+        edit: impl FnOnce(&mut Editor) -> bool,
+    ) {
+        let Some(session) = self.conversation.session.clone() else {
+            return;
+        };
+        self.edit_session(service, &session, edit);
+    }
+    pub(in crate::app::shell) fn edit_session(
+        &mut self,
+        service: &mut ClientService,
+        session: &SessionKey,
+        edit: impl FnOnce(&mut Editor) -> bool,
+    ) {
+        let emptied = if let Some(draft) = self.composer.drafts.get_mut(session) {
+            if edit(&mut draft.editor) {
+                draft.history = None;
+                draft.revision = draft.revision.wrapping_add(1);
+                service.coordinator_mut().drafts_mut().edited(session);
+                draft.editor.text().is_empty()
+            } else {
+                return;
+            }
+        } else {
+            return;
+        };
+        if emptied {
+            if let Some(draft) = self.composer.drafts.get_mut(session) {
+                draft.pastes.clear();
+                draft.next_paste = 1;
+            }
+        }
+        self.persistence.schedule(session.clone());
+    }
+    pub(in crate::app::shell) fn move_cursor(&mut self, action: impl FnOnce(&mut Editor) -> bool) {
+        if let Some(draft) = self
+            .conversation
+            .session
+            .as_ref()
+            .and_then(|session| self.composer.drafts.get_mut(session))
+        {
+            action(&mut draft.editor);
+        }
+    }
+    /// Asks the server for files matching the `@reference` being typed,
+    /// once per query, as Sandcat desktop does.
+    pub(in crate::app::shell) fn request_mention_files(
+        &mut self,
+        service: &ClientService,
+        effects: &mut Effects,
+    ) {
+        let Some(session) = self.conversation.session.clone() else {
+            return;
+        };
+        let Some(draft) = self.composer.drafts.get(&session) else {
+            return;
+        };
+        let Some(mention) =
+            client_core::file_reference::active_mention(draft.editor.text(), draft.editor.cursor())
+        else {
+            return;
+        };
+        if !self.file_search_supported() {
+            return;
+        }
+        if mention.path.is_empty() || mention.path == self.composer.mention_files.1 {
+            return;
+        }
+        let Some(directory) = self
+            .session_summary()
+            .map(|summary| summary.location.clone())
+        else {
+            return;
+        };
+        let Some(handle) = service
+            .coordinator()
+            .servers()
+            .handle(session.server())
+            .cloned()
+        else {
+            return;
+        };
+        self.composer.mention_files.1 = mention.path.clone();
+        if let Some(previous) = self.composer.mention_lookup.take() {
+            previous.abort();
+        }
+        self.composer.mention_error = None;
+        let query = mention.path;
+        let spawned = effects.mention_files(handle, directory, query, session.clone());
+        self.composer.mention_lookup = Some(spawned);
+    }
+
+    /// `routeCompletion`: Up/Down move, Tab or Enter accept, Esc dismisses.
+    /// Inserts pasted text into whatever is accepting text.
+    pub(in crate::app::shell) async fn paste(&mut self, service: &mut ClientService, text: &str) {
+        let text = text.replace("\r\n", "\n").replace('\r', "\n");
+        let text: String = text
+            .chars()
+            .filter(|&ch| !ch.is_control() || ch == '\n' || ch == '\t')
+            .collect();
+        match &mut self.screen.route {
+            Route::Search(editor) | Route::Export(editor) => {
+                editor.insert(&text.replace(['\n', '\t'], " "));
+            }
+            Route::Catalog(picker) => picker.insert_query(&text),
+            Route::History(view) => view.insert_query(&text),
+            Route::Conversation if !self.changes.focused => {
+                let chars = text.chars().count();
+                if chars > PASTE_COLLAPSE_CHARS {
+                    let session = self.conversation.session.clone();
+                    if let Some(session) = session {
+                        let placeholder = {
+                            let draft = self.composer.drafts.entry(session.clone()).or_default();
+                            let number = draft.next_paste.max(1);
+                            draft.next_paste = number.saturating_add(1);
+                            draft.pastes.insert(number, text.clone());
+                            paste_placeholder(number, chars)
+                        };
+                        self.edit_session(service, &session, |editor| editor.insert(&placeholder));
+                        return;
+                    }
+                }
+                self.edit(service, |editor| editor.insert(&text));
+            }
+            Route::Overview if !self.creating => {
+                self.overview.focused = true;
+                self.edit_overview(|editor| editor.insert(&text));
+            }
+            Route::Question(question) => {
+                question.insert_text(&text);
+            }
+            _ => {}
+        }
     }
 }

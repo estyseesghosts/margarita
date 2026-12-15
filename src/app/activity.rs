@@ -6,7 +6,14 @@
 //! one continuous story: a turn starts, an activity is held steady, progress
 //! resets the stall, and the turn ends with a done line.
 
+use std::time::Duration;
 use std::time::Instant;
+
+/// Frame cadence of the inline activity spinner.
+pub(super) const SPINNER_FRAME_MS: u64 = 150;
+/// The throbber keeps a named activity at least this long, so a burst of
+/// short calls reads as one steady status instead of flickering wording.
+pub(super) const ACTIVITY_HOLD: Duration = Duration::from_secs(4);
 
 use margarita_ui::throbber;
 use margarita_ui::throbber::Facts;
@@ -77,7 +84,7 @@ impl Activity {
     }
 
     /// Steadies the observed activity: a newly named activity shows at once,
-    /// but whatever is shown stays for at least [`super::ACTIVITY_HOLD`].
+    /// but whatever is shown stays for at least [`ACTIVITY_HOLD`].
     pub(super) fn steady_activity(
         &mut self,
         observed: Option<throbber::Activity>,
@@ -92,7 +99,7 @@ impl Activity {
         // a filler verb mid-turn.
         let switch = observed.is_some()
             && held.activity != observed
-            && (held.activity.is_none() || held.since.elapsed() >= super::ACTIVITY_HOLD);
+            && (held.activity.is_none() || held.since.elapsed() >= ACTIVITY_HOLD);
         if switch {
             *held = HeldActivity {
                 activity: observed,
@@ -112,7 +119,7 @@ impl Activity {
         let now = Instant::now();
         let elapsed_ms = self
             .last_stall_paint
-            .map_or(u128::from(super::SPINNER_FRAME_MS), |paint| {
+            .map_or(u128::from(SPINNER_FRAME_MS), |paint| {
                 now.duration_since(paint).as_millis()
             });
         self.last_stall_paint = Some(now);

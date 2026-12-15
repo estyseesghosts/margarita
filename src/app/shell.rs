@@ -1,24 +1,36 @@
-mod activity;
 #[cfg(test)]
 mod amaretto_defer_tests;
-mod catalog;
 mod compaction;
-mod composer;
-mod connection;
-mod conversation;
 pub(crate) mod draw;
+mod effects;
 mod input;
 mod layout;
 #[cfg(test)]
 mod live_tests;
-mod notice;
 mod operations;
 pub(crate) mod overlay;
-mod overview;
-mod permissions;
-mod persistence;
 mod queue;
-pub(crate) mod screen;
+
+use super::activity;
+use super::catalog;
+use super::changes;
+use super::composer;
+use super::connection;
+use super::conversation;
+use super::notice;
+use super::notice::Tone;
+use super::overview;
+use super::permissions;
+use super::persistence;
+use super::screen;
+use super::screen::OverlayBase;
+use super::screen::Route;
+
+use run::exit_flush_grace;
+#[cfg(test)]
+use run::run_loop;
+#[cfg(test)]
+use run::service_stopped_error;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -27,6 +39,7 @@ use std::time::Instant;
 
 use anyhow::Context;
 
+use crate::app::shell::effects::Effects;
 use anyhow::Result;
 use client_core::draft_recovery;
 use client_core::draft_recovery::ComposerCapture;
@@ -36,11 +49,7 @@ use client_core::DiffTicket;
 use client_core::OperationOutcome;
 use crossterm::cursor::Hide;
 use crossterm::event::Event;
-use crossterm::event::EventStream;
-use crossterm::event::KeyCode;
-use crossterm::event::KeyEvent;
 use crossterm::event::KeyEventKind;
-use crossterm::event::KeyModifiers;
 use crossterm::event::MouseButton;
 use crossterm::event::MouseEventKind;
 use crossterm::terminal::BeginSynchronizedUpdate;
@@ -51,7 +60,6 @@ use identity::MessageId;
 use identity::ServerId;
 use identity::SessionId;
 use identity::SessionKey;
-use ratatui::DefaultTerminal;
 use runtime::CommandOutcome;
 use runtime::CreateSessionOutcome;
 use runtime::DiffOutcome;
@@ -62,31 +70,15 @@ use runtime::PermissionView;
 use runtime::ServerSnapshot;
 use runtime::SessionActivity;
 use runtime::SubmissionOutcome;
-use tokio::sync::broadcast::error::RecvError;
-use tokio::sync::broadcast::error::TryRecvError;
-use tokio::task::JoinSet;
 
-use crate::catalog::CatalogKind;
-
-use crate::changes::ChangesPanel;
 use crate::draft_store;
 use crate::editor::Editor;
 use crate::jobs::JobsView;
-use crate::question::QuestionAction;
-use crate::question::QuestionView;
 use crate::service::ClientService;
-use crate::session_overview::OverviewAction;
 use conversation::ParentConversation;
 use harness_api::ModelRef;
 use notice::Notice;
 use permissions::PendingInterrupt;
-
-pub(crate) use notice::Tone;
-pub(crate) use screen::OverlayBase;
-pub(crate) use screen::Route;
-
-/// Frame cadence of the inline activity spinner (`margarita/src/domain/throbber.ts:8`).
-const SPINNER_FRAME_MS: u64 = 150;
 
 enum Completion {
     Prompt {
@@ -400,17 +392,17 @@ fn paste_placeholder(number: u32, chars: usize) -> String {
 }
 
 #[derive(Default)]
-struct Draft {
-    editor: Editor,
+pub(crate) struct Draft {
+    pub(super) editor: Editor,
     /// Large pasted texts shown in the composer as a placeholder.
-    pastes: BTreeMap<u32, String>,
-    next_paste: u32,
+    pub(super) pastes: BTreeMap<u32, String>,
+    pub(super) next_paste: u32,
     /// Local correlation counter for completion handling.
-    revision: u64,
+    pub(super) revision: u64,
     /// Storage revision of the last persisted draft.
-    storage_revision: u64,
-    pending: bool,
-    history: Option<client_core::PromptHistory>,
+    pub(super) storage_revision: u64,
+    pub(super) pending: bool,
+    pub(super) history: Option<client_core::PromptHistory>,
 }
 
 /// The session a settling dispatch holds pending, and whether it is a
@@ -462,7 +454,7 @@ struct NewDraft {
 /// A forked session waiting for the refreshed listing to name it.
 /// Parked instead of polled inline: each refresh checks the listing
 /// again and lands (or gives up) when it can.
-struct PendingForkLanding {
+pub(crate) struct PendingForkLanding {
     session: SessionKey,
     checks: u8,
 }
@@ -488,7 +480,7 @@ fn create_baseline_from(
 /// An Unknown creation outcome whose reconciled session listing has
 /// not landed yet. Parked instead of guessed at: each refresh checks
 /// the listing again and lands (or gives up) when it can.
-struct PendingUnknownCreate {
+pub(crate) struct PendingUnknownCreate {
     baseline: BTreeSet<SessionKey>,
     intent: client_core::NavigationIntent,
     location: LocationKey,
@@ -497,7 +489,7 @@ struct PendingUnknownCreate {
     listings_without_candidate: u8,
 }
 
-struct InitialPrompt {
+pub(crate) struct InitialPrompt {
     session: SessionKey,
     epoch: identity::ConnectionEpoch,
     revision: u64,
@@ -509,13 +501,13 @@ struct StoredSubmission {
     revision: u64,
 }
 
-struct NewEditor {
+pub(crate) struct NewEditor {
     editor: Editor,
     revision: u64,
     literal: bool,
 }
 
-struct WelcomeCache {
+pub(crate) struct WelcomeCache {
     key: (String, String, String, usize),
     lines: std::sync::Arc<[ratatui::text::Line<'static>]>,
 }
@@ -527,14 +519,14 @@ const PENDING_INTERRUPT_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Clickable agent-list target (C3-04).
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(super) enum AgentTarget {
+pub(crate) enum AgentTarget {
     Main,
     Child(identity::SessionId),
 }
 
 /// See [`App::new_choice`].
 #[derive(Clone, Debug, Default)]
-struct NewChoice {
+pub(crate) struct NewChoice {
     model: Option<ModelRef>,
     agent: Option<String>,
     /// Whether the defaults were read for the current blank session.
@@ -556,7 +548,7 @@ enum NewModelSource {
 }
 
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
-struct NewLocationRead {
+pub(crate) struct NewLocationRead {
     server: ServerId,
     location: LocationKey,
     epoch: identity::ConnectionEpoch,
@@ -569,8 +561,9 @@ struct NewLocationDefaults {
     application_pin: Option<client_core::SessionPreference>,
 }
 
-struct App {
+pub(crate) struct App {
     composer: composer::Composer,
+    changes: changes::Changes,
     connection: connection::Connection,
     catalog: catalog::Catalog,
     overview: overview::Overview,
@@ -589,9 +582,6 @@ struct App {
     /// without a completion cannot name its session, so this is the only way
     /// to release the draft it holds.
     settling: BTreeMap<tokio::task::Id, Settling>,
-    changes: ChangesPanel,
-    changes_open: bool,
-    changes_focused: bool,
     creating: bool,
     queue: queue::Queue,
     notice: Notice,
@@ -678,13 +668,6 @@ fn event_needs_draw(event: &Event) -> bool {
     }
 }
 
-/// Outcome for a closed update channel: a stopped client service is an
-/// error, not a silent exit. `main` prints it after the terminal drops.
-fn service_stopped_error() -> anyhow::Error {
-    crate::log::append("event loop ended: update stream closed");
-    anyhow::anyhow!("the client service stopped unexpectedly")
-}
-
 /// Applies a child-watch disable outcome: success clears the recorded
 /// root and lets the caller proceed; failure keeps the old root recorded
 /// (and logs), so the next refresh retries the disable. Returns whether
@@ -723,24 +706,11 @@ fn select_launch_server(app: &mut App, service: &mut ClientService, server: Serv
     }
 }
 
-/// Grace granted to the exit flush before effects are aborted
-/// (audit2 #113): a 2-second base plus 50 ms per flushed draft/model
-/// write, capped at 10 seconds. A write blocked on the storage
-/// queue drains as the worker works through queued entries, so the
-/// budget scales with how much was flushed instead of being a flat
-/// 2 seconds that a full queue could outlast.
-fn exit_flush_grace(flushed_writes: usize) -> Duration {
-    let millis = 2_000u64
-        .saturating_add((flushed_writes as u64).saturating_mul(50))
-        .min(10_000);
-    Duration::from_millis(millis)
-}
-
 /// Exit flush shared by every run-loop exit (normal, service stop,
 /// draw/input failure): flush due drafts and pending-model saves
 /// under a bounded grace before aborting remaining effects, so a
 /// failure exit loses no more than a normal exit would.
-async fn flush_on_exit(app: &mut App, effects: &mut JoinSet<Completion>) {
+async fn flush_on_exit(app: &mut App, effects: &mut Effects) {
     let flushed_writes = app.persistence.draft_saves.len() + app.composer.pending_model_saves.len();
     app.flush_due_drafts(effects, true);
     app.flush_pending_models(effects);
@@ -759,263 +729,6 @@ async fn flush_on_exit(app: &mut App, effects: &mut JoinSet<Completion>) {
     while effects.join_next().await.is_some() {}
 }
 
-pub(crate) async fn run(
-    terminal: &mut DefaultTerminal,
-    service: &mut ClientService,
-    server: ServerId,
-    location: LocationKey,
-    launch: crate::startup::Conversation,
-    storage: storage_redb::StorageHandle,
-) -> Result<()> {
-    let mut app = App::new(launch.session.clone(), Some(storage));
-    app.working_directory = location.as_str().to_owned();
-    app.catalog.home = Some((location.clone(), server));
-    app.catalog.new_choice_target = app.catalog.home.clone();
-    // A blank launch still owns the selected server: overview creation and
-    // restart recovery capture their navigation intent against it.
-    if launch.overview {
-        app.screen.route = Route::Overview;
-        app.screen.fresh = false;
-    }
-    if let Some(notice) = launch.notice {
-        app.notice_info(notice);
-    }
-    select_launch_server(&mut app, service, server);
-    if let Some(model) = launch.model {
-        if let Some(session) = &launch.session {
-            app.composer.pending_model_saves.insert(session.clone());
-            app.composer.pending_models.insert(session.clone(), model);
-        } else {
-            app.catalog.new_choice.model = Some(model);
-            app.catalog.new_choice.model_source = NewModelSource::Cli;
-        }
-    }
-    let mut events = EventStream::new();
-    let mut updates = service.subscribe();
-    let mut effects = JoinSet::new();
-    run_loop(
-        &mut app,
-        terminal,
-        service,
-        server,
-        location,
-        launch.prompt.map(|prompt| (launch.session.clone(), prompt)),
-        &mut events,
-        &mut updates,
-        &mut effects,
-    )
-    .await
-}
-
-/// The event loop behind `run`, over an injected event stream and
-/// update receiver so tests can drive a real error exit (a closed
-/// update channel) with a draft outstanding. `run` supplies the
-/// terminal's crossterm event stream and the service subscription.
-#[allow(clippy::too_many_arguments)]
-async fn run_loop<B, E>(
-    app: &mut App,
-    terminal: &mut ratatui::Terminal<B>,
-    service: &mut ClientService,
-    server: ServerId,
-    location: LocationKey,
-    launched_prompt: Option<(Option<SessionKey>, String)>,
-    events: &mut E,
-    updates: &mut tokio::sync::broadcast::Receiver<Arc<ServerSnapshot>>,
-    effects: &mut JoinSet<Completion>,
-) -> Result<()>
-where
-    B: ratatui::backend::Backend + std::io::Write,
-    B::Error: std::error::Error + Send + Sync + 'static,
-    E: futures_util::StreamExt<Item = std::io::Result<Event>> + Unpin,
-{
-    app.refresh(service, server).await;
-    let mut resumed_prompt = None;
-    if let Some((session, prompt)) = launched_prompt {
-        if let Some(session) = session {
-            resumed_prompt = Some((session, prompt));
-        } else {
-            app.overview.editor.set_text(prompt);
-            app.overview.literal = true;
-            app.overview.focused = true;
-            if let Err(error) = app
-                .overview_key(
-                    service,
-                    effects,
-                    server,
-                    &location,
-                    KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
-                )
-                .await
-            {
-                app.notice_error(error.to_string());
-            }
-        }
-    }
-    let mut needs_draw = true;
-    let mut loop_reason = "user exit";
-    let mut exit_error: Option<anyhow::Error> = None;
-    loop {
-        app.flush_due_drafts(effects, false);
-        app.flush_pending_models(effects);
-        app.drive_new_location(service, effects);
-        if resumed_prompt
-            .as_ref()
-            .is_some_and(|(session, _)| app.conversation.session.as_ref() == Some(session))
-        {
-            if let Some((session, prompt)) = resumed_prompt.take() {
-                if let Some(epoch) = app
-                    .conversation
-                    .snapshot
-                    .as_ref()
-                    .map(|snapshot| snapshot.epoch)
-                {
-                    if let Err(error) = app
-                        .stage_initial_prompt(service, session, epoch, prompt, true)
-                        .await
-                    {
-                        app.notice_error(error.to_string());
-                    }
-                }
-            }
-        }
-        if let Err(error) = app.send_new_prompt(service, effects).await {
-            app.notice_error(error.to_string());
-            needs_draw = true;
-        }
-        app.retire_notice();
-        if std::mem::take(&mut needs_draw) {
-            if let Err(error) = draw(terminal, app) {
-                loop_reason = "draw failed";
-                exit_error = Some(error);
-                break;
-            }
-        }
-        tokio::select! {
-            () = live_redraw(app.next_wakeup()) => {
-                needs_draw = true;
-            }
-            () = draft_deadline(app.persistence.next_draft_deadline()) => {
-                // The loop top flushes due drafts; a draft deadline is
-                // storage work, never a reason to repaint by itself.
-            }
-            event = events.next() => {
-                let Some(event) = event else {
-                    loop_reason = "input stream ended";
-                    break;
-                };
-                let event = match event.context("read terminal input") {
-                    Ok(event) => event,
-                    Err(error) => {
-                        loop_reason = "input read failed";
-                        exit_error = Some(error);
-                        break;
-                    }
-                };
-                if event_needs_draw(&event) {
-                    needs_draw = true;
-                }
-                match event {
-                    Event::Key(key) if key.kind != KeyEventKind::Release => {
-                        if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
-                            match app.ctrl_c(service, effects).await {
-                                Ok(CtrlC::Exit) => break,
-                                Ok(CtrlC::Handled) => {}
-                                Err(error) => app.notice_error(error.to_string()),
-                            }
-                            continue;
-                        }
-                        app.disarm_exit();
-                        if let Err(error) = app.key(service, effects, server, &location, key).await {
-                            app.notice_error(error.to_string());
-                        }
-                        app.request_mention_files(service, effects);
-                    }
-                    Event::Mouse(mouse) if mouse.kind != MouseEventKind::Moved => {
-                        app.mouse(service, effects, mouse).await;
-                    }
-                    Event::Paste(text) => app.paste(service, &text).await,
-                    Event::FocusGained => {
-                        app.connection.focused = true;
-                        needs_draw = true;
-                    }
-                    Event::FocusLost => {
-                        app.connection.focused = false;
-                    }
-                    Event::Resize(..) => {
-                        app.conversation.selection = None;
-                    }
-                    _ => {}
-                }
-            }
-            update = updates.recv() => {
-                match update {
-                    Ok(_) | Err(RecvError::Lagged(_)) => {
-                        // A streaming turn emits bursts of updates. Every one
-                        // already queued describes state the next refresh
-                        // reads anyway, so one refresh and one frame cover
-                        // them all instead of a repaint per delta.
-                        let mut closed = false;
-                        loop {
-                            match updates.try_recv() {
-                                Ok(_) | Err(TryRecvError::Lagged(_)) => {}
-                                Err(TryRecvError::Empty) => break,
-                                Err(TryRecvError::Closed) => {
-                                    closed = true;
-                                    break;
-                                }
-                            }
-                        }
-                        if closed {
-                            loop_reason = "update stream closed";
-                            exit_error = Some(service_stopped_error());
-                            break;
-                        }
-                        app.refresh(service, server).await;
-                        if std::mem::take(&mut app.connection.refresh_dirty) {
-                            needs_draw = true;
-                        }
-                    }
-                    Err(RecvError::Closed) => {
-                        loop_reason = "update stream closed";
-                        exit_error = Some(service_stopped_error());
-                        break;
-                    }
-                }
-            }
-            Some(result) = effects.join_next_with_id(), if !effects.is_empty() => {
-                match result {
-                    Ok((task, completion)) => {
-                        app.settling.remove(&task);
-                        app.complete(service, completion).await;
-                        needs_draw = true;
-                    }
-                    Err(error) => {
-                        app.task_failed(error);
-                        // A failed effect may only have changed the notice,
-                        // but that notice must reach the screen.
-                        needs_draw = true;
-                    }
-                }
-                app.refresh(service, server).await;
-            }
-        }
-    }
-    crate::log::append(&format!("event loop ended: {loop_reason}"));
-    // Flush pending drafts (bounded, so a quick exit cannot hang) before
-    // retiring unfinished operations; the registry stops its client
-    // workers after the terminal is restored. The grace scales with
-    // the number of writes flushed (see `exit_flush_grace`); writes
-    // already queued in storage survive an abort, but a write still
-    // blocked on sending into a full queue does not, so a timeout
-    // with writes outstanding is logged instead of silent. Every exit
-    // reaches this flush, including failure exits carrying an error.
-    flush_on_exit(app, effects).await;
-    match exit_error {
-        Some(error) => Err(error),
-        None => Ok(()),
-    }
-}
-
 /// `strings.notices.session.exitHint('Ctrl+C')`.
 const EXIT_HINT: &str = "Press Ctrl+C again to exit · sessions keep running";
 
@@ -1023,10 +736,6 @@ const EXIT_HINT: &str = "Press Ctrl+C again to exit · sessions keep running";
 const TURN_IDLE_GRACE: Duration = Duration::from_secs(3);
 /// The throbber keeps a named activity at least this long, so a burst of
 /// short calls reads as one steady status instead of flickering wording.
-const ACTIVITY_HOLD: Duration = Duration::from_secs(4);
-/// How long typing must pause before the draft is written to disk.
-const DRAFT_SAVE_DELAY: Duration = Duration::from_millis(300);
-
 /// The activity the throbber is currently naming.
 #[derive(Clone, Copy, Debug)]
 
@@ -1099,27 +808,10 @@ where
     }
     let captured = drawn?;
     app.connection.changes_covering =
-        app.changes_open && app.conversation.transcript_area.is_empty();
+        app.changes.open && app.conversation.transcript_area.is_empty();
     // Selected text is read back from exactly what was painted.
     app.conversation.last_frame = captured;
     Ok(())
-}
-
-/// Waits for the next draft-save deadline, or forever when none is due.
-/// Kept separate from `live_redraw` so a storage deadline never forces
-/// a repaint the way a visual wakeup does.
-async fn draft_deadline(deadline: Option<Instant>) {
-    match deadline {
-        Some(deadline) => tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await,
-        None => std::future::pending().await,
-    }
-}
-
-async fn live_redraw(interval: Option<Duration>) {
-    match interval {
-        Some(interval) => tokio::time::sleep(interval).await,
-        None => std::future::pending().await,
-    }
 }
 
 /// Maps a wheel event to the row direction used by `TranscriptView::scroll`.
@@ -1146,13 +838,11 @@ impl App {
             overview: overview::Overview::new(fresh),
             catalog: catalog::Catalog::new(),
             connection: connection::Connection::new(),
+            changes: changes::Changes::new(),
             composer: composer::Composer::new(),
             submitted: BTreeMap::new(),
             compaction_requests: BTreeSet::new(),
             settling: BTreeMap::new(),
-            changes: ChangesPanel::new(),
-            changes_open: false,
-            changes_focused: false,
             creating: false,
             queue: queue::Queue::new(),
             notice: Notice::default(),
@@ -1214,7 +904,7 @@ impl App {
             })
         {
             self.permissions.pending_interrupts.clear();
-            self.close_changes();
+            self.changes.close();
             self.screen.close_overlay();
             self.queue.reset();
         }
@@ -1378,7 +1068,7 @@ impl App {
     async fn ctrl_c(
         &mut self,
         service: &mut ClientService,
-        effects: &mut JoinSet<Completion>,
+        effects: &mut Effects,
     ) -> Result<CtrlC> {
         let conversation = matches!(self.screen.route, Route::Conversation);
         let running = conversation
@@ -1425,7 +1115,7 @@ impl App {
     }
 
     /// Steadies the observed activity: a newly named activity shows at once,
-    /// but whatever is shown stays for at least [`ACTIVITY_HOLD`].
+    /// but whatever is shown stays for at least [`activity::ACTIVITY_HOLD`].
     /// Announces a new server error once and retires every notice after
     /// the reference lifetime (errors linger longer).
     fn retire_notice(&mut self) {
@@ -1446,15 +1136,6 @@ impl App {
         }
     }
 
-    /// The sooner of the next spinner frame and the current notice's expiry.
-    /// Visual only: draft-save deadlines live in `next_draft_deadline` so
-    /// storage work never forces a repaint.
-    fn next_wakeup(&self) -> Option<Duration> {
-        let wakeups = [self.activity_redraw(), self.notice.remaining()];
-        wakeups.into_iter().flatten().min()
-    }
-
-    /// The next draft-save deadline, if any draft is waiting to be written.
     /// Rows the overlay body can show this frame (five fixed chrome rows
     /// around it); one before the first paint, so clamps stay safe.
     fn overlay_body_rows(&self) -> usize {
@@ -1657,7 +1338,7 @@ impl App {
                         draft.history = None;
                         draft.revision = draft.revision.wrapping_add(1);
                     }
-                    self.schedule_draft_save(session.clone());
+                    self.persistence.schedule(session.clone());
                 }
                 _ => {}
             }
@@ -1705,17 +1386,9 @@ impl App {
 
     /// Schedules a background draft save, taking the storage revision only
     /// when the save is flushed so a late write cannot beat a newer one.
-    fn schedule_draft_save(&mut self, session: SessionKey) {
-        if self.persistence.storage.is_some() {
-            self.persistence
-                .draft_saves
-                .insert(session, Instant::now() + DRAFT_SAVE_DELAY);
-        }
-    }
-
     /// Spawns due (or, with `all`, every) pending draft saves. One pending
     /// save per session; the revision is taken here, at flush time.
-    fn flush_due_drafts(&mut self, effects: &mut JoinSet<Completion>, all: bool) {
+    fn flush_due_drafts(&mut self, effects: &mut Effects, all: bool) {
         let Some(storage) = self.persistence.storage.clone() else {
             self.persistence.draft_saves.clear();
             return;
@@ -1738,26 +1411,7 @@ impl App {
             let text = expand_pastes(draft.editor.text(), &draft.pastes);
             let revision = storage.next_draft_revision();
             draft.storage_revision = revision;
-            let scope = draft_store::scope(&session);
-            let storage = storage.clone();
-            effects.spawn(async move {
-                let result = if text.is_empty() {
-                    storage
-                        .remove_draft(session.server(), scope.key(), revision)
-                        .await
-                        .map(|_| ())
-                } else {
-                    let record = draft_store::draft_record(&text, revision);
-                    storage
-                        .write_draft(session.server(), scope.key(), record)
-                        .await
-                        .map(|_| ())
-                };
-                Completion::DraftSaved {
-                    session,
-                    result: result.map_err(|error| error.to_string()),
-                }
-            });
+            effects.save_draft(storage.clone(), session, text, revision);
         }
     }
 
@@ -1768,7 +1422,7 @@ impl App {
     async fn mouse(
         &mut self,
         service: &mut ClientService,
-        effects: &mut JoinSet<Completion>,
+        effects: &mut Effects,
         mouse: crossterm::event::MouseEvent,
     ) {
         // C1-05 rect routing: while an overlay is open its rect owns the
@@ -1807,7 +1461,7 @@ impl App {
             if let Some(rows) = wheel_rows(mouse.kind) {
                 let in_transcript = !self.conversation.transcript_area.is_empty()
                     && self.conversation.transcript_area.contains(at);
-                if in_transcript && !self.changes_focused {
+                if in_transcript && !self.changes.focused {
                     self.conversation.selection = None;
                     self.conversation.transcript.scroll(
                         rows,
@@ -1869,7 +1523,7 @@ impl App {
             }
             kind => {
                 if let Some(rows) = wheel_rows(kind) {
-                    if matches!(self.screen.route, Route::Conversation) && !self.changes_focused {
+                    if matches!(self.screen.route, Route::Conversation) && !self.changes.focused {
                         self.conversation.selection = None;
                         self.conversation.transcript.scroll(
                             rows,
@@ -1897,7 +1551,7 @@ impl App {
     async fn click(
         &mut self,
         service: &mut ClientService,
-        effects: &mut JoinSet<Completion>,
+        effects: &mut Effects,
         column: u16,
         row: u16,
     ) {
@@ -1947,7 +1601,7 @@ impl App {
             && column < area.x.saturating_add(area.width)
             && row >= area.y
             && row < area.y.saturating_add(area.height);
-        if matches!(self.screen.route, Route::Conversation) && !self.changes_focused && inside {
+        if matches!(self.screen.route, Route::Conversation) && !self.changes.focused && inside {
             if self.conversation.transcript.pill_at(column, row) {
                 self.conversation.transcript.jump_to_tail();
             } else {
@@ -1956,52 +1610,6 @@ impl App {
         }
     }
 
-    /// Inserts pasted text into whatever is accepting text.
-    async fn paste(&mut self, service: &mut ClientService, text: &str) {
-        let text = text.replace("\r\n", "\n").replace('\r', "\n");
-        let text: String = text
-            .chars()
-            .filter(|&ch| !ch.is_control() || ch == '\n' || ch == '\t')
-            .collect();
-        match &mut self.screen.route {
-            Route::Search(editor) | Route::Export(editor) => {
-                editor.insert(&text.replace(['\n', '\t'], " "));
-            }
-            Route::Catalog(picker) => picker.insert_query(&text),
-            Route::History(view) => view.insert_query(&text),
-            Route::Conversation if !self.changes_focused => {
-                let chars = text.chars().count();
-                if chars > PASTE_COLLAPSE_CHARS {
-                    let session = self.conversation.session.clone();
-                    if let Some(session) = session {
-                        let placeholder = {
-                            let draft = self.composer.drafts.entry(session.clone()).or_default();
-                            let number = draft.next_paste.max(1);
-                            draft.next_paste = number.saturating_add(1);
-                            draft.pastes.insert(number, text.clone());
-                            paste_placeholder(number, chars)
-                        };
-                        self.edit_session(service, &session, |editor| editor.insert(&placeholder));
-                        return;
-                    }
-                }
-                self.edit(service, |editor| editor.insert(&text));
-            }
-            Route::Overview if !self.creating => {
-                self.overview.focused = true;
-                self.edit_overview(|editor| editor.insert(&text));
-            }
-            Route::Question(question) => {
-                question.insert_text(&text);
-            }
-            _ => {}
-        }
-    }
-
-    /// The open slash-command list for the current draft, if any.
-    /// Whether typed `@` file references may search files on the
-    /// visible harness. Agent mentions are a catalog surface, not file
-    /// search, so they stay listed without it.
     fn file_search_supported(&self) -> bool {
         self.feature_reason(harness_api::Feature::FileSearch)
             .is_none()
@@ -2091,146 +1699,7 @@ impl App {
         crate::completion::items(text, server)
     }
 
-    /// Asks the server for files matching the `@reference` being typed,
-    /// once per query, as Sandcat desktop does.
-    fn request_mention_files(
-        &mut self,
-        service: &ClientService,
-        effects: &mut JoinSet<Completion>,
-    ) {
-        let Some(session) = self.conversation.session.clone() else {
-            return;
-        };
-        let Some(draft) = self.composer.drafts.get(&session) else {
-            return;
-        };
-        let Some(mention) =
-            client_core::file_reference::active_mention(draft.editor.text(), draft.editor.cursor())
-        else {
-            return;
-        };
-        if !self.file_search_supported() {
-            return;
-        }
-        if mention.path.is_empty() || mention.path == self.composer.mention_files.1 {
-            return;
-        }
-        let Some(directory) = self
-            .session_summary()
-            .map(|summary| summary.location.clone())
-        else {
-            return;
-        };
-        let Some(handle) = service
-            .coordinator()
-            .servers()
-            .handle(session.server())
-            .cloned()
-        else {
-            return;
-        };
-        self.composer.mention_files.1 = mention.path.clone();
-        if let Some(previous) = self.composer.mention_lookup.take() {
-            previous.abort();
-        }
-        self.composer.mention_error = None;
-        let query = mention.path;
-        let spawned = effects.spawn(async move {
-            tokio::time::sleep(Duration::from_millis(120)).await;
-            let result = match handle.find_files(directory, query.clone()).await {
-                Ok(Ok(entries)) => Ok(entries),
-                Ok(Err(error)) => Err(error),
-                Err(error) => Err(error.to_string()),
-            };
-            Completion::MentionFiles {
-                session: session.clone(),
-                query,
-                result,
-            }
-        });
-        self.composer.mention_lookup = Some(spawned);
-    }
-
-    /// `routeCompletion`: Up/Down move, Tab or Enter accept, Esc dismisses.
-    async fn completion_key(&mut self, service: &mut ClientService, key: KeyEvent) -> bool {
-        let items = self.completion_items();
-        if items.is_empty() {
-            self.composer.completion_index = 0;
-            return false;
-        }
-        let selectable: Vec<usize> = items
-            .iter()
-            .enumerate()
-            .filter(|(_, item)| item.selectable)
-            .map(|(index, _)| index)
-            .collect();
-        let count = items.len();
-        let plain = !key
-            .modifiers
-            .intersects(KeyModifiers::SHIFT | KeyModifiers::CONTROL | KeyModifiers::ALT);
-        match key.code {
-            KeyCode::Up | KeyCode::Down => {
-                if selectable.is_empty() {
-                    return true;
-                }
-                let position = selectable
-                    .iter()
-                    .position(|index| *index >= self.composer.completion_index.min(count - 1))
-                    .unwrap_or(0);
-                let next = if key.code == KeyCode::Up {
-                    selectable[(position + selectable.len() - 1) % selectable.len()]
-                } else {
-                    selectable[(position + 1) % selectable.len()]
-                };
-                // Up from index 0 wraps via the position math above; when
-                // the current row is the status row, Down lands on the
-                // first selectable row.
-                self.composer.completion_index = next;
-            }
-            KeyCode::Esc => {
-                self.composer.completion_dismissed = self
-                    .conversation
-                    .session
-                    .as_ref()
-                    .and_then(|session| self.composer.drafts.get(session))
-                    .map(|draft| draft.editor.text().to_owned());
-            }
-            KeyCode::Tab | KeyCode::Enter if plain => {
-                let Some(item) = selectable
-                    .iter()
-                    .find_map(|index| {
-                        items.get(*index).filter(|_| {
-                            *index >= self.composer.completion_index || selectable.len() == 1
-                        })
-                    })
-                    .or_else(|| {
-                        items
-                            .get(self.composer.completion_index.min(count - 1))
-                            .filter(|item| item.selectable)
-                    })
-                else {
-                    return true;
-                };
-                let insert = item.insert.clone();
-                let caret = item.cursor;
-                self.composer.completion_index = 0;
-                self.edit(service, |editor| {
-                    *editor = Editor::new();
-                    editor.insert(&insert);
-                    editor.set_cursor(caret);
-                    true
-                });
-            }
-            _ => return false,
-        }
-        true
-    }
-
-    async fn steer(
-        &mut self,
-        service: &mut ClientService,
-        effects: &mut JoinSet<Completion>,
-    ) -> Result<()> {
+    async fn steer(&mut self, service: &mut ClientService, effects: &mut Effects) -> Result<()> {
         if self
             .composer
             .draft_is_empty(self.conversation.session.as_ref())
@@ -2400,28 +1869,6 @@ impl App {
         margarita_ui::throbber::now_ms().saturating_sub(instant.elapsed().as_millis())
     }
 
-    /// Current stall target and smoothed painted value (C2-07). The
-    /// smoothing step scales with the time since the last stall paint,
-    /// so a stalled frame rate cannot stall the fade itself.
-    fn activity_redraw(&self) -> Option<Duration> {
-        if !matches!(self.screen.route, Route::Conversation)
-            || !self.connection.focused
-            || self.connection.changes_covering
-            || self.permission().is_some()
-            || self.form().is_some()
-        {
-            return None;
-        }
-        let elapsed = self.activity.started?.elapsed().as_millis();
-        let step = if self.activity.reduced_motion {
-            1000
-        } else {
-            u128::from(SPINNER_FRAME_MS)
-        };
-        let until_next = step - elapsed % step;
-        Some(Duration::from_millis(until_next as u64))
-    }
-
     fn project(&mut self) {
         #[cfg(test)]
         {
@@ -2463,7 +1910,7 @@ impl App {
     async fn begin_open(
         &mut self,
         service: &mut ClientService,
-        effects: &mut JoinSet<Completion>,
+        effects: &mut Effects,
         session: SessionKey,
     ) -> Result<()> {
         if let Some(leaving) = &self.conversation.session {
@@ -2504,7 +1951,7 @@ impl App {
         self.schedule_pending_model_load(effects, &session);
         service.select_session(&session).await?;
         self.conversation.detail = None;
-        self.close_changes();
+        self.changes.close();
         self.conversation.snapshot = service.snapshot(session.server());
         self.conversation.session = Some(session.clone());
         self.screen.search.clear();
@@ -2527,27 +1974,8 @@ impl App {
                 .cloned();
             self.persistence.opening = Some(session.clone());
             let settling_session = session.clone();
-            let task = effects.spawn(async move {
-                let (detail, detail_error) = match &handle {
-                    Some(handle) => match handle.subscribe_session(session.clone()).await {
-                        Ok(detail) => (Some(detail), None),
-                        Err(error) => (None, Some(error.to_string())),
-                    },
-                    None => (None, Some("the server is not attached".to_owned())),
-                };
-                let session_key = session.clone();
-                Completion::Opened {
-                    session,
-                    detail,
-                    detail_error,
-                    stored: Ok(StoredComposer {
-                        draft: None,
-                        submissions: Vec::new(),
-                    }),
-                    captured: ComposerCapture::new(session_key, 0, &String::new()),
-                    awaiting: Vec::new(),
-                }
-            });
+            let captured = ComposerCapture::new(session.clone(), 0, &String::new());
+            let task = effects.open_session(handle, session, captured, Vec::new(), None);
             self.settling.insert(
                 task.id(),
                 Settling {
@@ -2557,7 +1985,6 @@ impl App {
             );
             return Ok(());
         };
-        let scope = draft_store::scope(&session);
         let generation = service.coordinator().drafts().generation(&session);
         let before = self
             .composer
@@ -2578,32 +2005,7 @@ impl App {
             .cloned();
         self.persistence.opening = Some(session.clone());
         let settling_session = session.clone();
-        let task = effects.spawn(async move {
-            let (detail, detail_error) = match &handle {
-                Some(handle) => match handle.subscribe_session(session.clone()).await {
-                    Ok(detail) => (Some(detail), None),
-                    Err(error) => (None, Some(error.to_string())),
-                },
-                None => (None, Some("the server is not attached".to_owned())),
-            };
-            let stored = async {
-                let draft = storage.read_draft(session.server(), scope.key()).await?;
-                let submissions = storage
-                    .read_submissions(session.server(), scope.key())
-                    .await?;
-                Ok::<_, storage_redb::StorageError>(StoredComposer { draft, submissions })
-            }
-            .await
-            .map_err(|error| error.to_string());
-            Completion::Opened {
-                session,
-                detail,
-                detail_error,
-                stored,
-                captured,
-                awaiting,
-            }
-        });
+        let task = effects.open_session(handle, session, captured, awaiting, Some(storage));
         self.settling.insert(
             task.id(),
             Settling {
@@ -2617,7 +2019,7 @@ impl App {
     /// Thin async wrapper for tests: opens and drives the background
     /// effect to completion so callers observe the recovered draft.
     async fn open(&mut self, service: &mut ClientService, session: SessionKey) -> Result<()> {
-        let mut effects = JoinSet::new();
+        let mut effects = Effects::new();
         self.begin_open(service, &mut effects, session).await?;
         while !effects.is_empty() {
             match effects.join_next().await {
@@ -2784,222 +2186,6 @@ impl App {
         paste_placeholder(number, chars)
     }
 
-    fn edit(&mut self, service: &mut ClientService, edit: impl FnOnce(&mut Editor) -> bool) {
-        let Some(session) = self.conversation.session.clone() else {
-            return;
-        };
-        self.edit_session(service, &session, edit);
-    }
-
-    fn edit_session(
-        &mut self,
-        service: &mut ClientService,
-        session: &SessionKey,
-        edit: impl FnOnce(&mut Editor) -> bool,
-    ) {
-        let emptied = if let Some(draft) = self.composer.drafts.get_mut(session) {
-            if edit(&mut draft.editor) {
-                draft.history = None;
-                draft.revision = draft.revision.wrapping_add(1);
-                service.coordinator_mut().drafts_mut().edited(session);
-                draft.editor.text().is_empty()
-            } else {
-                return;
-            }
-        } else {
-            return;
-        };
-        if emptied {
-            if let Some(draft) = self.composer.drafts.get_mut(session) {
-                draft.pastes.clear();
-                draft.next_paste = 1;
-            }
-        }
-        self.schedule_draft_save(session.clone());
-    }
-
-    fn move_cursor(&mut self, action: impl FnOnce(&mut Editor) -> bool) {
-        if let Some(draft) = self
-            .conversation
-            .session
-            .as_ref()
-            .and_then(|session| self.composer.drafts.get_mut(session))
-        {
-            action(&mut draft.editor);
-        }
-    }
-
-    async fn overview_key(
-        &mut self,
-        service: &mut ClientService,
-        effects: &mut JoinSet<Completion>,
-        server: ServerId,
-        location: &LocationKey,
-        key: KeyEvent,
-    ) -> Result<()> {
-        self.sync_new_location(service);
-        if !self.creating {
-            let modifiers = key.modifiers;
-            match key.code {
-                KeyCode::BackTab => {
-                    let backwards = modifiers.contains(KeyModifiers::ALT);
-                    return self.cycle_new_agent(if backwards { -1 } else { 1 });
-                }
-                KeyCode::Tab if modifiers.contains(KeyModifiers::SHIFT) => {
-                    return self.cycle_new_agent(1);
-                }
-                KeyCode::Char('p') if modifiers.contains(KeyModifiers::ALT) => {
-                    return self.open_new_catalog(CatalogKind::Model);
-                }
-                KeyCode::Char('e') if modifiers.contains(KeyModifiers::ALT) => {
-                    let backwards = modifiers.contains(KeyModifiers::SHIFT);
-                    return self.cycle_new_effort(if backwards { -1 } else { 1 });
-                }
-                _ => {}
-            }
-        }
-        if key.code == KeyCode::Tab {
-            self.overview.focused = !self.overview.focused;
-            return Ok(());
-        }
-        if self.creating {
-            return Ok(());
-        }
-        let send_prompt = self.overview.focused
-            && key.code == KeyCode::Enter
-            && !key.modifiers.contains(KeyModifiers::SHIFT)
-            && !self.overview.editor.text().trim().is_empty();
-        if key.code == KeyCode::F(7) || send_prompt {
-            self.conversation.initial = None;
-            let (location, server) = self
-                .overview
-                .project
-                .as_ref()
-                .map_or((location, server), |(directory, owner)| (directory, *owner));
-            anyhow::ensure!(
-                self.catalog.new_snapshot.as_ref().is_some_and(|snapshot| {
-                    snapshot.server == server && snapshot.status == runtime::ConnectionStatus::Ready
-                }),
-                "The selected server is not ready"
-            );
-            let model = self.new_model_for_create(location)?;
-            let agent = self.catalog.new_choice.agent.clone();
-            let draft = send_prompt.then(|| NewDraft {
-                target: (location.clone(), server),
-                text: self.overview.editor.text().to_owned(),
-                revision: self.overview.revision,
-                literal: self.overview.literal,
-            });
-            let prepared = service
-                .coordinator_mut()
-                .prepare_create_session(server, location.clone(), model, None)?
-                .with_agent(agent);
-            let intent = prepared.navigation_intent().clone();
-            self.catalog.pending_unknown_create = None;
-            // Baseline for an Unknown outcome: sessions already listed
-            // at this target are not the one this dispatch may have made.
-            self.catalog.create_baseline = Some(create_baseline_from(
-                service.snapshot(server).as_deref(),
-                location,
-            )?);
-            self.creating = true;
-            let task = effects.spawn(async move {
-                Completion::Created {
-                    result: prepared.dispatch().await,
-                    intent,
-                    draft,
-                }
-            });
-            self.settling.insert(
-                task.id(),
-                Settling {
-                    session: None,
-                    kind: SettlingKind::Creating,
-                },
-            );
-            return Ok(());
-        }
-        if self.overview.focused {
-            match key.code {
-                // `← overview`: leave the blank new session for the list.
-                KeyCode::Left | KeyCode::Esc | KeyCode::Up
-                    if self.screen.fresh && self.overview.editor.text().is_empty() =>
-                {
-                    self.screen.fresh = false;
-                    self.overview.focused = false;
-                }
-                KeyCode::Esc | KeyCode::Up if !self.screen.fresh => self.overview.focused = false,
-                KeyCode::Enter if key.modifiers.contains(KeyModifiers::SHIFT) => {
-                    self.edit_overview(|editor| editor.insert("\n"));
-                }
-                KeyCode::Backspace => {
-                    self.edit_overview(Editor::backspace);
-                }
-                KeyCode::Delete => {
-                    self.edit_overview(Editor::delete);
-                }
-                KeyCode::Left => {
-                    self.overview.editor.move_left();
-                }
-                KeyCode::Right => {
-                    self.overview.editor.move_right();
-                }
-                KeyCode::Home => {
-                    self.overview.editor.home();
-                }
-                KeyCode::End => {
-                    self.overview.editor.end();
-                }
-                KeyCode::Char(character)
-                    if !key
-                        .modifiers
-                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
-                {
-                    self.edit_overview(|editor| editor.insert(character.encode_utf8(&mut [0; 4])));
-                }
-                _ => {}
-            }
-        } else if key.code == KeyCode::Esc && self.conversation.session.is_some() {
-            self.screen.route = Route::Conversation;
-        } else if let KeyCode::Char(character) = key.code {
-            if !key
-                .modifiers
-                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
-            {
-                self.overview.focused = true;
-                self.edit_overview(|editor| editor.insert(character.encode_utf8(&mut [0; 4])));
-            }
-        } else {
-            match self.overview.view.handle_key(key) {
-                OverviewAction::Moved
-                    if matches!(key.code, KeyCode::Up | KeyCode::Down | KeyCode::Enter) =>
-                {
-                    if self.overview.editor.text().is_empty() {
-                        self.overview.project = self
-                            .overview
-                            .view
-                            .selected_location()
-                            .map(|(location, server)| (location.clone(), server));
-                    }
-                }
-                OverviewAction::Open(selection) => {
-                    self.conversation.initial = None;
-                    self.open(service, selection.session().clone()).await?;
-                    self.conversation.parent = None;
-                    self.conversation.restoring_parent = None;
-                }
-                _ => {}
-            }
-        }
-        Ok(())
-    }
-
-    fn edit_overview(&mut self, edit: impl FnOnce(&mut Editor) -> bool) {
-        if edit(&mut self.overview.editor) {
-            self.overview.revision = self.overview.revision.wrapping_add(1);
-        }
-    }
-
     async fn stage_initial_prompt(
         &mut self,
         service: &mut ClientService,
@@ -3039,7 +2225,7 @@ impl App {
     async fn send_new_prompt(
         &mut self,
         service: &mut ClientService,
-        effects: &mut JoinSet<Completion>,
+        effects: &mut Effects,
     ) -> Result<()> {
         let Some(initial) = self.catalog.send_new_draft.as_ref() else {
             return Ok(());
@@ -3096,68 +2282,6 @@ impl App {
             })
     }
 
-    /// Keys while the agent list is focused (C3-04).
-    async fn agent_key(
-        &mut self,
-        service: &mut ClientService,
-        effects: &mut JoinSet<Completion>,
-        key: KeyEvent,
-    ) -> Result<bool> {
-        let Some(focused) = self.catalog.agent_focus else {
-            return Ok(false);
-        };
-        let rows = self.agent_rows();
-        let count = rows.len();
-        if count == 0 {
-            self.catalog.agent_focus = None;
-            return Ok(false);
-        }
-        let focused = focused.min(count - 1);
-        match key.code {
-            KeyCode::Up => self.catalog.agent_focus = Some(focused.saturating_sub(1)),
-            KeyCode::Down => self.catalog.agent_focus = Some((focused + 1).min(count - 1)),
-            KeyCode::Esc => self.catalog.agent_focus = None,
-            KeyCode::Enter => {
-                self.catalog.agent_focus = None;
-                match rows.get(focused) {
-                    Some(crate::app::draw::AgentRowData::Main) => {
-                        self.return_to_parent(service).await?
-                    }
-                    Some(crate::app::draw::AgentRowData::Child { child_key, .. }) => {
-                        let child_key = child_key.clone();
-                        self.open_child_session(service, &child_key).await?;
-                    }
-                    _ => {}
-                }
-            }
-            KeyCode::Char('x' | 'X')
-                if key.modifiers.difference(KeyModifiers::SHIFT).is_empty() =>
-            {
-                if let Some(crate::app::draw::AgentRowData::Child { job_id, .. }) =
-                    rows.get(focused)
-                {
-                    let job_id = job_id.clone();
-                    self.root_jobs_mut().select(&job_id);
-                    self.stop_selected_child(service, effects)?;
-                }
-            }
-            _ => {
-                self.catalog.agent_focus = None;
-                return Ok(false);
-            }
-        }
-        Ok(true)
-    }
-
-    /// Asks the runtime to list subagent jobs whose child the server catalog
-    /// does not hold yet. Some harnesses list children only under their
-    /// parent (Amaretto), and the runtime drops a listing that races a
-    /// catalog refresh, so this asks again on each update until they appear.
-    /// A harness that lists children in its main catalog never triggers it.
-    /// Records one `list_children` outcome (audit2 #109). Failures are
-    /// counted and logged on the first and every 60th consecutive
-    /// failure; success resets the count. The listing is re-polled
-    /// regardless, so this only adds visibility.
     fn record_child_listing(&mut self, root: &SessionKey, result: Result<(), String>) {
         match result {
             Ok(()) => self.connection.child_listing_failures = 0,
@@ -3317,68 +2441,6 @@ impl App {
                     self.connection.child_watch_enable_failed_at = Some((root, Instant::now()));
                 }
             }
-        }
-    }
-
-    async fn history(&mut self, older: bool) -> Result<()> {
-        let Some(session) = self.conversation.session.clone() else {
-            return Ok(());
-        };
-        let mut changed = false;
-        if let Some(draft) = self.composer.drafts.get_mut(&session) {
-            let active = self
-                .conversation
-                .snapshot
-                .as_ref()
-                .and_then(|snapshot| snapshot.active.as_ref())
-                .filter(|active| active.key == session);
-            let history = draft.history.get_or_insert_with(|| {
-                let input = active
-                    .into_iter()
-                    .flat_map(|active| active.items.iter().rev())
-                    .filter(|item| {
-                        item.kind == projection::ItemKind::UserText && !item.body.trim().is_empty()
-                    })
-                    .take(100)
-                    .map(|item| item.body.clone());
-                let mut entries = input.collect::<Vec<_>>();
-                entries.reverse();
-                client_core::PromptHistory::new(entries)
-            });
-            let next = if older {
-                history.back(draft.editor.text())
-            } else if history.is_browsing(draft.editor.text()) {
-                history.forward()
-            } else {
-                None
-            };
-            if let Some(text) = next {
-                draft.editor.set_text(text);
-                draft.revision = draft.revision.wrapping_add(1);
-                changed = true;
-            }
-        }
-        if changed {
-            self.schedule_draft_save(session);
-        }
-        Ok(())
-    }
-
-    fn find(&mut self, reverse: bool) {
-        if self.screen.search.trim().is_empty() {
-            return;
-        }
-        if self
-            .conversation
-            .transcript
-            .find_next(&self.screen.search, reverse)
-        {
-            self.notice.clear();
-        } else {
-            self.notice_info(format!(
-                "No match in loaded transcript · {}",
-                self.screen.search
-            ));
         }
     }
 
@@ -3550,11 +2612,7 @@ impl App {
         self.refresh_parent_jobs();
     }
 
-    fn background_tools(
-        &mut self,
-        service: &ClientService,
-        effects: &mut JoinSet<Completion>,
-    ) -> Result<()> {
+    fn background_tools(&mut self, service: &ClientService, effects: &mut Effects) -> Result<()> {
         let session = self
             .conversation
             .session
@@ -3592,184 +2650,6 @@ impl App {
             })
     }
 
-    fn question_key(
-        &mut self,
-        service: &mut ClientService,
-        effects: &mut JoinSet<Completion>,
-        key: KeyEvent,
-    ) -> Result<()> {
-        let Route::Question(question) = &mut self.screen.route else {
-            return Ok(());
-        };
-        let action = question.handle_key(key);
-        let request_key = crate::requests::question_key(question);
-        let session_view = question.session_view().cloned();
-        let location_view = question.location_view().cloned();
-        match action {
-            QuestionAction::DismissRequested => {
-                let Route::Question(question) =
-                    std::mem::replace(&mut self.screen.route, Route::Conversation)
-                else {
-                    return Ok(());
-                };
-                self.permissions
-                    .requests
-                    .stash_question(request_key, *question);
-                // Dismissing closes the overlay like Esc on a permission:
-                // leaving the overlay base set would keep overlay_active
-                // true over the conversation and gate the mouse.
-                self.screen.close_overlay();
-            }
-            QuestionAction::CancelRequested if key.kind == KeyEventKind::Press => {
-                // Guard on the form's own session, not the displayed
-                // one: a sibling form can be presented over another
-                // session while its first dispatch is still in flight.
-                let session = session_view
-                    .as_ref()
-                    .map(|view| view.target.session().clone())
-                    .or_else(|| {
-                        location_view.as_ref().map(|view| {
-                            SessionKey::new(view.target.server(), view.form.session_id.clone())
-                        })
-                    })
-                    .context("select a session first")?;
-                if self.permissions.interaction_pending.contains(&session) {
-                    return Ok(());
-                }
-                let displayed = Self::ownership_anchor(
-                    self.conversation
-                        .snapshot
-                        .as_ref()
-                        .map_or(&[], |snapshot| &snapshot.sessions),
-                    &session,
-                );
-                if let Some(form) = &session_view {
-                    let prepared = service
-                        .coordinator_mut()
-                        .prepare_form_cancel(&displayed, form)?;
-                    self.permissions.interaction_pending.insert(session.clone());
-                    self.screen.close_overlay();
-                    self.permissions.requests.close();
-                    let guard_session = session.clone();
-                    let task = effects.spawn(async move {
-                        Completion::Interaction {
-                            session,
-                            result: prepared.dispatch().await,
-                        }
-                    });
-                    self.settling.insert(
-                        task.id(),
-                        Settling {
-                            session: Some(guard_session),
-                            kind: SettlingKind::Interaction,
-                        },
-                    );
-                } else if let Some(form) = &location_view {
-                    let prepared = service
-                        .coordinator_mut()
-                        .prepare_location_form_cancel(form)?;
-                    self.permissions.interaction_pending.insert(session.clone());
-                    self.screen.close_overlay();
-                    self.permissions.requests.close();
-                    let guard_session = session.clone();
-                    let task = effects.spawn(async move {
-                        Completion::Interaction {
-                            session,
-                            result: prepared.dispatch().await,
-                        }
-                    });
-                    self.settling.insert(
-                        task.id(),
-                        Settling {
-                            session: Some(guard_session),
-                            kind: SettlingKind::Interaction,
-                        },
-                    );
-                }
-            }
-            QuestionAction::SubmitRequested if key.kind == KeyEventKind::Press => {
-                // Guard on the form's own session, not the displayed
-                // one: a sibling form can be presented over another
-                // session while its first dispatch is still in flight.
-                let session = session_view
-                    .as_ref()
-                    .map(|view| view.target.session().clone())
-                    .or_else(|| {
-                        location_view.as_ref().map(|view| {
-                            SessionKey::new(view.target.server(), view.form.session_id.clone())
-                        })
-                    })
-                    .context("select a session first")?;
-                if self.permissions.interaction_pending.contains(&session) {
-                    return Ok(());
-                }
-                let displayed = Self::ownership_anchor(
-                    self.conversation
-                        .snapshot
-                        .as_ref()
-                        .map_or(&[], |snapshot| &snapshot.sessions),
-                    &session,
-                );
-                let answer = question.validated_answer()?;
-                if let Some(form) = &session_view {
-                    let snapshot = service
-                        .snapshot(session.server())
-                        .context("waiting for the server")?;
-                    let captured = snapshot
-                        .forms
-                        .iter()
-                        .find(|current| {
-                            !current.stale
-                                && current.target == form.target
-                                && current.form == form.form
-                        })
-                        .context("the question has changed or expired")?;
-                    let prepared = service
-                        .coordinator_mut()
-                        .prepare_form_reply(&displayed, captured, answer)?;
-                    self.permissions.interaction_pending.insert(session.clone());
-                    self.notice_info("Submitting answer…");
-                    let guard_session = session.clone();
-                    let task = effects.spawn(async move {
-                        Completion::Interaction {
-                            session,
-                            result: prepared.dispatch().await,
-                        }
-                    });
-                    self.settling.insert(
-                        task.id(),
-                        Settling {
-                            session: Some(guard_session),
-                            kind: SettlingKind::Interaction,
-                        },
-                    );
-                } else if let Some(form) = &location_view {
-                    let prepared = service
-                        .coordinator_mut()
-                        .prepare_location_form_reply(form, answer)?;
-                    self.permissions.interaction_pending.insert(session.clone());
-                    self.notice_info("Submitting answer…");
-                    let guard_session = session.clone();
-                    let task = effects.spawn(async move {
-                        Completion::Interaction {
-                            session,
-                            result: prepared.dispatch().await,
-                        }
-                    });
-                    self.settling.insert(
-                        task.id(),
-                        Settling {
-                            session: Some(guard_session),
-                            kind: SettlingKind::Interaction,
-                        },
-                    );
-                }
-            }
-            _ => {}
-        }
-        Ok(())
-    }
-
     fn permission(&self) -> Option<&PermissionView> {
         self.conversation
             .snapshot
@@ -3781,174 +2661,10 @@ impl App {
                     && Some(permission.target.session()) == self.conversation.session.as_ref()
             })
     }
-
-    /// Opens the request picker's selected row in the editor matching its
-    /// kind. A dismissed question keeps the edits it had when it was put away.
-    fn open_request(&mut self, key: &crate::requests::RequestKey) {
-        self.permissions.requests.open_key(key);
-        let permission = self.permissions.requests.permission(key).cloned();
-        let form = self.permissions.requests.form(key).cloned();
-        let location = self.permissions.requests.location_form(key).cloned();
-        if let Some(permission) = permission {
-            self.screen.base_for_overlay();
-            self.screen.route = Route::Permission(Box::new(PermissionScreen::new(permission)));
-        } else if let Some(form) = form {
-            self.screen.base_for_overlay();
-            let question = self
-                .permissions
-                .requests
-                .take_question(key)
-                .unwrap_or_else(|| QuestionView::new(form));
-            self.screen.route = Route::Question(Box::new(question));
-        } else if let Some(location) = location {
-            self.screen.base_for_overlay();
-            let question = self
-                .permissions
-                .requests
-                .take_question(key)
-                .unwrap_or_else(|| QuestionView::for_location(location));
-            self.screen.route = Route::Question(Box::new(question));
-        }
-    }
-
-    /// Keys owned by the request picker.
-    fn requests_key(&mut self, key: KeyEvent) -> Result<()> {
-        match key.code {
-            KeyCode::Esc | KeyCode::F(4) => {
-                self.permissions.requests.close();
-                self.screen.close_overlay();
-            }
-            KeyCode::Up => self
-                .permissions
-                .requests
-                .move_selection(self.conversation.session.as_ref(), -1),
-            KeyCode::Down => self
-                .permissions
-                .requests
-                .move_selection(self.conversation.session.as_ref(), 1),
-            KeyCode::Enter | KeyCode::Char(' ') => {
-                if let Some(selected) = self
-                    .permissions
-                    .requests
-                    .selected_request(self.conversation.session.as_ref())
-                    .map(|row| row.key.clone())
-                {
-                    self.open_request(&selected);
-                }
-            }
-            _ => {}
-        }
-        Ok(())
-    }
-
-    fn permission_key(
-        &mut self,
-        service: &mut ClientService,
-        effects: &mut JoinSet<Completion>,
-        key: KeyEvent,
-    ) -> Result<()> {
-        if key.code == KeyCode::Esc {
-            let Route::Permission(permission) = &self.screen.route else {
-                return Ok(());
-            };
-            let key = crate::requests::permission_key(&permission.view);
-            self.screen.close_overlay();
-            self.permissions.requests.dismiss_key(key);
-            return Ok(());
-        }
-        if key.kind != KeyEventKind::Press || !key.modifiers.is_empty() {
-            return Ok(());
-        }
-        let Some(session) = self.conversation.session.clone() else {
-            return Ok(());
-        };
-        if self.permissions.interaction_pending.contains(&session) {
-            return Ok(());
-        }
-        let Route::Permission(permission) = &mut self.screen.route else {
-            return Ok(());
-        };
-        let page = 10usize;
-        match key.code {
-            KeyCode::Up => {
-                permission.selected = permission.selected.saturating_sub(1);
-                return Ok(());
-            }
-            KeyCode::Down => {
-                if !permission.choices.is_empty() {
-                    permission.selected =
-                        (permission.selected + 1).min(permission.choices.len() - 1);
-                }
-                return Ok(());
-            }
-            KeyCode::PageUp => {
-                permission.scroll = permission.scroll.saturating_sub(page);
-                return Ok(());
-            }
-            KeyCode::PageDown => {
-                permission.scroll = permission.scroll.saturating_add(page);
-                return Ok(());
-            }
-            _ => {}
-        }
-        let reply = match key.code {
-            KeyCode::Enter => permission
-                .choices
-                .get(permission.selected)
-                .map(|choice| choice.reply),
-            KeyCode::Char(ch) if ('1'..='3').contains(&ch) => permission
-                .choices
-                .get((ch as u32 - u32::from('1')) as usize)
-                .map(|choice| choice.reply),
-            KeyCode::Char(ch) => permission
-                .choices
-                .iter()
-                .find(|choice| choice.key == ch)
-                .map(|choice| choice.reply),
-            _ => None,
-        };
-        let Some(reply) = reply else {
-            return Ok(());
-        };
-        let view = permission.view.clone();
-        if !self.conversation.snapshot.as_ref().is_some_and(|snapshot| {
-            snapshot.permissions.iter().any(|current| {
-                !current.stale && current.target == view.target && current.request == view.request
-            })
-        }) {
-            self.screen.close_overlay();
-            anyhow::bail!("Permission request changed");
-        }
-        let anchor = Self::ownership_anchor(
-            self.conversation
-                .snapshot
-                .as_ref()
-                .map_or(&[], |snapshot| &snapshot.sessions),
-            view.target.session(),
-        );
-        let prepared = service
-            .coordinator_mut()
-            .prepare_permission_reply(&anchor, &view, reply)?;
-        self.permissions.interaction_pending.insert(session.clone());
-        self.screen.close_overlay();
-        self.permissions.requests.close();
-        let guard_session = session.clone();
-        let task = effects.spawn(async move {
-            Completion::Interaction {
-                session,
-                result: prepared.dispatch().await,
-            }
-        });
-        self.settling.insert(
-            task.id(),
-            Settling {
-                session: Some(guard_session),
-                kind: SettlingKind::Interaction,
-            },
-        );
-        Ok(())
-    }
 }
 
+pub(super) mod run;
 #[cfg(test)]
 mod tests;
+mod timing;
+mod update;

@@ -7,6 +7,7 @@
 
 use std::sync::Arc;
 
+use crate::app::shell::effects::Effects;
 use anyhow::Context;
 use anyhow::Result;
 use client_core::QueueMutation;
@@ -16,14 +17,10 @@ use crossterm::event::KeyEventKind;
 use harness_api::Delivery;
 use identity::SessionKey;
 use runtime::ConnectionStatus;
-use runtime::InboxMutationOutcome;
-use runtime::QueueRecallOutcome;
 use runtime::QueueRequest;
 use runtime::ServerSnapshot;
-use tokio::task::JoinSet;
 
 use super::App;
-use super::Completion;
 use super::Route;
 use super::Settling;
 use super::SettlingKind;
@@ -168,7 +165,7 @@ impl App {
     pub(super) fn queue_key(
         &mut self,
         service: &mut ClientService,
-        effects: &mut JoinSet<Completion>,
+        effects: &mut Effects,
         key: KeyEvent,
     ) -> Result<()> {
         if key.code == KeyCode::Esc {
@@ -267,7 +264,7 @@ impl App {
     pub(super) fn steer_next_queued(
         &mut self,
         service: &mut ClientService,
-        effects: &mut JoinSet<Completion>,
+        effects: &mut Effects,
     ) -> Result<bool> {
         let Some((session, snapshot)) = self.queue_view(service) else {
             return Ok(false);
@@ -313,7 +310,7 @@ impl App {
     pub(super) fn recall_newest_queued(
         &mut self,
         service: &mut ClientService,
-        effects: &mut JoinSet<Completion>,
+        effects: &mut Effects,
     ) -> Result<bool> {
         let Some((session, snapshot)) = self.queue_view(service) else {
             return Ok(false);
@@ -360,7 +357,7 @@ impl App {
     fn dispatch_remove(
         &mut self,
         service: &mut ClientService,
-        effects: &mut JoinSet<Completion>,
+        effects: &mut Effects,
         session: SessionKey,
         snapshot: &ServerSnapshot,
         projection: &QueueProjection,
@@ -399,7 +396,7 @@ impl App {
     fn dispatch_server(
         &mut self,
         service: &mut ClientService,
-        effects: &mut JoinSet<Completion>,
+        effects: &mut Effects,
         session: SessionKey,
         snapshot: &ServerSnapshot,
         mutation: QueueMutation,
@@ -426,30 +423,7 @@ impl App {
             .coordinator_mut()
             .prepare_queue_mutation(&session, mutation)?;
         self.queue.set_pending(true);
-        let task = effects.spawn(async move {
-            let (text, recalled) = match prepared.dispatch().await.result {
-                Ok(InboxMutationOutcome::Succeeded) if recalled.is_some() => {
-                    (super::Notice::info(String::new()), recalled)
-                }
-                Ok(InboxMutationOutcome::Succeeded) => {
-                    (super::Notice::info("Queue updated".to_owned()), None)
-                }
-                Ok(InboxMutationOutcome::Unknown { reason }) => (
-                    super::Notice::error(format!("Queue update unknown · {reason}")),
-                    None,
-                ),
-                Ok(
-                    InboxMutationOutcome::Failed { reason }
-                    | InboxMutationOutcome::LocalOverload { reason },
-                ) => (super::Notice::error(reason), None),
-                Err(error) => (super::Notice::error(error.to_string()), None),
-            };
-            Completion::Queue {
-                session,
-                text,
-                recalled,
-            }
-        });
+        let task = effects.queue_server_mutation(prepared, session, recalled);
         self.settling.insert(
             task.id(),
             Settling {
@@ -464,7 +438,7 @@ impl App {
     fn dispatch_local(
         &mut self,
         service: &mut ClientService,
-        effects: &mut JoinSet<Completion>,
+        effects: &mut Effects,
         session: SessionKey,
         snapshot: &ServerSnapshot,
         request: QueueRequest,
@@ -486,18 +460,7 @@ impl App {
             .cloned()
             .context("the harness is not attached")?;
         self.queue.set_pending(true);
-        let task = effects.spawn(async move {
-            let text = match handle.queue(target, request).await {
-                Ok(Ok(_queue)) => super::Notice::info("Queue updated".to_owned()),
-                Ok(Err(reason)) => super::Notice::error(format!("Queue update failed · {reason}")),
-                Err(error) => super::Notice::error(format!("Queue update failed · {error}")),
-            };
-            Completion::Queue {
-                session,
-                text,
-                recalled: None,
-            }
-        });
+        let task = effects.queue_local_mutation(handle, target, request, session);
         self.settling.insert(
             task.id(),
             Settling {
@@ -512,7 +475,7 @@ impl App {
     fn dispatch_local_recall(
         &mut self,
         service: &mut ClientService,
-        effects: &mut JoinSet<Completion>,
+        effects: &mut Effects,
         session: SessionKey,
         snapshot: &ServerSnapshot,
         id: u64,
@@ -534,40 +497,8 @@ impl App {
             .handle(session.server())
             .cloned()
             .context("the harness is not attached")?;
-        let scope = crate::draft_store::scope(&session);
         self.queue.set_pending(true);
-        let task = effects.spawn(async move {
-            match scope
-                .recall_local_queue_entry(&handle, target, id, revision)
-                .await
-            {
-                Ok(QueueRecallOutcome::Recalled(record)) => Completion::Queue {
-                    session,
-                    text: super::Notice::info("Recalled the queued prompt".to_owned()),
-                    recalled: Some(record.text),
-                },
-                Ok(QueueRecallOutcome::Refused(refusal)) => Completion::Queue {
-                    session,
-                    text: super::Notice::error(format!("Recall refused · {refusal}")),
-                    recalled: None,
-                },
-                Ok(QueueRecallOutcome::Unavailable(reason)) => Completion::Queue {
-                    session,
-                    text: super::Notice::error(format!("Recall unavailable · {reason}")),
-                    recalled: None,
-                },
-                Err(error) => Completion::Queue {
-                    session,
-                    text: super::Notice::error(format!("Recall failed · {error}")),
-                    recalled: None,
-                },
-                Ok(_) => Completion::Queue {
-                    session,
-                    text: super::Notice::error("Recall did not complete".to_owned()),
-                    recalled: None,
-                },
-            }
-        });
+        let task = effects.queue_local_recall(handle, target, id, revision, session);
         self.settling.insert(
             task.id(),
             Settling {

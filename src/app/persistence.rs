@@ -8,7 +8,12 @@
 use std::collections::BTreeMap;
 use std::time::Instant;
 
+use std::time::Duration;
+
 use identity::SessionKey;
+
+/// How long typing must pause before the draft is written to disk.
+const DRAFT_SAVE_DELAY: Duration = Duration::from_millis(300);
 
 /// The storage handle and the work queued against it.
 pub(crate) struct Persistence {
@@ -27,6 +32,14 @@ impl Persistence {
             storage,
             draft_saves: BTreeMap::new(),
             opening: None,
+        }
+    }
+
+    /// Schedules one session.s draft save after the typing pause.
+    pub(super) fn schedule(&mut self, session: SessionKey) {
+        if self.storage.is_some() {
+            self.draft_saves
+                .insert(session, Instant::now() + DRAFT_SAVE_DELAY);
         }
     }
 

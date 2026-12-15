@@ -1,0 +1,12 @@
+//! The update path, split by the domain a key changes.
+//!
+//! The router in the shell decides which leaf owns a key; each leaf here
+//! holds the handling for one domain and never looks up a completion's
+//! target from the current route.
+
+mod composer;
+mod jobs;
+mod overlay;
+mod overview;
+mod permissions;
+mod session;

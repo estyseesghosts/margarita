@@ -14,7 +14,8 @@ to decide what it was about.
 | Owner | State it owns | Effects it maps | Public surface |
 |---|---|---|---|
 | `app.rs` shell | Session/route selection, drafts, pending models, notice, overlay base, parent link, selection and clipboard frame, permission policy view | Startup and navigation wiring; dispatch to the route modules | `App::new`, `run`, `open`, `refresh`, `complete` |
-| `app/input.rs` | No state; translates one key or mouse event into one route handler call | Navigation, overlay routing, composer and transcript keys | `App::key` |
+| `app/shell/input.rs` | No state; routes one key or mouse event by route | Navigation and overlay dispatch | `App::key` |
+| `app/shell/update/*` | No state of their own; one leaf per domain | Composer, session, overview, overlay, permissions, jobs | Route-specific key handlers |
 | `app/draw.rs` | Cell layout, footer hit map, soft cursor | None | `App::render` |
 | `app/operations.rs` | New-session choice, submitted-draft correlation, new-location reads, retry/revert/compaction completions | Prompt, command, compaction, session mutation, interaction, goal, review, status policy, job, shell, rewind, diff, export | Route-specific key handlers and `complete` |
 | `app/queue.rs` + `queues.rs` | Queue selection/confirmation, pause label projection | Server inbox mutation and local queue read/remove/resume/recall | `open_queue`, `queue_key`, `queue_authority`, `render_queue` |
@@ -42,9 +43,12 @@ to decide what it was about.
 
 ## Deliberate remaining boundaries
 
-- `app/input.rs` is the terminal input router and owns no presentation state.
-  `app.rs` keeps the shell and the route/module wiring; `app/operations.rs`
-  maps effects.
+- `app/shell/input.rs` is the terminal input router and owns no presentation
+  state. The per-domain update leaves under `app/shell/update/` hold the key
+  handling; `app/shell.rs` keeps the shell and the route wiring, and
+  `app/shell/operations.rs` maps effects. The leaves are still `impl App`
+  extensions: narrowing their signatures to the domains they touch depends on
+  moving the operations they call first.
 - `app/operations.rs` is still one impl block of effect mapping. Its handlers
   are already grouped by feature (prompt/command, settings/goal, inspection,
   jobs, rewind, diff/export) and can be moved file-by-file with no public API

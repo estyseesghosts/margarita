@@ -1,0 +1,67 @@
+//! The completion dispatcher: one family owns each reply.
+//!
+//! The family is decided from the completion itself, then the whole value is
+//! handed to that family's leaf. No family looks up another's pending state.
+
+use crate::service::ClientService;
+
+use super::super::App;
+use super::super::Completion;
+
+/// The family a completion belongs to.
+enum Family {
+    Prompt,
+    Queue,
+    Interaction,
+    Session,
+    Command,
+}
+
+impl Family {
+    fn of(completion: &Completion) -> Self {
+        match completion {
+            Completion::Prompt { .. }
+            | Completion::Created { .. }
+            | Completion::NewLocationRead { .. }
+            | Completion::DraftSaved { .. }
+            | Completion::PendingModelSaved { .. }
+            | Completion::PendingModelLoaded { .. }
+            | Completion::Opened { .. }
+            | Completion::OlderLoaded { .. }
+            | Completion::MentionFiles { .. } => Self::Prompt,
+            Completion::Queue { .. }
+            | Completion::Mutation { .. }
+            | Completion::Interrupt { .. } => Self::Queue,
+            Completion::Interaction { .. }
+            | Completion::PermissionPolicy { .. }
+            | Completion::PermissionCycle { .. } => Self::Interaction,
+            Completion::Revert { .. }
+            | Completion::RewindPreview { .. }
+            | Completion::HistoryRevert { .. }
+            | Completion::AgentSwitch { .. } => Self::Session,
+            Completion::Command { .. }
+            | Completion::Plan { .. }
+            | Completion::UsageLimits { .. }
+            | Completion::Compaction { .. }
+            | Completion::Diff { .. }
+            | Completion::GoalChange { .. }
+            | Completion::Notice { .. } => Self::Command,
+        }
+    }
+}
+
+impl App {
+    pub(in crate::app::shell) async fn complete(
+        &mut self,
+        service: &mut ClientService,
+        completion: Completion,
+    ) {
+        match Family::of(&completion) {
+            Family::Prompt => self.complete_prompt(service, completion).await,
+            Family::Queue => self.complete_queue(service, completion).await,
+            Family::Interaction => self.complete_interaction(service, completion).await,
+            Family::Session => self.complete_session(service, completion).await,
+            Family::Command => self.complete_command(service, completion).await,
+        }
+    }
+}
