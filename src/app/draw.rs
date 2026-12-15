@@ -2380,7 +2380,7 @@ fn styled_with_match(
 /// their `--- `/`+++ ` prefix, add/remove lines lose the marker and one
 /// following space, context lines lose their leading space. Mirrors the
 /// transcript diff painter so `--- a/f` never becomes `-- a/f`.
-fn permission_diff_text<'a>(kind: projection::DiffLineKind, text: &'a str) -> &'a str {
+fn permission_diff_text(kind: projection::DiffLineKind, text: &str) -> &str {
     match kind {
         projection::DiffLineKind::Header => text
             .strip_prefix("--- ")
