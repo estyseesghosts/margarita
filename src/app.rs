@@ -1779,6 +1779,7 @@ impl App {
             + usize::from(
                 self.pending_models.contains_key(&summary.key) || summary.pending_model.is_some(),
             )
+            + usize::from(summary.pending_agent.is_some())
             + usize::from(
                 self.permission_policy
                     .as_ref()
@@ -1821,6 +1822,23 @@ impl App {
                 })
                 .and_then(|summary| summary.pending_model.clone())
         })
+    }
+
+    /// The agent that applies to `session`'s next message: the
+    /// daemon-reported pending agent (deferred mid-turn or recorded by
+    /// another client), else nothing. Mirrors
+    /// [`Self::effective_pending_model`]; there is no local deferred
+    /// agent choice to outrank it.
+    fn effective_pending_agent(&self, session: &SessionKey) -> Option<String> {
+        self.snapshot
+            .as_ref()
+            .and_then(|snapshot| {
+                snapshot
+                    .sessions
+                    .iter()
+                    .find(|summary| summary.key == *session)
+            })
+            .and_then(|summary| summary.pending_agent.clone())
     }
 
     /// Handles a failed background task: cancellations are expected
@@ -8546,6 +8564,30 @@ mod tests {
             app.effective_pending_model(&session),
             Some(local),
             "a local deferred choice outranks the daemon record"
+        );
+    }
+
+    #[test]
+    fn the_daemon_pending_agent_is_read() {
+        let server = ServerId::new();
+        let session = SessionKey::new(
+            server,
+            SessionId::try_new("ses_pending_agent").expect("fixture id"),
+        );
+        let mut summary = pending_summary(&session, runtime::SessionActivity::Idle, None);
+        summary.agent = Some("build".to_owned());
+        summary.pending_agent = Some("plan".to_owned());
+        let mut app = App::new(None, None);
+        app.session = Some(session.clone());
+        app.snapshot = Some(pending_snapshot(
+            server,
+            identity::ConnectionEpoch::INITIAL,
+            vec![summary],
+        ));
+        assert_eq!(
+            app.effective_pending_agent(&session),
+            Some("plan".to_owned()),
+            "the daemon-reported pending agent is read"
         );
     }
 

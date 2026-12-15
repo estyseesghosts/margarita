@@ -695,11 +695,16 @@ impl App {
         let permissions_text = self.permission_policy_now().map(policy_text);
         let facts = FooterFacts {
             permissions: permissions_text.as_deref().filter(|_| !choosing),
-            agent: summary.and_then(|item| item.agent.as_deref()).or_else(|| {
-                choosing
-                    .then_some(self.new_choice.agent.as_deref())
-                    .flatten()
-            }),
+            // A deferred agent switch is what the next message will use,
+            // mirroring the pending model below.
+            agent: summary
+                .and_then(|item| item.pending_agent.as_deref())
+                .or_else(|| summary.and_then(|item| item.agent.as_deref()))
+                .or_else(|| {
+                    choosing
+                        .then_some(self.new_choice.agent.as_deref())
+                        .flatten()
+                }),
             // A deferred choice is what the next message will use.
             model: self
                 .session
@@ -847,11 +852,14 @@ impl App {
                 }
                 text
             });
-        let agent = summary.and_then(|item| item.agent.clone()).or_else(|| {
-            (summary.is_none() && self.fresh)
-                .then(|| self.new_choice.agent.clone())
-                .flatten()
-        });
+        let agent = summary
+            .and_then(|item| item.pending_agent.clone())
+            .or_else(|| summary.and_then(|item| item.agent.clone()))
+            .or_else(|| {
+                (summary.is_none() && self.fresh)
+                    .then(|| self.new_choice.agent.clone())
+                    .flatten()
+            });
         let detail = match (agent, model) {
             (Some(agent), Some(model)) => format!("{agent} · {model}"),
             (Some(agent), None) => agent,
@@ -1547,6 +1555,16 @@ impl App {
                     "{} (applies to your next message)",
                     safe_text(&crate::model_defaults::format_model(pending))
                 ),
+            ));
+        }
+        if let Some(pending) = summary
+            .pending_agent
+            .as_deref()
+            .filter(|pending| summary.agent.as_deref() != Some(*pending))
+        {
+            rows.push((
+                "Next agent".to_owned(),
+                safe_text(&format!("{pending} (applies to your next message)")),
             ));
         }
         if let Some(policy) = self
@@ -3085,6 +3103,28 @@ mod tests {
         assert_eq!(super::agent_rows_wanted(65_536, 100), 7);
         assert_eq!(super::agent_rows_wanted(usize::MAX, 100), 7);
         assert_eq!(super::agent_rows_wanted(0, 100), 0);
+    }
+
+    #[test]
+    fn footer_shows_the_pending_agent_over_the_current_one() {
+        let session = SessionKey::new(
+            ServerId::new(),
+            SessionId::try_new("ses_footer_pending").expect("session"),
+        );
+        let mut summary = summary_for(&session, "pending agent");
+        summary.pending_agent = Some("plan".to_owned());
+        let mut app = App::new(None, None);
+        app.route = Route::Conversation;
+        app.session = Some(session);
+        app.snapshot = Some(snapshot_with(summary));
+        let mut terminal = Terminal::new(TestBackend::new(120, 24)).expect("test backend");
+        terminal.draw(|frame| app.render(frame)).expect("draw wide");
+        let footer = screen_row(terminal.backend().buffer(), 23);
+        assert!(footer.contains("plan"), "pending agent painted: {footer:?}");
+        assert!(
+            !footer.contains("build"),
+            "current agent is superseded by the pending one: {footer:?}"
+        );
     }
 
     #[test]
