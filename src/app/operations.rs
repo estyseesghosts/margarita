@@ -1034,7 +1034,8 @@ impl App {
                     }
                 });
                 let target_session = session.clone();
-                effects.spawn(async move {
+                let settling_restore = typed.clone();
+                let task = effects.spawn(async move {
                     let outcome = handle.change_native_goal(target, action).await;
                     let restore = if matches!(outcome, Ok(CommandOutcome::Succeeded)) {
                         None
@@ -1061,6 +1062,15 @@ impl App {
                         restore,
                     }
                 });
+                self.settling.insert(
+                    task.id(),
+                    Settling {
+                        session: Some(session.clone()),
+                        kind: SettlingKind::GoalChange {
+                            restore: settling_restore,
+                        },
+                    },
+                );
                 Ok(())
             }
         }
@@ -1413,6 +1423,20 @@ impl App {
         effects: &mut JoinSet<Completion>,
     ) -> Result<()> {
         if self.loading_older || !self.transcript.at_oldest() {
+            return Ok(());
+        }
+        self.load_older_now(service, effects)
+    }
+
+    /// Loads one older history page now, for an explicit request.
+    /// Shares the in-flight guard and settling registration with the
+    /// scroll-driven path, so repeated presses cannot race page loads.
+    pub(super) fn load_older_now(
+        &mut self,
+        service: &ClientService,
+        effects: &mut JoinSet<Completion>,
+    ) -> Result<()> {
+        if self.loading_older {
             return Ok(());
         }
         let Some(session) = self.session.clone() else {
@@ -2827,7 +2851,14 @@ impl App {
         service: &ClientService,
         effects: &mut JoinSet<Completion>,
     ) -> Result<()> {
-        let session = self.session.clone().context("open a session first")?;
+        // Dispatch against the picker's session, as Stage does: the open
+        // conversation is not proof the picker still reviews it.
+        let session = {
+            let Route::Rewind(view) = &self.route else {
+                return Ok(());
+            };
+            view.review().session().clone()
+        };
         let Route::Rewind(view) = &mut self.route else {
             return Ok(());
         };
@@ -2846,7 +2877,9 @@ impl App {
             .clone();
         let from = ticket.range().from.clone();
         let to = ticket.range().to.clone();
-        effects.spawn(async move {
+        let settling_session = session.clone();
+        let settling_ticket = ticket.clone();
+        let task = effects.spawn(async move {
             let result = match handle.session_diff(target, from, to, Some(3)).await {
                 Ok(DiffOutcome::Loaded { files }) => Ok(files),
                 Ok(DiffOutcome::Unavailable { reason }) => Err(reason),
@@ -2854,6 +2887,15 @@ impl App {
             };
             Completion::RewindPreview { ticket, result }
         });
+        self.settling.insert(
+            task.id(),
+            Settling {
+                session: Some(settling_session),
+                kind: SettlingKind::RewindPreview {
+                    ticket: settling_ticket,
+                },
+            },
+        );
         Ok(())
     }
 
@@ -2958,13 +3000,21 @@ impl App {
                         view.set_status("Staging the selected revert…".to_owned(), None);
                         view.begin_stage();
                     }
-                    effects.spawn(async move {
+                    let settling_session = session.clone();
+                    let task = effects.spawn(async move {
                         Completion::Revert {
                             session,
                             step: super::RevertStep::Stage(boundary),
                             result: prepared.dispatch().await,
                         }
                     });
+                    self.settling.insert(
+                        task.id(),
+                        Settling {
+                            session: Some(settling_session),
+                            kind: SettlingKind::RewindStage,
+                        },
+                    );
                 }
             }
             RewindAction::ScopeToggled => self.start_rewind_preview(service, effects)?,
@@ -3002,20 +3052,41 @@ impl App {
                 self.dispatch_rewind_commit(service, effects, Some(options))?;
             }
             RewindAction::Clear => {
-                let session = self.session.clone().context("open a session first")?;
+                let session = {
+                    let Route::Rewind(view) = &self.route else {
+                        return Ok(());
+                    };
+                    view.review().session().clone()
+                };
                 let prepared = service
                     .coordinator_mut()
                     .prepare_revert_clear_reported(&session)?;
-                effects.spawn(async move {
+                if let Route::Rewind(view) = &mut self.route {
+                    view.begin_clear();
+                }
+                let settling_session = session.clone();
+                let task = effects.spawn(async move {
                     Completion::Revert {
                         session,
                         step: super::RevertStep::Clear,
                         result: prepared.dispatch().await,
                     }
                 });
+                self.settling.insert(
+                    task.id(),
+                    Settling {
+                        session: Some(settling_session),
+                        kind: SettlingKind::RewindClear,
+                    },
+                );
             }
             RewindAction::Remove => {
-                let session = self.session.clone().context("open a session first")?;
+                let session = {
+                    let Route::Rewind(view) = &self.route else {
+                        return Ok(());
+                    };
+                    view.review().session().clone()
+                };
                 let before = {
                     let Route::Rewind(view) = &self.route else {
                         return Ok(());
@@ -3065,20 +3136,47 @@ impl App {
                     view.staged().cloned()
                 };
                 if staged.is_some() {
-                    let session = self.session.clone().context("open a session first")?;
+                    // A clear must not race an in-flight commit; keep
+                    // the picker (and its stage) open instead.
+                    let committing =
+                        matches!(&self.route, Route::Rewind(view) if view.committing());
+                    if committing {
+                        if let Route::Rewind(view) = &mut self.route {
+                            let staged = staged.clone();
+                            view.set_status("Committing the staged revert…".to_owned(), staged);
+                        }
+                        return Ok(());
+                    }
+                    let session = {
+                        let Route::Rewind(view) = &self.route else {
+                            return Ok(());
+                        };
+                        view.review().session().clone()
+                    };
                     let prepared = service
                         .coordinator_mut()
                         .prepare_revert_clear_reported(&session);
                     let close_after = esc_clear_should_close(true, prepared.is_ok());
                     match prepared {
                         Ok(prepared) => {
-                            effects.spawn(async move {
+                            if let Route::Rewind(view) = &mut self.route {
+                                view.begin_clear();
+                            }
+                            let settling_session = session.clone();
+                            let task = effects.spawn(async move {
                                 Completion::Revert {
                                     session,
                                     step: super::RevertStep::Clear,
                                     result: prepared.dispatch().await,
                                 }
                             });
+                            self.settling.insert(
+                                task.id(),
+                                Settling {
+                                    session: Some(settling_session),
+                                    kind: SettlingKind::RewindClear,
+                                },
+                            );
                         }
                         Err(error) if !close_after => {
                             // Preparation failed: keep the picker (and the
@@ -3158,7 +3256,12 @@ impl App {
         let Some(boundary) = staged else {
             return Ok(());
         };
-        let session = self.session.clone().context("open a session first")?;
+        let session = {
+            let Route::Rewind(view) = &self.route else {
+                return Ok(());
+            };
+            view.review().session().clone()
+        };
         let prepared = match options {
             Some(options) => service
                 .coordinator_mut()
@@ -3174,13 +3277,21 @@ impl App {
             );
             view.begin_commit();
         }
-        effects.spawn(async move {
+        let settling_session = session.clone();
+        let task = effects.spawn(async move {
             Completion::Revert {
                 session,
                 step: super::RevertStep::Commit(boundary),
                 result: prepared.dispatch().await,
             }
         });
+        self.settling.insert(
+            task.id(),
+            Settling {
+                session: Some(settling_session),
+                kind: SettlingKind::RewindCommit,
+            },
+        );
         Ok(())
     }
 
@@ -3726,11 +3837,21 @@ Reply with the numbered steps only; do not start working yet.";
                 Ok(
                     runtime::SessionMutationOutcome::Failed { reason }
                     | runtime::SessionMutationOutcome::Unknown { reason },
-                ) => self.notice_error(reason),
-                Ok(runtime::SessionMutationOutcome::LocalOverload { reason }) => {
-                    self.notice_error(reason);
+                ) => {
+                    if result.session == self.session {
+                        self.notice_error(reason);
+                    }
                 }
-                Err(error) => self.notice_error(error.to_string()),
+                Ok(runtime::SessionMutationOutcome::LocalOverload { reason }) => {
+                    if result.session == self.session {
+                        self.notice_error(reason);
+                    }
+                }
+                Err(error) => {
+                    if result.session == self.session {
+                        self.notice_error(error.to_string());
+                    }
+                }
             },
             Completion::Plan {
                 session,
@@ -3790,6 +3911,9 @@ Reply with the numbered steps only; do not start working yet.";
                         }
                         if matches!(step, RevertStep::Stage(_)) && !succeeded {
                             view.finish_stage();
+                        }
+                        if matches!(step, RevertStep::Clear) {
+                            view.finish_clear();
                         }
                         match step {
                             RevertStep::Stage(boundary) if succeeded => {
