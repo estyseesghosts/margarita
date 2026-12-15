@@ -276,7 +276,7 @@ impl Default for TranscriptView {
 /// A background-agent completion notice: the typed identity is
 /// `MarkerKind::BackgroundResult` on the source item (the projector
 /// sets it from the "background result" description). Name and failure
-/// are display details still read from the body text.
+/// are display details read from the structured header only.
 struct BackgroundNotice {
     name: Option<String>,
     failed: bool,
@@ -286,41 +286,80 @@ fn background_notice(item: &TranscriptItem) -> Option<BackgroundNotice> {
     if item.marker != Some(projection::MarkerKind::BackgroundResult) {
         return None;
     }
-    let lower = item.body.to_ascii_lowercase();
-    Some(BackgroundNotice {
-        name: notice_agent_name(&item.body),
-        failed: lower.contains("failed") || lower.contains("error"),
-    })
+    let (name, failed) = notice_header(&item.body);
+    Some(BackgroundNotice { name, failed })
 }
 
-/// The agent name for a notice bullet, extracted only from unambiguous
-/// body shapes: the OpenCode `<background-result ...>` opening tag's
-/// explicit `agent="..."` attribute, or the Amaretto wake note
-/// "Background agent <name> (<sid>) finished|failed|error ...".
-fn notice_agent_name(body: &str) -> Option<String> {
+/// The display facts carried by a notice's structured header only: the
+/// agent name and whether the header outcome failed. The prose body is
+/// never scanned for either — a successful agent whose answer mentions
+/// an "error" stays green, and a header outcome is the only failure
+/// signal. A header with no recognizable outcome defaults to success.
+///
+/// OpenCode: the `<background-result ...>` opening tag, whose
+/// `agent="..."` attribute names the agent and whose `status`,
+/// `outcome` or `result` attribute may carry the outcome.
+/// Amaretto: "Background agent <name> (<sid>) <outcome> ...", where the
+/// outcome word right after the name pattern decides.
+fn notice_header(body: &str) -> (Option<String>, bool) {
     let trimmed = body.trim_start();
     if trimmed.starts_with("<background-result") {
         let tag_end = trimmed.find('>').unwrap_or(trimmed.len());
         let tag = &trimmed[..tag_end];
-        return tag
-            .split("agent=\"")
-            .nth(1)
-            .and_then(|rest| rest.split('"').next())
-            .filter(|name| !name.is_empty())
-            .map(str::to_owned);
+        let name = tag_attr(tag, "agent");
+        let failed = ["status", "outcome", "result"]
+            .iter()
+            .any(|attr| tag_attr(tag, attr).is_some_and(|value| outcome_failed(&value)));
+        return (name, failed);
     }
-    let rest = trimmed.strip_prefix("Background agent ")?;
-    let (name, after) = rest.split_once(" (")?;
-    let (_, tail) = after.split_once(") ")?;
-    let outcome = tail.split_whitespace().next()?;
-    if !name.is_empty()
-        && !name.contains('\n')
-        && matches!(outcome, "finished" | "failed" | "error")
-    {
-        Some(name.to_owned())
-    } else {
-        None
+    let Some(rest) = trimmed.strip_prefix("Background agent ") else {
+        return (None, false);
+    };
+    let Some((name, after)) = rest.split_once(" (") else {
+        return (None, false);
+    };
+    let Some((_, tail)) = after.split_once(") ") else {
+        return (None, false);
+    };
+    if name.is_empty() || name.contains('\n') {
+        return (None, false);
     }
+    let mut words = tail.split_whitespace();
+    let first = words
+        .next()
+        .map_or("", |word| word.trim_end_matches(['.', ',']));
+    let failed = match first {
+        "finished" => false,
+        "failed" | "error" | "cancelled" | "canceled" => true,
+        "timed"
+            if words
+                .next()
+                .is_some_and(|word| word.trim_end_matches(['.', ',']) == "out") =>
+        {
+            true
+        }
+        _ => return (None, false),
+    };
+    (Some(name.to_owned()), failed)
+}
+
+/// One quoted attribute value from an opening tag, when present.
+fn tag_attr(tag: &str, attr: &str) -> Option<String> {
+    tag.split(&format!("{attr}=\""))
+        .nth(1)
+        .and_then(|rest| rest.split('"').next())
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+}
+
+/// Whether one bounded outcome value (a header word or attribute)
+/// denotes failure rather than completion.
+fn outcome_failed(value: &str) -> bool {
+    let value = value.to_ascii_lowercase();
+    value.contains("fail")
+        || value.contains("error")
+        || value.contains("timed")
+        || value.contains("cancel")
 }
 
 impl TranscriptView {
@@ -1682,7 +1721,7 @@ impl TranscriptView {
                     prose.text.len()
                 }
             }
-            Some(item) if background_notice(item).is_some() => {
+            Some(item) if item.kind == ItemKind::System && background_notice(item).is_some() => {
                 let notice = background_notice(item).expect("guard parsed the notice");
                 let bullet_color = if notice.failed {
                     crate::theme::ERROR
@@ -1702,9 +1741,16 @@ impl TranscriptView {
                     hit: None,
                 });
                 let text = format!("  {}", sanitize(&item.body));
+                // Error prose stays white under the red bullet; a
+                // successful notice's prose keeps the DIM tone.
+                let prose_color = if notice.failed {
+                    crate::theme::TEXT
+                } else {
+                    crate::theme::DIM
+                };
                 lines.extend(wrap_text(
                     &text,
-                    &[(0..text.len(), Style::default().fg(crate::theme::DIM))],
+                    &[(0..text.len(), Style::default().fg(prose_color))],
                     width_cells,
                     None,
                 ));
@@ -4792,7 +4838,7 @@ line two"
 
     #[test]
     fn failure_notice_paints_a_red_bullet_with_white_text() {
-        let body = "Background agent Explore (child-9) finished (failed). error: boom";
+        let body = "Background agent Explore (child-9) failed. error: boom";
         let (lines, text) = rendered_system(body, 120, true);
         assert!(text.contains("● Agent Explore finished"), "{text}");
         let bullet = lines
@@ -4806,6 +4852,15 @@ line two"
             "title text never takes the error color: {text}"
         );
         assert!(text.contains("error: boom"), "{text}");
+        let prose = lines
+            .iter()
+            .find(|line| line_text(line).contains("error: boom"))
+            .expect("prose line");
+        assert_eq!(
+            prose.spans[0].style.fg,
+            Some(crate::theme::TEXT),
+            "failed prose stays white, never DIM: {text}"
+        );
     }
 
     #[test]
@@ -4826,6 +4881,59 @@ line two"
             .find(|line| line_text(line).contains("Background agent Explore"))
             .expect("prose line");
         assert_eq!(prose.spans[0].style.fg, Some(crate::theme::DIM));
+    }
+
+    #[test]
+    fn success_notice_stays_green_when_the_answer_mentions_an_error() {
+        let body = "Background agent Explore (child-9) finished (done). \
+                    Fixed the parser error and shipped it.";
+        let (lines, text) = rendered_system(body, 160, true);
+        assert!(text.contains("● Agent Explore finished"), "{text}");
+        let bullet = lines
+            .iter()
+            .find(|line| line_text(line).contains("Agent Explore finished"))
+            .expect("bullet line");
+        assert_eq!(
+            bullet.spans[0].style.fg,
+            Some(crate::theme::SUCCESS),
+            "prose keywords never redden a successful notice: {text}"
+        );
+        let prose = lines
+            .iter()
+            .find(|line| line_text(line).contains("parser error"))
+            .expect("prose line");
+        assert_eq!(prose.spans[0].style.fg, Some(crate::theme::DIM));
+    }
+
+    #[test]
+    fn timed_out_header_turns_red_without_any_failure_keywords() {
+        let body = "Background agent Explore (child-9) timed out. \
+                    The agent stopped responding.";
+        let (lines, text) = rendered_system(body, 160, true);
+        assert!(text.contains("● Agent Explore finished"), "{text}");
+        let bullet = lines
+            .iter()
+            .find(|line| line_text(line).contains("Agent Explore finished"))
+            .expect("bullet line");
+        assert_eq!(bullet.spans[0].style.fg, Some(crate::theme::ERROR));
+        let prose = lines
+            .iter()
+            .find(|line| line_text(line).contains("stopped responding"))
+            .expect("prose line");
+        assert_eq!(prose.spans[0].style.fg, Some(crate::theme::TEXT));
+    }
+
+    #[test]
+    fn opencode_outcome_attribute_turns_the_bullet_red() {
+        let body = "<background-result kind=\"subagent\" agent=\"Explore\" status=\"failed\">some answer</background-result>";
+        let (lines, text) = rendered_system(body, 120, true);
+        assert!(text.contains("● Agent Explore finished"), "{text}");
+        let bullet = lines
+            .iter()
+            .find(|line| line_text(line).contains("Agent Explore finished"))
+            .expect("bullet line");
+        assert_eq!(bullet.spans[0].style.fg, Some(crate::theme::ERROR));
+        assert_eq!(bullet.spans[1].style.fg, Some(crate::theme::TEXT));
     }
 
     #[test]
