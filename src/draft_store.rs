@@ -21,7 +21,10 @@ const READER: &str = "margarita";
 /// The storage scope of one session for this reader.
 #[must_use]
 pub fn scope(session: &SessionKey) -> DraftScope {
-    DraftScope::new(session.clone(), DraftOrigin::Reader(READER.to_owned()))
+    DraftScope::new(
+        session.clone(),
+        DraftOrigin::reader(READER).expect("static reader name is valid"),
+    )
 }
 
 fn timestamp_ms() -> i64 {

@@ -231,10 +231,12 @@ impl ClientService {
             loop {
                 let snapshot = updates.borrow_and_update().clone();
                 if snapshot.status == runtime::ConnectionStatus::Ready {
-                    if let Some(message) = model_catalog_failure(&catalog.models) {
-                        anyhow::bail!(
-                            "the model catalog failed to load for the target directory: {message}"
-                        );
+                    if let Some(catalog) = snapshot.catalog_for_location(location) {
+                        if let Some(message) = model_catalog_failure(&catalog.models) {
+                            anyhow::bail!(
+                                "the model catalog failed to load for the target directory: {message}"
+                            );
+                        }
                     }
                     if let Some(models) = snapshot
                         .catalog_for_location(location)
@@ -535,7 +537,6 @@ mod tests {
         }
     }
 
-    #[test]
     #[tokio::test]
     async fn a_failed_catalog_read_bails_from_launch_validation_without_timing_out() {
         // A model entry that cannot decode makes the whole catalog

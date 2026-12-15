@@ -1604,9 +1604,7 @@ impl TranscriptView {
                 );
                 (lines, 0)
             }
-            PresentationKind::Routine | PresentationKind::Change | PresentationKind::Activity
-                if !row.children.is_empty() =>
-            {
+            PresentationKind::Routine | PresentationKind::Activity if !row.children.is_empty() => {
                 (blocks::routine(row, &context), 0)
             }
             _ => self.content_lines(row, item, context.width),
@@ -2095,7 +2093,6 @@ impl TranscriptView {
         match row.kind {
             PresentationKind::Content => Style::default().fg(crate::theme::TEXT),
             PresentationKind::Routine => Style::default().fg(crate::theme::DIM),
-            PresentationKind::Change => Style::default().fg(crate::theme::DIFF_ADDED_MARK),
             PresentationKind::Activity => match row.status {
                 projection::ItemStatus::Failed => Style::default().fg(crate::theme::ERROR),
                 projection::ItemStatus::Running => Style::default()

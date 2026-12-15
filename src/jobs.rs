@@ -370,10 +370,8 @@ fn compare_jobs(a: &JobInfo, b: &JobInfo) -> std::cmp::Ordering {
 /// Ordered jobs for the overlay list: shells, agents, others; running first.
 #[must_use]
 pub(crate) fn ordered_jobs(jobs: &[JobInfo]) -> Vec<&JobInfo> {
-    // The same (kind, running) ordering JobsView::update applies, with
-    // stored order kept within a group, so the overlay and the view
-    // can never disagree. Sorting an already-ordered list by id here
-    // used to reorder rows the view had placed differently.
+    // The same (kind, running, id) total order JobsView::update
+    // applies, so the overlay and the view can never disagree.
     let mut ordered: Vec<&JobInfo> = jobs.iter().collect();
     ordered.sort_by(|a, b| compare_jobs(a, b));
     ordered
@@ -618,8 +616,8 @@ mod tests {
         assert_eq!(view_ids, ordered_ids);
         assert_eq!(
             view_ids,
-            ["job-b", "job-a"],
-            "stored order survives within a group"
+            ["job-a", "job-b"],
+            "the canonical (kind, running, id) order breaks ties by id"
         );
     }
 
