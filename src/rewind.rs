@@ -64,6 +64,12 @@ pub struct RewindView {
     review: RewindReview,
     mode: RewindMode,
     files_choice: FilesChoice,
+    /// A stage dispatch is in flight. The scope toggle stays disarmed
+    /// until it settles, so the choice cannot change under the stage.
+    staging: bool,
+    /// The files choice the confirmed stage was made under. A force
+    /// retry uses this, never a later toggle.
+    staged_choice: Option<FilesChoice>,
     staged: Option<MessageId>,
     /// Files a failed commit named as blocking, when the last commit
     /// stopped on a rewind conflict. Kept with the staged boundary so
@@ -84,6 +90,8 @@ impl RewindView {
             review,
             mode,
             files_choice: FilesChoice::Restore,
+            staging: false,
+            staged_choice: None,
             staged: None,
             conflict: None,
             committing: false,
@@ -158,14 +166,48 @@ impl RewindView {
     /// Records an accepted or refused stage/commit/clear.
     pub fn set_status(&mut self, status: String, staged: Option<MessageId>) {
         self.status = status;
+        let no_staged = staged.is_none();
         self.staged = staged;
+        if no_staged {
+            self.staged_choice = None;
+        }
         self.conflict = None;
+    }
+
+    /// Marks a stage dispatch in flight under the current files choice.
+    pub fn begin_stage(&mut self) {
+        self.staging = true;
+        self.staged_choice = Some(self.files_choice);
+    }
+
+    /// Whether a stage dispatch is in flight.
+    #[must_use]
+    pub const fn staging(&self) -> bool {
+        self.staging
+    }
+
+    /// The files choice the confirmed stage was made under, if any.
+    #[must_use]
+    pub const fn staged_choice(&self) -> Option<FilesChoice> {
+        self.staged_choice
     }
 
     /// Records that the server confirmed the staged boundary.
     pub fn confirm_staged(&mut self, boundary: MessageId) {
         self.staged = Some(boundary);
+        self.staging = false;
+        if self.staged_choice.is_none() {
+            self.staged_choice = Some(self.files_choice);
+        }
         self.conflict = None;
+    }
+
+    /// Marks an in-flight stage settled without a confirmation.
+    pub fn finish_stage(&mut self) {
+        self.staging = false;
+        if self.staged.is_none() {
+            self.staged_choice = None;
+        }
     }
 
     /// The files scope this picker will rewind with.
@@ -232,7 +274,7 @@ impl RewindView {
                 RewindAction::Moved
             }
             crossterm::event::KeyCode::Char('o' | 'O')
-                if self.mode == RewindMode::Staged && self.staged.is_none() =>
+                if self.mode == RewindMode::Staged && self.staged.is_none() && !self.staging() =>
             {
                 self.files_choice = match self.files_choice {
                     FilesChoice::Restore => FilesChoice::ConversationOnly,
@@ -242,7 +284,7 @@ impl RewindView {
                 RewindAction::ScopeToggled
             }
             crossterm::event::KeyCode::Char('s' | 'S')
-                if self.mode == RewindMode::Staged && !self.committing() =>
+                if self.mode == RewindMode::Staged && !self.committing() && !self.staging() =>
             {
                 RewindAction::Stage
             }
@@ -611,6 +653,67 @@ mod tests {
         assert_eq!(
             view.handle_key(KeyEvent::from(KeyCode::Char('s'))),
             RewindAction::Stage
+        );
+    }
+
+    #[test]
+    fn scope_toggle_stays_disarmed_while_staging_and_choice_is_recorded() {
+        let session = SessionKey::new(
+            ServerId::new(),
+            SessionId::try_new("ses_rewind").expect("session"),
+        );
+        let mut view = RewindView::from_items(
+            &session,
+            &[item("a", "first"), item("b", "second")],
+            RewindMode::Staged,
+        )
+        .expect("boundaries");
+        assert_eq!(
+            view.handle_key(KeyEvent::from(KeyCode::Char('o'))),
+            RewindAction::ScopeToggled
+        );
+        assert!(view.conversation_only());
+        view.begin_stage();
+        assert!(view.staging());
+        assert_eq!(
+            view.staged_choice(),
+            Some(super::FilesChoice::ConversationOnly)
+        );
+        assert_eq!(
+            view.handle_key(KeyEvent::from(KeyCode::Char('o'))),
+            RewindAction::Unhandled,
+            "the scope cannot change under an in-flight stage"
+        );
+        assert!(view.conversation_only());
+        let selected = view
+            .review()
+            .selected()
+            .map(|boundary| boundary.message.clone())
+            .expect("selected boundary");
+        view.confirm_staged(selected);
+        assert!(!view.staging());
+        assert_eq!(
+            view.staged_choice(),
+            Some(super::FilesChoice::ConversationOnly),
+            "the force retry must use the staged choice"
+        );
+    }
+
+    #[test]
+    fn a_failed_stage_rearms_the_scope_toggle() {
+        let session = SessionKey::new(
+            ServerId::new(),
+            SessionId::try_new("ses_rewind").expect("session"),
+        );
+        let mut view = RewindView::from_items(&session, &[item("a", "first")], RewindMode::Staged)
+            .expect("boundaries");
+        view.begin_stage();
+        view.finish_stage();
+        assert!(!view.staging());
+        assert_eq!(view.staged_choice(), None);
+        assert_eq!(
+            view.handle_key(KeyEvent::from(KeyCode::Char('o'))),
+            RewindAction::ScopeToggled
         );
     }
 

@@ -765,6 +765,14 @@ async fn conversation_only_rewind_stages_and_forks_on_amaretto() {
         1,
         "the plain fork carried the conversation"
     );
+    // Fork landing is parked and lands from refresh, not inline.
+    for _ in 0..100 {
+        app.refresh(&mut service, server).await;
+        if app.session.as_ref() != Some(&session) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     assert_ne!(
         app.session.as_ref(),
         Some(&session),

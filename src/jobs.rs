@@ -13,7 +13,7 @@ const MAX_TAIL_LINES: usize = 80;
 /// Only a running subagent with a qualified child can be stopped this way;
 /// shells are killed through `remove_shell` instead.
 pub(super) fn can_stop_child(job: &JobInfo) -> bool {
-    job.status == "running" && job.child_session_id.is_some()
+    job.status == "running" && job.kind == "subagent" && job.child_session_id.is_some()
 }
 
 /// A running shell the server can kill (`DELETE /api/shell/{id}`).
@@ -480,6 +480,12 @@ mod tests {
     fn only_running_child_jobs_offer_stop() {
         let shell = job("shell");
         assert!(!can_stop_child(&shell));
+        // A shell job carrying a child id is still a shell: kind wins.
+        let shell_with_child = JobInfo {
+            child_session_id: Some("ses_child".to_owned()),
+            ..job("shell")
+        };
+        assert!(!can_stop_child(&shell_with_child));
 
         let child = JobInfo {
             id: "child".to_owned(),
