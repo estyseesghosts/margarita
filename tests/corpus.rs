@@ -11,8 +11,8 @@ use serde_json::json;
 use serde_json::Value;
 
 const CORPUS: &str = include_str!("fixtures/corpus.json");
-const EXPECTED_FNV1A: &str = "fd756ded89f8dffa";
-const EXPECTED_BYTES: usize = 17364;
+const EXPECTED_FNV1A: &str = "28edc2f8dfd2b8bd";
+const EXPECTED_BYTES: usize = 17385;
 const BASELINE_SANDCAT: &str = "1d3d1860282d81fb8e9eb2d3e1d6cebc4f66844f";
 const BASELINE_TS: &str = "fe212134632c198b65c69b723a318c6e42823b9b";
 const TARGET_SIZES: [(u64, u64); 6] = [

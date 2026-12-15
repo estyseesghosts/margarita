@@ -684,6 +684,19 @@ mod tests {
             .heading
             .clone();
         assert_eq!(heading, "/new/path/repo", "the loader carries the location");
+        // Shell rows paint their heading, so the location qualifier
+        // the loader folds into the heading must reach the buffer:
+        for detailed in [false, true] {
+            let painted = capture(&conversation, detailed, 120, 35).join(
+                "
+",
+            );
+            assert!(
+                painted.contains("/new/path/repo") && painted.contains("resume after move"),
+                "detailed={detailed} painted output must group the row under its new location:
+{painted}"
+            );
+        }
     }
 
     #[test]
@@ -697,6 +710,17 @@ mod tests {
             .heading
             .clone();
         assert_eq!(heading, "stale", "the loader carries the stale label");
+        for detailed in [false, true] {
+            let painted = capture(&conversation, detailed, 120, 35).join(
+                "
+",
+            );
+            assert!(
+                painted.contains("stale") && painted.contains("offline"),
+                "detailed={detailed} painted output must carry the stale label:
+{painted}"
+            );
+        }
     }
 
     #[test]
@@ -710,6 +734,42 @@ mod tests {
             conversation.usage.since_compaction,
             Some(3000.0),
             "post-compaction context is the small reset figure, not a lifetime total"
+        );
+        // Painted behaviour, not just the loader fields: the transcript
+        // paints the compaction and the post-reset reply, and the
+        // production usage popup lines render the cumulative
+        // since-compaction figure from the same conversation usage.
+        for detailed in [false, true] {
+            let painted = capture(&conversation, detailed, 120, 35).join(
+                "
+",
+            );
+            assert!(
+                painted.contains("Compacted") && painted.contains("after compaction"),
+                "detailed={detailed} painted output:
+{painted}"
+            );
+        }
+        let snapshot = projection::usage::UsageSnapshot {
+            lifetime: harness_api::Usage::default(),
+            cost: None,
+            context: projection::usage::Context::Unknown,
+            messages: (*conversation.usage).clone(),
+            loaded_only: false,
+            stale: false,
+        };
+        let usage_text = crate::usage::lines(&snapshot)
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(
+                "
+",
+            );
+        assert!(
+            usage_text.contains("Since compac") && usage_text.contains("3,000 tokens"),
+            "painted usage popup must render the reset figure (its key column clips long keys):
+{usage_text}"
         );
     }
 

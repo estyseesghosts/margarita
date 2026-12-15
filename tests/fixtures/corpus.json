@@ -264,10 +264,10 @@
       "reference": "A moved project keeps its session identity and new location",
       "defect": "Grouping by basename could merge two projects",
       "items": [
-        { "kind": "UserText", "heading": "", "body": "resume after move", "location": "/new/path/repo" }
+        { "kind": "Shell", "heading": "", "body": "resume after move", "location": "/new/path/repo" }
       ],
       "expected": {
-        "compact": ["resume after move"],
+        "compact": ["/new/path/repo", "resume after move"],
         "detailed": [],
         "absent": [],
         "max_rows": 20
@@ -281,10 +281,10 @@
       "reference": "Stale or offline figures are labeled, never shown as fresh",
       "defect": "Cached figures could look live after disconnect",
       "items": [
-        { "kind": "UserText", "heading": "", "body": "offline", "stale": true }
+        { "kind": "Shell", "heading": "", "body": "offline", "stale": true }
       ],
       "expected": {
-        "compact": ["offline"],
+        "compact": ["stale", "offline"],
         "detailed": [],
         "absent": [],
         "max_rows": 20
