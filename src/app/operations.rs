@@ -851,6 +851,8 @@ impl App {
             DefaultScope::Project => {
                 self.new_location_reads
                     .retain(|read| read.server != server || read.location.as_str() != location);
+                self.new_location_failed_reads
+                    .retain(|read| read.server != server || read.location.as_str() != location);
                 let current = self
                     .new_choice_target
                     .as_ref()
@@ -866,6 +868,7 @@ impl App {
             }
             DefaultScope::User => {
                 self.new_location_reads.clear();
+                self.new_location_failed_reads.clear();
                 Self::reset_choice_for_cleared_pin(&mut self.new_choice, cleared);
                 for choice in self.new_choices.values_mut() {
                     Self::reset_choice_for_cleared_pin(choice, cleared);
@@ -1918,6 +1921,13 @@ impl App {
             for read in &failed_reads {
                 self.new_location_reads.remove(read);
             }
+            // A failed defaults read (error or timeout) retries here
+            // too, not only when its catalog slot reports Failed.
+            self.new_location_failed_reads.retain(|read| {
+                read.server != scope.server
+                    || read.location != scope.location
+                    || read.epoch != scope.epoch
+            });
         }
         if !self.new_location_reads.insert(scope.clone()) {
             return;
@@ -1932,8 +1942,18 @@ impl App {
         let pin_location = scope.location.as_str().to_owned();
         effects.spawn(async move {
             let result = async {
-                request?.await?;
-                let server_default = default?.await?;
+                bounded_read(
+                    request?,
+                    NEW_LOCATION_READ_TIMEOUT,
+                    "the location catalog read",
+                )
+                .await?;
+                let server_default = bounded_read(
+                    default?,
+                    NEW_LOCATION_READ_TIMEOUT,
+                    "the server default model read",
+                )
+                .await?;
                 let (project_pin, application_pin) = match storage {
                     Some(storage) => {
                         let project = storage
@@ -1953,8 +1973,10 @@ impl App {
                             .await
                             .context("read the application model default")?;
                         (
-                            model_defaults::decode(project.as_deref()),
-                            model_defaults::decode(application.as_deref()),
+                            model_defaults::decode_for_new_session(project.as_deref(), "project")
+                                .map_err(anyhow::Error::msg)?,
+                            model_defaults::decode_for_new_session(application.as_deref(), "user")
+                                .map_err(anyhow::Error::msg)?,
                         )
                     }
                     None => (None, None),
@@ -4024,6 +4046,14 @@ Reply with the numbered steps only; do not start working yet.";
                 self.finish_compaction(service, result, revision).await;
             }
             Completion::NewLocationRead { scope, result } => {
+                if result.is_err() {
+                    // Off the active reads, onto the retry set: the
+                    // scope must not wedge this epoch, nor hot-retry.
+                    self.new_location_reads.remove(&scope);
+                    self.new_location_failed_reads.insert(scope.clone());
+                } else {
+                    self.new_location_failed_reads.remove(&scope);
+                }
                 let current_epoch = service
                     .snapshot(scope.server)
                     .map(|snapshot| snapshot.epoch);
@@ -4370,6 +4400,26 @@ fn unix_millis() -> u64 {
         })
 }
 
+/// How long one new-location defaults read may wait on the server.
+const NEW_LOCATION_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Bounds one new-location read await. A timeout is an ordinary read
+/// failure: the completion records it and a later re-entry retries,
+/// instead of the scope staying wedged on a Loading slot forever.
+async fn bounded_read<T>(
+    future: impl std::future::Future<Output = Result<T>>,
+    timeout: std::time::Duration,
+    label: &str,
+) -> Result<T> {
+    match tokio::time::timeout(timeout, future).await {
+        Ok(inner) => inner,
+        Err(_) => Err(anyhow::anyhow!(
+            "{label} timed out after {}s; new-session defaults were not read",
+            timeout.as_secs()
+        )),
+    }
+}
+
 /// Whether Esc may close the rewind picker after a cancel. A staged
 /// revert whose clear could not be prepared keeps the picker open.
 fn esc_clear_should_close(staged: bool, prepared_ok: bool) -> bool {
@@ -4457,6 +4507,7 @@ mod tests {
     use identity::SessionKey;
 
     use super::accept_already_applied;
+    use super::bounded_read;
     use super::child_interrupt_success_notice;
     use super::decode_pending_model;
     use super::effective_project;
@@ -4598,5 +4649,27 @@ mod tests {
         let key = pending_model_key(&owner);
         assert!(key.contains("ses_ops"), "key names the session: {key}");
         assert!(key.starts_with("pending-model:"), "key: {key}");
+    }
+
+    #[tokio::test]
+    async fn a_new_location_read_times_out_instead_of_wedging_its_scope() {
+        let ready = bounded_read(
+            async { Ok::<u8, anyhow::Error>(7) },
+            std::time::Duration::from_secs(1),
+            "the location catalog read",
+        )
+        .await
+        .expect("a ready read passes through");
+        assert_eq!(ready, 7);
+        let error = bounded_read(
+            std::future::pending::<anyhow::Result<u8>>(),
+            std::time::Duration::from_millis(10),
+            "the location catalog read",
+        )
+        .await
+        .expect_err("a read that never resolves is bounded");
+        let message = error.to_string();
+        assert!(message.contains("timed out"), "{message}");
+        assert!(message.contains("location catalog"), "{message}");
     }
 }

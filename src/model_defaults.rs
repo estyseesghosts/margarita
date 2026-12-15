@@ -96,6 +96,24 @@ pub(crate) enum DecodedPin {
     Unreadable,
 }
 
+/// Reads a pin for the new-session defaults path.
+///
+/// A corrupt record is an error there, never an absent pin: reading it
+/// as absent would silently fall through to a wider scope's pin. The
+/// named scope is the word the clear grammar takes (`project`/`user`).
+pub(crate) fn decode_for_new_session(
+    stored: Option<&str>,
+    scope_word: &str,
+) -> Result<Option<SessionPreference>, String> {
+    match decode_state(stored) {
+        DecodedPin::Absent => Ok(None),
+        DecodedPin::Pinned(preference) => Ok(Some(preference)),
+        DecodedPin::Unreadable => Err(format!(
+            "the {scope_word} model default pin is unreadable; clear it with /model default clear {scope_word}"
+        )),
+    }
+}
+
 /// Reads a pin as a tri-state, including pre-revision records.
 pub(crate) fn decode_state(stored: Option<&str>) -> DecodedPin {
     let Some(stored) = stored else {
@@ -125,6 +143,7 @@ pub(crate) fn format_model(model: &ModelRef) -> String {
 #[cfg(test)]
 mod tests {
     use super::cleared_record;
+    use super::decode_for_new_session;
     use super::decode_state;
     use super::format_model;
     use super::parse;
@@ -181,6 +200,31 @@ mod tests {
         let stored = client_core::model_choice::write_pin(None, Some(preference.clone()))
             .expect("a pin record is written");
         assert_eq!(decode_state(Some(&stored)), DecodedPin::Pinned(preference));
+    }
+    #[test]
+    fn corrupt_pins_are_errors_not_absent_pins_for_new_sessions() {
+        assert_eq!(decode_for_new_session(None, "project"), Ok(None));
+        let error = decode_for_new_session(Some("{not json"), "project")
+            .expect_err("a corrupt project pin must not read as absent");
+        assert!(
+            error.contains("project"),
+            "the error names its scope: {error}"
+        );
+        assert!(error.contains("/model default clear project"), "{error}");
+        let preference = client_core::SessionPreference {
+            model: Some(ModelRef {
+                id: "deepseek-4.1".to_owned(),
+                provider_id: "opencode".to_owned(),
+                variant: None,
+            }),
+            agent: None,
+        };
+        let stored = client_core::model_choice::write_pin(None, Some(preference.clone()))
+            .expect("a pin record is written");
+        assert_eq!(
+            decode_for_new_session(Some(&stored), "user"),
+            Ok(Some(preference))
+        );
     }
     #[test]
     fn a_pin_notice_names_the_provider_and_variant() {

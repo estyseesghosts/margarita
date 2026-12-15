@@ -637,6 +637,10 @@ struct App {
     new_choices: BTreeMap<(LocationKey, ServerId), NewChoice>,
     new_snapshot: Option<Arc<ServerSnapshot>>,
     new_location_reads: BTreeSet<NewLocationRead>,
+    /// Scopes whose defaults read failed (error or timeout). Kept out of
+    /// the active reads so a failure cannot hot-retry every tick, and
+    /// retried when the new-session flow is re-entered for the scope.
+    new_location_failed_reads: BTreeSet<NewLocationRead>,
     /// Whether the previous drive was inside the new-session flow, so a
     /// re-entry (not every tick) can retry a failed catalog slot.
     was_choosing_new: bool,
@@ -1315,6 +1319,7 @@ impl App {
             new_choices: BTreeMap::new(),
             new_snapshot: None,
             new_location_reads: BTreeSet::new(),
+            new_location_failed_reads: BTreeSet::new(),
             was_choosing_new: false,
             last_new_target: None,
             create_baseline: None,
