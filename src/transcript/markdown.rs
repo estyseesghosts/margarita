@@ -274,8 +274,15 @@ fn append_table(output: &mut Markdown, rows: &[Vec<Cell>], width: usize) {
         return;
     }
     let truncated = actual_columns > 6;
-    let columns = if truncated { 6 } else { actual_columns };
-    let real_columns = if truncated { 5 } else { actual_columns };
+    let mut columns = if truncated { 6 } else { actual_columns };
+    let mut real_columns = if truncated { 5 } else { actual_columns };
+    // A row needs at least one cell per column plus its padding and
+    // borders (4*columns+1 cells). Drop trailing columns until that
+    // minimum fits; the shave loop below cannot go below one cell.
+    while columns > 1 && columns * 4 + 1 > width {
+        columns -= 1;
+        real_columns = real_columns.saturating_sub(1).max(1);
+    }
     // One leading and trailing border plus a space on each side of a cell.
     let budget = width.saturating_sub(columns * 3 + 1);
     let mut widths = vec![1usize; columns];
@@ -306,6 +313,7 @@ fn append_table(output: &mut Markdown, rows: &[Vec<Cell>], width: usize) {
     }
     for (row_index, row) in rows.iter().enumerate() {
         let line_start = output.text.len();
+        let styles_before = output.styles.len();
         let mut line = String::from("│");
         for (index, column_width) in widths.iter().enumerate().take(columns) {
             line.push(' ');
@@ -328,6 +336,9 @@ fn append_table(output: &mut Markdown, rows: &[Vec<Cell>], width: usize) {
             line.push(' ');
             line.push('│');
         }
+        // Last resort for widths below one column's minimum: clip the
+        // emitted row to the width so no row ever overflows.
+        let line = clip_line_to_width(line, width, line_start, output, styles_before);
         let start = output.text.len();
         output.text.push_str(&line);
         output.text.push('\n');
@@ -338,6 +349,36 @@ fn append_table(output: &mut Markdown, rows: &[Vec<Cell>], width: usize) {
             ));
         }
     }
+}
+
+/// Clips an emitted table row to `width` cells by grapheme cluster and
+/// trims any cell styles recorded for the dropped tail.
+fn clip_line_to_width(
+    line: String,
+    width: usize,
+    line_start: usize,
+    output: &mut Markdown,
+    styles_before: usize,
+) -> String {
+    if display_width(&line) <= width {
+        return line;
+    }
+    let mut used = 0usize;
+    let mut cut = line.len();
+    for (offset, grapheme) in line.grapheme_indices(true) {
+        let grapheme_width = grapheme_width(grapheme);
+        if used + grapheme_width > width {
+            cut = offset;
+            break;
+        }
+        used += grapheme_width;
+    }
+    let limit = line_start + cut;
+    for style in &mut output.styles[styles_before..] {
+        style.0.start = style.0.start.min(limit);
+        style.0.end = style.0.end.min(limit);
+    }
+    line[..cut].to_owned()
 }
 
 /// Clips one cell to `cells` display cells by grapheme cluster, expanding
@@ -578,6 +619,18 @@ mod tests {
             "nested gutter painted: {}",
             rendered.text
         );
+    }
+
+    #[test]
+    fn six_column_tables_fit_their_rectangle_at_narrow_widths() {
+        let source =
+            "| a | b | c | d | e | f |\n|---|---|---|---|---|---|\n| 1 | 2 | 3 | 4 | 5 | 6 |";
+        for width in [18usize, 20, 25, 13, 8] {
+            let rendered = render(source, width);
+            for line in rendered.text.lines() {
+                assert!(line.width() <= width, "width {width} row fits: {line:?}");
+            }
+        }
     }
 
     #[test]
