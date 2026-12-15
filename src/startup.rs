@@ -78,10 +78,16 @@ impl Primary {
                 locality: ServerLocality::Remote,
             });
         }
-        Self::discover(&platform_api::state_home()?)
+        let state_home = platform_api::state_home()?;
+        anyhow::ensure!(
+            state_home.is_absolute(),
+            "the XDG state directory {} is relative; the XDG basedirectory specification requires absolute paths, so set an absolute XDG_STATE_HOME or HOME",
+            state_home.display()
+        );
+        Self::discover(&state_home, security)
     }
 
-    fn discover(state_home: &Path) -> Result<Self> {
+    fn discover(state_home: &Path, security: TransportSecurity) -> Result<Self> {
         Self::from_candidates(
             [ServiceChannel::Default, ServiceChannel::Local]
                 .into_iter()
@@ -94,18 +100,35 @@ impl Primary {
                         )
                     })
                 }),
+            security,
         )
     }
 
     fn from_candidates(
         candidates: impl Iterator<Item = Result<Option<platform_api::ServiceRegistration>>>,
+        security: TransportSecurity,
     ) -> Result<Self> {
+        // A malformed Default registration must not block the Local
+        // fallback: record each failure, keep trying the remaining
+        // channels, and report the recorded failures only when no
+        // channel produced a usable endpoint.
+        let mut errors: Vec<anyhow::Error> = Vec::new();
         for service in candidates {
-            let Some(service) = service? else {
-                continue;
+            let service = match service {
+                Ok(Some(service)) => service,
+                Ok(None) => continue,
+                Err(error) => {
+                    errors.push(error);
+                    continue;
+                }
             };
-            let endpoint =
-                ServerEndpoint::parse(service.url().as_str(), TransportSecurity::AllowPlaintext)?;
+            let endpoint = match discovered_endpoint(service.url().as_str(), security) {
+                Ok(endpoint) => endpoint,
+                Err(error) => {
+                    errors.push(error);
+                    continue;
+                }
+            };
             let credential = service
                 .password()
                 .cloned()
@@ -119,8 +142,48 @@ impl Primary {
                 locality: ServerLocality::Local,
             });
         }
-        anyhow::bail!("No local OpenCode service is registered. Check `opencode service status` or pass --server <url>.")
+        match errors.len() {
+            0 => anyhow::bail!("No local OpenCode service is registered. Check `opencode service status` or pass --server <url>."),
+            1 => Err(errors.pop().expect("one recorded error")),
+            _ => {
+                let messages = errors
+                    .iter()
+                    .map(|error| format!("{error:#}"))
+                    .collect::<Vec<_>>();
+                anyhow::bail!("no usable local OpenCode registration: {}", messages.join("; also "))
+            }
+        }
     }
+}
+
+/// Parses a discovered registration's endpoint under the caller's
+/// transport security. Discovery is local, so a loopback plaintext
+/// endpoint (the normal `opencode service` shape) is accepted; a
+/// non-loopback plaintext endpoint is refused unless the caller
+/// passed `--allow-plaintext`, exactly as an explicit URL is.
+fn discovered_endpoint(url: &str, security: TransportSecurity) -> Result<ServerEndpoint> {
+    let endpoint = ServerEndpoint::parse(url, TransportSecurity::AllowPlaintext)?;
+    if endpoint.is_plaintext()
+        && security == TransportSecurity::TlsOnly
+        && !is_loopback_endpoint(&endpoint)
+    {
+        anyhow::bail!(
+            "discovered registration names a plaintext HTTP endpoint at {} without --allow-plaintext; refusing to send its credential in cleartext",
+            endpoint.base().host_str().unwrap_or("unknown host")
+        );
+    }
+    Ok(endpoint)
+}
+
+fn is_loopback_endpoint(endpoint: &ServerEndpoint) -> bool {
+    let Some(host) = endpoint.base().host_str() else {
+        return false;
+    };
+    if host.eq_ignore_ascii_case("localhost") || host.to_ascii_lowercase().ends_with(".localhost") {
+        return true;
+    }
+    host.parse::<std::net::IpAddr>()
+        .is_ok_and(|address| address.is_loopback())
 }
 
 #[cfg(test)]
@@ -139,6 +202,7 @@ mod tests {
         let local = registration(4200);
         let primary = Primary::from_candidates(
             [Ok(Some(default.clone())), Ok(Some(local.clone()))].into_iter(),
+            TransportSecurity::TlsOnly,
         )
         .expect("the default channel is used");
         assert!(
@@ -147,22 +211,26 @@ mod tests {
             primary.endpoint
         );
         assert_eq!(primary.locality, ServerLocality::Local);
-        let fallback = Primary::from_candidates([Ok(None), Ok(Some(local))].into_iter())
-            .expect("the local channel is the fallback");
+        let fallback = Primary::from_candidates(
+            [Ok(None), Ok(Some(local))].into_iter(),
+            TransportSecurity::TlsOnly,
+        )
+        .expect("the local channel is the fallback");
         assert!(
             format!("{:?}", fallback.endpoint).contains("4200"),
             "the local channel is used when the default is absent: {:?}",
             fallback.endpoint
         );
         assert_eq!(fallback.locality, ServerLocality::Local);
-        let refused = Primary::from_candidates([Ok(None), Ok(None)].into_iter());
+        let refused =
+            Primary::from_candidates([Ok(None), Ok(None)].into_iter(), TransportSecurity::TlsOnly);
         assert!(refused.is_err(), "no registration is a clear failure");
     }
 
     #[test]
     fn absence_has_an_actionable_diagnostic() {
         let root = tempfile::tempdir().expect("temporary service state");
-        let Err(error) = Primary::discover(root.path()) else {
+        let Err(error) = Primary::discover(root.path(), TransportSecurity::TlsOnly) else {
             panic!("no registration was provided");
         };
         assert!(error.to_string().contains("opencode service status"));
@@ -173,13 +241,69 @@ mod tests {
         let root = tempfile::tempdir().expect("temporary service state");
         let file = ServiceRegistrationFile::new(root.path(), ServiceChannel::Default);
         std::fs::create_dir_all(file.path()).expect("make registration path a directory");
-        let Err(error) = Primary::discover(root.path()) else {
+        let Err(error) = Primary::discover(root.path(), TransportSecurity::TlsOnly) else {
             panic!("expected an invalid registration error");
         };
         assert!(error.to_string().contains("service.json"));
         assert!(error
             .downcast_ref::<platform_api::RegistrationError>()
             .is_some());
+    }
+    #[test]
+    fn a_malformed_default_registration_falls_back_to_local() {
+        let registration = |port: u16| {
+            platform_api::ServiceRegistration::parse(&format!(
+                r#"{{"id":"svc_{port}","version":"2.4.3","url":"http://127.0.0.1:{port}","pid":1}}"#
+            ))
+            .expect("valid registration")
+        };
+        let local = registration(4200);
+        let corrupt_default: Result<Option<platform_api::ServiceRegistration>> =
+            Err(anyhow::anyhow!("corrupt default registration"));
+        let fallback = Primary::from_candidates(
+            [corrupt_default, Ok(Some(local))].into_iter(),
+            TransportSecurity::TlsOnly,
+        )
+        .expect("a valid Local registration is used when Default is malformed");
+        assert!(format!("{:?}", fallback.endpoint).contains("4200"));
+
+        let Err(both) = Primary::from_candidates(
+            [
+                Err(anyhow::anyhow!("corrupt default registration")),
+                Err(anyhow::anyhow!("corrupt local registration")),
+            ]
+            .into_iter(),
+            TransportSecurity::TlsOnly,
+        ) else {
+            panic!("two malformed registrations must be refused");
+        };
+        let message = both.to_string();
+        assert!(message.contains("corrupt default"), "{message}");
+        assert!(message.contains("corrupt local"), "{message}");
+    }
+
+    #[test]
+    fn discovered_remote_plaintext_is_refused_without_allow_plaintext() {
+        // The registration parser already rejects non-loopback hosts, so
+        // this exercises the endpoint gate directly: it is the second
+        // line of defence if that validation ever loosens.
+        let Err(error) =
+            discovered_endpoint("http://203.0.113.10:4096", TransportSecurity::TlsOnly)
+        else {
+            panic!("a discovered remote plaintext endpoint must be refused");
+        };
+        assert!(error.to_string().contains("--allow-plaintext"), "{error}");
+        discovered_endpoint(
+            "http://203.0.113.10:4096",
+            TransportSecurity::AllowPlaintext,
+        )
+        .expect("explicitly allowed plaintext is accepted");
+        // Loopback plaintext stays accepted under TlsOnly: that is the
+        // normal shape of a local `opencode service` registration.
+        assert!(discovered_endpoint("http://127.0.0.1:4096", TransportSecurity::TlsOnly).is_ok());
+        assert!(
+            discovered_endpoint("https://203.0.113.10:4096", TransportSecurity::TlsOnly).is_ok()
+        );
     }
 }
 
