@@ -99,7 +99,7 @@ rows added or completed in this pass are fake-verified:
 | New-session target isolation and first-prompt handoff | `app::tests::new_session_reads_follow_the_selected_host_and_restore_its_draft`, `app::tests::changed_initial_draft_never_sends_automatically` |
 | Cross-host admission with identical raw IDs | `service::tests::two_server_admission_keeps_identical_session_ids_qualified` |
 | Exact modeled initial prompt creates one session and sends once | `app::tests::modeled_initial_prompt_creates_one_session_and_sends_once` |
-| Unknown create preserves draft and never retries | `app::tests::unknown_create_preserves_the_new_draft_and_target_without_retrying` |
+| Unknown create preserves draft and never retries | `app::tests::unknown_create_with_a_concurrent_creation_opens_none_and_keeps_the_draft`, `app::tests::unknown_create_lands_when_the_reconciled_listing_arrives` |
 | Auth failure is actionable without leaking the secret | `service::tests::authentication_failure_is_actionable_and_never_echoes_the_secret` |
 | Default registration channel precedes the local fallback | `startup::tests::default_channel_precedes_local_and_local_is_the_fallback` |
 | Permission refusal targets the exact request | `app::tests::refusing_a_permission_targets_the_exact_request_without_a_prompt` |

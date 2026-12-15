@@ -23,7 +23,8 @@
         "compact": ["Reading 20 files, searching for 5 patterns, running 1 shell command…", "└ $ cargo test"],
         "detailed": ["● Search(p04)"],
         "absent": ["Ran 1 tool"],
-        "max_rows": 40
+        "max_rows": 40,
+        "detailed_max_rows": 90
       }
     },
     {
@@ -122,7 +123,8 @@
         "compact": ["Read 100 files", "late failure"],
         "detailed": ["late failure"],
         "absent": [],
-        "max_rows": 60
+        "max_rows": 60,
+        "detailed_max_rows": 320
       }
     },
     {
@@ -196,7 +198,8 @@
         "compact": ["Edited 400 files"],
         "detailed": ["+ line 399"],
         "absent": [],
-        "max_rows": 120
+        "max_rows": 120,
+        "detailed_max_rows": 1700
       }
     },
     {
@@ -232,7 +235,7 @@
         "compact": ["short 9999"],
         "detailed": [],
         "absent": [],
-        "max_rows": 80
+        "max_rows": 12
       }
     },
     {
@@ -261,10 +264,10 @@
       "reference": "A moved project keeps its session identity and new location",
       "defect": "Grouping by basename could merge two projects",
       "items": [
-        { "kind": "UserText", "heading": "", "body": "resume after move", "location": "/new/path/repo" }
+        { "kind": "Shell", "heading": "", "body": "resume after move", "location": "/new/path/repo" }
       ],
       "expected": {
-        "compact": ["resume after move"],
+        "compact": ["/new/path/repo", "resume after move"],
         "detailed": [],
         "absent": [],
         "max_rows": 20
@@ -278,10 +281,10 @@
       "reference": "Stale or offline figures are labeled, never shown as fresh",
       "defect": "Cached figures could look live after disconnect",
       "items": [
-        { "kind": "UserText", "heading": "", "body": "offline", "stale": true }
+        { "kind": "Shell", "heading": "", "body": "offline", "stale": true }
       ],
       "expected": {
-        "compact": ["offline"],
+        "compact": ["stale", "offline"],
         "detailed": [],
         "absent": [],
         "max_rows": 20
