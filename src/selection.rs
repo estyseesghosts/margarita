@@ -90,6 +90,31 @@ impl Selection {
             };
             let mut row = String::new();
             let mut x = first;
+            // A drag can start on a wide glyph's continuation cell:
+            // snap back to the lead cell so the glyph is copied, not
+            // dropped. A continuation cell is marked skip or carries
+            // no symbol, and otherwise sits inside the previous
+            // cell's wide glyph span (its lead cell paints a symbol
+            // wider than one cell).
+            while x > area.left() {
+                let Some(cell) = buffer.cell(Position::new(x, y)) else {
+                    break;
+                };
+                if cell.diff_option == ratatui::buffer::CellDiffOption::Skip
+                    || cell.symbol().is_empty()
+                {
+                    x -= 1;
+                    continue;
+                }
+                let Some(previous) = buffer.cell(Position::new(x - 1, y)) else {
+                    break;
+                };
+                if previous.symbol().width() > 1 {
+                    x -= 1;
+                    continue;
+                }
+                break;
+            }
             while x <= last && x < area.right() {
                 let Some(cell) = buffer.cell(Position::new(x, y)) else {
                     break;
@@ -124,5 +149,24 @@ mod tests {
         selection.highlight(&mut buffer);
         assert!(buffer[(2, 0)].modifier.contains(Modifier::REVERSED));
         assert!(!buffer[(1, 0)].modifier.contains(Modifier::REVERSED));
+    }
+
+    #[test]
+    fn a_drag_starting_on_a_wide_glyph_continuation_still_copies_it() {
+        let mut buffer = Buffer::empty(Rect::new(0, 0, 10, 2));
+        buffer.set_string(0, 0, "界 wide", ratatui::style::Style::default());
+        // 界 occupies cells 0 (lead) and 1 (continuation, empty symbol).
+        assert_eq!(buffer[(0, 0)].symbol(), "界");
+        assert_eq!(buffer[(0, 0)].symbol().width(), 2, "lead cell is wide");
+        let mut selection = Selection::begin(Position::new(1, 0));
+        selection.drag(Position::new(3, 0));
+        assert_eq!(
+            selection.text(&buffer),
+            "界 w",
+            "the wide glyph is not lost when the drag starts on its second cell"
+        );
+        let mut selection = Selection::begin(Position::new(3, 0));
+        selection.drag(Position::new(0, 0));
+        assert_eq!(selection.text(&buffer), "界 w");
     }
 }

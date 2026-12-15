@@ -759,11 +759,34 @@ fn title_spans(
     reduced_motion: bool,
     prefix: &str,
 ) -> Vec<Span<'static>> {
+    let bullet_text = format!("{prefix}● ");
+    let bullet_width = super::display_width(&bullet_text);
+    if width < bullet_width {
+        // The width contract covers the bullet too: clip it cell by
+        // cell (never splitting a grapheme) instead of emitting it
+        // untouched past the budget.
+        let mut clipped = String::new();
+        let mut used = 0usize;
+        for grapheme in bullet_text.graphemes(true) {
+            let cells = super::grapheme_width(grapheme);
+            if used + cells > width {
+                break;
+            }
+            clipped.push_str(grapheme);
+            used += cells;
+        }
+        if clipped.is_empty() {
+            return Vec::new();
+        }
+        return vec![Span::styled(
+            clipped,
+            Style::default().fg(dot_color(child.status, reduced_motion)),
+        )];
+    }
     let bullet = Span::styled(
-        format!("{prefix}● "),
+        bullet_text,
         Style::default().fg(dot_color(child.status, reduced_motion)),
     );
-    let bullet_width = super::display_width(&format!("{prefix}● "));
     // Edits with a diff keep the Write/Update title.
     if let Some(diff) = &child.diff {
         if projection::classify(&child.name) == ToolCategory::Edit {
@@ -1814,6 +1837,29 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["du"]
         );
+    }
+
+    #[test]
+    fn title_bullet_alone_fits_below_its_own_width() {
+        let mut child = call("n", "read");
+        child.label = "Read a.rs".to_owned();
+        for prefix in ["", "   "] {
+            for width in 0..8usize {
+                let spans = title_spans(&child, width, true, prefix);
+                let total: usize = spans
+                    .iter()
+                    .map(|span| super::super::display_width(span.content.as_ref()))
+                    .sum();
+                assert!(
+                    total <= width,
+                    "prefix {prefix:?} width {width}: total {total} for {spans:?}"
+                );
+            }
+        }
+        // A one-cell budget with no prefix keeps the bullet glyph itself.
+        let spans = title_spans(&child, 1, true, "");
+        assert_eq!(spans.len(), 1, "{spans:?}");
+        assert_eq!(spans[0].content, "●");
     }
 
     #[test]

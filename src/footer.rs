@@ -167,12 +167,15 @@ pub fn footer_segments(facts: &FooterFacts<'_>, width: u16) -> Vec<FooterSegment
             });
         }
     }
-    if let Some(permissions) = facts.permissions {
-        let text = crate::ui::truncate_end(permissions, usize::from(width));
+    if let Some(permissions) = facts.permissions.filter(|value| !value.is_empty()) {
+        // Truncate the composed segment, not the bare value: prefixing
+        // after truncation made the segment wider than the whole row.
+        let text =
+            crate::ui::truncate_end(&format!("permissions {permissions}"), usize::from(width));
         if !text.is_empty() {
             candidates.push(Candidate {
                 segment: FooterSegment {
-                    text: format!("permissions {text}"),
+                    text,
                     role: SegmentRole::Permissions,
                     action: None,
                 },
@@ -245,22 +248,34 @@ pub fn footer_segments(facts: &FooterFacts<'_>, width: u16) -> Vec<FooterSegment
         .iter()
         .filter(|candidate| candidate.min_width <= width)
         .collect::<Vec<_>>();
-    let mut kept: Vec<&Candidate> = Vec::new();
+    let mut kept: Vec<FooterSegment> = Vec::new();
     let mut used = 0usize;
     let mut by_priority = eligible.clone();
     by_priority.sort_by_key(|candidate| candidate.priority);
     for candidate in by_priority {
-        let extra = candidate.segment.text.width();
-        let needed = extra + usize::from(!kept.is_empty()) * SEPARATOR.width();
+        let mut segment = candidate.segment.clone();
+        let separator = usize::from(!kept.is_empty()) * SEPARATOR.width();
+        if segment.role == SegmentRole::Permissions {
+            // A composed segment truncated to the full width still
+            // cannot sit beside the higher-priority state segment, so
+            // shrink it to the space actually remaining (when that
+            // space meets its minimum) instead of dropping it unseen.
+            let remaining = usize::from(width).saturating_sub(used + separator);
+            if segment.text.width() > remaining {
+                if remaining < usize::from(candidate.min_width) {
+                    continue;
+                }
+                segment.text = crate::ui::truncate_end(&segment.text, remaining);
+            }
+        }
+        let needed = segment.text.width() + separator;
         if used + needed <= usize::from(width) {
             used += needed;
-            kept.push(candidate);
+            kept.push(segment);
         }
     }
-    kept.sort_by_key(|candidate| display_order(candidate.segment.role));
-    kept.into_iter()
-        .map(|candidate| candidate.segment.clone())
-        .collect()
+    kept.sort_by_key(|segment| display_order(segment.role));
+    kept
 }
 
 /// Right-hand footer parts after the left segments fit (C3-02).
@@ -479,6 +494,43 @@ mod tests {
     fn server_reported_zero_is_exact() {
         let line = footer_text(&footer_segments(&facts(None, None, None, Some(0.0)), 100));
         assert!(line.ends_with("$0.00"), "reported zero spend: {line}");
+    }
+
+    #[test]
+    fn long_permissions_fit_as_a_truncated_composed_segment() {
+        let long = "x".repeat(100);
+        let mut input = facts(None, None, None, None);
+        input.permissions = Some(&long);
+        // 80 columns: the state segment (idle, priority 0) is kept
+        // first, leaving 73 cells for a permissions segment that
+        // meets its 64-cell minimum only by truncating the composed
+        // text, prefix included.
+        let segments = footer_segments(&input, 80);
+        let segment = segments
+            .iter()
+            .find(|segment| segment.role == SegmentRole::Permissions)
+            .expect("permissions segment fits at 80 columns: {segments:?}");
+        assert!(
+            segment.text.starts_with("permissions "),
+            "composed segment: {}",
+            segment.text
+        );
+        assert!(
+            segment.text.width() <= 80 - "idle".width() - super::SEPARATOR.width(),
+            "segment fits beside the state: {}",
+            segment.text
+        );
+        assert!(segment.text.ends_with('…'), "{}", segment.text);
+        let line = footer_text(&segments);
+        assert!(line.width() <= 80, "whole row fits 80: {line}");
+        // Below the 64-cell minimum the segment stays dropped.
+        let narrow = footer_segments(&input, 63);
+        assert!(
+            !narrow
+                .iter()
+                .any(|segment| segment.role == SegmentRole::Permissions),
+            "no permissions segment at 63: {narrow:?}"
+        );
     }
 
     #[test]

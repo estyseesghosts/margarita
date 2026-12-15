@@ -181,7 +181,7 @@ pub fn format_elapsed(ms: u128) -> String {
     }
 }
 
-/// `compactTokens`: one decimal for thousands and millions.
+/// `compactTokens`: one decimal for thousands, millions and billions.
 #[must_use]
 pub fn compact_tokens(count: u64) -> String {
     if count < 1000 {
@@ -196,7 +196,20 @@ pub fn compact_tokens(count: u64) -> String {
         }
         return format!("{}k", trim_zero(thousands));
     }
-    format!("{}M", trim_zero(count as f64 / 1_000_000.0))
+    if count < 1_000_000_000 {
+        let millions = count as f64 / 1_000_000.0;
+        // Same rounding boundary as the k branch: 999.95M and up
+        // rounds to 1000.0M at one decimal; promote to billions.
+        if format!("{millions:.1}") == "1000.0" {
+            return "1B".to_owned();
+        }
+        return format!("{}M", trim_zero(millions));
+    }
+    let billions = count as f64 / 1_000_000_000.0;
+    if format!("{billions:.1}") == "1000.0" {
+        return "1T".to_owned();
+    }
+    format!("{}B", trim_zero(billions))
 }
 
 fn trim_zero(value: f64) -> String {
@@ -461,6 +474,14 @@ mod tests {
             "rounded-up thousands promote to millions"
         );
         assert_eq!(compact_tokens(999_999), "1M");
+        assert_eq!(compact_tokens(999_949_999), "999.9M");
+        assert_eq!(
+            compact_tokens(999_950_000),
+            "1B",
+            "rounded-up millions promote to billions"
+        );
+        assert_eq!(compact_tokens(999_999_999), "1B");
+        assert_eq!(compact_tokens(1_200_000_000), "1.2B");
 
         let first = describe(&running(), NOW, 80);
         let second = describe(&running(), NOW, 80);
