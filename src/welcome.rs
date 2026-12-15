@@ -101,7 +101,15 @@ pub fn lines(facts: &Facts<'_>, width: usize) -> Vec<Line<'static>> {
         .fg(theme::TEXT_STRONG)
         .add_modifier(Modifier::BOLD);
     let dim = Style::default().fg(theme::DIM);
-    let text_width = width.saturating_sub(CAT_WIDTH + 2).max(1);
+    // Below the cat prefix plus one text cell the prefix itself would
+    // overflow the row, so the cat column drops out entirely and the
+    // text reclaims the full width.
+    let show_cat = width >= CAT_WIDTH + 2 + 1;
+    let text_width = if show_cat {
+        width - (CAT_WIDTH + 2)
+    } else {
+        width
+    };
     let rows: [(&str, Span<'static>); 4] = [
         (
             "",
@@ -122,13 +130,17 @@ pub fn lines(facts: &Facts<'_>, width: usize) -> Vec<Line<'static>> {
     ];
     let mut out = Vec::with_capacity(5);
     for (cat, text) in rows {
-        out.push(Line::from(vec![
-            Span::styled(
-                format!("{cat:<CAT_WIDTH$}  "),
-                Style::default().fg(theme::ACCENT),
-            ),
-            text,
-        ]));
+        if show_cat {
+            out.push(Line::from(vec![
+                Span::styled(
+                    format!("{cat:<CAT_WIDTH$}  "),
+                    Style::default().fg(theme::ACCENT),
+                ),
+                text,
+            ]));
+        } else {
+            out.push(Line::from(vec![text]));
+        }
     }
     out.push(Line::default());
     out
@@ -202,6 +214,35 @@ mod tests {
         }
         assert!(rows[0].ends_with('…'), "greeting truncated: {}", rows[0]);
         assert!(rows[1].ends_with('…'), "version truncated: {}", rows[1]);
+    }
+
+    #[test]
+    fn rows_fit_below_the_cat_prefix_width() {
+        let facts = Facts {
+            greeting: "a very long greeting that keeps going",
+            detail: "build · a/very/long/model/name".to_owned(),
+            directory: "/very/long/path/to/the/project",
+        };
+        for width in 0..=12usize {
+            let rows = lines(&facts, width);
+            for row in &rows {
+                let text = row.to_string();
+                assert!(
+                    text.width() <= width,
+                    "width {width}: row overflows: {text:?}"
+                );
+            }
+            if width < CAT_WIDTH + 2 + 1 {
+                let joined: String = rows.iter().map(|row| row.to_string()).collect();
+                assert!(
+                    !joined.contains("( o.o )"),
+                    "cat column dropped at width {width}: {joined:?}"
+                );
+            }
+        }
+        // At the smallest width that keeps the cat, one text cell fits.
+        let rows = lines(&facts, CAT_WIDTH + 2 + 1);
+        assert!(rows[2].to_string().contains("( o.o )"), "{rows:?}");
     }
 
     #[test]
