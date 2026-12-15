@@ -1055,6 +1055,7 @@ impl TranscriptView {
     /// ten thousand short messages legitimately lay out ten thousand
     /// two-line rows, while a 400-line diff painting unbounded would
     /// put hundreds of lines into one row.
+    #[cfg(test)]
     #[must_use]
     pub(crate) fn largest_row_line_count(&self, width: u16) -> usize {
         (0..self.state.ids().len())
