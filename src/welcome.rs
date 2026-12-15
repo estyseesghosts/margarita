@@ -104,7 +104,7 @@ pub fn lines(facts: &Facts<'_>, width: usize) -> Vec<Line<'static>> {
     // Below the cat prefix plus one text cell the prefix itself would
     // overflow the row, so the cat column drops out entirely and the
     // text reclaims the full width.
-    let show_cat = width >= CAT_WIDTH + 2 + 1;
+    let show_cat = width >= CAT_WIDTH + 3;
     let text_width = if show_cat {
         width - (CAT_WIDTH + 2)
     } else {
@@ -232,7 +232,7 @@ mod tests {
                     "width {width}: row overflows: {text:?}"
                 );
             }
-            if width < CAT_WIDTH + 2 + 1 {
+            if width < CAT_WIDTH + 3 {
                 let joined: String = rows.iter().map(|row| row.to_string()).collect();
                 assert!(
                     !joined.contains("( o.o )"),
@@ -241,7 +241,7 @@ mod tests {
             }
         }
         // At the smallest width that keeps the cat, one text cell fits.
-        let rows = lines(&facts, CAT_WIDTH + 2 + 1);
+        let rows = lines(&facts, CAT_WIDTH + 3);
         assert!(rows[2].to_string().contains("( o.o )"), "{rows:?}");
     }
 

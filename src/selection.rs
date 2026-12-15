@@ -100,7 +100,9 @@ impl Selection {
                 let Some(cell) = buffer.cell(Position::new(x, y)) else {
                     break;
                 };
-                if cell.skip || cell.symbol().is_empty() {
+                if cell.diff_option == ratatui::buffer::CellDiffOption::Skip
+                    || cell.symbol().is_empty()
+                {
                     x -= 1;
                     continue;
                 }
