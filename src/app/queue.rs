@@ -38,8 +38,8 @@ impl App {
     /// evidence in the snapshot, so it stays visible. That local queue
     /// is generic to every harness without an inbox (the runtime queues
     /// locally exactly when the connection does not support the inbox
-    /// feature), so Amaretto gets one too once a prompt sent while busy
-    /// lands in it; before that there is nothing to show.
+    /// feature), so any such harness gets one once a prompt sent while
+    /// busy lands in it; before that there is nothing to show.
     pub(super) fn queue_shown(snapshot: &ServerSnapshot, projection: &QueueProjection) -> bool {
         projection.authority == Some(QueueAuthority::Local)
             || snapshot

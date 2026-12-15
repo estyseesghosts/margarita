@@ -385,7 +385,13 @@ async fn run_terminal(
     let mut terminal = ratatui::try_init().context("initialize terminal")?;
     // The guard must exist before any fallible terminal setup below, so an
     // early `?` still leaves raw mode and the alternate screen.
-    let mut guard = TerminalGuard { enhanced: false };
+    let mut guard = TerminalGuard {
+        writer: io::stdout(),
+        enhanced: false,
+        restore: Some(Box::new(|| {
+            let _ = ratatui::try_restore();
+        })),
+    };
     // Log panics, then still run ratatui's restore hook so the shell
     // stays usable after a crash.
     let previous_hook = std::panic::take_hook();
@@ -418,18 +424,29 @@ async fn run_terminal(
     result
 }
 
-struct TerminalGuard {
+struct TerminalGuard<W: io::Write> {
+    writer: W,
     enhanced: bool,
+    restore: Option<Box<dyn FnOnce()>>,
 }
 
-impl Drop for TerminalGuard {
+/// The teardown sequences Margarita owns, written to `writer` on drop:
+/// pop the keyboard enhancement flags it pushed, then disable mouse
+/// capture and bracketed paste. The alternate-screen / raw-mode half
+/// is ratatui's (`try_restore`), run by the guard's restore closure.
+fn write_restore_sequences(writer: &mut impl io::Write, enhanced: bool) {
+    if enhanced {
+        let _ = crossterm::execute!(writer, crossterm::event::PopKeyboardEnhancementFlags);
+    }
+    let _ = crossterm::execute!(writer, DisableMouseCapture, DisableBracketedPaste);
+}
+
+impl<W: io::Write> Drop for TerminalGuard<W> {
     fn drop(&mut self) {
-        if self.enhanced {
-            let _ =
-                crossterm::execute!(io::stdout(), crossterm::event::PopKeyboardEnhancementFlags);
+        write_restore_sequences(&mut self.writer, self.enhanced);
+        if let Some(restore) = self.restore.take() {
+            restore();
         }
-        let _ = crossterm::execute!(io::stdout(), DisableMouseCapture, DisableBracketedPaste);
-        let _ = ratatui::try_restore();
     }
 }
 
@@ -437,9 +454,52 @@ impl Drop for TerminalGuard {
 mod tests {
     use super::credential_from_password;
     use super::primary_is_remote;
+    use super::TerminalGuard;
     use super::PRINT_UNSUPPORTED_MESSAGE;
     use client_core::ServerLocality;
+    use crossterm::event::DisableBracketedPaste;
+    use crossterm::event::DisableMouseCapture;
     use profiles::Credential;
+    use std::cell::Cell;
+    use std::cell::RefCell;
+    use std::io;
+    use std::rc::Rc;
+
+    struct SharedWriter(Rc<RefCell<Vec<u8>>>);
+
+    impl io::Write for SharedWriter {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.borrow_mut().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn the_terminal_guard_restores_the_terminal_on_drop() {
+        let restored = Rc::new(Cell::new(false));
+        let flag = restored.clone();
+        let written = Rc::new(RefCell::new(Vec::new()));
+        let guard = TerminalGuard {
+            writer: SharedWriter(written.clone()),
+            enhanced: true,
+            restore: Some(Box::new(move || flag.set(true))),
+        };
+        drop(guard);
+        let mut expected: Vec<u8> = Vec::new();
+        crossterm::execute!(
+            expected,
+            crossterm::event::PopKeyboardEnhancementFlags,
+            DisableMouseCapture,
+            DisableBracketedPaste
+        )
+        .expect("expected sequences encode");
+        assert_eq!(*written.borrow(), expected, "teardown sequences in order");
+        assert!(restored.get(), "the restore hook ran on drop");
+    }
 
     #[test]
     fn env_credential_shape_applies_to_extras() {

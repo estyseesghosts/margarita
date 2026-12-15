@@ -39,14 +39,18 @@ Known gaps:
   picker says so before confirmation.
 - `/plan propose` sends an ordinary visible prompt; it never starts work by
   itself.
-- Amaretto advertises no server inbox, no rewind or history revert and no
-  jobs. `/rewind`, `/revert` and the jobs panel therefore stay hidden
-  there, and help says so in one line instead of opening a panel that
-  could only refuse. The queue is different: the client-side durable
-  local queue serves every harness without a server inbox, so a prompt
-  sent while busy on Amaretto can land there and the queue panel then
-  appears for it. The variant picker and effort keys likewise appear
-  only for a model that actually has variants.
+- Amaretto advertises most of the harness surface, agents, diff, the
+  server inbox, rewind and jobs included, so those panels appear there
+  exactly as the reported capabilities allow and no harness name is
+  hard-coded anywhere. History revert and usage limits are the notable
+  absences: rewind arrives as a fork-checkpoint operation instead of
+  turn removal, and the daemon carries token totals but never a
+  rate-limit window to report. The queue follows the reported inbox
+  either way. A harness without a server inbox gets the client-side
+  durable local queue once a prompt sent while busy lands in it, and
+  the panel then appears for what is actually there. The variant
+  picker and effort keys likewise appear only for a model that
+  actually has variants, on every harness.
 - The [progress record](docs/ui-migration-progress.md) lists open migration
   tasks, and the [regression ledger](tests/fixtures/defects.md) lists open
   defects.

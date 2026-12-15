@@ -1436,6 +1436,19 @@ impl App {
         effects: &mut JoinSet<Completion>,
     ) -> Result<()> {
         let session = self.session.clone().context("select a session first")?;
+        let snapshot = service
+            .snapshot(session.server())
+            .context("waiting for the server snapshot")?;
+        // Gate on the reported command catalog: a loaded catalog with
+        // no `permissions` command means this harness cannot answer
+        // the cycle, so refuse before dispatching anything.
+        let commands = snapshot
+            .catalog_for(&session)
+            .and_then(|catalog| catalog.commands.loaded());
+        anyhow::ensure!(
+            crate::help::permissions_cycle_offered(commands),
+            "the selected harness does not offer permission cycling"
+        );
         let prepared = service.coordinator_mut().prepare_named_command(
             &session,
             "permissions".to_owned(),
@@ -1444,9 +1457,6 @@ impl App {
                 ..PromptDraft::default()
             },
         )?;
-        let snapshot = service
-            .snapshot(session.server())
-            .context("waiting for the server snapshot")?;
         let location = snapshot
             .sessions
             .iter()
@@ -2179,6 +2189,15 @@ impl App {
         if self.feature_reason(harness_api::Feature::Shell).is_some() {
             keys.push("!<command>");
         }
+        let commands_offered = self
+            .snapshot
+            .as_ref()
+            .zip(self.session.as_ref())
+            .and_then(|(snapshot, session)| snapshot.catalog_for(session))
+            .and_then(|catalog| catalog.commands.loaded());
+        if !crate::help::permissions_cycle_offered(commands_offered) {
+            keys.push("Ctrl+Shift+Tab");
+        }
         (commands, keys)
     }
 
@@ -2188,8 +2207,8 @@ impl App {
     }
 
     /// Opens the jobs panel, or explains in one line why it is hidden.
-    /// A harness that advertises no jobs (Amaretto, Codex) gets no panel
-    /// and no fake empty list behind F12 or the footer.
+    /// A harness that advertises no jobs gets no panel and no fake
+    /// empty list behind F12 or the footer.
     pub(super) fn open_jobs(&mut self) {
         if self.snapshot.is_none() {
             return;

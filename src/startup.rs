@@ -78,10 +78,16 @@ impl Primary {
                 locality: ServerLocality::Remote,
             });
         }
-        Self::discover(&platform_api::state_home()?)
+        let state_home = platform_api::state_home()?;
+        anyhow::ensure!(
+            state_home.is_absolute(),
+            "the XDG state directory {} is relative; the XDG basedirectory specification requires absolute paths, so set an absolute XDG_STATE_HOME or HOME",
+            state_home.display()
+        );
+        Self::discover(&state_home, security)
     }
 
-    fn discover(state_home: &Path) -> Result<Self> {
+    fn discover(state_home: &Path, security: TransportSecurity) -> Result<Self> {
         Self::from_candidates(
             [ServiceChannel::Default, ServiceChannel::Local]
                 .into_iter()
@@ -94,18 +100,35 @@ impl Primary {
                         )
                     })
                 }),
+            security,
         )
     }
 
     fn from_candidates(
         candidates: impl Iterator<Item = Result<Option<platform_api::ServiceRegistration>>>,
+        security: TransportSecurity,
     ) -> Result<Self> {
+        // A malformed Default registration must not block the Local
+        // fallback: record each failure, keep trying the remaining
+        // channels, and report the recorded failures only when no
+        // channel produced a usable endpoint.
+        let mut errors: Vec<anyhow::Error> = Vec::new();
         for service in candidates {
-            let Some(service) = service? else {
-                continue;
+            let service = match service {
+                Ok(Some(service)) => service,
+                Ok(None) => continue,
+                Err(error) => {
+                    errors.push(error);
+                    continue;
+                }
             };
-            let endpoint =
-                ServerEndpoint::parse(service.url().as_str(), TransportSecurity::AllowPlaintext)?;
+            let endpoint = match discovered_endpoint(service.url().as_str(), security) {
+                Ok(endpoint) => endpoint,
+                Err(error) => {
+                    errors.push(error);
+                    continue;
+                }
+            };
             let credential = service
                 .password()
                 .cloned()
@@ -119,8 +142,48 @@ impl Primary {
                 locality: ServerLocality::Local,
             });
         }
-        anyhow::bail!("No local OpenCode service is registered. Check `opencode service status` or pass --server <url>.")
+        match errors.len() {
+            0 => anyhow::bail!("No local OpenCode service is registered. Check `opencode service status` or pass --server <url>."),
+            1 => Err(errors.pop().expect("one recorded error")),
+            _ => {
+                let messages = errors
+                    .iter()
+                    .map(|error| format!("{error:#}"))
+                    .collect::<Vec<_>>();
+                anyhow::bail!("no usable local OpenCode registration: {}", messages.join("; also "))
+            }
+        }
     }
+}
+
+/// Parses a discovered registration's endpoint under the caller's
+/// transport security. Discovery is local, so a loopback plaintext
+/// endpoint (the normal `opencode service` shape) is accepted; a
+/// non-loopback plaintext endpoint is refused unless the caller
+/// passed `--allow-plaintext`, exactly as an explicit URL is.
+fn discovered_endpoint(url: &str, security: TransportSecurity) -> Result<ServerEndpoint> {
+    let endpoint = ServerEndpoint::parse(url, TransportSecurity::AllowPlaintext)?;
+    if endpoint.is_plaintext()
+        && security == TransportSecurity::TlsOnly
+        && !is_loopback_endpoint(&endpoint)
+    {
+        anyhow::bail!(
+            "discovered registration names a plaintext HTTP endpoint at {} without --allow-plaintext; refusing to send its credential in cleartext",
+            endpoint.base().host_str().unwrap_or("unknown host")
+        );
+    }
+    Ok(endpoint)
+}
+
+fn is_loopback_endpoint(endpoint: &ServerEndpoint) -> bool {
+    let Some(host) = endpoint.base().host_str() else {
+        return false;
+    };
+    if host.eq_ignore_ascii_case("localhost") || host.to_ascii_lowercase().ends_with(".localhost") {
+        return true;
+    }
+    host.parse::<std::net::IpAddr>()
+        .is_ok_and(|address| address.is_loopback())
 }
 
 #[cfg(test)]
@@ -139,6 +202,7 @@ mod tests {
         let local = registration(4200);
         let primary = Primary::from_candidates(
             [Ok(Some(default.clone())), Ok(Some(local.clone()))].into_iter(),
+            TransportSecurity::TlsOnly,
         )
         .expect("the default channel is used");
         assert!(
@@ -147,22 +211,26 @@ mod tests {
             primary.endpoint
         );
         assert_eq!(primary.locality, ServerLocality::Local);
-        let fallback = Primary::from_candidates([Ok(None), Ok(Some(local))].into_iter())
-            .expect("the local channel is the fallback");
+        let fallback = Primary::from_candidates(
+            [Ok(None), Ok(Some(local))].into_iter(),
+            TransportSecurity::TlsOnly,
+        )
+        .expect("the local channel is the fallback");
         assert!(
             format!("{:?}", fallback.endpoint).contains("4200"),
             "the local channel is used when the default is absent: {:?}",
             fallback.endpoint
         );
         assert_eq!(fallback.locality, ServerLocality::Local);
-        let refused = Primary::from_candidates([Ok(None), Ok(None)].into_iter());
+        let refused =
+            Primary::from_candidates([Ok(None), Ok(None)].into_iter(), TransportSecurity::TlsOnly);
         assert!(refused.is_err(), "no registration is a clear failure");
     }
 
     #[test]
     fn absence_has_an_actionable_diagnostic() {
         let root = tempfile::tempdir().expect("temporary service state");
-        let Err(error) = Primary::discover(root.path()) else {
+        let Err(error) = Primary::discover(root.path(), TransportSecurity::TlsOnly) else {
             panic!("no registration was provided");
         };
         assert!(error.to_string().contains("opencode service status"));
@@ -173,13 +241,69 @@ mod tests {
         let root = tempfile::tempdir().expect("temporary service state");
         let file = ServiceRegistrationFile::new(root.path(), ServiceChannel::Default);
         std::fs::create_dir_all(file.path()).expect("make registration path a directory");
-        let Err(error) = Primary::discover(root.path()) else {
+        let Err(error) = Primary::discover(root.path(), TransportSecurity::TlsOnly) else {
             panic!("expected an invalid registration error");
         };
         assert!(error.to_string().contains("service.json"));
         assert!(error
             .downcast_ref::<platform_api::RegistrationError>()
             .is_some());
+    }
+    #[test]
+    fn a_malformed_default_registration_falls_back_to_local() {
+        let registration = |port: u16| {
+            platform_api::ServiceRegistration::parse(&format!(
+                r#"{{"id":"svc_{port}","version":"2.4.3","url":"http://127.0.0.1:{port}","pid":1}}"#
+            ))
+            .expect("valid registration")
+        };
+        let local = registration(4200);
+        let corrupt_default: Result<Option<platform_api::ServiceRegistration>> =
+            Err(anyhow::anyhow!("corrupt default registration"));
+        let fallback = Primary::from_candidates(
+            [corrupt_default, Ok(Some(local))].into_iter(),
+            TransportSecurity::TlsOnly,
+        )
+        .expect("a valid Local registration is used when Default is malformed");
+        assert!(format!("{:?}", fallback.endpoint).contains("4200"));
+
+        let Err(both) = Primary::from_candidates(
+            [
+                Err(anyhow::anyhow!("corrupt default registration")),
+                Err(anyhow::anyhow!("corrupt local registration")),
+            ]
+            .into_iter(),
+            TransportSecurity::TlsOnly,
+        ) else {
+            panic!("two malformed registrations must be refused");
+        };
+        let message = both.to_string();
+        assert!(message.contains("corrupt default"), "{message}");
+        assert!(message.contains("corrupt local"), "{message}");
+    }
+
+    #[test]
+    fn discovered_remote_plaintext_is_refused_without_allow_plaintext() {
+        // The registration parser already rejects non-loopback hosts, so
+        // this exercises the endpoint gate directly: it is the second
+        // line of defence if that validation ever loosens.
+        let Err(error) =
+            discovered_endpoint("http://203.0.113.10:4096", TransportSecurity::TlsOnly)
+        else {
+            panic!("a discovered remote plaintext endpoint must be refused");
+        };
+        assert!(error.to_string().contains("--allow-plaintext"), "{error}");
+        discovered_endpoint(
+            "http://203.0.113.10:4096",
+            TransportSecurity::AllowPlaintext,
+        )
+        .expect("explicitly allowed plaintext is accepted");
+        // Loopback plaintext stays accepted under TlsOnly: that is the
+        // normal shape of a local `opencode service` registration.
+        assert!(discovered_endpoint("http://127.0.0.1:4096", TransportSecurity::TlsOnly).is_ok());
+        assert!(
+            discovered_endpoint("https://203.0.113.10:4096", TransportSecurity::TlsOnly).is_ok()
+        );
     }
 }
 
@@ -201,8 +325,14 @@ pub(crate) struct SavedProfile {
 }
 
 /// How long a saved Amaretto socket may take to accept a connection before
-/// it counts as dead.
-const PROBE_TIMEOUT: Duration = Duration::from_millis(500);
+/// it counts as dead. The window is deliberately generous: the probe
+/// proves only that some listener accepts, not that it is the Amaretto
+/// daemon (that identity is confirmed by the hello exchange when the
+/// connector joins, and a mismatch fails there), so a too-short window
+/// would turn a busy daemon into a false "dead" and silently switch to
+/// the default daemon. Two seconds keeps that false negative rare; the
+/// fallback notice names both sockets when it does happen.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// True when a listener accepts a plain connection on `path` within
 /// `timeout`. Nothing is sent: the probe connects and drops the stream.
@@ -424,17 +554,27 @@ impl SavedProfiles {
 /// not a socket, or cannot be resolved by the proto path rules is an error.
 fn discovered_amaretto(amaretto_socket: &dyn Fn() -> Result<PathBuf>) -> Result<SavedProfile> {
     let path = live_daemon_socket(amaretto_socket)?;
-    Ok(attached_amaretto(&path, None))
+    let server = deterministic_server_id(&path);
+    Ok(attached_amaretto(&path, None, server))
 }
 
-/// The default daemon socket, when it is present as a socket file.
+/// The default daemon socket, when a live daemon is accepting there.
+///
+/// A stale socket file left by a crashed daemon is not enough: the
+/// socket must also accept a connection, or the refusal names it
+/// instead of attaching to a dead path and failing later at dial time.
 fn live_daemon_socket(amaretto_socket: &dyn Fn() -> Result<PathBuf>) -> Result<PathBuf> {
     let path = amaretto_socket().map_err(|error| {
         anyhow::anyhow!(
             "no saved Amaretto profile exists and the default Amaretto socket could not be resolved ({error}); start the amaretto daemon, or create/pair a saved Amaretto profile first"
         )
     })?;
-    if !is_socket(&path) {
+    anyhow::ensure!(
+        path.is_absolute(),
+        "no saved Amaretto profile exists and the resolved Amaretto socket path {} is relative; the XDG basedirectory specification requires absolute paths, so set an absolute XDG_RUNTIME_DIR, XDG_STATE_HOME or HOME",
+        path.display()
+    );
+    if !is_socket(&path) || !socket_accepts(&path, PROBE_TIMEOUT) {
         anyhow::bail!(
             "no saved Amaretto profile exists and no running Amaretto daemon was found at {}; start the amaretto daemon, or create/pair a saved Amaretto profile first",
             path.display()
@@ -442,10 +582,9 @@ fn live_daemon_socket(amaretto_socket: &dyn Fn() -> Result<PathBuf>) -> Result<P
     }
     Ok(path)
 }
-
-fn attached_amaretto(path: &Path, notice: Option<String>) -> SavedProfile {
+fn attached_amaretto(path: &Path, notice: Option<String>, server: ServerId) -> SavedProfile {
     SavedProfile {
-        server: ServerId::new(),
+        server,
         harness: HarnessKind::Amaretto,
         connector: profiles::amaretto_socket_connector(path),
         locality: ServerLocality::Local,
@@ -454,6 +593,19 @@ fn attached_amaretto(path: &Path, notice: Option<String>) -> SavedProfile {
     }
 }
 
+/// The server identity for a purely discovered daemon, derived from
+/// its socket path so repeat launches against the same daemon reuse
+/// one storage file (`{server_id}.redb`) instead of minting a fresh
+/// database per launch and orphaning the previous one. A saved-profile
+/// fallback keeps the saved profile's own id instead (see
+/// `live_daemon_fallback`), so pins and drafts recorded under that
+/// profile carry over to the live daemon it fell back to.
+fn deterministic_server_id(socket: &Path) -> ServerId {
+    ServerId::from_uuid(uuid::Uuid::new_v5(
+        &uuid::Uuid::NAMESPACE_URL,
+        socket.as_os_str().as_encoded_bytes(),
+    ))
+}
 /// Replaces a saved Amaretto profile whose socket refuses connection with
 /// the live default daemon, when one answers.
 ///
@@ -484,7 +636,7 @@ fn live_daemon_fallback(
         saved.display(),
         live.display()
     );
-    Some(attached_amaretto(&live, Some(notice)))
+    Some(attached_amaretto(&live, Some(notice), server.server()))
 }
 
 fn is_socket(path: &Path) -> bool {
@@ -509,12 +661,25 @@ fn find_saved<'a>(
             return Ok(server);
         }
     }
-    if let Some(server) = stored.iter().find(|server| {
-        server
-            .alias()
-            .is_some_and(|alias| alias.eq_ignore_ascii_case(wanted))
-    }) {
-        return Ok(server);
+    let alias_matches: Vec<&profiles::StoredServer> = stored
+        .iter()
+        .filter(|server| {
+            server
+                .alias()
+                .is_some_and(|alias| alias.eq_ignore_ascii_case(wanted))
+        })
+        .collect();
+    match alias_matches.as_slice() {
+        [only] => return Ok(only),
+        [] => {}
+        several => anyhow::bail!(
+            "more than one saved profile is named {wanted:?} (case-insensitively): {}; pass a server id instead",
+            several
+                .iter()
+                .map(|server| format!("{} ({})", display_name(server), server.server()))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
     }
     let available = stored
         .iter()
@@ -669,6 +834,29 @@ mod saved_profile_tests {
         );
     }
 
+    #[test]
+    fn an_alias_matching_several_profiles_is_refused_and_lists_them() {
+        let directory = tempfile::tempdir().expect("temporary profile directory");
+        let (store, secrets) = open(directory.path());
+        for alias in ["Work", "work"] {
+            profiles::add_codex_profile(
+                &store,
+                &profiles::CodexRequest {
+                    alias: Some(alias.to_owned()),
+                    ..profiles::CodexRequest::default()
+                },
+            )
+            .expect("case-variant Codex profile");
+        }
+        let saved = SavedProfiles::with(store, secrets);
+        let Err(error) = saved.resolve(&["WORK".to_owned()], None) else {
+            panic!("an ambiguous alias must not select a profile silently");
+        };
+        let message = error.to_string();
+        assert!(message.contains("more than one saved profile"), "{message}");
+        assert!(message.contains("Work"), "lists the first: {message}");
+        assert!(message.contains("work"), "lists the second: {message}");
+    }
     #[cfg(unix)]
     #[tokio::test]
     async fn amaretto_profile_resolves_by_harness_and_name() {
@@ -761,6 +949,67 @@ mod saved_profile_tests {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_stale_discovered_socket_file_is_refused_not_attached() {
+        let directory = tempfile::tempdir().expect("temporary profile directory");
+        let (store, secrets) = open(directory.path());
+        let saved = SavedProfiles::with(store, secrets);
+        // A socket file whose daemon died: the file is a socket, but
+        // nothing accepts connections on it.
+        let stale = directory.path().join("stale.sock");
+        drop(std::os::unix::net::UnixListener::bind(&stale).expect("bind then drop"));
+        let checked = stale.clone();
+        let Err(error) = saved
+            .resolve_with_amaretto_socket(&[], Some(Harness::Amaretto), &|| Ok(checked.clone()))
+        else {
+            panic!("a stale socket file must not be attached to");
+        };
+        assert!(
+            error.to_string().contains(&stale.display().to_string()),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_relative_discovered_socket_path_is_refused() {
+        let directory = tempfile::tempdir().expect("temporary profile directory");
+        let (store, secrets) = open(directory.path());
+        let saved = SavedProfiles::with(store, secrets);
+        let Err(error) = saved.resolve_with_amaretto_socket(&[], Some(Harness::Amaretto), &|| {
+            Ok(std::path::PathBuf::from("relative/amaretto.sock"))
+        }) else {
+            panic!("a relative socket path must be refused");
+        };
+        let message = error.to_string();
+        assert!(message.contains("relative"), "{message}");
+        assert!(message.contains("relative/amaretto.sock"), "{message}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn discovered_amaretto_identity_is_stable_for_the_same_socket() {
+        let directory = tempfile::tempdir().expect("temporary profile directory");
+        let (store, secrets) = open(directory.path());
+        let saved = SavedProfiles::with(store, secrets);
+        let socket = directory.path().join("amaretto-daemon.sock");
+        let _listener = tokio::net::UnixListener::bind(&socket).expect("bind daemon socket");
+        let found = socket.clone();
+        let first = saved
+            .resolve_with_amaretto_socket(&[], Some(Harness::Amaretto), &|| Ok(found.clone()))
+            .expect("first discovery");
+        let second = saved
+            .resolve_with_amaretto_socket(&[], Some(Harness::Amaretto), &|| Ok(found.clone()))
+            .expect("second discovery");
+        assert_eq!(
+            first[0].server, second[0].server,
+            "repeat launches against the same daemon reuse one storage identity"
+        );
+        assert!(
+            super::PROBE_TIMEOUT >= std::time::Duration::from_secs(2),
+            "probe window stays generous"
+        );
+    }
     #[test]
     fn amaretto_socket_resolution_failure_keeps_the_guidance() {
         let directory = tempfile::tempdir().expect("temporary profile directory");
@@ -862,9 +1111,9 @@ mod saved_profile_tests {
             .expect("the live daemon is attached in place of the dead saved socket");
         assert_eq!(resolved.len(), 1);
         assert!(resolved[0].ephemeral, "the fallback persists nothing");
-        assert_ne!(
+        assert_eq!(
             resolved[0].server, amaretto,
-            "the connection is the daemon's"
+            "the saved profile keeps its identity on the live daemon, so its pins and drafts carry over"
         );
         assert_eq!(
             resolved[0].notice.as_deref(),

@@ -27,7 +27,7 @@ queue authorities, native goal routing, the review fallback and status policy
 reads. Live disposable OpenCode and Codex receipts were then added; they are
 recorded below, with the remaining unverified areas listed explicitly.
 
-Evidence added by this pass: `startup::tests::saved_profiles_select_by_name_and_family`,
+Evidence added by this pass: `cli::tests::saved_profiles_and_harness_are_explicit`,
 `service::tests::mixed_harness_rows_stay_independent_across_an_opencode_reconnect`,
 `requests::tests::*`, `app::tests::f4_lists_a_child_permission_and_dismissal_is_per_instance`,
 `queues::tests::*`, `app::tests::busy_enter_queues_and_f6_steers_explicitly`,
@@ -120,7 +120,7 @@ rows added or completed in this pass are fake-verified:
 | Bare `/effort` reuses the bounded model picker | `catalog::tests::bare_effort_unfolds_the_current_model_and_keeps_its_identity`, `app::tests::a_bare_effort_opens_the_existing_picker_on_the_current_model` |
 | Confirmed models are remembered per server | `app::tests::confirmed_models_are_remembered_per_server` |
 | `/diff turn` names the newest user message | `app::tests::diff_turn_uses_the_newest_user_message_boundary` |
-| Saved profiles select exact harnesses before registration | `startup::tests::saved_profiles_select_by_name_and_family` |
+| Saved profiles select exact harnesses before registration | `cli::tests::saved_profiles_and_harness_are_explicit` |
 | Mixed harness rows survive an OpenCode reconnect | `service::tests::mixed_harness_rows_stay_independent_across_an_opencode_reconnect` |
 | Request inbox reaches a dismissed, child or location request | `requests::tests::pending_lists_inactive_child_and_location_requests`, `app::tests::f4_lists_a_child_permission_and_dismissal_is_per_instance` |
 | Two queue authorities share a raw ID without colliding | `queues::tests::a_server_and_local_entry_keep_the_same_raw_id_distinct` |

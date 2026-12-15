@@ -105,7 +105,11 @@ pub struct CatalogPicker {
     epoch: identity::ConnectionEpoch,
     session_title: String,
     entries: Vec<PickerEntry>,
-    selected: usize,
+    /// The highlighted row, or none when the current model or agent is
+    /// not in the catalog. None is explicit: falling back to the first
+    /// entry would silently switch the user to an unrelated model when
+    /// they press Enter or cycle effort.
+    selected: Option<usize>,
     /// The query editor; the visible rows are its filter over `entries`.
     query: Editor,
     /// The model whose variants are unfolded under it, as (provider, id).
@@ -136,7 +140,11 @@ impl CatalogPicker {
             .catalog_for_location(location)
             .ok_or(PickerUnavailable::LocationCatalogMissing)?;
         let entries = entries_for(catalog, kind)?;
-        let selected = selected_entry(&entries, model, agent);
+        let has_current = match kind {
+            CatalogKind::Model => model.is_some(),
+            CatalogKind::Agent => agent.is_some(),
+        };
+        let selected = selected_entry(&entries, model, agent, has_current);
         let mut picker = Self {
             kind,
             scope: PickerScope::New(snapshot.server),
@@ -179,7 +187,16 @@ impl CatalogPicker {
             .ok_or(PickerUnavailable::LocationCatalogMissing)?;
 
         let entries = entries_for(catalog, kind)?;
-        let selected = selected_entry(&entries, summary.model.as_ref(), summary.agent.as_deref());
+        let has_current = match kind {
+            CatalogKind::Model => summary.model.is_some(),
+            CatalogKind::Agent => summary.agent.is_some(),
+        };
+        let selected = selected_entry(
+            &entries,
+            summary.model.as_ref(),
+            summary.agent.as_deref(),
+            has_current,
+        );
 
         let mut picker = Self {
             kind,
@@ -201,7 +218,7 @@ impl CatalogPicker {
     pub fn select_model(&mut self, model: &ModelRef) {
         let target = CatalogChoice::Model(model.clone());
         if let Some(index) = self.entries.iter().position(|entry| entry.choice == target) {
-            self.selected = index;
+            self.selected = Some(index);
             self.reveal();
         }
     }
@@ -211,20 +228,24 @@ impl CatalogPicker {
     /// override exactly as it does in the shared catalog.
     pub fn select_effort(&mut self, model: &ModelRef) {
         self.select_model(model);
-        if let Some(CatalogChoice::Model(selected)) =
-            self.entries.get(self.selected).map(|entry| &entry.choice)
+        if let Some(CatalogChoice::Model(selected)) = self
+            .selected
+            .and_then(|index| self.entries.get(index))
+            .map(|entry| &entry.choice)
         {
             self.unfolded = Some((selected.provider_id.clone(), selected.id.clone()));
         }
     }
 
     /// Whether the selected model has any variant rows at all. A model
-    /// with none (the common Amaretto and Codex shape) has no variant
-    /// picker to open and nothing for effort cycling to cycle.
+    /// with none has no variant picker to open and nothing for effort
+    /// cycling to cycle.
     #[must_use]
     pub fn selected_model_has_variants(&self) -> bool {
-        let Some(CatalogChoice::Model(current)) =
-            self.entries.get(self.selected).map(|entry| &entry.choice)
+        let Some(CatalogChoice::Model(current)) = self
+            .selected
+            .and_then(|index| self.entries.get(index))
+            .map(|entry| &entry.choice)
         else {
             return false;
         };
@@ -244,6 +265,11 @@ impl CatalogPicker {
     pub fn variants_refusal(&self) -> Option<&'static str> {
         if self.entries.is_empty() {
             return Some("No model is loaded yet, so there are no variants to choose.");
+        }
+        if self.selected.is_none() {
+            return Some(
+                "The current model is not in the catalog, so there is no variant to choose.",
+            );
         }
         if self.selected_model_has_variants() {
             None
@@ -269,8 +295,10 @@ impl CatalogPicker {
 
     /// Keeps the selected row visible: a chosen variant unfolds its model.
     fn reveal(&mut self) {
-        if let Some(CatalogChoice::Model(model)) =
-            self.entries.get(self.selected).map(|e| &e.choice)
+        if let Some(CatalogChoice::Model(model)) = self
+            .selected
+            .and_then(|index| self.entries.get(index))
+            .map(|e| &e.choice)
         {
             if model.variant.is_some() {
                 self.unfolded = Some((model.provider_id.clone(), model.id.clone()));
@@ -339,25 +367,33 @@ impl CatalogPicker {
     #[must_use]
     pub fn has_selection(&self) -> bool {
         let query = self.query_text();
-        self.visible(self.selected, &query)
+        self.selected
+            .is_some_and(|index| self.visible(index, &query))
     }
 
     /// After the query changes, keep the selected identity when it is still
     /// visible; otherwise select the first match, or none.
     fn reconcile_selection(&mut self) {
-        if self.has_selection() {
+        if self.has_selection() || self.selected.is_none() {
+            // No selection stays no selection: typing a filter must not
+            // invent one when the current choice is not in the catalog.
+            // The user picks explicitly with Up/Down.
             return;
         }
         let query = self.query_text();
         if let Some(first) = (0..self.entries.len()).find(|index| self.visible(*index, &query)) {
-            self.selected = first;
+            self.selected = Some(first);
             self.reveal();
         }
     }
 
     /// The default row of the selected entry's model.
     fn model_row(&self) -> Option<usize> {
-        let CatalogChoice::Model(current) = &self.entries.get(self.selected)?.choice else {
+        let CatalogChoice::Model(current) = &self
+            .selected
+            .and_then(|index| self.entries.get(index))?
+            .choice
+        else {
             return None;
         };
         self.entries.iter().position(|entry| {
@@ -376,14 +412,16 @@ impl CatalogPicker {
     /// the Shift+Tab agent cycle, which bypasses the picker's key gate.
     pub fn step(&mut self, delta: isize) {
         let shown = self.shown();
-        if shown.is_empty() {
+        // With no selection there is no "next" relative to the current
+        // choice, so cycling must not invent one; callers refuse.
+        let Some(selected) = self.selected else {
             return;
-        }
+        };
         let position = shown
             .iter()
-            .position(|index| *index == self.selected)
+            .position(|index| *index == selected)
             .unwrap_or(0);
-        self.selected = shown[stepped_index(position, shown.len(), delta)];
+        self.selected = Some(shown[stepped_index(position, shown.len(), delta)]);
         self.reveal();
     }
 
@@ -394,7 +432,9 @@ impl CatalogPicker {
             .iter()
             .map(|entry| entry.choice.clone())
             .collect::<Vec<_>>();
-        let Some(CatalogChoice::Model(current)) = choices.get(self.selected) else {
+        let Some(CatalogChoice::Model(current)) =
+            self.selected.and_then(|index| choices.get(index))
+        else {
             return;
         };
         let indices = variant_indices(&choices, current);
@@ -403,9 +443,9 @@ impl CatalogPicker {
         }
         let position = indices
             .iter()
-            .position(|index| *index == self.selected)
+            .position(|index| Some(*index) == self.selected)
             .unwrap_or(0);
-        self.selected = indices[stepped_index(position, indices.len(), delta)];
+        self.selected = Some(indices[stepped_index(position, indices.len(), delta)]);
         self.reveal();
     }
 
@@ -420,19 +460,22 @@ impl CatalogPicker {
         let shown = self.shown();
         match key.code {
             KeyCode::Up if !shown.is_empty() => {
-                let position = shown
-                    .iter()
-                    .position(|index| *index == self.selected)
-                    .unwrap_or(0);
-                self.selected = shown[stepped_index(position, shown.len(), -1)];
+                // From no selection, Up lands on the last row: an
+                // explicit user move picks a row, unlike the implicit
+                // first-entry fallback this replaced.
+                let position = match shown.iter().position(|index| Some(*index) == self.selected) {
+                    Some(position) => stepped_index(position, shown.len(), -1),
+                    None => shown.len() - 1,
+                };
+                self.selected = Some(shown[position]);
                 PickerAction::Moved
             }
             KeyCode::Down if !shown.is_empty() => {
-                let position = shown
-                    .iter()
-                    .position(|index| *index == self.selected)
-                    .unwrap_or(shown.len().saturating_sub(1));
-                self.selected = shown[stepped_index(position, shown.len(), 1)];
+                let position = match shown.iter().position(|index| Some(*index) == self.selected) {
+                    Some(position) => stepped_index(position, shown.len(), 1),
+                    None => 0,
+                };
+                self.selected = Some(shown[position]);
                 PickerAction::Moved
             }
             // → unfolds the selected model's variants; ← folds them away.
@@ -442,15 +485,15 @@ impl CatalogPicker {
                         self.unfolded = Some((model.provider_id.clone(), model.id.clone()));
                     }
                     let query = self.query_text();
-                    if self.selected == row && self.visible(row + 1, &query) {
-                        self.selected = row + 1;
+                    if self.selected == Some(row) && self.visible(row + 1, &query) {
+                        self.selected = Some(row + 1);
                     }
                 }
                 PickerAction::Moved
             }
             KeyCode::Left => {
                 if let Some(row) = self.model_row() {
-                    self.selected = row;
+                    self.selected = Some(row);
                 }
                 self.unfolded = None;
                 PickerAction::Moved
@@ -519,7 +562,7 @@ impl CatalogPicker {
         if !self.has_selection() {
             return None;
         }
-        let entry = self.entries.get(self.selected)?;
+        let entry = self.entries.get(self.selected?)?;
         match (&entry.choice, self.kind) {
             (CatalogChoice::Model(selected), CatalogKind::Model) => {
                 let model = catalog.models.loaded()?.iter().find(|model| {
@@ -589,14 +632,14 @@ impl CatalogPicker {
                     .max()
                     .unwrap_or(0)
                     .max(1);
-                let sel_pos = shown.iter().position(|i| *i == self.selected).unwrap_or(0);
+                let sel_pos = shown.iter().position(|i| Some(*i) == self.selected);
                 for (pos, i) in shown.iter().enumerate() {
                     let e = &self.entries[*i];
                     lines.push(crate::ui::list_row(
                         &crate::ui::Row {
                             label: &e.label,
                             detail: &e.detail,
-                            selected: pos == sel_pos,
+                            selected: sel_pos == Some(pos),
                             enabled: true,
                         },
                         label_width,
@@ -607,7 +650,11 @@ impl CatalogPicker {
         }
         let scroll = {
             let shown = self.shown();
-            shown.iter().position(|i| *i == self.selected).unwrap_or(0) + 1
+            shown
+                .iter()
+                .position(|i| Some(*i) == self.selected)
+                .unwrap_or(0)
+                + 1
         };
         crate::app::overlay::LinesContent {
             title: match self.kind {
@@ -638,9 +685,17 @@ fn model_entries(models: &[ModelInfo]) -> Vec<PickerEntry> {
             .unwrap_or(model.model_id());
         (model.provider_id.to_lowercase(), name.to_lowercase())
     });
+    let mut skipped_kinds: Vec<String> = Vec::new();
     for model in models {
         let id = model.model_id();
-        if !model.enabled || id.is_empty() || !model_kind_is_chat(model) {
+        if !model.enabled || id.is_empty() {
+            continue;
+        }
+        if !model_kind_is_chat(model) {
+            // A non-chat kind is a deliberate exclusion, but it must not
+            // be silent: a new or differently-spelled kind would
+            // otherwise empty the picker with no trace anywhere.
+            skipped_kinds.push(model.kind.clone().unwrap_or_default());
             continue;
         }
         let label = model
@@ -683,6 +738,13 @@ fn model_entries(models: &[ModelInfo]) -> Vec<PickerEntry> {
             });
         }
     }
+    if !skipped_kinds.is_empty() {
+        crate::log::append(&format!(
+            "catalog: skipped {} enabled models whose kind is not chat: {}",
+            skipped_kinds.len(),
+            skipped_kinds.join(", ")
+        ));
+    }
     entries
 }
 
@@ -706,7 +768,10 @@ fn agent_entries(agents: &[AgentInfo]) -> Vec<PickerEntry> {
 }
 
 fn model_kind_is_chat(model: &ModelInfo) -> bool {
-    model.kind.as_deref().is_none_or(|kind| kind == "chat")
+    model
+        .kind
+        .as_deref()
+        .is_none_or(|kind| kind.trim().eq_ignore_ascii_case("chat"))
 }
 
 fn stepped_index(selected: usize, len: usize, delta: isize) -> usize {
@@ -731,12 +796,21 @@ fn selected_entry(
     entries: &[PickerEntry],
     current_model: Option<&ModelRef>,
     current_agent: Option<&str>,
-) -> usize {
+    has_current: bool,
+) -> Option<usize> {
     let current = entries.iter().position(|entry| match &entry.choice {
         CatalogChoice::Model(model) => current_model == Some(model),
         CatalogChoice::Agent { id, .. } => current_agent == Some(id.as_str()),
     });
-    current.unwrap_or(0)
+    match current {
+        Some(index) => Some(index),
+        // There is a current choice and it is not in the catalog: say
+        // so with no selection instead of landing on the first entry.
+        None if has_current => None,
+        // Nothing is current yet (a blank session's first pick): the
+        // first entry is the neutral starting row.
+        None => (!entries.is_empty()).then_some(0),
+    }
 }
 
 fn safe_text(text: &str) -> String {
@@ -807,6 +881,61 @@ mod tests {
     }
 
     #[test]
+    fn model_kinds_match_case_insensitively_and_non_chat_kinds_are_excluded() {
+        let wire: Vec<protocol_v2::ModelInfo> = serde_json::from_str(
+            r#"[{"modelID": "a", "providerID": "p", "name": "Alpha", "type": "Chat"}, {"modelID": "b", "providerID": "p", "name": "Beta", "type": "CHAT"}, {"modelID": "c", "providerID": "p", "name": "Gamma", "type": "chat"}, {"modelID": "d", "providerID": "p", "name": "Delta", "type": "embedding"}, {"modelID": "e", "providerID": "p", "name": "Echo"}]"#,
+        )
+        .expect("models");
+        let models: Vec<_> = wire.iter().map(backend_opencode::model_info).collect();
+        let ids: Vec<String> = super::model_entries(&models)
+            .into_iter()
+            .filter_map(|entry| match entry.choice {
+                CatalogChoice::Model(model) => Some(model.id),
+                CatalogChoice::Agent { .. } => None,
+            })
+            .collect();
+        assert_eq!(
+            ids,
+            ["a", "b", "e", "c"],
+            "only the embedding kind is excluded"
+        );
+    }
+
+    #[test]
+    fn a_current_choice_missing_from_the_catalog_selects_nothing() {
+        let wire: Vec<protocol_v2::ModelInfo> = serde_json::from_str(
+            r#"[{"modelID": "a", "providerID": "p", "name": "Alpha", "type": "chat"}, {"modelID": "b", "providerID": "p", "name": "Beta", "type": "chat"}]"#,
+        )
+        .expect("models");
+        let models: Vec<_> = wire.iter().map(backend_opencode::model_info).collect();
+        let entries = super::model_entries(&models);
+        let missing = harness_api::ModelRef {
+            id: "gone".to_owned(),
+            provider_id: "p".to_owned(),
+            variant: None,
+        };
+        assert_eq!(
+            super::selected_entry(&entries, Some(&missing), None, true),
+            None,
+            "a current choice outside the catalog must not fall back to the first entry"
+        );
+        let present = harness_api::ModelRef {
+            id: "b".to_owned(),
+            provider_id: "p".to_owned(),
+            variant: None,
+        };
+        assert_eq!(
+            super::selected_entry(&entries, Some(&present), None, true),
+            Some(1),
+            "a present current choice is selected exactly"
+        );
+        assert_eq!(
+            super::selected_entry(&entries, None, None, false),
+            Some(0),
+            "with nothing current yet, the first entry is the neutral start"
+        );
+    }
+    #[test]
     fn variants_fold_under_their_model_until_unfolded() {
         let wire: Vec<protocol_v2::ModelInfo> = serde_json::from_str(
             r#"[
@@ -825,12 +954,15 @@ mod tests {
             epoch: identity::ConnectionEpoch::default(),
             session_title: String::new(),
             entries,
-            selected: 0,
+            selected: Some(0),
             query: crate::editor::Editor::new(),
             unfolded: None,
         };
         let key = |code| crossterm::event::KeyEvent::from(code);
-        let chosen = |picker: &super::CatalogPicker| match &picker.entries[picker.selected].choice {
+        let chosen = |picker: &super::CatalogPicker| match &picker.entries
+            [picker.selected.expect("a selection")]
+        .choice
+        {
             CatalogChoice::Model(model) => (model.id.clone(), model.variant.clone()),
             CatalogChoice::Agent { .. } => unreachable!(),
         };
@@ -911,14 +1043,14 @@ mod tests {
             epoch: identity::ConnectionEpoch::default(),
             session_title: String::new(),
             entries: super::model_entries(&models),
-            selected: 0,
+            selected: Some(0),
             query: crate::editor::Editor::new(),
             unfolded: None,
         }
     }
 
     fn chosen(picker: &super::CatalogPicker) -> (String, Option<String>) {
-        match &picker.entries[picker.selected].choice {
+        match &picker.entries[picker.selected.expect("a test selection")].choice {
             CatalogChoice::Model(model) => (model.id.clone(), model.variant.clone()),
             CatalogChoice::Agent { .. } => unreachable!(),
         }
