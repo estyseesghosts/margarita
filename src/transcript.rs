@@ -693,23 +693,28 @@ impl TranscriptView {
         }
         let mut target_edit = false;
         let mut edit_groups: BTreeSet<TranscriptItemId> = BTreeSet::new();
+        let mut known_groups: BTreeSet<TranscriptItemId> = BTreeSet::new();
         for row_index in 0..self.state.ids().len() {
             let Some(row) = self.state.row(row_index) else {
                 continue;
             };
             for segment in blocks::segments(&row.children, blocks::Mode::Compact) {
-                if !segment.edit {
-                    continue;
-                }
                 let group_id = row.children[segment.range.start].id.clone();
-                if group_id == id {
-                    target_edit = true;
+                known_groups.insert(group_id.clone());
+                if segment.edit {
+                    if group_id == id {
+                        target_edit = true;
+                    }
+                    edit_groups.insert(group_id);
                 }
-                edit_groups.insert(group_id);
             }
         }
         self.expanded_groups.insert(id.clone());
         if target_edit {
+            // Opening a diff group collapses nothing current, but ids
+            // that no longer name a segment are swept either way.
+            self.expanded_groups
+                .retain(|group_id| group_id == &id || known_groups.contains(group_id));
             return;
         }
         self.expanded_groups
@@ -753,8 +758,10 @@ impl TranscriptView {
         true
     }
 
-    /// The group `page_children` acts on: the first expanded segment at
-    /// or after the anchor row, else the last expanded segment overall.
+    /// The group `page_children` acts on: the first expanded segment
+    /// with more than one page at or after the anchor row, else the last
+    /// such segment overall. Single-page segments are skipped so an
+    /// expanded multipage group behind one stays reachable.
     fn paging_target(
         &self,
         anchor_index: usize,
@@ -764,8 +771,10 @@ impl TranscriptView {
             blocks::segments(&row.children, blocks::Mode::Compact)
                 .into_iter()
                 .find(|segment| {
-                    self.expanded_groups
-                        .contains(&row.children[segment.range.start].id)
+                    segment.range.len() > CHILD_PAGE_SIZE
+                        && self
+                            .expanded_groups
+                            .contains(&row.children[segment.range.start].id)
                 })
                 .map(|segment| {
                     (
@@ -1397,32 +1406,34 @@ impl TranscriptView {
                 child.status == ItemStatus::Running
                     && projection::classify(&child.name) == ToolCategory::Shell
             });
-        // One Context serves every segment on the row, so the key carries
-        // each painted segment's page, in segment order.
-        let child_pages: Vec<(TranscriptItemId, Option<usize>)> =
-            blocks::segments(&row.children, context.mode)
-                .iter()
-                .map(|segment| {
-                    let group_id = row.children[segment.range.start].id.clone();
-                    let page = self.child_pages.get(&group_id).copied();
-                    (group_id, page)
-                })
-                .collect();
         // The complete cache key covers every Context input that can change
-        // the layout. The lookup runs before any content work (including
-        // sanitize) for cacheable rows.
-        let cache_key = LayoutCacheKey {
-            id: row.id.clone(),
-            revision: row.content_rev,
-            width,
-            detailed: self.detailed,
-            child_pages,
-            shell_size,
-            background_hint: context.background_hint,
-            reduced_motion: self.reduced_motion,
-        };
-        if cacheable {
-            if let Some(lines) = self.layout_cache.borrow_mut().get(&cache_key) {
+        // the layout. It is built only on the cacheable path so a hit stays
+        // cheap; the lookup still runs before any content work (including
+        // sanitize). One Context serves every segment on the row, so the
+        // key carries each painted segment's page, in segment order.
+        let cache_key = cacheable.then(|| {
+            let child_pages: Vec<(TranscriptItemId, Option<usize>)> =
+                blocks::segments(&row.children, context.mode)
+                    .iter()
+                    .map(|segment| {
+                        let group_id = row.children[segment.range.start].id.clone();
+                        let page = self.child_pages.get(&group_id).copied();
+                        (group_id, page)
+                    })
+                    .collect();
+            LayoutCacheKey {
+                id: row.id.clone(),
+                revision: row.content_rev,
+                width,
+                detailed: self.detailed,
+                child_pages,
+                shell_size,
+                background_hint: context.background_hint,
+                reduced_motion: self.reduced_motion,
+            }
+        });
+        if let Some(cache_key) = &cache_key {
+            if let Some(lines) = self.layout_cache.borrow_mut().get(cache_key) {
                 return lines;
             }
         }
@@ -1465,10 +1476,12 @@ impl TranscriptView {
             length
         };
         let lines = Arc::from(lines);
-        if cacheable && length <= MAX_CACHED_ROW_BYTES {
-            self.layout_cache
-                .borrow_mut()
-                .insert(cache_key, Arc::clone(&lines));
+        if length <= MAX_CACHED_ROW_BYTES {
+            if let Some(cache_key) = cache_key {
+                self.layout_cache
+                    .borrow_mut()
+                    .insert(cache_key, Arc::clone(&lines));
+            }
         }
         lines
     }
@@ -5017,6 +5030,77 @@ line two"
         assert_eq!(view.child_pages.get(&group_id), Some(&0));
         let first = rendered(&view.row_lines(0, 80));
         assert!(first.contains("page 1/3"), "{first}");
+    }
+
+    #[test]
+    fn paging_skips_single_page_groups_to_reach_a_multipage_diff_group() {
+        let key = session("ses_a");
+        let mut children = read_range("a", 0, 3);
+        children.push(failed_bash("f1"));
+        for index in 0..15 {
+            let mut entry = child(
+                &format!("e{index:02}"),
+                &format!("Edit e{index:02}.rs"),
+                ItemStatus::Completed,
+            );
+            entry.name = "edit".to_owned();
+            children.push(entry);
+        }
+        let full = conversation_items(key, vec![group_item("g", children)]);
+        let mut view = TranscriptView::new();
+        view.apply(Some(&full), false, &[]);
+        view.expanded_groups
+            .insert(TranscriptItemId::from_encoded("a00"));
+        view.expanded_groups
+            .insert(TranscriptItemId::from_encoded("e00"));
+
+        assert!(view.page_children(1));
+        assert_eq!(
+            view.child_pages.get(&TranscriptItemId::from_encoded("e00")),
+            Some(&1)
+        );
+        let text = rendered(&view.row_lines(0, 80));
+        assert!(
+            text.contains("showing 5 of 15 nested calls · page 2/2"),
+            "{text}"
+        );
+        assert!(text.contains("Edit(e10.rs)"), "{text}");
+        assert!(text.contains("file-a00.rs"), "{text}");
+    }
+
+    #[test]
+    fn opening_a_group_sweeps_stale_expanded_ids_on_both_paths() {
+        let key = session("ses_a");
+        let mut children = read_range("a", 0, 3);
+        children.push(failed_bash("f1"));
+        for id in ["e1", "e2"] {
+            let mut entry = child(id, &format!("Edit {id}.rs"), ItemStatus::Completed);
+            entry.name = "edit".to_owned();
+            children.push(entry);
+        }
+        let full = conversation_items(key, vec![group_item("g", children)]);
+        let mut view = TranscriptView::new();
+        view.apply(Some(&full), false, &[]);
+        let expanded = |view: &TranscriptView| -> Vec<String> {
+            view.expanded_groups
+                .iter()
+                .map(|id| id.to_string())
+                .collect()
+        };
+
+        // Diff path: opening the diff group sweeps the stale id while
+        // collapsing nothing current.
+        view.expanded_groups
+            .insert(TranscriptItemId::from_encoded("ghost"));
+        assert!(view.toggle_hit(super::Hit::Group(TranscriptItemId::from_encoded("e1"))));
+        assert_eq!(expanded(&view), ["e1"]);
+
+        // Ordinary path: opening the ordinary group also sweeps stale
+        // ids and keeps the expanded diff group.
+        view.expanded_groups
+            .insert(TranscriptItemId::from_encoded("ghost2"));
+        assert!(view.toggle_hit(super::Hit::Group(TranscriptItemId::from_encoded("a00"))));
+        assert_eq!(expanded(&view), ["a00", "e1"]);
     }
 
     #[test]

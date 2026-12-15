@@ -57,12 +57,10 @@ pub(super) struct Context<'a> {
     /// Calls the user opened.
     pub tools: &'a BTreeSet<TranscriptItemId>,
     /// Selected nested-child page per folded group, keyed by the group's
-    /// first call, when the user paged explicitly with `[`/`]`. No entry
-    /// keeps the default page (first page holding a running call, else
-    /// page 0).
-    /// explicitly with `[`/`]`. `None` keeps the default page (first page
-    /// holding a running call, else page 0; failed calls never reach a
-    /// group page — `is_foldable` excludes them and they paint standalone).
+    /// first call, when the user paged explicitly with `[`/`]`. A group
+    /// with no entry keeps its default page: the first page holding a
+    /// running call, else page 0. Failed calls never reach a group page
+    /// — `is_foldable` excludes them and they paint standalone.
     pub child_pages: &'a BTreeMap<TranscriptItemId, usize>,
     /// Whether the live shell call has run long enough to be backgrounded.
     pub background_hint: bool,
@@ -239,6 +237,10 @@ pub(super) fn locally_expanded(row: &PresentationRow, context: &Context<'_>) -> 
 #[derive(Clone, Debug)]
 pub(super) struct Segment {
     pub range: std::ops::Range<usize>,
+    /// Edit flag of the first constituent run. A merged group takes its
+    /// first run's class, so a read-first group that also contains edits
+    /// is ordinary for the accordion; only a group whose first run is an
+    /// edit run counts as a diff group.
     pub edit: bool,
 }
 
