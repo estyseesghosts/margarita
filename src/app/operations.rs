@@ -62,6 +62,7 @@ use super::RevertStep;
 
 use super::Route;
 use super::Settling;
+use super::SettlingKind;
 
 /// Why turn removal cannot open under one reported history-revert
 /// capability state, when it cannot. Ready and unproven both pass: the
@@ -1027,8 +1028,8 @@ impl App {
         self.settling.insert(
             task,
             Settling {
-                session: session.clone(),
-                compaction,
+                session: Some(session.clone()),
+                kind: SettlingKind::Draft { compaction },
             },
         );
         self.mark_pending(session);
@@ -1361,7 +1362,7 @@ impl App {
         };
         let access = service.coordinator().session_access(&session)?;
         self.loading_older = true;
-        effects.spawn(async move {
+        let task = effects.spawn(async move {
             let text = match access.load_older().await {
                 Ok(runtime::HistoryOutcome::Loaded { added, more }) => {
                     let suffix = if more { " · more available" } else { "" };
@@ -1375,6 +1376,13 @@ impl App {
             };
             Completion::OlderLoaded { session, text }
         });
+        self.settling.insert(
+            task.id(),
+            Settling {
+                session: None,
+                kind: SettlingKind::LoadingOlder,
+            },
+        );
         Ok(())
     }
 

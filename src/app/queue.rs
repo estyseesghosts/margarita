@@ -25,6 +25,8 @@ use tokio::task::JoinSet;
 use super::App;
 use super::Completion;
 use super::Route;
+use super::Settling;
+use super::SettlingKind;
 use crate::queues::QueueAuthority;
 use crate::queues::QueueIdentity;
 use crate::queues::QueueProjection;
@@ -359,7 +361,7 @@ impl App {
             .coordinator_mut()
             .prepare_queue_mutation(&session, mutation)?;
         self.queue_pending = true;
-        effects.spawn(async move {
+        let task = effects.spawn(async move {
             let (text, recalled) = match prepared.dispatch().await.result {
                 Ok(InboxMutationOutcome::Succeeded) if recalled.is_some() => {
                     (super::Notice::info(String::new()), recalled)
@@ -383,6 +385,13 @@ impl App {
                 recalled,
             }
         });
+        self.settling.insert(
+            task.id(),
+            Settling {
+                session: None,
+                kind: SettlingKind::Queue,
+            },
+        );
         Ok(())
     }
 
@@ -412,7 +421,7 @@ impl App {
             .cloned()
             .context("the harness is not attached")?;
         self.queue_pending = true;
-        effects.spawn(async move {
+        let task = effects.spawn(async move {
             let text = match handle.queue(target, request).await {
                 Ok(Ok(_queue)) => super::Notice::info("Queue updated".to_owned()),
                 Ok(Err(reason)) => super::Notice::error(format!("Queue update failed · {reason}")),
@@ -424,6 +433,13 @@ impl App {
                 recalled: None,
             }
         });
+        self.settling.insert(
+            task.id(),
+            Settling {
+                session: None,
+                kind: SettlingKind::Queue,
+            },
+        );
         Ok(())
     }
 
@@ -455,7 +471,7 @@ impl App {
             .context("the harness is not attached")?;
         let scope = crate::draft_store::scope(&session);
         self.queue_pending = true;
-        effects.spawn(async move {
+        let task = effects.spawn(async move {
             match scope
                 .recall_local_queue_entry(&handle, target, id, revision)
                 .await
@@ -487,6 +503,13 @@ impl App {
                 },
             }
         });
+        self.settling.insert(
+            task.id(),
+            Settling {
+                session: None,
+                kind: SettlingKind::Queue,
+            },
+        );
         Ok(())
     }
 }

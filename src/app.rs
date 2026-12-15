@@ -422,8 +422,25 @@ struct Draft {
 /// The session a settling dispatch holds pending, and whether it is a
 /// compaction request (which also holds `compaction_requests`).
 struct Settling {
-    session: SessionKey,
-    compaction: bool,
+    session: Option<SessionKey>,
+    kind: SettlingKind,
+}
+
+/// What a spawned task holds while it runs, so a task that dies without
+/// a completion releases exactly that instead of wedging the flag.
+enum SettlingKind {
+    /// A prompt/command dispatch holding its draft (and, for
+    /// compaction, the session's compaction request).
+    Draft { compaction: bool },
+    /// Session creation in flight (`creating`).
+    Creating,
+    /// A queue mutation in flight (`queue_pending`).
+    Queue,
+    /// A permission/form reply in flight for its session
+    /// (`interaction_pending`).
+    Interaction,
+    /// An older-history page load in flight (`loading_older`).
+    LoadingOlder,
 }
 
 struct NewDraft {
@@ -1708,14 +1725,21 @@ impl App {
     /// (aborted effects), anything else is logged and surfaced without
     /// closing the UI.
     fn task_failed(&mut self, error: tokio::task::JoinError) {
-        // A dead dispatch never sends its completion, so release the draft
-        // here; otherwise Enter stays silent until restart.
-        if let Some(Settling {
-            session,
-            compaction,
-        }) = self.settling.remove(&error.id())
-        {
-            self.release_settling(&session, compaction);
+        // A dead dispatch never sends its completion, so release what it
+        // held here; otherwise its guard flag stays set until restart.
+        if let Some(Settling { session, kind }) = self.settling.remove(&error.id()) {
+            match (kind, &session) {
+                (SettlingKind::Draft { compaction }, Some(session)) => {
+                    self.release_settling(session, compaction);
+                }
+                (SettlingKind::Creating, _) => self.creating = false,
+                (SettlingKind::Queue, _) => self.queue_pending = false,
+                (SettlingKind::Interaction, Some(session)) => {
+                    self.interaction_pending.remove(session);
+                }
+                (SettlingKind::LoadingOlder, _) => self.loading_older = false,
+                _ => {}
+            }
         }
         if error.is_cancelled() {
             return;
@@ -2921,13 +2945,20 @@ impl App {
                     .unwrap_or_default(),
             );
             self.creating = true;
-            effects.spawn(async move {
+            let task = effects.spawn(async move {
                 Completion::Created {
                     result: prepared.dispatch().await,
                     intent,
                     draft,
                 }
             });
+            self.settling.insert(
+                task.id(),
+                Settling {
+                    session: None,
+                    kind: SettlingKind::Creating,
+                },
+            );
             return Ok(());
         }
         if self.overview_focused {
@@ -3555,12 +3586,20 @@ impl App {
                     self.interaction_pending.insert(session.clone());
                     self.close_overlay();
                     self.requests.close();
-                    effects.spawn(async move {
+                    let guard_session = session.clone();
+                    let task = effects.spawn(async move {
                         Completion::Interaction {
                             session,
                             result: prepared.dispatch().await,
                         }
                     });
+                    self.settling.insert(
+                        task.id(),
+                        Settling {
+                            session: Some(guard_session),
+                            kind: SettlingKind::Interaction,
+                        },
+                    );
                 } else if let Some(form) = &location_view {
                     let prepared = service
                         .coordinator_mut()
@@ -3568,12 +3607,20 @@ impl App {
                     self.interaction_pending.insert(session.clone());
                     self.close_overlay();
                     self.requests.close();
-                    effects.spawn(async move {
+                    let guard_session = session.clone();
+                    let task = effects.spawn(async move {
                         Completion::Interaction {
                             session,
                             result: prepared.dispatch().await,
                         }
                     });
+                    self.settling.insert(
+                        task.id(),
+                        Settling {
+                            session: Some(guard_session),
+                            kind: SettlingKind::Interaction,
+                        },
+                    );
                 }
             }
             QuestionAction::SubmitRequested
@@ -3612,24 +3659,40 @@ impl App {
                         .prepare_form_reply(&displayed, captured, answer)?;
                     self.interaction_pending.insert(session.clone());
                     self.notice_info("Submitting answer…");
-                    effects.spawn(async move {
+                    let guard_session = session.clone();
+                    let task = effects.spawn(async move {
                         Completion::Interaction {
                             session,
                             result: prepared.dispatch().await,
                         }
                     });
+                    self.settling.insert(
+                        task.id(),
+                        Settling {
+                            session: Some(guard_session),
+                            kind: SettlingKind::Interaction,
+                        },
+                    );
                 } else if let Some(form) = &location_view {
                     let prepared = service
                         .coordinator_mut()
                         .prepare_location_form_reply(form, answer)?;
                     self.interaction_pending.insert(session.clone());
                     self.notice_info("Submitting answer…");
-                    effects.spawn(async move {
+                    let guard_session = session.clone();
+                    let task = effects.spawn(async move {
                         Completion::Interaction {
                             session,
                             result: prepared.dispatch().await,
                         }
                     });
+                    self.settling.insert(
+                        task.id(),
+                        Settling {
+                            session: Some(guard_session),
+                            kind: SettlingKind::Interaction,
+                        },
+                    );
                 }
             }
             _ => {}
@@ -3781,12 +3844,20 @@ impl App {
         self.interaction_pending.insert(session.clone());
         self.close_overlay();
         self.requests.close();
-        effects.spawn(async move {
+        let guard_session = session.clone();
+        let task = effects.spawn(async move {
             Completion::Interaction {
                 session,
                 result: prepared.dispatch().await,
             }
         });
+        self.settling.insert(
+            task.id(),
+            Settling {
+                session: Some(guard_session),
+                kind: SettlingKind::Interaction,
+            },
+        );
         Ok(())
     }
 }
@@ -7956,6 +8027,70 @@ mod tests {
             app.notice
         );
         service.shutdown().await.expect("shut down fixture client");
+    }
+
+    #[tokio::test]
+    async fn a_dead_guarded_task_releases_its_flag() {
+        let mut app = App::new(None, None);
+        let session = SessionKey::new(
+            ServerId::new(),
+            SessionId::try_new("ses_guard").expect("fixture id"),
+        );
+        // Each guard flag, released by a panicking task registered in
+        // the settling ledger the way the dispatch sites register it.
+        let cases: [(&str, super::SettlingKind, Option<SessionKey>); 4] = [
+            ("creating", super::SettlingKind::Creating, None),
+            ("queue", super::SettlingKind::Queue, None),
+            (
+                "interaction",
+                super::SettlingKind::Interaction,
+                Some(session.clone()),
+            ),
+            ("older", super::SettlingKind::LoadingOlder, None),
+        ];
+        for (name, kind, case_session) in cases {
+            app.creating = true;
+            app.queue_pending = true;
+            app.loading_older = true;
+            if let Some(case_session) = &case_session {
+                app.interaction_pending.insert(case_session.clone());
+            }
+            let mut effects: JoinSet<Completion> = JoinSet::new();
+            let task = effects.spawn(async move {
+                panic!("guarded dispatch died");
+                #[allow(unreachable_code)]
+                Completion::OlderLoaded {
+                    session: SessionKey::new(
+                        ServerId::new(),
+                        SessionId::try_new("ses_guard").expect("fixture id"),
+                    ),
+                    text: super::Notice::info(String::new()),
+                }
+            });
+            app.settling.insert(
+                task.id(),
+                super::Settling {
+                    session: case_session,
+                    kind,
+                },
+            );
+            let Some(Err(error)) = effects.join_next_with_id().await else {
+                panic!("the panicking task fails its join");
+            };
+            app.task_failed(error);
+            match name {
+                "creating" => assert!(!app.creating, "creating released"),
+                "queue" => assert!(!app.queue_pending, "queue_pending released"),
+                "interaction" => {
+                    assert!(
+                        !app.interaction_pending.contains(&session),
+                        "interaction_pending released"
+                    );
+                }
+                _ => assert!(!app.loading_older, "loading_older released"),
+            }
+            assert!(app.settling.is_empty(), "the failed task is forgotten");
+        }
     }
 
     #[tokio::test]
