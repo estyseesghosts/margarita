@@ -107,6 +107,10 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Command> {
     let mut harness = None;
     let mut pair = None;
     let mut unpair = None;
+    // Help and version are recorded, not returned, so the rest of the
+    // command line is still parsed and validated before they are honored.
+    // The first one named wins, matching the old short-circuit order.
+    let mut shortcut: Option<Command> = None;
 
     while let Some(arg) = args.next() {
         if arg == "--" {
@@ -127,8 +131,16 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Command> {
         };
 
         match flag {
-            "--help" | "-h" if inline.is_none() => return Ok(Command::Help),
-            "--version" | "-v" if inline.is_none() => return Ok(Command::Version),
+            "--help" | "-h" if inline.is_none() => {
+                if shortcut.is_none() {
+                    shortcut = Some(Command::Help);
+                }
+            }
+            "--version" | "-v" if inline.is_none() => {
+                if shortcut.is_none() {
+                    shortcut = Some(Command::Version);
+                }
+            }
             "--server" => set_once(&mut server, value()?, flag)?,
             "--cwd" => set_once(&mut directory, value()?, flag)?,
             "--resume" | "-r" => set_once(&mut resume, SessionId::try_new(value()?)?, flag)?,
@@ -157,6 +169,7 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Command> {
     let saved = !profiles.is_empty() || harness.is_some();
 
     // Standalone lifecycle commands: they touch no terminal, target or prompt.
+    let mut standalone: Option<Command> = None;
     if let Some(input) = pair {
         ensure!(
             unpair.is_none() && !saved && server.is_none() && additional.is_empty(),
@@ -173,12 +186,11 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Command> {
                 && directory.is_none(),
             "--pair does not take a target, model or prompt"
         );
-        return Ok(Command::Pair {
+        standalone = Some(Command::Pair {
             input,
             security: security.unwrap_or(TransportSecurity::TlsOnly),
         });
-    }
-    if let Some(name) = unpair {
+    } else if let Some(name) = unpair {
         ensure!(
             !saved && server.is_none() && additional.is_empty(),
             "--unpair cannot be combined with a profile or endpoint"
@@ -194,7 +206,7 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Command> {
                 && directory.is_none(),
             "--unpair does not take a target, model or prompt"
         );
-        return Ok(Command::Unpair { name });
+        standalone = Some(Command::Unpair { name });
     }
 
     ensure!(
@@ -269,8 +281,8 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Command> {
 
     let target = if overview.is_some() {
         ensure!(
-            prompt.is_none() && resume.is_none() && continue_last.is_none(),
-            "--overview conflicts with a prompt, --resume or --continue"
+            prompt.is_none() && resume.is_none() && continue_last.is_none() && model.is_none(),
+            "--overview conflicts with a prompt, --resume, --continue or --model"
         );
         Target::Overview
     } else if let Some(id) = resume {
@@ -285,6 +297,14 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Command> {
         (Some(()), None) => Mode::Text,
         (None, None) => Mode::Interactive,
     };
+    // Only now, after every validation above, are shortcuts and standalone
+    // lifecycle commands honored.
+    if let Some(shortcut) = shortcut {
+        return Ok(shortcut);
+    }
+    if let Some(standalone) = standalone {
+        return Ok(standalone);
+    }
     Ok(Command::Run(Launch {
         target,
         mode,
@@ -405,6 +425,8 @@ mod tests {
             vec!["--profile", "a", "--profile", "b", "-r", "ses_a"],
             vec!["--pair", "https://host/auth/connect/x", "prompt"],
             vec!["--unpair", "a", "-m", "a/b"],
+            vec!["--overview", "-m", "a/b"],
+            vec!["--overview", "--model=a/b"],
         ] {
             assert!(
                 parse(args.iter().map(|arg| (*arg).to_owned())).is_err(),
@@ -413,6 +435,33 @@ mod tests {
         }
     }
 
+    #[test]
+    fn help_and_version_are_honored_only_after_validation() {
+        assert!(matches!(
+            parse(["--help"].iter().map(|arg| (*arg).to_owned())),
+            Ok(Command::Help)
+        ));
+        assert!(matches!(
+            parse(["prompt", "--version"].iter().map(|arg| (*arg).to_owned())),
+            Ok(Command::Version)
+        ));
+        // The first shortcut named wins.
+        assert!(matches!(
+            parse(["--version", "--help"].iter().map(|arg| (*arg).to_owned())),
+            Ok(Command::Version)
+        ));
+        for args in [
+            vec!["--print", "--help"],
+            vec!["--help", "--bogus"],
+            vec!["--bogus", "--help"],
+            vec!["--help", "--json", "prompt"],
+        ] {
+            assert!(
+                parse(args.iter().map(|arg| (*arg).to_owned())).is_err(),
+                "accepted {args:?}"
+            );
+        }
+    }
     #[test]
     fn saved_profiles_and_harness_are_explicit() {
         let request = launch(&["--profile", "Work", "--harness", "codex", "my prompt"]);

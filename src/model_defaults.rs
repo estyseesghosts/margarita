@@ -84,6 +84,36 @@ pub(crate) fn decode(stored: Option<&str>) -> Option<SessionPreference> {
         .and_then(|record| record.value)
 }
 
+/// What one stored slot holds, kept apart so corruption is not read as
+/// the absence of a pin.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum DecodedPin {
+    /// Nothing stored, or a cleared tombstone.
+    Absent,
+    /// A readable pin.
+    Pinned(SessionPreference),
+    /// A stored record that does not decode. Clear can remove it.
+    Unreadable,
+}
+
+/// Reads a pin as a tri-state, including pre-revision records.
+pub(crate) fn decode_state(stored: Option<&str>) -> DecodedPin {
+    let Some(stored) = stored else {
+        return DecodedPin::Absent;
+    };
+    match PinRecord::decode(stored) {
+        Some(record) => record.value.map_or(DecodedPin::Absent, DecodedPin::Pinned),
+        None => DecodedPin::Unreadable,
+    }
+}
+
+/// A cleared-pin tombstone record, for replacing an unreadable slot.
+/// A normal clear cannot do this: the shared writer treats an
+/// undecodable record as already clear and writes nothing.
+pub(crate) fn cleared_record() -> String {
+    "{\"revision\":1,\"value\":null}".to_owned()
+}
+
 /// The provider-qualified spelling used in notices.
 pub(crate) fn format_model(model: &ModelRef) -> String {
     match &model.variant {
@@ -94,8 +124,11 @@ pub(crate) fn format_model(model: &ModelRef) -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::cleared_record;
+    use super::decode_state;
     use super::format_model;
     use super::parse;
+    use super::DecodedPin;
     use super::DefaultScope;
     use super::ModelDefaultAction;
     use harness_api::ModelRef;
@@ -128,6 +161,27 @@ mod tests {
         assert_eq!(parse("  "), Some(ModelDefaultAction::Show));
     }
 
+    #[test]
+    fn corrupt_records_are_distinct_from_no_pin() {
+        assert_eq!(decode_state(None), DecodedPin::Absent);
+        assert_eq!(decode_state(Some("{not json")), DecodedPin::Unreadable);
+        assert_eq!(
+            decode_state(Some(&cleared_record())),
+            DecodedPin::Absent,
+            "the record that replaces corruption reads as cleared"
+        );
+        let preference = client_core::SessionPreference {
+            model: Some(ModelRef {
+                id: "deepseek-4.1".to_owned(),
+                provider_id: "opencode".to_owned(),
+                variant: None,
+            }),
+            agent: None,
+        };
+        let stored = client_core::model_choice::write_pin(None, Some(preference.clone()))
+            .expect("a pin record is written");
+        assert_eq!(decode_state(Some(&stored)), DecodedPin::Pinned(preference));
+    }
     #[test]
     fn a_pin_notice_names_the_provider_and_variant() {
         let model = ModelRef {

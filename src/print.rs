@@ -83,32 +83,36 @@ pub async fn run(
         Ok::<_, anyhow::Error>(session)
     })
     .await
-    .context("timed out opening the session")??;
+    .context(opening_timeout_message())??;
 
     if let (true, Some(model)) = (existing, model) {
-        service
+        let prepared = service
             .coordinator_mut()
-            .prepare_switch_model(&session, model)?
-            .dispatch()
+            .prepare_switch_model(&session, model)?;
+        tokio::time::timeout(SETUP_TIMEOUT, prepared.dispatch())
             .await
+            .context(
+                "switching to the requested model timed out; whether it was applied is uncertain; check the session before retrying",
+            )?
             .result?
             .map_err(anyhow::Error::msg)
             .context("switch to the requested model")?;
     }
 
-    let outcome = service
-        .coordinator_mut()
-        .prepare_prompt(
-            &session,
-            ComposerAction::Send,
-            prompt.clone(),
-            PromptDraft {
-                text: prompt,
-                ..PromptDraft::default()
-            },
-        )?
-        .dispatch()
+    let prepared = service.coordinator_mut().prepare_prompt(
+        &session,
+        ComposerAction::Send,
+        prompt.clone(),
+        PromptDraft {
+            text: prompt,
+            ..PromptDraft::default()
+        },
+    )?;
+    let outcome = tokio::time::timeout(SETUP_TIMEOUT, prepared.dispatch())
         .await
+        .context(
+            "sending the prompt timed out; whether it was admitted is uncertain; check the session before sending again",
+        )?
         .result?;
     let message = match outcome {
         SubmissionOutcome::Accepted { inbox, .. } => inbox.id,
@@ -122,15 +126,13 @@ pub async fn run(
         loop {
             let snapshot = updates.borrow_and_update().clone();
             if snapshot.status == ConnectionStatus::Ready {
-                if snapshot
-                    .permissions
-                    .iter()
-                    .any(|request| !request.stale && request.target.session() == &session)
-                    || snapshot
-                        .forms
-                        .iter()
-                        .any(|request| !request.stale && request.target.session() == &session)
-                {
+                if snapshot.permissions.iter().any(|request| {
+                    !request.stale
+                        && is_self_or_descendant(request.target.session(), &session, &snapshot)
+                }) || snapshot.forms.iter().any(|request| {
+                    !request.stale
+                        && is_self_or_descendant(request.target.session(), &session, &snapshot)
+                }) {
                     anyhow::bail!("session {session} is waiting for input; reopen it in Margarita");
                 }
                 if let Some(active) = snapshot
@@ -145,7 +147,7 @@ pub async fn run(
                     }
                 }
             }
-            check_connection(snapshot.status)?;
+            check_connection(snapshot.status, snapshot.last_error.as_deref())?;
             updates
                 .changed()
                 .await
@@ -179,7 +181,7 @@ async fn wait_for(
         if ready(&snapshot) {
             return Ok(());
         }
-        check_connection(snapshot.status)?;
+        check_connection(snapshot.status, snapshot.last_error.as_deref())?;
         updates
             .changed()
             .await
@@ -187,13 +189,140 @@ async fn wait_for(
     }
 }
 
-fn check_connection(status: ConnectionStatus) -> Result<()> {
+/// Whether the session-opening wait timed out with an uncertain outcome.
+///
+/// Dropping the dispatch future does not cancel work the server may
+/// already have accepted, so a retry could open or create a second
+/// session. The wording says so instead of naming only the timeout.
+fn opening_timeout_message() -> &'static str {
+    "timed out opening the session; whether it was opened or created is uncertain; check the server before retrying"
+}
+
+/// Whether candidate is ancestor or one of its descendants in the
+/// published parent links. Unknown sessions match only themselves, and
+/// a parent cycle stops the walk.
+fn is_self_or_descendant(
+    candidate: &identity::SessionKey,
+    ancestor: &identity::SessionKey,
+    snapshot: &ServerSnapshot,
+) -> bool {
+    is_descendant(candidate, ancestor, &snapshot_parent_links(snapshot))
+}
+
+fn snapshot_parent_links(
+    snapshot: &ServerSnapshot,
+) -> Vec<(identity::SessionKey, identity::SessionKey)> {
+    snapshot
+        .sessions
+        .iter()
+        .filter_map(|summary| {
+            summary.parent.as_ref().map(|parent| {
+                (
+                    summary.key.clone(),
+                    identity::SessionKey::new(summary.key.server(), parent.clone()),
+                )
+            })
+        })
+        .collect()
+}
+
+fn is_descendant(
+    candidate: &identity::SessionKey,
+    ancestor: &identity::SessionKey,
+    parents: &[(identity::SessionKey, identity::SessionKey)],
+) -> bool {
+    let mut current = candidate.clone();
+    // At most one step per known link, plus the candidate itself, so a
+    // cycle cannot loop.
+    for _ in 0..=parents.len() {
+        if &current == ancestor {
+            return true;
+        }
+        let Some(parent) = parents
+            .iter()
+            .find(|(child, _)| child == &current)
+            .map(|(_, parent)| parent.clone())
+        else {
+            return false;
+        };
+        current = parent;
+    }
+    &current == ancestor
+}
+
+fn check_connection(status: ConnectionStatus, last_error: Option<&str>) -> Result<()> {
     match status {
         ConnectionStatus::Unauthorized => {
             anyhow::bail!("the selected server rejected the credentials")
         }
-        ConnectionStatus::Incompatible => anyhow::bail!("the selected server is incompatible"),
-        ConnectionStatus::Stopped => anyhow::bail!("the selected server connection stopped"),
+        ConnectionStatus::Incompatible => {
+            anyhow::bail!(
+                "the selected server is incompatible{}",
+                error_suffix(last_error)
+            )
+        }
+        ConnectionStatus::Stopped => {
+            anyhow::bail!(
+                "the selected server connection stopped{}",
+                error_suffix(last_error)
+            )
+        }
         _ => Ok(()),
+    }
+}
+
+fn error_suffix(last_error: Option<&str>) -> String {
+    match last_error
+        .map(str::trim)
+        .filter(|detail| !detail.is_empty())
+    {
+        Some(detail) => format!(": {detail}"),
+        None => String::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{error_suffix, is_descendant, opening_timeout_message};
+    use identity::ServerId;
+    use identity::SessionId;
+    use identity::SessionKey;
+
+    fn session(server: ServerId, id: &str) -> SessionKey {
+        SessionKey::new(server, SessionId::try_new(id).expect("session id"))
+    }
+
+    #[test]
+    fn opening_timeout_reports_an_uncertain_outcome() {
+        let message = opening_timeout_message();
+        assert!(message.contains("uncertain"), "{message}");
+        assert!(message.contains("before retrying"), "{message}");
+    }
+
+    #[test]
+    fn a_child_or_grandchild_permission_counts_for_the_printed_session() {
+        let server = ServerId::new();
+        let root = session(server, "ses_root");
+        let child = session(server, "ses_child");
+        let grandchild = session(server, "ses_grandchild");
+        let foreign = session(server, "ses_foreign");
+        let parents = vec![
+            (child.clone(), root.clone()),
+            (grandchild.clone(), child.clone()),
+        ];
+        assert!(is_descendant(&root, &root, &parents));
+        assert!(is_descendant(&child, &root, &parents));
+        assert!(is_descendant(&grandchild, &root, &parents));
+        assert!(!is_descendant(&foreign, &root, &parents));
+        assert!(!is_descendant(&root, &child, &parents));
+        let cyclic = vec![(root.clone(), child.clone()), (child.clone(), root.clone())];
+        assert!(!is_descendant(&root, &foreign, &cyclic));
+    }
+
+    #[test]
+    fn incompatible_errors_carry_the_backend_diagnostic() {
+        assert_eq!(error_suffix(Some("protocol v1")), ": protocol v1");
+        assert_eq!(error_suffix(None), "");
+        assert_eq!(error_suffix(Some("  ")), "");
     }
 }

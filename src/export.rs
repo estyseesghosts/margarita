@@ -59,20 +59,29 @@ pub async fn export(
         }
     };
 
-    let mut source = fs::File::open(&core_destination)
-        .with_context(|| format!("open completed export for {}", session))?;
+    // The copy and fsync run on a blocking thread, not a Tokio worker:
+    // a large transcript copy would otherwise stall everything scheduled
+    // on that worker between awaits.
     let mut staging = staging;
-    io::copy(&mut source, staging.as_file_mut())
-        .context("copy completed export into the destination staging file")?;
-    staging
-        .as_file_mut()
-        .sync_all()
-        .context("flush completed export to the destination staging file")?;
-
-    staging
-        .persist_noclobber(&destination)
-        .map_err(|error| error.error)
-        .with_context(|| format!("place export without overwriting {}", destination.display()))?;
+    tokio::task::spawn_blocking(move || {
+        let mut source = fs::File::open(&core_destination)
+            .with_context(|| format!("open completed export for {session}"))?;
+        io::copy(&mut source, staging.as_file_mut())
+            .context("copy completed export into the destination staging file")?;
+        staging
+            .as_file_mut()
+            .sync_all()
+            .context("flush completed export to the destination staging file")?;
+        staging
+            .persist_noclobber(&destination)
+            .map_err(|error| error.error)
+            .with_context(|| {
+                format!("place export without overwriting {}", destination.display())
+            })?;
+        Ok::<(), anyhow::Error>(())
+    })
+    .await
+    .context("join the export copy task")??;
 
     Ok(messages)
 }

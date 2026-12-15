@@ -31,6 +31,18 @@ pub struct ClientService {
     coordinator: ClientCoordinator<String>,
 }
 
+/// The cannot-connect message, carrying the backend diagnostic when the
+/// snapshot published one so a protocol mismatch names its cause.
+fn cannot_connect_message(status: runtime::ConnectionStatus, last_error: Option<&str>) -> String {
+    match last_error
+        .map(str::trim)
+        .filter(|detail| !detail.is_empty())
+    {
+        Some(detail) => format!("the selected server cannot connect ({status:?}): {detail}"),
+        None => format!("the selected server cannot connect: {status:?}"),
+    }
+}
+
 impl ClientService {
     /// Opens the shared client registry on an existing Tokio runtime.
     pub fn try_new(
@@ -151,7 +163,10 @@ impl ClientService {
                     }
                     runtime::ConnectionStatus::Incompatible
                     | runtime::ConnectionStatus::Stopped => {
-                        anyhow::bail!("the selected server cannot connect: {:?}", snapshot.status);
+                        anyhow::bail!(
+                            "{}",
+                            cannot_connect_message(snapshot.status, snapshot.last_error.as_deref())
+                        );
                     }
                     _ => {}
                 }
@@ -176,8 +191,11 @@ impl ClientService {
             .handle(server)
             .context("the server is not registered")?
             .subscribe();
-        self.load_catalogs(server, location.clone()).await?;
         tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            // The catalog load is inside the same deadline as the wait for
+            // its reply, so a catalog that never arrives cannot hang the
+            // launch before the timeout even starts.
+            self.load_catalogs(server, location.clone()).await?;
             loop {
                 let snapshot = updates.borrow_and_update().clone();
                 if snapshot.status == runtime::ConnectionStatus::Ready {
@@ -196,7 +214,7 @@ impl ClientService {
                     }
                     runtime::ConnectionStatus::Incompatible
                     | runtime::ConnectionStatus::Stopped => {
-                        anyhow::bail!("the selected server cannot connect: {:?}", snapshot.status);
+                        anyhow::bail!("{}", cannot_connect_message(snapshot.status, snapshot.last_error.as_deref()));
                     }
                     _ => {}
                 }
@@ -477,6 +495,21 @@ mod tests {
                 Err(_) => panic!("timed out waiting for accepted prompt snapshot"),
             }
         }
+    }
+
+    #[test]
+    fn cannot_connect_carries_the_backend_diagnostic() {
+        assert_eq!(
+            super::cannot_connect_message(
+                runtime::ConnectionStatus::Incompatible,
+                Some("protocol mismatch on socket x"),
+            ),
+            "the selected server cannot connect (Incompatible): protocol mismatch on socket x"
+        );
+        assert_eq!(
+            super::cannot_connect_message(runtime::ConnectionStatus::Stopped, None),
+            "the selected server cannot connect: Stopped"
+        );
     }
 
     #[tokio::test]

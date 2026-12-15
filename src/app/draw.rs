@@ -1106,7 +1106,7 @@ impl App {
         let pending = self.requests.pending_for_tree(self.session.as_ref());
         let selected = self
             .requests
-            .selected()
+            .selected_index_for(self.session.as_ref())
             .min(pending.len().saturating_sub(1));
         let mut lines = Vec::new();
         if pending.is_empty() {

@@ -709,15 +709,21 @@ impl App {
                     model_defaults::format_model,
                 );
                 let mut pins = Vec::new();
-                if let Some(model) =
-                    model_defaults::decode(user.as_deref()).and_then(|preference| preference.model)
-                {
-                    pins.push(format!("user {}", model_defaults::format_model(&model)));
-                }
-                if let Some(model) = model_defaults::decode(project.as_deref())
-                    .and_then(|preference| preference.model)
-                {
-                    pins.push(format!("project {}", model_defaults::format_model(&model)));
+                for (label, stored) in [("user", &user), ("project", &project)] {
+                    match model_defaults::decode_state(stored.as_deref()) {
+                        model_defaults::DecodedPin::Pinned(preference) => {
+                            if let Some(model) = preference.model {
+                                pins.push(format!(
+                                    "{label} {}",
+                                    model_defaults::format_model(&model)
+                                ));
+                            }
+                        }
+                        model_defaults::DecodedPin::Unreadable => {
+                            pins.push(format!("{label} pin unreadable; clear it to remove it"));
+                        }
+                        model_defaults::DecodedPin::Absent => {}
+                    }
                 }
                 let pins = if pins.is_empty() {
                     "nothing pinned".to_owned()
@@ -763,13 +769,19 @@ impl App {
                     .read_preference(key.clone())
                     .await
                     .context("read the model default")?;
-                if model_defaults::decode(stored.as_deref()).is_none() {
+                let state = model_defaults::decode_state(stored.as_deref());
+                if matches!(state, model_defaults::DecodedPin::Absent) {
                     self.notice_info(format!("No {} default is pinned.", scope.label()));
                     return Ok(());
                 }
+                let unreadable = matches!(state, model_defaults::DecodedPin::Unreadable);
                 storage
-                    .update_preference(key, |stored| {
-                        client_core::model_choice::write_pin(stored.as_deref(), None)
+                    .update_preference(key, move |stored| {
+                        if unreadable {
+                            Some(model_defaults::cleared_record())
+                        } else {
+                            client_core::model_choice::write_pin(stored.as_deref(), None)
+                        }
                     })
                     .await
                     .context("clear the model default")?;

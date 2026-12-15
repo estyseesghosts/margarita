@@ -4,10 +4,17 @@
 //! Logging must never fail the app: every I/O error is ignored. Callers
 //! must not pass prompt text, draft text, file contents, credentials or
 //! tokens — operation kinds, session ids and error messages only.
+//!
+//! Rotation is serialized within this process by a lock, so concurrent
+//! appends from this process's threads cannot interleave a check, a
+//! rename and a write. Across separate Margarita processes it is
+//! best-effort: there is no cross-process lock, so two processes racing
+//! a rotation can lose or duplicate a line around the rename.
 
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::Path;
+use std::sync::Mutex;
 use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
 
@@ -22,7 +29,14 @@ pub fn append(line: &str) {
     append_to(&directory, line);
 }
 
+static LOG_LOCK: Mutex<()> = Mutex::new(());
+
 fn append_to(directory: &Path, line: &str) {
+    // A poisoned lock means a previous logging thread panicked
+    // mid-write; logging must continue regardless, hence the recovery.
+    let _guard = LOG_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let path = directory.join("margarita.log");
     if let Ok(metadata) = std::fs::metadata(&path) {
         if metadata.len() > MAX_LOG_BYTES {
@@ -86,6 +100,30 @@ mod tests {
         assert!(text.starts_with('['), "timestamp precedes the line: {text}");
     }
 
+    #[test]
+    fn concurrent_appends_from_threads_do_not_lose_lines() {
+        let directory = tempfile::tempdir().expect("temp state");
+        let path = directory.path().to_path_buf();
+        let handles: Vec<_> = (0..8)
+            .map(|thread| {
+                let path = path.clone();
+                std::thread::spawn(move || {
+                    for index in 0..20 {
+                        append_to(&path, &format!("marker-{thread}-{index}"));
+                    }
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle.join().expect("logging thread");
+        }
+        let text = std::fs::read_to_string(path.join("margarita.log")).expect("log file");
+        for thread in 0..8 {
+            for index in 0..20 {
+                assert!(text.contains(&format!("marker-{thread}-{index}")), "{text}");
+            }
+        }
+    }
     #[test]
     fn append_rotates_an_oversized_log() {
         let directory = tempfile::tempdir().expect("temp state");
