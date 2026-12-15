@@ -7541,14 +7541,16 @@ mod tests {
         );
         // A cancelled task is expected and stays silent.
         let mut effects = JoinSet::new();
-        let handle = effects.spawn(async move {
+        // The JoinSet owns the task; its AbortHandle is discarded on
+        // purpose because dropping a handle does not abort the task.
+        // `abort_all` below is what cancels it.
+        effects.spawn(async move {
             tokio::time::sleep(Duration::from_secs(60)).await;
             Completion::DraftSaved {
                 session: session.clone(),
                 result: Ok(()),
             }
         });
-        let _handle = handle;
         effects.abort_all();
         let cancelled = tokio::time::timeout(Duration::from_secs(5), effects.join_next())
             .await
@@ -7795,14 +7797,34 @@ mod tests {
 
     #[tokio::test]
     async fn a_closed_update_channel_is_reported_not_silent() {
-        let (sender, mut receiver) = tokio::sync::broadcast::channel::<()>(1);
-        drop(sender);
+        // Drive the real update channel closed: subscribe on the
+        // fixture service, then shut it down. Dropping the registry
+        // drops its broadcast sender, so `recv` must eventually yield
+        // `Closed` (after any buffered snapshots) rather than hanging
+        // or staying silently open. The event loop maps exactly that
+        // `Closed` outcome to `service_stopped_error`.
+        let fake = FakeServer::start(FakeConfig::long(1))
+            .await
+            .expect("fake OpenCode");
+        let (_state, service, session) = connect_fake(&fake);
+        let mut updates = service.subscribe();
+        service
+            .ready_snapshot(session.server())
+            .await
+            .expect("fake server ready");
+        service.shutdown().await.expect("shut down fixture client");
+        let drained = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match updates.recv().await {
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                }
+            }
+        })
+        .await;
         assert!(
-            matches!(
-                receiver.recv().await,
-                Err(tokio::sync::broadcast::error::RecvError::Closed)
-            ),
-            "a dropped sender closes the update channel"
+            drained.is_ok(),
+            "the service update channel closes after shutdown instead of hanging"
         );
         let error = super::service_stopped_error();
         assert_eq!(error.to_string(), "the client service stopped unexpectedly");

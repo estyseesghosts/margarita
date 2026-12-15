@@ -456,6 +456,7 @@ impl App {
                         .await?;
                 }
             }
+            _ => anyhow::bail!("unsupported composer intent"),
         }
         Ok(())
     }

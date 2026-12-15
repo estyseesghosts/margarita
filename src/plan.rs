@@ -83,6 +83,7 @@ pub fn lines(state: &PlanState) -> Vec<Line<'static>> {
                         TaskStatus::Blocked => "!",
                         TaskStatus::Done => "x",
                         TaskStatus::Cancelled => "-",
+                        _ => "?",
                     };
                     lines.push(Line::from(format!("  [{mark}] {}", task.title)));
                 }
