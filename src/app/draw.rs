@@ -75,7 +75,7 @@ impl App {
     pub(super) fn render(&mut self, frame: &mut Frame<'_>) {
         #[cfg(test)]
         {
-            self.counters.renders = self.counters.renders.saturating_add(1);
+            self.activity.counters.renders = self.activity.counters.renders.saturating_add(1);
         }
         self.frame_queued = None;
         self.frame_goal_badge = None;
@@ -889,7 +889,8 @@ impl App {
         }
         #[cfg(test)]
         {
-            self.counters.welcome_rebuilds = self.counters.welcome_rebuilds.saturating_add(1);
+            self.activity.counters.welcome_rebuilds =
+                self.activity.counters.welcome_rebuilds.saturating_add(1);
         }
         let built: Arc<[Line<'static>]> = Arc::from(
             margarita_ui::welcome::lines(
@@ -2027,7 +2028,7 @@ impl App {
             output_tokens: None,
             activity: None,
             seed: started as u64 ^ 0xC3_04,
-            reduced_motion: self.reduced_motion,
+            reduced_motion: self.activity.reduced_motion,
             ascii: false,
             label_override: Some(if child_count == 1 {
                 "Waiting for 1 background agent to finish…".to_owned()
@@ -2066,22 +2067,23 @@ impl App {
             // (same start and seed) until the grace period expires, so the
             // transcript does not jump.
             let within_grace = self
+                .activity
                 .idle_since
                 .is_some_and(|since| since.elapsed() <= super::TURN_IDLE_GRACE)
-                && self.activity_started.is_some();
+                && self.activity.started.is_some();
             if !within_grace {
-                if self.done_line.is_none() && self.activity_started.is_some() {
-                    self.done_line = self.make_done_line();
+                if self.activity.done_line.is_none() && self.activity.started.is_some() {
+                    self.activity.done_line = self.make_done_line();
                 }
-                return self.done_line.clone();
+                return self.activity.done_line.clone();
             }
         }
-        let instant = self.activity_started?;
-        let started = match self.activity_clock {
+        let instant = self.activity.started?;
+        let started = match self.activity.clock {
             Some((at, started)) if at == instant => started,
             _ => {
                 let started = self.turn_started_ms(instant);
-                self.activity_clock = Some((instant, started));
+                self.activity.clock = Some((instant, started));
                 started
             }
         };
@@ -2091,7 +2093,7 @@ impl App {
             .zip(self.snapshot.as_ref()?.active.as_ref())
             .filter(|(session, active)| *session == &active.key)
             .and_then(|(_, active)| running_activity(&active.items));
-        let activity = self.steady_activity(activity);
+        let activity = self.activity.steady_activity(activity);
         let output_tokens = self
             .session
             .as_ref()
@@ -2104,7 +2106,7 @@ impl App {
             .and_then(|(_, snap)| snap.active.as_ref())
             .and_then(|active| active.usage.current_turn)
             .map(|turn| turn.output_tokens.round().max(0.0) as u64);
-        let stall = self.stall_now();
+        let stall = self.activity.stall_now();
         Some(margarita_ui::throbber::Facts {
             phase: margarita_ui::throbber::Phase::Running,
             started_at_ms: started,
@@ -2112,7 +2114,7 @@ impl App {
             output_tokens,
             activity,
             seed: started as u64,
-            reduced_motion: self.reduced_motion,
+            reduced_motion: self.activity.reduced_motion,
             ascii: false,
             label_override: None,
             stall,
@@ -3072,17 +3074,17 @@ mod tests {
         app.working_directory = "/work/margarita".to_owned();
         app.fresh_greeting = "hey!".to_owned();
         let _ = app.welcome_lines(80);
-        let after_first = app.counters.welcome_rebuilds;
+        let after_first = app.activity.counters.welcome_rebuilds;
         assert_eq!(after_first, 1);
         let _ = app.welcome_lines(80);
         let _ = app.welcome_lines(80);
         assert_eq!(
-            app.counters.welcome_rebuilds, after_first,
+            app.activity.counters.welcome_rebuilds, after_first,
             "same inputs do not rebuild"
         );
         let _ = app.welcome_lines(120);
         assert_eq!(
-            app.counters.welcome_rebuilds,
+            app.activity.counters.welcome_rebuilds,
             after_first + 1,
             "width change rebuilds"
         );

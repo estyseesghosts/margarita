@@ -1,3 +1,4 @@
+mod activity;
 #[cfg(test)]
 mod amaretto_defer_tests;
 mod compaction;
@@ -543,17 +544,6 @@ struct NewEditor {
     literal: bool,
 }
 
-/// Test-only operation counters for the responsiveness measurements. They are
-/// compiled out of the shipped binary.
-#[cfg(test)]
-#[derive(Default)]
-struct RuntimeCounters {
-    refreshes: u64,
-    projections: u64,
-    renders: u64,
-    welcome_rebuilds: u64,
-}
-
 struct WelcomeCache {
     key: (String, String, String, usize),
     lines: std::sync::Arc<[ratatui::text::Line<'static>]>,
@@ -637,6 +627,7 @@ struct NewLocationDefaults {
 
 struct App {
     composer: composer::Composer,
+    activity: activity::Activity,
     route: Route,
     /// Set while a bounded popup owns the foreground; it names the route the
     /// popup was opened over so Esc restores it exactly.
@@ -690,16 +681,8 @@ struct App {
         SessionKey,
         tokio::sync::watch::Receiver<Arc<runtime::SessionViewSnapshot>>,
     )>,
-    activity_started: Option<Instant>,
     /// Cached session header: last `(greeting, detail, directory, width)` and lines.
     welcome_cache: Option<WelcomeCache>,
-    /// Last server progress (changed snapshot or usage change); drives the stall fade.
-    last_progress: Option<Instant>,
-    /// Last painted stall weight, smoothed toward the target over time.
-    painted_stall: u64,
-    /// When the stall weight was last painted, so smoothing is time-based
-    /// rather than per-frame.
-    last_stall_paint: Option<Instant>,
     /// Set by `refresh` when a painted-relevant snapshot field changed;
     /// the update arm consumes it instead of redrawing unconditionally.
     refresh_dirty: bool,
@@ -718,11 +701,6 @@ struct App {
     /// Per-frame goal badge computed by the conversation paint, reused
     /// by the notice row in the same frame.
     frame_goal_badge: Option<Option<(String, bool)>>,
-    /// `(server_now_ms, local Instant)` captured on every refresh, for busy_ms elapsed.
-    server_clock: Option<(i64, Instant)>,
-    /// Done-line facts kept after the turn ends until the next prompt/session.
-    done_line: Option<margarita_ui::throbber::Facts>,
-    reduced_motion: bool,
     /// One stable greeting per session for the process lifetime, plus the
     /// recent picks it avoids repeating (`GreetingSelector`).
     greetings: BTreeMap<SessionKey, String>,
@@ -740,8 +718,6 @@ struct App {
     /// without a completion cannot name its session, so this is the only way
     /// to release the draft it holds.
     settling: BTreeMap<tokio::task::Id, Settling>,
-    #[cfg(test)]
-    counters: RuntimeCounters,
     storage: Option<storage_redb::StorageHandle>,
     /// Pending permission and form presentation owned by the request inbox.
     requests: crate::requests::RequestInbox,
@@ -786,14 +762,6 @@ struct App {
     notice_shown: Option<(String, Instant)>,
     /// The last server error already surfaced, so it is announced once.
     last_error_seen: Option<String>,
-    /// When the session last stopped reporting busy. A short idle gap
-    /// between agent steps is still the same turn.
-    idle_since: Option<Instant>,
-    /// The activity the throbber is showing and since when.
-    held_activity: Option<HeldActivity>,
-    /// The turn's start on the wall clock, fixed once per turn: it seeds
-    /// the verb, so recomputing it each frame re-picked the word.
-    activity_clock: Option<(Instant, u128)>,
     /// Focused agent-list row index (C3-04; replaces the ↓ jobs panel focus).
     /// `Some(i)` rows: 0 = main, 1.. = children in display order.
     agent_focus: Option<usize>,
@@ -1296,10 +1264,6 @@ const ERROR_NOTICE_LIFETIME: Duration = Duration::from_secs(8);
 
 /// The activity the throbber is currently naming.
 #[derive(Clone, Copy, Debug)]
-struct HeldActivity {
-    activity: Option<margarita_ui::throbber::Activity>,
-    since: Instant,
-}
 
 /// What one Ctrl+C press did.
 enum CtrlC {
@@ -1432,11 +1396,7 @@ impl App {
             jobs: JobsView::new(),
             snapshot: None,
             detail: None,
-            activity_started: None,
             welcome_cache: None,
-            last_progress: None,
-            painted_stall: 0,
-            last_stall_paint: None,
             refresh_dirty: false,
             focused: true,
             changes_covering: false,
@@ -1444,15 +1404,11 @@ impl App {
             slash_cache: Vec::new(),
             frame_queued: None,
             frame_goal_badge: None,
-            server_clock: None,
-            done_line: None,
-            reduced_motion: std::env::var_os("MARGARITA_REDUCED_MOTION").is_some(),
+            activity: activity::Activity::new(),
             composer: composer::Composer::new(),
             submitted: BTreeMap::new(),
             compaction_requests: BTreeSet::new(),
             settling: BTreeMap::new(),
-            #[cfg(test)]
-            counters: RuntimeCounters::default(),
             storage,
             requests: crate::requests::RequestInbox::default(),
             transcript: TranscriptView::new(),
@@ -1485,9 +1441,6 @@ impl App {
             selection: None,
             last_frame: None,
             last_error_seen: None,
-            idle_since: None,
-            held_activity: None,
-            activity_clock: None,
             draft_saves: BTreeMap::new(),
             opening: None,
             agent_focus: None,
@@ -1503,7 +1456,7 @@ impl App {
     async fn refresh(&mut self, service: &mut ClientService, server: ServerId) {
         #[cfg(test)]
         {
-            self.counters.refreshes = self.counters.refreshes.saturating_add(1);
+            self.activity.counters.refreshes = self.activity.counters.refreshes.saturating_add(1);
         }
         let overview_changed = service.coordinator_mut().refresh_overview();
         for snapshot in service.coordinator().servers().snapshots() {
@@ -1623,7 +1576,7 @@ impl App {
         // longer than the grace period starts a new turn; otherwise the
         // throbber keeps its start time, seed and wording.
         if let Some(snap) = self.snapshot.as_deref() {
-            self.server_clock = Some((snap.server_now_ms, Instant::now()));
+            self.activity.server_clock = Some((snap.server_now_ms, Instant::now()));
         }
         let usage_changed = self
             .session
@@ -1635,35 +1588,37 @@ impl App {
                 })
             });
         if changed || usage_changed {
-            self.last_progress = Some(Instant::now());
+            self.activity.last_progress = Some(Instant::now());
         }
         if matches!(
             self.session_activity(),
             Some(SessionActivity::Busy | SessionActivity::Retry { .. })
         ) {
             if self
+                .activity
                 .idle_since
                 .take()
                 .is_some_and(|since| since.elapsed() > TURN_IDLE_GRACE)
             {
-                self.activity_started = None;
-                self.held_activity = None;
-                self.done_line = None;
+                self.activity.started = None;
+                self.activity.held = None;
+                self.activity.done_line = None;
             }
-            if self.activity_started.is_none() {
-                self.last_progress = Some(Instant::now());
-                self.done_line = None;
+            if self.activity.started.is_none() {
+                self.activity.last_progress = Some(Instant::now());
+                self.activity.done_line = None;
             }
-            self.activity_started.get_or_insert_with(Instant::now);
+            self.activity.started.get_or_insert_with(Instant::now);
         } else {
-            self.idle_since.get_or_insert_with(Instant::now);
+            self.activity.idle_since.get_or_insert_with(Instant::now);
             if self
+                .activity
                 .idle_since
                 .is_some_and(|since| since.elapsed() > TURN_IDLE_GRACE)
-                && self.activity_started.is_some()
-                && self.done_line.is_none()
+                && self.activity.started.is_some()
+                && self.activity.done_line.is_none()
             {
-                self.done_line = self.make_done_line();
+                self.activity.done_line = self.make_done_line();
             }
         }
         if matches!(self.route, Route::Jobs) {
@@ -1751,30 +1706,6 @@ impl App {
 
     /// Steadies the observed activity: a newly named activity shows at once,
     /// but whatever is shown stays for at least [`ACTIVITY_HOLD`].
-    fn steady_activity(
-        &mut self,
-        observed: Option<margarita_ui::throbber::Activity>,
-    ) -> Option<margarita_ui::throbber::Activity> {
-        let now = Instant::now();
-        let held = self.held_activity.get_or_insert(HeldActivity {
-            activity: observed,
-            since: now,
-        });
-        // A real activity is only ever replaced by another real one, and
-        // only after it has been shown for a while; it never falls back to
-        // a filler verb mid-turn.
-        let switch = observed.is_some()
-            && held.activity != observed
-            && (held.activity.is_none() || held.since.elapsed() >= ACTIVITY_HOLD);
-        if switch {
-            *held = HeldActivity {
-                activity: observed,
-                since: now,
-            };
-        }
-        held.activity
-    }
-
     /// Announces a new server error once and retires every notice after
     /// the reference lifetime (errors linger longer).
     fn retire_notice(&mut self) {
@@ -2717,7 +2648,7 @@ impl App {
 
     /// Done-line facts for the just-finished turn (C2-07); None without a start.
     fn make_done_line(&self) -> Option<margarita_ui::throbber::Facts> {
-        let instant = self.activity_started?;
+        let instant = self.activity.started?;
         let started = self.turn_started_ms(instant);
         let elapsed = margarita_ui::throbber::now_ms().saturating_sub(started);
         let last = self
@@ -2738,7 +2669,7 @@ impl App {
             output_tokens: None,
             activity: None,
             seed: started as u64,
-            reduced_motion: self.reduced_motion,
+            reduced_motion: self.activity.reduced_motion,
             ascii: false,
             label_override: None,
             stall: 0,
@@ -2752,7 +2683,7 @@ impl App {
             .session_summary()
             .and_then(|summary| summary.busy_ms)
             .filter(|value| value.is_finite() && *value >= 0.0);
-        if let (Some(busy), Some((server_now, at))) = (busy_ms, self.server_clock) {
+        if let (Some(busy), Some((server_now, at))) = (busy_ms, self.activity.server_clock) {
             let server_estimate = server_now as f64 + at.elapsed().as_millis() as f64;
             let started_server = server_estimate - busy;
             let local_now = margarita_ui::throbber::now_ms() as f64;
@@ -2765,22 +2696,6 @@ impl App {
     /// Current stall target and smoothed painted value (C2-07). The
     /// smoothing step scales with the time since the last stall paint,
     /// so a stalled frame rate cannot stall the fade itself.
-    fn stall_now(&mut self) -> u64 {
-        let target = self.last_progress.map_or(0, |since| {
-            margarita_ui::throbber::stall_weight(since.elapsed().as_millis(), self.reduced_motion)
-        });
-        let now = Instant::now();
-        let elapsed_ms = self
-            .last_stall_paint
-            .map_or(u128::from(SPINNER_FRAME_MS), |paint| {
-                now.duration_since(paint).as_millis()
-            });
-        self.last_stall_paint = Some(now);
-        self.painted_stall =
-            margarita_ui::throbber::smooth_stall_elapsed(self.painted_stall, target, elapsed_ms);
-        self.painted_stall
-    }
-
     fn activity_redraw(&self) -> Option<Duration> {
         if !matches!(self.route, Route::Conversation)
             || !self.focused
@@ -2790,8 +2705,8 @@ impl App {
         {
             return None;
         }
-        let elapsed = self.activity_started?.elapsed().as_millis();
-        let step = if self.reduced_motion {
+        let elapsed = self.activity.started?.elapsed().as_millis();
+        let step = if self.activity.reduced_motion {
             1000
         } else {
             u128::from(SPINNER_FRAME_MS)
@@ -2803,7 +2718,8 @@ impl App {
     fn project(&mut self) {
         #[cfg(test)]
         {
-            self.counters.projections = self.counters.projections.saturating_add(1);
+            self.activity.counters.projections =
+                self.activity.counters.projections.saturating_add(1);
         }
         let active = self
             .snapshot
@@ -2845,8 +2761,8 @@ impl App {
             }
         }
         if self.session.as_ref() != Some(&session) {
-            self.activity_started = None;
-            self.done_line = None;
+            self.activity.started = None;
+            self.activity.done_line = None;
             // A press left pending on the session being left expires
             // with the switch: switching away and back must not let
             // it announce an outcome for whatever turn runs then. A

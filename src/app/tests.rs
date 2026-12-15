@@ -5957,8 +5957,8 @@ async fn notice_and_idle_grace_do_not_move_the_transcript() {
     );
     app.notice.clear();
     // Idle grace: a 2 s idle gap keeps the throbber facts, 4 s drops them.
-    app.activity_started = Some(Instant::now() - Duration::from_secs(20));
-    app.idle_since = Some(Instant::now() - Duration::from_secs(2));
+    app.activity.started = Some(Instant::now() - Duration::from_secs(20));
+    app.activity.idle_since = Some(Instant::now() - Duration::from_secs(2));
     assert!(
         app.activity_facts().is_some(),
         "a 2 s idle gap keeps the throbber row"
@@ -5967,7 +5967,7 @@ async fn notice_and_idle_grace_do_not_move_the_transcript() {
         app.activity_redraw().is_some(),
         "the row keeps waking during the grace period"
     );
-    app.idle_since = Some(Instant::now() - Duration::from_secs(4));
+    app.activity.idle_since = Some(Instant::now() - Duration::from_secs(4));
     // C2-07: after the grace period the live row is replaced by the
     // done line in the same slot, so the row persists (now Completed).
     let done = app
@@ -6297,7 +6297,9 @@ async fn measure_session_switch_memory_and_operations() {
     );
     println!(
         "margarita session-switch counts: refreshes={} projections={} renders={}",
-        app.counters.refreshes, app.counters.projections, app.counters.renders
+        app.activity.counters.refreshes,
+        app.activity.counters.projections,
+        app.activity.counters.renders
     );
     match (baseline, after) {
         (Some(before), Some(after)) => println!(
@@ -9254,24 +9256,24 @@ fn the_throbber_holds_a_named_activity_through_short_gaps() {
     use margarita_ui::throbber::Activity;
 
     let mut app = super::App::new(None, None);
-    assert_eq!(app.steady_activity(None), None);
+    assert_eq!(app.activity.steady_activity(None), None);
     // Naming a real activity is immediate.
     assert_eq!(
-        app.steady_activity(Some(Activity::Shell)),
+        app.activity.steady_activity(Some(Activity::Shell)),
         Some(Activity::Shell)
     );
     // The gap between two shell calls keeps the shell status.
-    assert_eq!(app.steady_activity(None), Some(Activity::Shell));
+    assert_eq!(app.activity.steady_activity(None), Some(Activity::Shell));
     assert_eq!(
-        app.steady_activity(Some(Activity::Read)),
+        app.activity.steady_activity(Some(Activity::Read)),
         Some(Activity::Shell)
     );
     // After the hold it follows the agent again.
-    if let Some(held) = app.held_activity.as_mut() {
+    if let Some(held) = app.activity.held.as_mut() {
         held.since -= super::ACTIVITY_HOLD;
     }
     assert_eq!(
-        app.steady_activity(Some(Activity::Read)),
+        app.activity.steady_activity(Some(Activity::Read)),
         Some(Activity::Read)
     );
 }
@@ -9862,7 +9864,7 @@ fn focus_events_and_draft_deadlines_stay_out_of_the_visual_wakeup() {
     assert!(!event_needs_draw(&crossterm::event::Event::FocusLost));
     let mut app = App::new(None, None);
     app.route = Route::Conversation;
-    app.activity_started = Some(Instant::now());
+    app.activity.started = Some(Instant::now());
     assert!(app.activity_redraw().is_some());
     assert!(app.next_wakeup().is_some());
     app.focused = false;
