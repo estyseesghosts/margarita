@@ -31,6 +31,9 @@ pub struct ClientService {
     coordinator: ClientCoordinator<String>,
 }
 
+/// The backend diagnostic for a catalog read that failed, if it did.
+/// Mirrors the catalog picker's failure mapping so a failed read is
+/// reported at once instead of being mistaken for a slow load.
 /// The cannot-connect message, carrying the backend diagnostic when the
 /// snapshot published one so a protocol mismatch names its cause.
 fn cannot_connect_message(status: runtime::ConnectionStatus, last_error: Option<&str>) -> String {
@@ -228,12 +231,10 @@ impl ClientService {
             loop {
                 let snapshot = updates.borrow_and_update().clone();
                 if snapshot.status == runtime::ConnectionStatus::Ready {
-                    if let Some(catalog) = snapshot.catalog_for_location(location) {
-                        if let Some(message) = model_catalog_failure(&catalog.models) {
-                            anyhow::bail!(
-                                "the model catalog failed to load for the target directory: {message}"
-                            );
-                        }
+                    if let Some(message) = model_catalog_failure(&catalog.models) {
+                        anyhow::bail!(
+                            "the model catalog failed to load for the target directory: {message}"
+                        );
                     }
                     if let Some(models) = snapshot
                         .catalog_for_location(location)

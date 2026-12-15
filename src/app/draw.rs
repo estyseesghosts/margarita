@@ -1010,7 +1010,7 @@ impl App {
             Route::Catalog(picker) => Some(picker.overlay_lines(width)),
             Route::History(view) => Some(view.overlay_lines()),
             Route::Plan(view) => Some(view.overlay_lines()),
-            Route::Rewind(view) => Some(view.overlay_lines()),
+            Route::Rewind(view) => Some(view.overlay_lines(width)),
             Route::Review(picker) => Some(picker.overlay_lines()),
             Route::Queue => Some(self.queue_overlay_lines()),
             Route::Requests => Some(self.requests_overlay_lines()),

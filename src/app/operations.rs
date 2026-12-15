@@ -3164,14 +3164,23 @@ impl App {
                     .clone();
                 if let Route::Rewind(view) = &mut self.route {
                     view.set_status("Removing the selected turns…".to_owned(), None);
+                    view.begin_remove();
                 }
-                effects.spawn(async move {
+                let settling_session = session.clone();
+                let task = effects.spawn(async move {
                     let result = handle
                         .revert_history(target, before)
                         .await
                         .map_err(|error| error.to_string());
                     Completion::HistoryRevert { session, result }
                 });
+                self.settling.insert(
+                    task.id(),
+                    Settling {
+                        session: Some(settling_session),
+                        kind: SettlingKind::RewindRemove,
+                    },
+                );
             }
             RewindAction::Cancel => {
                 let staged = {
@@ -4008,6 +4017,12 @@ Reply with the numbered steps only; do not start working yet.";
                 }
             }
             Completion::HistoryRevert { session, result } => {
+                if matches!(&self.route, Route::Rewind(view) if view.review().session() == &session)
+                {
+                    if let Route::Rewind(view) = &mut self.route {
+                        view.finish_remove();
+                    }
+                }
                 if self.session.as_ref() == Some(&session) {
                     match result {
                         Ok(runtime::SessionMutationOutcome::Succeeded) => {

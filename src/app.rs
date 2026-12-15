@@ -472,6 +472,8 @@ enum SettlingKind {
     RewindCommit,
     /// A rewind clear in flight (the view clearing flag).
     RewindClear,
+    /// A turn removal in flight (the view removing flag).
+    RewindRemove,
     /// A goal change whose composer was cleared eagerly; the text
     /// rides here so a dead task can put it back.
     GoalChange { restore: Option<String> },
@@ -2039,6 +2041,13 @@ impl App {
                     if let Route::Rewind(view) = &mut self.route {
                         if view.review().session() == session {
                             view.finish_clear();
+                        }
+                    }
+                }
+                (SettlingKind::RewindRemove, Some(session)) => {
+                    if let Route::Rewind(view) = &mut self.route {
+                        if view.review().session() == session {
+                            view.finish_remove();
                         }
                     }
                 }

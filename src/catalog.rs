@@ -426,6 +426,8 @@ impl CatalogPicker {
         let shown = self.shown();
         // With no selection there is no "next" relative to the current
         // choice, so cycling must not invent one; callers refuse.
+        // A stale selection with nothing shown (a filter matching no
+        // row) likewise has no next row to move to.
         let Some(selected) = self.selected else {
             return;
         };
@@ -611,7 +613,6 @@ impl CatalogPicker {
 
     /// Overlay body lines (C1-06): query line, then list rows.
     pub fn overlay_lines(&self, width: u16) -> crate::app::overlay::LinesContent {
-        let _ = width;
         let mut lines: Vec<Line<'static>> = Vec::new();
         let query = safe_text(self.query.text());
         let query_line = if query.is_empty() {
@@ -658,7 +659,9 @@ impl CatalogPicker {
                             enabled: true,
                         },
                         label_width,
-                        200,
+                        // The overlay body is inset two columns on
+                        // each side; clip detail to what fits there.
+                        usize::from(width.saturating_sub(4)),
                     ));
                 }
             }
@@ -771,11 +774,11 @@ fn note_skipped_models(skipped_kinds: &[String]) {
     distinct.sort();
     distinct.dedup();
     let signature = distinct.join("\u{1f}");
-    // A poisoned dedupe lock means its contents cannot be trusted;
-    // skip the update (and the log line) rather than reaching inside.
+    // A poisoned dedupe lock loses only the dedupe, never the log:
+    // log unconditionally rather than reaching inside the poison.
     let should_log = match LAST_LOGGED_SKIPPED.lock() {
         Ok(mut last) => should_log_skipped(&mut last, &signature),
-        Err(_) => false,
+        Err(_) => true,
     };
     if should_log {
         crate::log::append(&format!(
@@ -1041,6 +1044,28 @@ mod tests {
         assert_eq!(chosen(&picker), ("a".into(), Some("low".into())));
         picker.handle_key(key(crossterm::event::KeyCode::Left));
         assert_eq!(chosen(&picker), ("a".into(), None));
+    }
+
+    #[test]
+    fn stepping_with_a_selection_filtered_to_nothing_does_not_panic() {
+        let wire: Vec<protocol_v2::ModelInfo> = serde_json::from_str(
+            r#"[{"modelID": "a", "providerID": "p", "name": "Alpha", "type": "chat", "enabled": true}]"#,
+        )
+        .expect("models");
+        let mut picker = test_picker(&wire);
+        assert_eq!(picker.selected, Some(0));
+        // Filter every row out: the stale selection stays, as
+        // reconcile_selection intends, but step has nowhere to go.
+        picker.query.set_text("zzz-matches-nothing".to_owned());
+        picker.reconcile_selection();
+        assert!(picker.shown().is_empty(), "the filter matches nothing");
+        picker.step(1);
+        picker.step(-1);
+        assert_eq!(
+            super::stepped_index(0, 0, 1),
+            0,
+            "stepped_index is total for an empty list"
+        );
     }
 
     #[test]

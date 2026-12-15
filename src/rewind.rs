@@ -82,6 +82,10 @@ pub struct RewindView {
     /// A clear is in flight: the clear key stays disarmed until its
     /// completion settles, so one press cannot dispatch it twice.
     clearing: bool,
+    /// A turn removal is in flight: the confirm keys stay disarmed
+    /// until its completion settles, so one press cannot dispatch
+    /// the same history revert twice.
+    removing: bool,
     /// Whether this harness can honor a conversation-only stage. A
     /// staged-files harness cannot, so the picker must not offer the
     /// scope toggle there; offering it would be a dead-end control
@@ -104,6 +108,7 @@ impl RewindView {
             conflict: None,
             committing: false,
             clearing: false,
+            removing: false,
             conversation_only_offered: true,
             status: String::new(),
         }
@@ -291,6 +296,23 @@ impl RewindView {
         self.clearing = false;
     }
 
+    /// Whether a turn-removal dispatch is in flight.
+    #[must_use]
+    pub const fn removing(&self) -> bool {
+        self.removing
+    }
+
+    /// Marks a dispatched removal in flight, until its completion
+    /// settles through finish_remove.
+    pub fn begin_remove(&mut self) {
+        self.removing = true;
+    }
+
+    /// Marks the in-flight removal settled, success or failure.
+    pub fn finish_remove(&mut self) {
+        self.removing = false;
+    }
+
     /// Whether the conversation-only scope is offered on this picker.
     #[must_use]
     pub const fn conversation_only_offered(&self) -> bool {
@@ -314,6 +336,13 @@ impl RewindView {
         self.review.finish_preview(ticket, Err(reason));
     }
 
+    /// Whether any dispatch is in flight. Every dispatch key is
+    /// disarmed by every in-flight flag, so no key can race another
+    /// dispatch whichever step started it.
+    const fn any_in_flight(&self) -> bool {
+        self.staging() || self.committing() || self.clearing() || self.removing()
+    }
+
     /// Handles one key without changing anything on the server.
     pub fn handle_key(&mut self, key: crossterm::event::KeyEvent) -> RewindAction {
         if key.modifiers.intersects(
@@ -335,7 +364,7 @@ impl RewindView {
                 if self.mode == RewindMode::Staged
                     && self.conversation_only_offered()
                     && self.staged.is_none()
-                    && !self.staging() =>
+                    && !self.any_in_flight() =>
             {
                 self.files_choice = match self.files_choice {
                     FilesChoice::Restore => FilesChoice::ConversationOnly,
@@ -345,20 +374,20 @@ impl RewindView {
                 RewindAction::ScopeToggled
             }
             crossterm::event::KeyCode::Char('s' | 'S')
-                if self.mode == RewindMode::Staged && !self.committing() && !self.staging() =>
+                if self.mode == RewindMode::Staged && !self.any_in_flight() =>
             {
                 RewindAction::Stage
             }
             crossterm::event::KeyCode::Char('f' | 'F')
                 if self.mode == RewindMode::Staged
                     && self.conflict().is_some()
-                    && !self.committing() =>
+                    && !self.any_in_flight() =>
             {
                 RewindAction::ForceRetry
             }
             crossterm::event::KeyCode::Char('c' | 'C')
                 if self.mode == RewindMode::Staged
-                    && !self.committing()
+                    && !self.any_in_flight()
                     && self.staged.is_some()
                     && self.staged == self.review.selected().map(|item| item.message.clone()) =>
             {
@@ -366,14 +395,13 @@ impl RewindView {
             }
             crossterm::event::KeyCode::Char('x' | 'X')
                 if self.mode == RewindMode::Staged
-                    && !self.committing()
-                    && !self.clearing()
+                    && !self.any_in_flight()
                     && self.staged.is_some() =>
             {
                 RewindAction::Clear
             }
             crossterm::event::KeyCode::Enter | crossterm::event::KeyCode::Char('y' | 'Y')
-                if self.mode == RewindMode::RemoveTurns =>
+                if self.mode == RewindMode::RemoveTurns && !self.any_in_flight() =>
             {
                 RewindAction::Remove
             }
@@ -383,7 +411,7 @@ impl RewindView {
     }
 
     /// Overlay body lines (C1-06): warning (remove-turns), rows, preview, status.
-    pub fn overlay_lines(&self) -> crate::app::overlay::LinesContent {
+    pub fn overlay_lines(&self, width: u16) -> crate::app::overlay::LinesContent {
         let mut lines: Vec<Line<'static>> = Vec::new();
         if self.mode == RewindMode::RemoveTurns {
             lines.push(
@@ -423,7 +451,9 @@ impl RewindView {
                         enabled: true,
                     },
                     label_width,
-                    200,
+                    // The overlay body is inset two columns on each
+                    // side; clip rows to what fits there.
+                    usize::from(width.saturating_sub(4)),
                 ));
             }
         }
@@ -592,7 +622,11 @@ mod tests {
                     .expect("rewind backend");
             terminal
                 .draw(|frame| {
-                    crate::app::overlay::paint_overlay(frame, frame.area(), &view.overlay_lines())
+                    crate::app::overlay::paint_overlay(
+                        frame,
+                        frame.area(),
+                        &view.overlay_lines(width),
+                    )
                 })
                 .expect("render bounded rewind");
         }
@@ -600,7 +634,7 @@ mod tests {
             ratatui::Terminal::new(ratatui::backend::TestBackend::new(24, 8)).expect("backend");
         terminal
             .draw(|frame| {
-                crate::app::overlay::paint_overlay(frame, frame.area(), &view.overlay_lines())
+                crate::app::overlay::paint_overlay(frame, frame.area(), &view.overlay_lines(24))
             })
             .expect("render rewind");
         let text: String = (0..8)
@@ -634,7 +668,7 @@ mod tests {
             ratatui::Terminal::new(ratatui::backend::TestBackend::new(72, 16)).expect("backend");
         terminal
             .draw(|frame| {
-                crate::app::overlay::paint_overlay(frame, frame.area(), &view.overlay_lines())
+                crate::app::overlay::paint_overlay(frame, frame.area(), &view.overlay_lines(72))
             })
             .expect("render turn removal");
         let text: String = (0..16)
@@ -808,7 +842,7 @@ mod tests {
             "the blocking files are kept with the stage"
         );
         assert!(
-            view.overlay_lines()
+            view.overlay_lines(80)
                 .hints
                 .iter()
                 .any(|hint| hint == "f to retry with force"),
@@ -908,6 +942,107 @@ mod tests {
     }
 
     #[test]
+    fn stage_and_force_retry_stay_disarmed_during_clear_stage_and_remove() {
+        let session = SessionKey::new(
+            ServerId::new(),
+            SessionId::try_new("ses_rewind").expect("session"),
+        );
+        let mut view = RewindView::from_items(
+            &session,
+            &[item("a", "first"), item("b", "second")],
+            RewindMode::Staged,
+        )
+        .expect("boundaries");
+        let selected = view
+            .review()
+            .selected()
+            .map(|boundary| boundary.message.clone())
+            .expect("newest boundary selected");
+        view.confirm_staged(selected);
+        view.record_conflict(vec!["src/a.rs".to_owned()]);
+
+        view.begin_clear();
+        assert_eq!(
+            view.handle_key(KeyEvent::from(KeyCode::Char('s'))),
+            RewindAction::Unhandled,
+            "stage cannot race an in-flight clear"
+        );
+        assert_eq!(
+            view.handle_key(KeyEvent::from(KeyCode::Char('f'))),
+            RewindAction::Unhandled,
+            "force retry cannot race an in-flight clear"
+        );
+        view.finish_clear();
+
+        view.begin_stage();
+        assert_eq!(
+            view.handle_key(KeyEvent::from(KeyCode::Char('f'))),
+            RewindAction::Unhandled,
+            "force retry cannot race an in-flight stage"
+        );
+        assert_eq!(
+            view.handle_key(KeyEvent::from(KeyCode::Char('s'))),
+            RewindAction::Unhandled,
+            "stage does not redispatch while one is in flight"
+        );
+        view.finish_stage();
+
+        view.begin_remove();
+        assert_eq!(
+            view.handle_key(KeyEvent::from(KeyCode::Char('s'))),
+            RewindAction::Unhandled,
+            "stage cannot race an in-flight removal"
+        );
+        assert_eq!(
+            view.handle_key(KeyEvent::from(KeyCode::Char('f'))),
+            RewindAction::Unhandled,
+            "force retry cannot race an in-flight removal"
+        );
+        view.finish_remove();
+        assert_eq!(
+            view.handle_key(KeyEvent::from(KeyCode::Char('s'))),
+            RewindAction::Stage,
+            "settling every dispatch re-arms stage"
+        );
+    }
+
+    #[test]
+    fn remove_turns_stays_disarmed_while_a_removal_is_in_flight() {
+        let session = SessionKey::new(
+            ServerId::new(),
+            SessionId::try_new("ses_rewind").expect("session"),
+        );
+        let mut view = RewindView::from_items(
+            &session,
+            &[item("a", "first"), item("b", "second")],
+            RewindMode::RemoveTurns,
+        )
+        .expect("boundaries");
+        assert_eq!(
+            view.handle_key(KeyEvent::from(KeyCode::Enter)),
+            RewindAction::Remove
+        );
+        view.begin_remove();
+        assert!(view.removing());
+        assert_eq!(
+            view.handle_key(KeyEvent::from(KeyCode::Enter)),
+            RewindAction::Unhandled,
+            "a second Enter cannot dispatch the same removal twice"
+        );
+        assert_eq!(
+            view.handle_key(KeyEvent::from(KeyCode::Char('y'))),
+            RewindAction::Unhandled,
+            "the confirm key stays disarmed while removing"
+        );
+        view.finish_remove();
+        assert_eq!(
+            view.handle_key(KeyEvent::from(KeyCode::Char('y'))),
+            RewindAction::Remove,
+            "settling the removal re-arms the confirm keys"
+        );
+    }
+
+    #[test]
     fn conversation_only_is_not_offered_when_the_harness_cannot_honor_it() {
         let session = SessionKey::new(
             ServerId::new(),
@@ -929,7 +1064,7 @@ mod tests {
         assert!(!view.conversation_only());
         assert!(
             !view
-                .overlay_lines()
+                .overlay_lines(80)
                 .hints
                 .iter()
                 .any(|hint| hint.starts_with("o ")),

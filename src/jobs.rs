@@ -103,8 +103,10 @@ impl JobsView {
         self.total_jobs = records.len();
         // C3-07 ordering is the stored order: shells, agents, others; running first.
         // Sort before the cap so a running job is not dropped for being stored late.
+        // One ordering (see ordered_jobs) so the tracked selection and
+        // the overlay list cannot disagree within a group.
         let mut ordered: Vec<&JobInfo> = records.iter().collect();
-        ordered.sort_by_key(|job| (kind_rank(&job.kind), job.status != "running"));
+        ordered.sort_by(|a, b| compare_jobs(a, b));
         self.jobs = ordered.into_iter().take(MAX_JOBS).cloned().collect();
 
         self.selected = prior_id
@@ -171,12 +173,17 @@ impl JobsView {
         // `update` ordering (shells, agents, others; running first).
         let prior_id = self.selected_job().map(|job| job.id.clone());
         self.jobs.push(job);
-        self.jobs
-            .sort_by_key(|job| (kind_rank(&job.kind), job.status != "running"));
+        self.jobs.sort_by(compare_jobs);
+        // Synthesized rows obey the same cap as server rows, after
+        // the sort, so running jobs survive it; the held total
+        // counts the synthesized row freshness_label reports on.
+        self.total_jobs = self.total_jobs.saturating_add(1);
+        self.jobs.truncate(MAX_JOBS);
         self.selected = prior_id
             .as_ref()
             .and_then(|prior| self.jobs.iter().position(|job| &job.id == prior))
-            .unwrap_or(0);
+            .unwrap_or(0)
+            .min(self.jobs.len().saturating_sub(1));
         self.selected_id = self.selected_job().map(|job| job.id.clone());
         true
     }
@@ -349,6 +356,17 @@ fn kind_rank(kind: &str) -> u8 {
     }
 }
 
+/// The one job ordering: shells, agents, others; running first;
+/// id breaks ties within a group. `update`, `ensure_child_job`, and
+/// the overlay all use it, so tracked and rendered order agree.
+fn compare_jobs(a: &JobInfo, b: &JobInfo) -> std::cmp::Ordering {
+    (kind_rank(&a.kind), a.status != "running", a.id.as_str()).cmp(&(
+        kind_rank(&b.kind),
+        b.status != "running",
+        b.id.as_str(),
+    ))
+}
+
 /// Ordered jobs for the overlay list: shells, agents, others; running first.
 #[must_use]
 pub(crate) fn ordered_jobs(jobs: &[JobInfo]) -> Vec<&JobInfo> {
@@ -357,7 +375,7 @@ pub(crate) fn ordered_jobs(jobs: &[JobInfo]) -> Vec<&JobInfo> {
     // can never disagree. Sorting an already-ordered list by id here
     // used to reorder rows the view had placed differently.
     let mut ordered: Vec<&JobInfo> = jobs.iter().collect();
-    ordered.sort_by_key(|job| (kind_rank(&job.kind), job.status != "running"));
+    ordered.sort_by(|a, b| compare_jobs(a, b));
     ordered
 }
 
@@ -702,7 +720,11 @@ mod tests {
         );
 
         assert_eq!(view.selected_job_id(), Some("job-2"));
-        assert_eq!(view.selected, 0);
+        // The canonical order is kind, running, then id (the same
+        // order the overlay renders), so job-2 stays at index 1
+        // whichever order the server sent; selection follows the
+        // identity, not the server's row position.
+        assert_eq!(view.selected, 1);
     }
 
     #[test]
@@ -728,7 +750,10 @@ mod tests {
             super::status_glyph_and_style("weird"),
             ("•", Style::default().fg(crate::theme::DIM))
         );
-        // ordering: shells first, running first within kind
+    }
+
+    #[test]
+    fn ordered_jobs_orders_by_kind_running_then_id() {
         let mut agent_done = job("a-done");
         agent_done.kind = "subagent".to_owned();
         agent_done.status = "completed".to_owned();
@@ -747,6 +772,10 @@ mod tests {
             ["s-run", "s-done", "a-run", "a-done"],
             "{ordered:?}"
         );
+    }
+
+    #[test]
+    fn shell_tail_lines_returns_the_newest_lines() {
         // shell tail last lines
         let tail = (0..20)
             .map(|i| format!("line{i}"))
@@ -756,6 +785,48 @@ mod tests {
         assert_eq!(shown.len(), 10);
         assert_eq!(shown[0], "line10");
         assert_eq!(shown[9], "line19");
+    }
+
+    #[test]
+    fn update_order_matches_the_overlay_order_within_a_group() {
+        let session = session(ServerId::new());
+        let mut view = JobsView::new();
+        // Same kind and status: server order is b, a. The overlay
+        // (ordered_jobs) breaks the tie by id, so update must too,
+        // or Down moves to a row that is not visually next.
+        view.update(
+            &session,
+            &JobsState::Confirmed(vec![job("b-job"), job("a-job")]),
+            &[],
+        );
+        let held: Vec<&str> = view.jobs.iter().map(|j| j.id.as_str()).collect();
+        assert_eq!(held, ["a-job", "b-job"]);
+        let overlay: Vec<&str> = super::ordered_jobs(&view.jobs)
+            .iter()
+            .map(|j| j.id.as_str())
+            .collect();
+        assert_eq!(held, overlay);
+    }
+
+    #[test]
+    fn ensure_child_job_respects_the_cap_and_the_held_total() {
+        let session = session(ServerId::new());
+        let records: Vec<JobInfo> = (0..super::MAX_JOBS)
+            .map(|i| job(&format!("job-{i}")))
+            .collect();
+        let mut view = JobsView::new();
+        view.update(&session, &JobsState::Confirmed(records), &[]);
+        let mut child = job("child-1");
+        child.kind = "subagent".to_owned();
+        child.child_session_id = Some("ses_child".to_owned());
+        assert!(view.ensure_child_job(child));
+        assert_eq!(view.jobs.len(), super::MAX_JOBS, "the cap still holds");
+        assert_eq!(view.total_jobs, super::MAX_JOBS + 1);
+        assert!(
+            view.freshness_label().contains("1 more not shown"),
+            "{}",
+            view.freshness_label()
+        );
     }
 
     #[test]

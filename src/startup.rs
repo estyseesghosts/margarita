@@ -26,6 +26,25 @@ use profiles::SecretString;
 use profiles::ServerEndpoint;
 use profiles::TransportSecurity;
 
+/// The `MARGARITA_PASSWORD` value, if set. An absent variable is
+/// simply no password; a non-Unicode value is a configuration
+/// error named here, not a silent credential-less client.
+fn margarita_password() -> Result<Option<SecretString>> {
+    password_from_env_result(env::var("MARGARITA_PASSWORD"))
+}
+
+fn password_from_env_result(
+    value: std::result::Result<String, env::VarError>,
+) -> Result<Option<SecretString>> {
+    match value {
+        Ok(password) => Ok(Some(SecretString::new(password))),
+        Err(env::VarError::NotPresent) => Ok(None),
+        Err(env::VarError::NotUnicode(_)) => {
+            anyhow::bail!("MARGARITA_PASSWORD is set but is not valid Unicode; set it to a text password or unset it")
+        }
+    }
+}
+
 pub(crate) struct Conversation {
     pub(crate) session: Option<SessionKey>,
     pub(crate) model: Option<ModelRef>,
@@ -43,8 +62,8 @@ pub(crate) fn location(remote: bool, directory: Option<&str>) -> Result<Location
     }
     let current = || env::current_dir().context("read the current directory");
     let path = match directory.map(PathBuf::from) {
-        Some(path) if path.is_absolute() => path,
-        Some(path) => current()?.join(path),
+        Some(path) if path.is_absolute() => normalize_path(path),
+        Some(path) => normalize_path(current()?.join(path)),
         None => current()?,
     };
     let path = path
@@ -52,6 +71,35 @@ pub(crate) fn location(remote: bool, directory: Option<&str>) -> Result<Location
         .into_string()
         .map_err(|_| anyhow::anyhow!("the current directory isn't valid UTF-8; pass --cwd"))?;
     Ok(LocationKey::try_new(path)?)
+}
+
+/// Lexically collapses `.` and `..` components and drops any
+/// trailing separator, so a `--cwd` spelled `sub/../` or `.`
+/// lands on the plain directory the server catalog keys on. The
+/// path need not exist: components are resolved without touching
+/// the filesystem, and a `..` at the root stays at the root.
+fn normalize_path(path: PathBuf) -> PathBuf {
+    use std::path::Component;
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                // At the root a `..` goes nowhere; in an empty
+                // relative path it is kept, as `..` components are.
+                if normalized.as_os_str() == "/" {
+                    // stay at the root
+                } else if !normalized.pop() {
+                    normalized.push(component.as_os_str());
+                }
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    if normalized.as_os_str().is_empty() {
+        normalized.push(".");
+    }
+    normalized
 }
 
 pub struct Primary {
@@ -64,14 +112,10 @@ impl Primary {
     pub fn resolve(url: Option<&str>, security: TransportSecurity) -> Result<Self> {
         if let Some(url) = url {
             let endpoint = ServerEndpoint::parse(url, security)?;
-            let credential =
-                env::var("MARGARITA_PASSWORD")
-                    .ok()
-                    .map(|password| Credential::Basic {
-                        username: env::var("MARGARITA_USERNAME")
-                            .unwrap_or_else(|_| "opencode".to_owned()),
-                        password: SecretString::new(password),
-                    });
+            let credential = margarita_password()?.map(|password| Credential::Basic {
+                username: env::var("MARGARITA_USERNAME").unwrap_or_else(|_| "opencode".to_owned()),
+                password,
+            });
             return Ok(Self {
                 endpoint,
                 credential,
@@ -387,6 +431,15 @@ fn daemon_answers(path: &Path, timeout: Duration) -> bool {
     if length == 0 || length > 8 * 1024 * 1024 {
         return false;
     }
+    // The payload read gets only what is left of the one probe
+    // deadline, never a fresh window: a slow header cannot buy the
+    // payload read another full timeout.
+    let Some(remaining) = timeout.checked_sub(started.elapsed()) else {
+        return false;
+    };
+    if remaining.is_zero() || stream.set_read_timeout(Some(remaining)).is_err() {
+        return false;
+    }
     let mut payload = vec![0u8; length];
     stream.read_exact(&mut payload).is_ok() && is_amaretto_hello_reply(&payload)
 }
@@ -603,7 +656,7 @@ impl SavedProfiles {
         input: &str,
         security: TransportSecurity,
     ) -> Result<profiles::PairOutcome> {
-        let password = env::var("MARGARITA_PASSWORD").ok().map(SecretString::new);
+        let password = margarita_password()?;
         let request = if input.contains("/auth/connect/") {
             profiles::PairRequest::Link(input.to_owned())
         } else {
@@ -703,7 +756,10 @@ fn deterministic_server_id(socket: &Path) -> ServerId {
     ))
 }
 /// Replaces a saved Amaretto profile whose socket refuses connection with
-/// the live default daemon, when one answers.
+/// the live default daemon, when one answers. This daemon-level
+/// fallback is the documented exception to PROJECT-RULES rule 2:
+/// see `docs/adr-amaretto-live-daemon-fallback.md` for the
+/// alternatives, tradeoffs, and rollback.
 ///
 /// Returns None, leaving the saved profile exactly as it was, when the saved
 /// socket answers, when the profile is not Amaretto, or when no live daemon
@@ -1334,6 +1390,85 @@ mod saved_profile_tests {
             &socket,
             std::time::Duration::from_millis(300),
         ));
+    }
+
+    #[test]
+    fn a_dot_or_dotdot_cwd_spelling_lands_on_the_plain_directory() {
+        let plain = super::location(false, None).expect("current directory");
+        assert_eq!(
+            super::location(false, Some(".")).expect("dot cwd"),
+            plain,
+            "--cwd . is the current directory"
+        );
+        assert_eq!(
+            super::location(false, Some("sub/../")).expect("dotdot cwd"),
+            plain,
+            "--cwd sub/../ is the current directory"
+        );
+        assert_eq!(
+            super::normalize_path(std::path::PathBuf::from("/a/b/../c/")),
+            std::path::PathBuf::from("/a/c"),
+            "an absolute spelling collapses lexically"
+        );
+        assert_eq!(
+            super::normalize_path(std::path::PathBuf::from("/../a")),
+            std::path::PathBuf::from("/a"),
+            "a .. at the root stays at the root"
+        );
+    }
+
+    #[test]
+    fn a_non_unicode_password_variable_is_named_not_dropped() {
+        let absent = super::password_from_env_result(Err(std::env::VarError::NotPresent))
+            .expect("absent is no password");
+        assert!(absent.is_none());
+        let present =
+            super::password_from_env_result(Ok("secret".to_owned())).expect("text password");
+        assert!(present.is_some());
+        let err = super::password_from_env_result(Err(std::env::VarError::NotUnicode(
+            std::ffi::OsString::from("not-unicode"),
+        )))
+        .expect_err("non-Unicode must be refused");
+        assert!(
+            err.to_string().contains("MARGARITA_PASSWORD"),
+            "the refusal names the variable: {err}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_probe_payload_read_shares_the_header_deadline() {
+        use std::io::Read;
+        use std::io::Write;
+        let directory = tempfile::tempdir().expect("temporary profile directory");
+        let socket = directory.path().join("slow.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&socket).expect("bind a slow socket");
+        std::thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            let mut header = [0u8; 4];
+            if stream.read_exact(&mut header).is_err() {
+                return;
+            }
+            let length = usize::try_from(u32::from_be_bytes(header)).unwrap_or(0);
+            let mut frame = vec![0u8; length];
+            if stream.read_exact(&mut frame).is_err() {
+                return;
+            }
+            let payload = r#"{"t":"reply","id":1,"body":{"ok":true,"result":{"protocol":1,"daemon":"amaretto-daemon/test"}}}"#;
+            // Header lands inside a 300ms probe window; the payload
+            // lands 250ms later, outside what remains of it. A
+            // fresh per-read window would accept this reply.
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            let _ = stream.write_all(&(payload.len() as u32).to_be_bytes());
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            let _ = stream.write_all(payload.as_bytes());
+        });
+        assert!(
+            !super::daemon_answers(&socket, std::time::Duration::from_millis(300)),
+            "one probe takes one deadline, not one per read"
+        );
     }
 
     #[cfg(unix)]
