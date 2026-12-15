@@ -858,6 +858,44 @@ fn service_stopped_error() -> anyhow::Error {
     anyhow::anyhow!("the client service stopped unexpectedly")
 }
 
+/// Selects the launch server for navigation-intent capture. A failure
+/// (the server is not attached) is logged and shown instead of being
+/// swallowed: a silently unselected launch degrades later create and
+/// fork landings to misleading draft-kept notices.
+/// Applies a child-watch disable outcome: success clears the recorded
+/// root and lets the caller proceed; failure keeps the old root recorded
+/// (and logs), so the next refresh retries the disable. Returns whether
+/// the caller may proceed.
+fn settle_child_watch_disable(
+    watched_root: &mut Option<SessionKey>,
+    old_root: &SessionKey,
+    result: Result<(), String>,
+) -> bool {
+    match result {
+        Ok(()) => {
+            if watched_root.as_ref() == Some(old_root) {
+                *watched_root = None;
+            }
+            true
+        }
+        Err(error) => {
+            crate::log::append(&format!(
+                "disabling child watch for {old_root:?} failed: {error}"
+            ));
+            false
+        }
+    }
+}
+
+fn select_launch_server(app: &mut App, service: &mut ClientService, server: ServerId) {
+    if let Err(error) = service.coordinator_mut().select_server(server) {
+        crate::log::append(&format!("launch server selection failed: {error}"));
+        app.notice_error(format!(
+            "Could not select the launch server · {error} (details in margarita.log)"
+        ));
+    }
+}
+
 pub(crate) async fn run(
     terminal: &mut DefaultTerminal,
     service: &mut ClientService,
@@ -872,7 +910,6 @@ pub(crate) async fn run(
     app.new_choice_target = app.home.clone();
     // A blank launch still owns the selected server: overview creation and
     // restart recovery capture their navigation intent against it.
-    let _ = service.coordinator_mut().select_server(server);
     if launch.overview {
         app.route = Route::Overview;
         app.fresh = false;
@@ -880,6 +917,7 @@ pub(crate) async fn run(
     if let Some(notice) = launch.notice {
         app.notice_info(notice);
     }
+    select_launch_server(&mut app, service, server);
     if let Some(model) = launch.model {
         if let Some(session) = &launch.session {
             app.pending_models.insert(session.clone(), model);
@@ -1694,7 +1732,9 @@ impl App {
         let mut lines = 5
             + usize::from(summary.archived)
             + usize::from(!snapshot.children_of(&summary.key).is_empty())
-            + usize::from(self.pending_models.contains_key(&summary.key))
+            + usize::from(
+                self.pending_models.contains_key(&summary.key) || summary.pending_model.is_some(),
+            )
             + usize::from(
                 self.permission_policy
                     .as_ref()
@@ -1719,6 +1759,24 @@ impl App {
     /// Sets an error notice (red, longer-lived).
     pub(crate) fn notice_error(&mut self, text: impl Into<String>) {
         self.notice = Notice::error(text.into());
+    }
+
+    /// The model that applies to `session`'s next message: the local
+    /// deferred choice when there is one, else the daemon-reported
+    /// pending model (recorded by another client, or left behind
+    /// when a local entry was dropped), else nothing.
+    fn effective_pending_model(&self, session: &SessionKey) -> Option<ModelRef> {
+        self.pending_models.get(session).cloned().or_else(|| {
+            self.snapshot
+                .as_ref()
+                .and_then(|snapshot| {
+                    snapshot
+                        .sessions
+                        .iter()
+                        .find(|summary| summary.key == *session)
+                })
+                .and_then(|summary| summary.pending_model.clone())
+        })
     }
 
     /// Handles a failed background task: cancellations are expected
@@ -1756,6 +1814,23 @@ impl App {
         }
         if let Some(draft) = self.drafts.get_mut(session) {
             draft.pending = false;
+        }
+    }
+
+    /// Drops a background session's in-memory draft (and its greeting)
+    /// once storage owns the disk copy, so visited sessions with large
+    /// paste bodies do not accumulate for the process lifetime. The
+    /// current session, a session with a save still due, and a session
+    /// with a draft held pending are all kept; re-opening re-reads the
+    /// stored draft.
+    fn evict_saved_draft(&mut self, session: &SessionKey) {
+        if self.session.as_ref() == Some(session) || self.draft_saves.contains_key(session) {
+            return;
+        }
+        let evictable = self.drafts.get(session).is_some_and(|draft| !draft.pending);
+        if evictable {
+            self.drafts.remove(session);
+            self.greetings.remove(session);
         }
     }
 
@@ -3259,15 +3334,25 @@ impl App {
             || self.session.as_ref().map(SessionKey::server),
             |k| Some(k.server()),
         );
-        // Turn off old.
-        if let Some(old_root) = self.watched_root.take() {
-            if let Some(handle) = service
+        // Turn off old. A failed disable is logged and the old root
+        // stays recorded, so the next refresh retries disabling it
+        // instead of silently assuming the watch is off.
+        if let Some(old_root) = self.watched_root.clone() {
+            let result = match service
                 .coordinator()
                 .servers()
                 .handle(old_root.server())
                 .cloned()
             {
-                let _ = handle.watch_children(old_root, false).await;
+                Some(handle) => handle
+                    .watch_children(old_root.clone(), false)
+                    .await
+                    .map_err(|error| error.to_string()),
+                // No attached handle: nothing is watching server-side.
+                None => Ok(()),
+            };
+            if !settle_child_watch_disable(&mut self.watched_root, &old_root, result) {
+                return;
             }
         }
         // Record the new watch only once enabling it has succeeded.
@@ -8091,6 +8176,141 @@ mod tests {
             }
             assert!(app.settling.is_empty(), "the failed task is forgotten");
         }
+    }
+
+    #[tokio::test]
+    async fn a_saved_background_draft_is_evicted_after_a_switch() {
+        let mut config = FakeConfig::long(1);
+        let mut second = config.sessions[0].clone();
+        second["id"] = serde_json::json!("ses_second");
+        second["title"] = serde_json::json!("Second session");
+        config.sessions.push(second);
+        let fake = FakeServer::start(config).await.expect("fake OpenCode");
+        let (_state, mut service, session) = connect_fake(&fake);
+        let server = session.server();
+        service
+            .ready_snapshot(server)
+            .await
+            .expect("fake server ready");
+        let other = SessionKey::new(
+            server,
+            SessionId::try_new("ses_second").expect("fixture id"),
+        );
+        let mut app = App::new(None, Some(service.storage()));
+        app.open(&mut service, session.clone())
+            .await
+            .expect("open fixture conversation");
+        app.edit(&mut service, |editor| {
+            editor.set_text("background draft".to_owned());
+            true
+        });
+        app.greetings.insert(session.clone(), "hello".to_owned());
+        let mut effects = JoinSet::new();
+        app.begin_open(&mut service, &mut effects, other.clone())
+            .await
+            .expect("begin open second");
+        while !effects.is_empty() {
+            match tokio::time::timeout(Duration::from_secs(5), effects.join_next()).await {
+                Ok(Some(Ok(completion))) => app.complete(&mut service, completion).await,
+                Ok(Some(Err(error))) => app.task_failed(error),
+                Ok(None) => break,
+                Err(_) => panic!("open effects settle"),
+            }
+        }
+        assert_eq!(app.session.as_ref(), Some(&other));
+        assert!(
+            !app.drafts.contains_key(&session),
+            "the saved background draft is evicted once storage owns it"
+        );
+        assert!(
+            !app.greetings.contains_key(&session),
+            "the background greeting is evicted with its draft"
+        );
+        service.shutdown().await.expect("shut down fixture client");
+    }
+
+    #[test]
+    fn the_daemon_pending_model_shows_when_no_local_choice_exists() {
+        let server = ServerId::new();
+        let session = SessionKey::new(
+            server,
+            SessionId::try_new("ses_pending").expect("fixture id"),
+        );
+        let daemon_pending = harness_api::ModelRef {
+            provider_id: "daemon".to_owned(),
+            id: "daemon-model".to_owned(),
+            variant: None,
+        };
+        let mut summary = pending_summary(&session, runtime::SessionActivity::Idle, None);
+        summary.pending_model = Some(daemon_pending.clone());
+        let mut app = App::new(None, None);
+        app.session = Some(session.clone());
+        app.snapshot = Some(pending_snapshot(
+            server,
+            identity::ConnectionEpoch::INITIAL,
+            vec![summary],
+        ));
+        assert_eq!(
+            app.effective_pending_model(&session),
+            Some(daemon_pending.clone()),
+            "the daemon-reported pending model is read"
+        );
+        let local = harness_api::ModelRef {
+            provider_id: "local".to_owned(),
+            id: "local-model".to_owned(),
+            variant: None,
+        };
+        app.pending_models.insert(session.clone(), local.clone());
+        assert_eq!(
+            app.effective_pending_model(&session),
+            Some(local),
+            "a local deferred choice outranks the daemon record"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_launch_server_selection_is_surfaced() {
+        let fake = FakeServer::start(FakeConfig::long(1))
+            .await
+            .expect("fake OpenCode");
+        let (_state, mut service, _session) = connect_fake(&fake);
+        let mut app = App::new(None, None);
+        super::select_launch_server(&mut app, &mut service, ServerId::new());
+        assert!(
+            app.notice
+                .text
+                .contains("Could not select the launch server"),
+            "notice: {:?}",
+            app.notice
+        );
+        service.shutdown().await.expect("shut down fixture client");
+    }
+
+    #[test]
+    fn a_failed_child_watch_disable_keeps_the_old_root() {
+        let root = SessionKey::new(
+            ServerId::new(),
+            SessionId::try_new("ses_root").expect("fixture id"),
+        );
+        let mut watched = Some(root.clone());
+        assert!(
+            !super::settle_child_watch_disable(
+                &mut watched,
+                &root,
+                Err("supervisor stopped".to_owned()),
+            ),
+            "a failed disable stops the caller from proceeding"
+        );
+        assert_eq!(
+            watched,
+            Some(root.clone()),
+            "the old root stays recorded for the next refresh"
+        );
+        assert!(
+            super::settle_child_watch_disable(&mut watched, &root, Ok(())),
+            "a successful disable lets the caller proceed"
+        );
+        assert_eq!(watched, None, "a successful disable clears the root");
     }
 
     #[tokio::test]

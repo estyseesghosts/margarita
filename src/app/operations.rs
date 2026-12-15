@@ -396,7 +396,12 @@ impl App {
                                 .sessions
                                 .iter()
                                 .find(|summary| summary.key == session)
-                                .and_then(|summary| summary.model.clone())
+                                .and_then(|summary| {
+                                    summary
+                                        .pending_model
+                                        .clone()
+                                        .or_else(|| summary.model.clone())
+                                })
                         });
                         let mut model = current.context("this session has no model yet")?;
                         model.variant = Some(variant);
@@ -1287,9 +1292,7 @@ impl App {
             return Ok(());
         }
         let current = self
-            .pending_models
-            .get(&session)
-            .cloned()
+            .effective_pending_model(&session)
             .or_else(|| {
                 snapshot
                     .sessions
@@ -1496,8 +1499,8 @@ impl App {
             .snapshot(session.server())
             .context("waiting for the server snapshot")?;
         let mut picker = CatalogPicker::from_snapshot(&snapshot, &session, CatalogKind::Model)?;
-        if let Some(pending) = self.pending_models.get(&session) {
-            picker.select_model(pending);
+        if let Some(pending) = self.effective_pending_model(&session) {
+            picker.select_model(&pending);
         }
         if let Some(reason) = picker.variants_refusal() {
             self.notice_info(reason);
@@ -2247,8 +2250,8 @@ impl App {
             anyhow::bail!("the selected harness does not offer the {label} catalog: {reason}");
         }
         let mut picker = CatalogPicker::from_snapshot(snapshot, session, kind)?;
-        if let Some(pending) = self.pending_models.get(session) {
-            picker.select_model(pending);
+        if let Some(pending) = self.effective_pending_model(session) {
+            picker.select_model(&pending);
         }
         self.overlay_base = Some(super::OverlayBase::Conversation);
         self.route = Route::Catalog(Box::new(picker));
@@ -3916,7 +3919,9 @@ Reply with the numbered steps only; do not start working yet.";
                 self.complete_opened(service, completion).await;
             }
             Completion::DraftSaved { result, session } => {
-                let _ = &session;
+                if result.is_ok() {
+                    self.evict_saved_draft(&session);
+                }
                 if let Err(error) = result {
                     self.notice_error(format!("Draft could not be saved · {error}"));
                 }

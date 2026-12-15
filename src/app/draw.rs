@@ -702,6 +702,7 @@ impl App {
                 .as_ref()
                 .filter(|_| !choosing)
                 .and_then(|session| self.pending_models.get(session))
+                .or_else(|| summary.and_then(|item| item.pending_model.as_ref()))
                 .or_else(|| summary.and_then(|item| item.model.as_ref()))
                 .or_else(|| choosing.then_some(self.new_choice.model.as_ref()).flatten()),
             state,
@@ -827,6 +828,7 @@ impl App {
             .session
             .as_ref()
             .and_then(|session| self.pending_models.get(session))
+            .or_else(|| summary.and_then(|item| item.pending_model.as_ref()))
             .or_else(|| summary.and_then(|item| item.model.as_ref()))
             .or_else(|| {
                 (summary.is_none() && self.fresh)
@@ -1531,7 +1533,11 @@ impl App {
             }
             rows.push(("Children".to_owned(), parts.join(", ")));
         }
-        if let Some(pending) = self.pending_models.get(&summary.key) {
+        if let Some(pending) = self
+            .pending_models
+            .get(&summary.key)
+            .or(summary.pending_model.as_ref())
+        {
             rows.push((
                 "Next turn".to_owned(),
                 format!(
