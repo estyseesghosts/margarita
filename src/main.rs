@@ -172,9 +172,11 @@ async fn main() -> Result<()> {
         cli::Command::Run(launch) => launch,
     };
 
+    let mut startup_notice = None;
     let selection = if launch.uses_saved_profiles() {
         let profiles = startup::SavedProfiles::open()?;
         let mut resolved = profiles.resolve(&launch.profiles, launch.harness)?;
+        startup_notice = resolved.iter().find_map(|profile| profile.notice.clone());
         let primary = resolved.remove(0);
         if !primary.ephemeral {
             profiles.select(primary.server)?;
@@ -297,6 +299,7 @@ async fn main() -> Result<()> {
             model,
             prompt,
             overview,
+            notice: startup_notice,
         };
         match launch_mode {
             cli::Mode::Interactive => {

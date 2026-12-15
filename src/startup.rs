@@ -4,6 +4,7 @@ use std::env;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use harness_api::Connector;
 use harness_api::ModelRef;
@@ -30,6 +31,8 @@ pub(crate) struct Conversation {
     pub(crate) model: Option<ModelRef>,
     pub(crate) prompt: Option<String>,
     pub(crate) overview: bool,
+    /// Shown once in the status row when startup chose a different daemon.
+    pub(crate) notice: Option<String>,
 }
 
 pub(crate) fn location(remote: bool, directory: Option<&str>) -> Result<LocationKey> {
@@ -192,6 +195,33 @@ pub(crate) struct SavedProfile {
     /// True when discovered from the running Amaretto daemon rather than
     /// read from the profile database. Nothing is persisted for it.
     pub(crate) ephemeral: bool,
+    /// Set when a dead saved Amaretto socket was replaced by the live
+    /// daemon. The text is the one-line status shown at startup.
+    pub(crate) notice: Option<String>,
+}
+
+/// How long a saved Amaretto socket may take to accept a connection before
+/// it counts as dead.
+const PROBE_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// True when a listener accepts a plain connection on `path` within
+/// `timeout`. Nothing is sent: the probe connects and drops the stream.
+#[cfg(unix)]
+fn socket_accepts(path: &Path, timeout: Duration) -> bool {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let path = path.to_path_buf();
+    // The connect runs on its own thread so a wedged socket cannot stall
+    // startup past the timeout. A thread stuck in connect is left behind.
+    std::thread::spawn(move || {
+        let accepted = std::os::unix::net::UnixStream::connect(&path).is_ok();
+        let _ = sender.send(accepted);
+    });
+    receiver.recv_timeout(timeout).unwrap_or(false)
+}
+
+#[cfg(not(unix))]
+fn socket_accepts(path: &Path, _timeout: Duration) -> bool {
+    path.exists()
 }
 
 /// The shared profile database and the platform credential store.
@@ -304,6 +334,10 @@ impl SavedProfiles {
 
         let mut resolved = Vec::with_capacity(chosen.len());
         for server in chosen {
+            if let Some(fallback) = live_daemon_fallback(server, amaretto_socket) {
+                resolved.push(fallback);
+                continue;
+            }
             let connector = match profiles::registered_connector(
                 &self.store,
                 self.secrets.as_ref(),
@@ -336,6 +370,7 @@ impl SavedProfiles {
                     ServerLocality::Remote
                 },
                 ephemeral: false,
+                notice: None,
             });
         }
         Ok(resolved)
@@ -388,6 +423,12 @@ impl SavedProfiles {
 /// Nothing is persisted and nothing is started: a socket that is absent, is
 /// not a socket, or cannot be resolved by the proto path rules is an error.
 fn discovered_amaretto(amaretto_socket: &dyn Fn() -> Result<PathBuf>) -> Result<SavedProfile> {
+    let path = live_daemon_socket(amaretto_socket)?;
+    Ok(attached_amaretto(&path, None))
+}
+
+/// The default daemon socket, when it is present as a socket file.
+fn live_daemon_socket(amaretto_socket: &dyn Fn() -> Result<PathBuf>) -> Result<PathBuf> {
     let path = amaretto_socket().map_err(|error| {
         anyhow::anyhow!(
             "no saved Amaretto profile exists and the default Amaretto socket could not be resolved ({error}); start the amaretto daemon, or create/pair a saved Amaretto profile first"
@@ -399,13 +440,51 @@ fn discovered_amaretto(amaretto_socket: &dyn Fn() -> Result<PathBuf>) -> Result<
             path.display()
         );
     }
-    Ok(SavedProfile {
+    Ok(path)
+}
+
+fn attached_amaretto(path: &Path, notice: Option<String>) -> SavedProfile {
+    SavedProfile {
         server: ServerId::new(),
         harness: HarnessKind::Amaretto,
-        connector: profiles::amaretto_socket_connector(&path),
+        connector: profiles::amaretto_socket_connector(path),
         locality: ServerLocality::Local,
         ephemeral: true,
-    })
+        notice,
+    }
+}
+
+/// Replaces a saved Amaretto profile whose socket refuses connection with
+/// the live default daemon, when one answers.
+///
+/// Returns None, leaving the saved profile exactly as it was, when the saved
+/// socket answers, when the profile is not Amaretto, or when no live daemon
+/// is found. The saved profile is never overwritten or deleted.
+fn live_daemon_fallback(
+    server: &profiles::StoredServer,
+    amaretto_socket: &dyn Fn() -> Result<PathBuf>,
+) -> Option<SavedProfile> {
+    if server.profile().harness != HarnessKind::Amaretto {
+        return None;
+    }
+    let saved = server.profile().amaretto.as_ref()?.socket.clone();
+    if saved.is_empty() {
+        return None;
+    }
+    let saved = PathBuf::from(saved);
+    if socket_accepts(&saved, PROBE_TIMEOUT) {
+        return None;
+    }
+    let live = live_daemon_socket(amaretto_socket).ok()?;
+    if !socket_accepts(&live, PROBE_TIMEOUT) {
+        return None;
+    }
+    let notice = format!(
+        "Saved amaretto daemon at {} is not running; connected to the live daemon at {}.",
+        saved.display(),
+        live.display()
+    );
+    Some(attached_amaretto(&live, Some(notice)))
 }
 
 fn is_socket(path: &Path) -> bool {
@@ -590,11 +669,14 @@ mod saved_profile_tests {
         );
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn amaretto_profile_resolves_by_harness_and_name() {
         let directory = tempfile::tempdir().expect("temporary profile directory");
         let (store, secrets) = open(directory.path());
         let socket = directory.path().join("amaretto.sock");
+        // A live saved socket keeps the profile; no discovery of the real daemon.
+        let _daemon = std::os::unix::net::UnixListener::bind(&socket).expect("live socket");
         let amaretto = profiles::add_amaretto_profile(&store, &socket, directory.path())
             .expect("saved Amaretto profile");
         let saved = SavedProfiles::with(store, secrets);
@@ -700,11 +782,13 @@ mod saved_profile_tests {
         assert!(message.contains("create/pair"), "guidance: {message}");
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_saved_amaretto_profile_wins_over_daemon_discovery() {
         let directory = tempfile::tempdir().expect("temporary profile directory");
         let (store, secrets) = open(directory.path());
         let socket = directory.path().join("saved.sock");
+        let _daemon = std::os::unix::net::UnixListener::bind(&socket).expect("live socket");
         let amaretto = profiles::add_amaretto_profile(&store, &socket, directory.path())
             .expect("saved Amaretto profile");
         let saved = SavedProfiles::with(store, secrets);
@@ -753,5 +837,109 @@ mod saved_profile_tests {
             error.to_string().contains("Codex"),
             "the refusal lists both profiles: {error}"
         );
+    }
+
+    /// Binds a socket that accepts connections for as long as the guard lives.
+    #[cfg(unix)]
+    fn live_socket(path: &std::path::Path) -> std::os::unix::net::UnixListener {
+        std::os::unix::net::UnixListener::bind(path).expect("bind a live socket")
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_dead_saved_amaretto_socket_falls_back_to_the_live_daemon() {
+        let directory = tempfile::tempdir().expect("temporary profile directory");
+        let (store, secrets) = open(directory.path());
+        let dead = directory.path().join("saved-dead.sock");
+        let amaretto = profiles::add_amaretto_profile(&store, &dead, directory.path())
+            .expect("saved Amaretto profile");
+        let live = directory.path().join("amaretto-daemon.sock");
+        let _daemon = live_socket(&live);
+        let saved = SavedProfiles::with(store, secrets);
+        let found = live.clone();
+        let resolved = saved
+            .resolve_with_amaretto_socket(&[], Some(Harness::Amaretto), &|| Ok(found.clone()))
+            .expect("the live daemon is attached in place of the dead saved socket");
+        assert_eq!(resolved.len(), 1);
+        assert!(resolved[0].ephemeral, "the fallback persists nothing");
+        assert_ne!(
+            resolved[0].server, amaretto,
+            "the connection is the daemon's"
+        );
+        assert_eq!(
+            resolved[0].notice.as_deref(),
+            Some(
+                format!(
+                    "Saved amaretto daemon at {} is not running; connected to the live daemon at {}.",
+                    dead.display(),
+                    live.display()
+                )
+                .as_str()
+            ),
+        );
+        let stored = saved.stored().expect("stored profiles");
+        assert!(
+            stored.iter().any(|server| server.server() == amaretto),
+            "the saved profile is neither overwritten nor deleted"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_live_saved_amaretto_socket_is_used_without_a_notice() {
+        let directory = tempfile::tempdir().expect("temporary profile directory");
+        let (store, secrets) = open(directory.path());
+        let saved_socket = directory.path().join("saved.sock");
+        let _daemon = live_socket(&saved_socket);
+        let amaretto = profiles::add_amaretto_profile(&store, &saved_socket, directory.path())
+            .expect("saved Amaretto profile");
+        let saved = SavedProfiles::with(store, secrets);
+        let resolved = saved
+            .resolve_with_amaretto_socket(&[], Some(Harness::Amaretto), &|| {
+                panic!("a live saved socket must not consult daemon discovery")
+            })
+            .expect("the saved profile");
+        assert_eq!(resolved[0].server, amaretto);
+        assert!(!resolved[0].ephemeral);
+        assert_eq!(resolved[0].notice, None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_dead_saved_socket_with_no_live_daemon_keeps_the_saved_profile() {
+        let directory = tempfile::tempdir().expect("temporary profile directory");
+        let (store, secrets) = open(directory.path());
+        let dead = directory.path().join("saved-dead.sock");
+        let amaretto = profiles::add_amaretto_profile(&store, &dead, directory.path())
+            .expect("saved Amaretto profile");
+        let missing = directory.path().join("no-daemon.sock");
+        let saved = SavedProfiles::with(store, secrets);
+        let resolved = saved
+            .resolve_with_amaretto_socket(&[], Some(Harness::Amaretto), &|| Ok(missing.clone()))
+            .expect("the saved profile is still resolved as before");
+        assert_eq!(resolved[0].server, amaretto);
+        assert!(!resolved[0].ephemeral);
+        assert_eq!(resolved[0].notice, None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_discovered_socket_that_is_not_live_is_not_a_fallback() {
+        let directory = tempfile::tempdir().expect("temporary profile directory");
+        let (store, secrets) = open(directory.path());
+        let dead = directory.path().join("saved-dead.sock");
+        let amaretto = profiles::add_amaretto_profile(&store, &dead, directory.path())
+            .expect("saved Amaretto profile");
+        // A socket file with no listener is still a socket to the file system.
+        let stale = directory.path().join("stale.sock");
+        drop(live_socket(&stale));
+        let saved = SavedProfiles::with(store, secrets);
+        let found = stale.clone();
+        let resolved = saved
+            .resolve_with_amaretto_socket(&[], Some(Harness::Amaretto), &|| Ok(found.clone()))
+            .expect("the saved profile is kept");
+        assert_eq!(resolved[0].server, amaretto);
+        assert!(!resolved[0].ephemeral);
+        assert_eq!(resolved[0].notice, None);
     }
 }

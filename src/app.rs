@@ -838,6 +838,9 @@ pub(crate) async fn run(
         app.route = Route::Overview;
         app.fresh = false;
     }
+    if let Some(notice) = launch.notice {
+        app.notice_info(notice);
+    }
     if let Some(model) = launch.model {
         if let Some(session) = &launch.session {
             app.pending_models.insert(session.clone(), model);
