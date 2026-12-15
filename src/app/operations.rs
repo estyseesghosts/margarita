@@ -1152,6 +1152,26 @@ impl App {
             parent.server(),
             SessionId::try_new(child_id).context("invalid child session id")?,
         );
+        Self::spawn_child_interrupt(service, effects, child, parent)
+    }
+
+    /// Stops the child session on view while it works, through the same
+    /// child interrupt the jobs panel uses. The outcome notice goes to the
+    /// child, the session the user is looking at.
+    pub(super) fn stop_viewed_child(
+        service: &ClientService,
+        effects: &mut JoinSet<Completion>,
+        child: SessionKey,
+    ) -> Result<()> {
+        Self::spawn_child_interrupt(service, effects, child.clone(), child)
+    }
+
+    fn spawn_child_interrupt(
+        service: &ClientService,
+        effects: &mut JoinSet<Completion>,
+        child: SessionKey,
+        notice_session: SessionKey,
+    ) -> Result<()> {
         let access = service.coordinator().session_access(&child)?;
         effects.spawn(async move {
             let text = match access.interrupt_child().await {
@@ -1160,7 +1180,7 @@ impl App {
                 Err(error) => Notice::error(error.to_string()),
             };
             Completion::Notice {
-                session: Some(parent),
+                session: Some(notice_session),
                 text,
             }
         });

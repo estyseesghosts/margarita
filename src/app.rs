@@ -6340,7 +6340,7 @@ mod tests {
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-        async fn esc_returns_from_a_busy_child_to_its_parent() {
+        async fn esc_stops_a_busy_child_without_returning() {
             let directory = tempfile::tempdir().expect("temporary Margarita state");
             let daemon = FakeDaemon::start(scenario())
                 .await
@@ -6351,9 +6351,9 @@ mod tests {
                 .await
                 .expect("the Amaretto profile becomes ready");
             let mut app = App::new(None, None);
-            open_running_child(&mut app, &mut service, server, &parent).await;
-            // The child must be working, or Esc would return even without
-            // the fix: the busy branch used to swallow the return.
+            let child = open_running_child(&mut app, &mut service, server, &parent).await;
+            // The child must be working, or Esc would take the idle path
+            // and return to the parent.
             let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
             loop {
                 app.refresh(&mut service, server).await;
@@ -6386,10 +6386,76 @@ mod tests {
             .expect("esc in the busy child");
             assert_eq!(
                 app.session,
+                Some(child.clone()),
+                "esc in a working child stops it and stays in the child"
+            );
+            assert!(app.parent.is_some(), "the parent is still retained");
+            let completion = effects
+                .join_next()
+                .await
+                .expect("the interrupt was started")
+                .expect("the interrupt task finishes");
+            let crate::app::Completion::Notice { session, text } = completion else {
+                panic!("the child's esc completes as the child interrupt notice");
+            };
+            assert_eq!(session, Some(child.clone()), "the notice names the child");
+            assert_eq!(text.text, "Child session interrupted");
+            let interrupted = daemon
+                .received_of_type(amaretto_proto::client::SESSION_INTERRUPT)
+                .iter()
+                .any(|frame| frame.sid.as_deref() == Some(CANCEL));
+            assert!(interrupted, "the working child received an interrupt");
+            service.shutdown().await.expect("shut down fixture client");
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn esc_returns_from_an_idle_child_to_its_parent() {
+            let directory = tempfile::tempdir().expect("temporary Margarita state");
+            let daemon = FakeDaemon::start(scenario())
+                .await
+                .expect("bind fake daemon");
+            let (mut service, server, parent) = service_for(directory.path(), daemon.socket_path());
+            service
+                .ready_snapshot(server)
+                .await
+                .expect("the Amaretto profile becomes ready");
+            let mut app = App::new(None, None);
+            app.open(&mut service, parent.clone())
+                .await
+                .expect("open the parent");
+            app.route = Route::Jobs;
+            jobs_until(&mut app, &mut service, server, |jobs| {
+                lists_status(jobs, DONE, "completed")
+            })
+            .await;
+            let child = child_key(server, DONE);
+            wait_for_session(&mut app, &mut service, server, &child).await;
+            app.open_child_session(&mut service, &child)
+                .await
+                .expect("open the idle child");
+            assert_eq!(app.session, Some(child));
+            let location =
+                identity::LocationKey::try_new("/srv/child-idle-esc").expect("fixture directory");
+            let mut effects = JoinSet::new();
+            app.key(
+                &mut service,
+                &mut effects,
+                server,
+                &location,
+                crossterm::event::KeyEvent::new(
+                    crossterm::event::KeyCode::Esc,
+                    crossterm::event::KeyModifiers::NONE,
+                ),
+            )
+            .await
+            .expect("esc in the idle child");
+            assert_eq!(
+                app.session,
                 Some(parent),
-                "esc returns to the parent instead of only interrupting"
+                "esc in an idle child returns to the parent"
             );
             assert!(app.parent.is_none(), "no longer viewing a child");
+            assert!(effects.is_empty(), "an idle child dispatches no interrupt");
             service.shutdown().await.expect("shut down fixture client");
         }
 
