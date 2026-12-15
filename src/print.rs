@@ -198,15 +198,29 @@ fn opening_timeout_message() -> &'static str {
     "timed out opening the session; whether it was opened or created is uncertain; check the server before retrying"
 }
 
-/// Whether candidate is ancestor or one of its descendants in the
-/// published parent links. Unknown sessions match only themselves, and
-/// a parent cycle stops the walk.
+/// Whether a request owned by `candidate` blocks the printed session:
+/// `candidate` is `ancestor` or one of its descendants in the published
+/// parent links, or its ancestry cannot be established because the walk
+/// reaches a session on the same server whose summary is not published
+/// yet. The fallback fails closed: print mode would otherwise wait out
+/// the full answer timeout behind a descendant's permission. A parent
+/// cycle stops the walk.
 fn is_self_or_descendant(
     candidate: &identity::SessionKey,
     ancestor: &identity::SessionKey,
     snapshot: &ServerSnapshot,
 ) -> bool {
-    is_descendant(candidate, ancestor, &snapshot_parent_links(snapshot))
+    let known: Vec<identity::SessionKey> = snapshot
+        .sessions
+        .iter()
+        .map(|summary| summary.key.clone())
+        .collect();
+    ancestry_blocks(
+        candidate,
+        ancestor,
+        &snapshot_parent_links(snapshot),
+        &known,
+    )
 }
 
 fn snapshot_parent_links(
@@ -226,10 +240,11 @@ fn snapshot_parent_links(
         .collect()
 }
 
-fn is_descendant(
+fn ancestry_blocks(
     candidate: &identity::SessionKey,
     ancestor: &identity::SessionKey,
     parents: &[(identity::SessionKey, identity::SessionKey)],
+    known: &[identity::SessionKey],
 ) -> bool {
     let mut current = candidate.clone();
     // At most one step per known link, plus the candidate itself, so a
@@ -243,7 +258,11 @@ fn is_descendant(
             .find(|(child, _)| child == &current)
             .map(|(_, parent)| parent.clone())
         else {
-            return false;
+            // No known parent: either `current` is a published root, so
+            // `candidate` is not a descendant, or its summary is not
+            // published yet and ancestry is unknowable. Only the second
+            // blocks, and only on the ancestor's own server.
+            return current.server() == ancestor.server() && !known.contains(&current);
         };
         current = parent;
     }
@@ -283,7 +302,7 @@ fn error_suffix(last_error: Option<&str>) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{error_suffix, is_descendant, opening_timeout_message};
+    use super::{ancestry_blocks, error_suffix, opening_timeout_message};
     use identity::ServerId;
     use identity::SessionId;
     use identity::SessionKey;
@@ -310,13 +329,61 @@ mod tests {
             (child.clone(), root.clone()),
             (grandchild.clone(), child.clone()),
         ];
-        assert!(is_descendant(&root, &root, &parents));
-        assert!(is_descendant(&child, &root, &parents));
-        assert!(is_descendant(&grandchild, &root, &parents));
-        assert!(!is_descendant(&foreign, &root, &parents));
-        assert!(!is_descendant(&root, &child, &parents));
+        let known = vec![
+            root.clone(),
+            child.clone(),
+            grandchild.clone(),
+            foreign.clone(),
+        ];
+        assert!(ancestry_blocks(&root, &root, &parents, &known));
+        assert!(ancestry_blocks(&child, &root, &parents, &known));
+        assert!(ancestry_blocks(&grandchild, &root, &parents, &known));
+        assert!(!ancestry_blocks(&foreign, &root, &parents, &known));
+        assert!(!ancestry_blocks(&root, &child, &parents, &known));
         let cyclic = vec![(root.clone(), child.clone()), (child.clone(), root.clone())];
-        assert!(!is_descendant(&root, &foreign, &cyclic));
+        assert!(!ancestry_blocks(&root, &foreign, &cyclic, &known));
+    }
+
+    #[test]
+    fn a_request_from_a_session_with_no_published_summary_blocks_print_mode() {
+        let server = ServerId::new();
+        let root = session(server, "ses_root");
+        let child = session(server, "ses_child");
+        let grandchild = session(server, "ses_grandchild");
+        let foreign = session(server, "ses_foreign");
+        // The child's summary is not published yet, so no parent link
+        // names it. The request must block instead of waiting out the
+        // answer timeout.
+        assert!(ancestry_blocks(
+            &child,
+            &root,
+            &[],
+            std::slice::from_ref(&root)
+        ));
+        // The grandchild is published under the missing child: the walk
+        // reaches the unpublished child and still blocks.
+        let broken = vec![(grandchild.clone(), child.clone())];
+        assert!(ancestry_blocks(
+            &grandchild,
+            &root,
+            &broken,
+            &[root.clone(), grandchild.clone()]
+        ));
+        // A published unrelated root does not block.
+        assert!(!ancestry_blocks(
+            &foreign,
+            &root,
+            &[],
+            &[root.clone(), foreign.clone()]
+        ));
+        // An unknown session on another server never blocks.
+        let elsewhere = session(ServerId::new(), "ses_child");
+        assert!(!ancestry_blocks(
+            &elsewhere,
+            &root,
+            &[],
+            std::slice::from_ref(&root)
+        ));
     }
 
     #[test]

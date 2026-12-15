@@ -345,7 +345,7 @@ impl App {
         };
         anyhow::ensure!(
             snapshot.status == ConnectionStatus::Ready,
-            "OpenCode is not connected"
+            "the harness is not connected"
         );
         let selected =
             client_core::resolve_selected_item(Some(id.as_str()), inbox, |item| item.id.as_str())

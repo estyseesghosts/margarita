@@ -417,7 +417,11 @@ mod tests {
     #[test]
     fn colour_type_is_the_role_type() {
         // Guard against accidental literal use sites creeping into tests:
-        // rules take a Color, roles supply one.
-        let _ = rule(1, '─', Color::Reset);
+        // rules take a Color, roles supply one. The produced span must
+        // actually carry the colour it was handed.
+        let line = rule(1, '─', Color::Reset);
+        assert_eq!(text(&line), "─");
+        assert_eq!(line.spans.len(), 1);
+        assert_eq!(line.spans[0].style.fg, Some(Color::Reset));
     }
 }
