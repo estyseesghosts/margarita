@@ -140,6 +140,7 @@ pub fn badge(state: &NativeGoalState, advertised: bool, connected: bool) -> Opti
     match state {
         NativeGoalState::Verified(goal) if !connected => Some(stale(goal)),
         NativeGoalState::Verified(goal) => Some(current(goal)),
+        NativeGoalState::VerifiedTokenGoal(goal) => Some(token_goal_badge(goal, connected)),
         NativeGoalState::Unavailable {
             last_verified: Some(goal),
             ..
@@ -166,6 +167,32 @@ pub const fn badge_active(state: &NativeGoalState) -> bool {
             _ => false,
         },
         _ => false,
+    }
+}
+
+/// The badge for a verified token-accounted goal, worded like a Verified one.
+/// A rounds goal reuses the Verified wording. A token goal has no round count,
+/// so it shows its status only.
+fn token_goal_badge(goal: &harness_api::NativeGoal, connected: bool) -> String {
+    let status = match goal {
+        harness_api::NativeGoal::Rounds(goal) if connected => return current(goal),
+        harness_api::NativeGoal::Rounds(goal) => return stale(goal),
+        harness_api::NativeGoal::Tokens { status, .. } => match status {
+            NativeGoalStatus::Active => GoalStatus::Active,
+            NativeGoalStatus::Paused => GoalStatus::Paused,
+            NativeGoalStatus::Complete => GoalStatus::Complete,
+            _ => GoalStatus::Unknown,
+        },
+        _ => GoalStatus::Unknown,
+    };
+    let glyph = glyph(status);
+    if !connected {
+        return format!("{glyph} goal · stale");
+    }
+    match status {
+        GoalStatus::Paused => format!("{glyph} goal paused"),
+        GoalStatus::Complete => format!("{glyph} goal complete"),
+        _ => format!("{glyph} goal"),
     }
 }
 
@@ -204,6 +231,39 @@ mod tests {
             "maxRounds": 50,
         }))
         .expect("goal")
+    }
+
+    #[test]
+    fn a_verified_token_goal_gets_the_verified_badge() {
+        let rounds = harness_api::NativeGoal::Rounds(goal(GoalStatus::Active, 3));
+        assert_eq!(
+            super::badge(
+                &NativeGoalState::VerifiedTokenGoal(rounds.clone()),
+                true,
+                true
+            )
+            .as_deref(),
+            Some("◎ goal · round 3")
+        );
+        assert_eq!(
+            super::badge(&NativeGoalState::VerifiedTokenGoal(rounds), true, false).as_deref(),
+            Some("◎ goal · stale")
+        );
+
+        let tokens = harness_api::NativeGoal::Tokens {
+            objective: "ship it".to_owned(),
+            status: NativeGoalStatus::Paused,
+            token_budget: None,
+            tokens_used: 5,
+            time_used_seconds: 0,
+            created_at: 0,
+            updated_at: 0,
+        };
+        assert_eq!(
+            super::badge(&NativeGoalState::VerifiedTokenGoal(tokens), true, true).as_deref(),
+            Some("◌ goal paused"),
+            "a token goal shows its status; it has no round count"
+        );
     }
 
     #[test]
