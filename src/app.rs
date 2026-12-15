@@ -362,10 +362,23 @@ fn expand_pastes(text: &str, pastes: &BTreeMap<u32, String>) -> String {
         let after = &rest[start + "[Pasted text #".len()..];
         let number_end = after.find(|ch: char| !ch.is_ascii_digit());
         let Some(number_end) = number_end.filter(|end| *end > 0) else {
-            break;
+            // A malformed fragment (no digits) is literal text: emit it
+            // and keep scanning, so a later real paste still expands.
+            let fragment_end = start + "[Pasted text #".len();
+            expanded.push_str(&rest[..fragment_end]);
+            rest = &rest[fragment_end..];
+            continue;
         };
-        let Some(close) = after[number_end..].find(']') else {
-            break;
+        let tail = &after[number_end..];
+        let close = tail.find(']');
+        let reopened = tail.find("[Pasted text #");
+        let Some(close) = close.filter(|close| reopened.is_none_or(|next| *close < next)) else {
+            // Digits but no closing bracket of its own: literal text
+            // through the digits, then keep scanning for a real paste.
+            let fragment_end = start + "[Pasted text #".len() + number_end;
+            expanded.push_str(&rest[..fragment_end]);
+            rest = &rest[fragment_end..];
+            continue;
         };
         let placeholder_end = start + "[Pasted text #".len() + number_end + close + 1;
         let number: u32 = after[..number_end].parse().unwrap_or(0);
@@ -6927,6 +6940,22 @@ mod tests {
             "[Pasted text #99 · 11 chars]",
             "a hand-typed placeholder with an unknown number is sent literally"
         );
+        assert_eq!(
+            super::expand_pastes(
+                "[Pasted text #x later [Pasted text #1 · 11 chars] end",
+                &pastes
+            ),
+            "[Pasted text #x later stored text end",
+            "a malformed fragment is literal and scanning continues to a real paste"
+        );
+        assert_eq!(
+            super::expand_pastes(
+                "[Pasted text #7 unfinished [Pasted text #1 · 11 chars]",
+                &pastes
+            ),
+            "[Pasted text #7 unfinished stored text",
+            "digits with no closing bracket of their own do not swallow a later paste"
+        );
     }
 
     #[tokio::test]
@@ -12221,6 +12250,10 @@ mod tests {
         )
         .await;
         drain_effects(&mut app, &mut service, &mut effects).await;
+        assert!(
+            !app.compaction_requests.contains(&session),
+            "a settled /compact with arguments clears the session's compaction guard"
+        );
         submit_text(&mut app, &mut service, &mut effects, "/compact --to").await;
         let state = fake.state();
         let state = state.lock().await;
