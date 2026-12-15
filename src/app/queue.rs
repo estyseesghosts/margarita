@@ -58,7 +58,7 @@ impl App {
             && self
                 .snapshot
                 .as_ref()
-                .is_none_or(|visible| Self::queue_shown(visible, projection))
+                .is_some_and(|visible| Self::queue_shown(visible, projection))
     }
 
     pub(super) fn open_queue(&mut self) {
