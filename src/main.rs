@@ -178,17 +178,31 @@ async fn main() -> Result<()> {
 
     let mut startup_notice = None;
     let selection = if launch.uses_saved_profiles() {
-        let profiles = startup::SavedProfiles::open()?;
-        let mut resolved = profiles.resolve(&launch.profiles, launch.harness)?;
-        startup_notice = resolved.iter().find_map(|profile| profile.notice.clone());
-        let primary = resolved.remove(0);
-        if !primary.ephemeral {
-            profiles.select(primary.server)?;
-        }
-        Selection::Saved {
-            primary,
-            extras: resolved,
-        }
+        // Resolving probes Amaretto sockets with blocking I/O; run it on
+        // a blocking thread so a dead socket cannot park a Tokio worker
+        // for the probe timeout on every saved profile.
+        let names = launch.profiles.clone();
+        let harness = launch.harness;
+        let (notice, selection) = tokio::task::spawn_blocking(move || -> Result<_> {
+            let profiles = startup::SavedProfiles::open()?;
+            let mut resolved = profiles.resolve(&names, harness)?;
+            let notice = resolved.iter().find_map(|profile| profile.notice.clone());
+            let primary = resolved.remove(0);
+            if !primary.ephemeral {
+                profiles.select(primary.server)?;
+            }
+            Ok((
+                notice,
+                Selection::Saved {
+                    primary,
+                    extras: resolved,
+                },
+            ))
+        })
+        .await
+        .context("the profile resolution task panicked")??;
+        startup_notice = notice;
+        selection
     } else {
         let primary = Primary::resolve(launch.server.as_deref(), launch.security)?;
         let mut extras = Vec::with_capacity(launch.additional.len());

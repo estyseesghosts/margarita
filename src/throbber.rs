@@ -301,9 +301,6 @@ pub fn smooth_stall_elapsed(previous: u64, target: u64, elapsed_ms: u128) -> u64
 /// [minute] [period]` description, spelled out so no extra `time` features
 /// are needed).
 fn done_clock(now: time::OffsetDateTime) -> String {
-    use time::OffsetDateTime;
-    let _ = now;
-    let _ = OffsetDateTime::now_local();
     let hour24 = now.hour();
     let (hour12, period) = if hour24 == 0 {
         (12, "AM")
@@ -320,15 +317,15 @@ fn done_clock(now: time::OffsetDateTime) -> String {
 /// The done-line label for a finished turn: `Done in {elapsed} · {clock}`
 /// with the local time as `2:40 PM`, or the interrupted/failed wording.
 #[must_use]
-pub fn done_label(phase: Phase, elapsed_ms: u128, now: time::OffsetDateTime) -> String {
+pub fn done_label(phase: Phase, elapsed_ms: u128, now: Option<time::OffsetDateTime>) -> String {
     let elapsed = format_elapsed(elapsed_ms);
     match phase {
         Phase::Interrupted => format!("Interrupted after {elapsed}"),
         Phase::Failed => format!("Failed after {elapsed}"),
-        _ => {
-            let clock = done_clock(now);
-            format!("Done in {elapsed} · {clock}")
-        }
+        _ => match now {
+            Some(now) => format!("Done in {elapsed} · {}", done_clock(now)),
+            None => format!("Done in {elapsed}"),
+        },
     }
 }
 
@@ -621,15 +618,19 @@ mod tests {
         let dt = time::OffsetDateTime::from_unix_timestamp(0).expect("epoch");
         // 2026-01-01 14:40 UTC via unix timestamp arithmetic is fragile across
         // offsets; assert the shapes instead of a wall-clock value.
-        let done = super::done_label(Phase::Completed, 65_000, dt);
+        let done = super::done_label(Phase::Completed, 65_000, Some(dt));
+        assert_eq!(
+            super::done_label(Phase::Completed, 65_000, None),
+            "Done in 1m 5s"
+        );
         assert!(done.starts_with("Done in 1m 5s · "), "{done}");
         assert!(done.contains("AM") || done.contains("PM"), "{done}");
         assert_eq!(
-            super::done_label(Phase::Interrupted, 65_000, dt),
+            super::done_label(Phase::Interrupted, 65_000, Some(dt)),
             "Interrupted after 1m 5s"
         );
         assert_eq!(
-            super::done_label(Phase::Failed, 65_000, dt),
+            super::done_label(Phase::Failed, 65_000, Some(dt)),
             "Failed after 1m 5s"
         );
     }

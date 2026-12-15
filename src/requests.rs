@@ -218,6 +218,12 @@ impl RequestInbox {
         let tree_rows = self.pending_for_tree(selected);
         self.selected_key = if tree_rows.is_empty() {
             None
+        } else if let Some(by_key) = previous_key
+            .as_ref()
+            .and_then(|key| tree_rows.iter().find(|row| &row.key == key))
+            .map(|row| row.key.clone())
+        {
+            Some(by_key)
         } else {
             let index = previous_tree_index.unwrap_or(0).min(tree_rows.len() - 1);
             Some(tree_rows[index].key.clone())
@@ -644,6 +650,29 @@ mod tests {
             forms,
             location_forms,
         }
+    }
+
+    #[test]
+    fn selection_follows_identity_when_an_earlier_request_arrives() {
+        let server = ServerId::new();
+        let a = session(server, "ses_a");
+        let b = session(server, "ses_b");
+        let sessions = [summary(&a, None), summary(&b, None)];
+        let b_form = form(server, "ses_b", "form_b", "B question");
+        let a_form = form(server, "ses_a", "form_a", "A question");
+        let mut inbox = RequestInbox::default();
+        inbox.sync(source(&sessions, &[], &[], &[]), None);
+        inbox.sync(
+            source(&sessions, std::slice::from_ref(&b_form), &[], &[]),
+            None,
+        );
+        assert_eq!(inbox.selected_key.as_ref(), Some(&form_key(&b_form)));
+        inbox.sync(source(&sessions, &[a_form, b_form.clone()], &[], &[]), None);
+        assert_eq!(
+            inbox.selected_key.as_ref(),
+            Some(&form_key(&b_form)),
+            "an earlier-sorting arrival must not steal the selection"
+        );
     }
 
     #[test]

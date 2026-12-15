@@ -265,11 +265,12 @@ impl QuestionView {
 
     /// Inserts pasted or typed text into the focused free-form field.
     pub fn insert_text(&mut self, text: &str) -> QuestionAction {
-        let Some((key, kind, has_options)) = self.selected_field().map(|field| {
+        let Some((key, kind, has_options, multiline)) = self.selected_field().map(|field| {
             (
                 field.key.clone(),
                 field.kind.clone(),
                 !field.options.is_empty(),
+                field.multiline,
             )
         }) else {
             return QuestionAction::Ignored;
@@ -280,6 +281,16 @@ impl QuestionView {
             return QuestionAction::Ignored;
         }
 
+        // Newlines only belong in a multiline string field. Numeric
+        // fields drop them; a single-line string turns them into a
+        // space, so paste cannot make the editor produce a value its
+        // own validation then rejects.
+        let owned: String = match kind.as_str() {
+            "number" | "integer" => text.chars().filter(|c| *c != '\n' && *c != '\r').collect(),
+            "string" if !multiline => text.replace(['\n', '\r'], " "),
+            _ => text.to_owned(),
+        };
+        let text = owned.as_str();
         let Some(input) = self.text_inputs.get_mut(&key) else {
             return QuestionAction::Ignored;
         };
@@ -385,6 +396,7 @@ impl QuestionView {
             return QuestionAction::Ignored;
         };
         let key = field.key.clone();
+        let multiline = field.multiline;
         let kind = field.kind.clone();
         let has_options = !field.options.is_empty();
         let kind = kind.as_str();
@@ -407,9 +419,7 @@ impl QuestionView {
                 self.insert_text(&text)
             }
             KeyCode::Enter
-                if event.modifiers.is_empty()
-                    && matches!(kind, "string" | "number" | "integer")
-                    && !(kind == "string" && has_options) =>
+                if event.modifiers.is_empty() && kind == "string" && multiline && !has_options =>
             {
                 self.insert_text("\n")
             }
@@ -787,7 +797,8 @@ mod tests {
                 crossterm::event::KeyCode::Enter,
                 crossterm::event::KeyModifiers::NONE,
             )),
-            QuestionAction::Changed
+            QuestionAction::Ignored,
+            "Enter does not insert a newline into a single-line field"
         );
         assert_eq!(
             question.handle_key(crossterm::event::KeyEvent::new(
@@ -817,6 +828,48 @@ mod tests {
             )),
             QuestionAction::CancelRequested
         );
+    }
+
+    #[test]
+    fn newlines_never_land_in_numeric_or_single_line_fields() {
+        let mut question = question();
+        question.insert_text("a\nb");
+        assert_eq!(question.text_input("name"), "a b");
+        question.handle_key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Tab,
+            crossterm::event::KeyModifiers::NONE,
+        ));
+        assert_eq!(
+            question.handle_key(crossterm::event::KeyEvent::new(
+                crossterm::event::KeyCode::Enter,
+                crossterm::event::KeyModifiers::NONE,
+            )),
+            QuestionAction::Ignored
+        );
+        question.insert_text("3\n4");
+        assert_eq!(question.text_input("count"), "34");
+        let answer = question
+            .validated_answer()
+            .expect("numeric value stays parseable");
+        assert_eq!(
+            answer.get("count"),
+            Some(&harness_api::AnswerValue::Integer(34))
+        );
+    }
+
+    #[test]
+    fn enter_inserts_a_newline_only_into_a_multiline_string_field() {
+        let mut notes = field("notes", "string", true, None, Vec::new());
+        notes.multiline = true;
+        let mut question = question_with(vec![notes]);
+        assert_eq!(
+            question.handle_key(crossterm::event::KeyEvent::new(
+                crossterm::event::KeyCode::Enter,
+                crossterm::event::KeyModifiers::NONE,
+            )),
+            QuestionAction::Changed
+        );
+        assert!(question.text_input("notes").contains('\n'));
     }
 
     #[test]

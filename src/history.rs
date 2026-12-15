@@ -58,20 +58,21 @@ impl HistoryView {
         // by its own match. Duplicate prompts each need their own
         // result; text membership alone would show (or hide) all of
         // them together regardless of how many actually matched.
-        let mut matched = self.history.search(&query);
+        let matched = self.history.search(&query);
+        let mut counts: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+        for entry in &matched {
+            *counts.entry(entry.as_str()).or_default() += 1;
+        }
         (0..self.entries.len())
-            .filter(|index| {
-                match matched
-                    .iter()
-                    .position(|entry| entry == &self.entries[*index])
-                {
-                    Some(position) => {
-                        matched.remove(position);
+            .filter(
+                |index| match counts.get_mut(self.entries[*index].as_str()) {
+                    Some(count) if *count > 0 => {
+                        *count -= 1;
                         true
                     }
-                    None => false,
-                }
-            })
+                    _ => false,
+                },
+            )
             .collect()
     }
 

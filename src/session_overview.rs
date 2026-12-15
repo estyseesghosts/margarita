@@ -645,20 +645,9 @@ fn matches_filter(row: &SessionRow, filter: Filter) -> bool {
 }
 
 fn project_item(group: &ProjectGroup, width: u16) -> ListItem<'static> {
-    let mut hash = 2_166_136_261_u32;
-    let color_key = format!("{}:{}", group.key.server, group.key.location);
-    for byte in color_key.bytes() {
-        hash = (hash ^ u32::from(byte)).wrapping_mul(16_777_619);
-    }
-    let colors = [
-        crate::theme::GOAL,
-        crate::theme::GOAL,
-        crate::theme::GOAL,
-        crate::theme::GOAL,
-    ];
     let badge = Style::default()
         .fg(crate::theme::TEXT_STRONG)
-        .bg(colors[(hash as usize) % colors.len()])
+        .bg(crate::theme::GOAL)
         .add_modifier(Modifier::BOLD);
     let name = truncate_cells(&group.name, usize::from(width.saturating_sub(4)));
     let used = UnicodeWidthStr::width(name.as_str()) + 4;

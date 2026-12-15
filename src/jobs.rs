@@ -173,11 +173,10 @@ impl JobsView {
         self.jobs.push(job);
         self.jobs
             .sort_by_key(|job| (kind_rank(&job.kind), job.status != "running"));
-        if let Some(prior) = &prior_id {
-            if let Some(index) = self.jobs.iter().position(|job| &job.id == prior) {
-                self.selected = index;
-            }
-        }
+        self.selected = prior_id
+            .as_ref()
+            .and_then(|prior| self.jobs.iter().position(|job| &job.id == prior))
+            .unwrap_or(0);
         self.selected_id = self.selected_job().map(|job| job.id.clone());
         true
     }
@@ -353,14 +352,12 @@ fn kind_rank(kind: &str) -> u8 {
 /// Ordered jobs for the overlay list: shells, agents, others; running first.
 #[must_use]
 pub(crate) fn ordered_jobs(jobs: &[JobInfo]) -> Vec<&JobInfo> {
+    // The same (kind, running) ordering JobsView::update applies, with
+    // stored order kept within a group, so the overlay and the view
+    // can never disagree. Sorting an already-ordered list by id here
+    // used to reorder rows the view had placed differently.
     let mut ordered: Vec<&JobInfo> = jobs.iter().collect();
-    ordered.sort_by(|a, b| {
-        (kind_rank(&a.kind), a.status != "running", a.id.as_str()).cmp(&(
-            kind_rank(&b.kind),
-            b.status != "running",
-            b.id.as_str(),
-        ))
-    });
+    ordered.sort_by_key(|job| (kind_rank(&job.kind), job.status != "running"));
     ordered
 }
 
@@ -584,6 +581,42 @@ mod tests {
             command: Some("cargo test".to_owned()),
             child_session_id: None,
         }
+    }
+
+    #[test]
+    fn view_ordering_matches_ordered_jobs() {
+        let session = session(ServerId::new());
+        let mut view = JobsView::new();
+        view.update(
+            &session,
+            &JobsState::Confirmed(vec![job("job-b"), job("job-a")]),
+            &[],
+        );
+        let view_ids: Vec<&str> = view.jobs.iter().map(|job| job.id.as_str()).collect();
+        let ordered_ids: Vec<&str> = super::ordered_jobs(&view.jobs)
+            .iter()
+            .map(|job| job.id.as_str())
+            .collect();
+        assert_eq!(view_ids, ordered_ids);
+        assert_eq!(
+            view_ids,
+            ["job-b", "job-a"],
+            "stored order survives within a group"
+        );
+    }
+
+    #[test]
+    fn ensure_child_job_without_a_prior_selection_lands_on_the_first_row() {
+        let mut view = JobsView::new();
+        view.selected = 7;
+        let child = JobInfo {
+            kind: "subagent".to_owned(),
+            child_session_id: Some("ses_child".to_owned()),
+            ..job("child-1")
+        };
+        assert!(view.ensure_child_job(child));
+        assert_eq!(view.selected, 0);
+        assert_eq!(view.selected_job_id(), Some("child-1"));
     }
 
     fn shell_output(session: SessionKey, tail: &str) -> ShellOutputView {

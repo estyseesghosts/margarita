@@ -40,15 +40,12 @@ pub(crate) struct Fixture {
 
 impl Fixture {
     pub(crate) fn all() -> Vec<Self> {
-        let corpus: Value = serde_json::from_str(CORPUS).expect("corpus parses");
-        // Leak one parse for the test process so every fixture can borrow it.
-        let corpus: &'static Value = Box::leak(Box::new(corpus));
-        corpus["cases"]
-            .as_array()
-            .expect("cases array")
-            .iter()
-            .map(|value| Self { value })
-            .collect()
+        static CASES: std::sync::OnceLock<Vec<Value>> = std::sync::OnceLock::new();
+        let cases: &'static [Value] = CASES.get_or_init(|| {
+            let corpus: Value = serde_json::from_str(CORPUS).expect("corpus parses");
+            corpus["cases"].as_array().expect("cases array").clone()
+        });
+        cases.iter().map(|value| Self { value }).collect()
     }
 
     pub(crate) fn id(&self) -> &'static str {
@@ -389,9 +386,7 @@ pub(crate) fn capture(
                     continue;
                 }
                 line.push_str(symbol);
-                previous_wide = symbol.chars().count() == 1
-                    && unicode_width::UnicodeWidthChar::width(symbol.chars().next().expect("char"))
-                        == Some(2);
+                previous_wide = unicode_width::UnicodeWidthStr::width(symbol) == 2;
             }
             line
         })
@@ -485,10 +480,7 @@ pub(crate) fn captured_text(rows: &[Vec<CapturedCell>]) -> Vec<String> {
                     continue;
                 }
                 line.push_str(&cell.symbol);
-                previous_wide = cell.symbol.chars().count() == 1
-                    && unicode_width::UnicodeWidthChar::width(
-                        cell.symbol.chars().next().expect("captured symbol"),
-                    ) == Some(2);
+                previous_wide = unicode_width::UnicodeWidthStr::width(cell.symbol.as_str()) == 2;
             }
             line
         })

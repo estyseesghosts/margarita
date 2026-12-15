@@ -43,6 +43,35 @@ fn cannot_connect_message(status: runtime::ConnectionStatus, last_error: Option<
     }
 }
 
+/// The failure message of a catalog that finished with Failed, if any.
+fn model_catalog_failure<T>(catalog: &runtime::CatalogView<T>) -> Option<&str> {
+    match &catalog.status {
+        runtime::CatalogStatus::Failed { message } => Some(message.as_str()),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod model_catalog_failure_tests {
+    use super::model_catalog_failure;
+
+    #[test]
+    fn a_failed_catalog_names_its_message_and_loading_states_do_not() {
+        let failed: runtime::CatalogView<harness_api::ModelInfo> = runtime::CatalogView {
+            status: runtime::CatalogStatus::Failed {
+                message: "boom".to_owned(),
+            },
+            items: std::sync::Arc::from([]),
+        };
+        assert_eq!(model_catalog_failure(&failed), Some("boom"));
+        let loading: runtime::CatalogView<harness_api::ModelInfo> = runtime::CatalogView {
+            status: runtime::CatalogStatus::Loading,
+            items: std::sync::Arc::from([]),
+        };
+        assert_eq!(model_catalog_failure(&loading), None);
+    }
+}
+
 impl ClientService {
     /// Opens the shared client registry on an existing Tokio runtime.
     pub fn try_new(
@@ -199,6 +228,13 @@ impl ClientService {
             loop {
                 let snapshot = updates.borrow_and_update().clone();
                 if snapshot.status == runtime::ConnectionStatus::Ready {
+                    if let Some(catalog) = snapshot.catalog_for_location(location) {
+                        if let Some(message) = model_catalog_failure(&catalog.models) {
+                            anyhow::bail!(
+                                "the model catalog failed to load for the target directory: {message}"
+                            );
+                        }
+                    }
                     if let Some(models) = snapshot
                         .catalog_for_location(location)
                         .and_then(|catalog| catalog.models.loaded())

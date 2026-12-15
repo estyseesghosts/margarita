@@ -154,7 +154,7 @@ const SEPARATOR: &str = " · ";
 pub fn footer_segments(facts: &FooterFacts<'_>, width: u16) -> Vec<FooterSegment> {
     let mut candidates = Vec::new();
     if let Some(agent) = facts.agent {
-        let name = crate::ui::truncate_end(agent, usize::from(width));
+        let name = crate::ui::truncate_end(&crate::app::draw::safe_text(agent), usize::from(width));
         if !name.is_empty() {
             candidates.push(Candidate {
                 segment: FooterSegment {
@@ -170,8 +170,10 @@ pub fn footer_segments(facts: &FooterFacts<'_>, width: u16) -> Vec<FooterSegment
     if let Some(permissions) = facts.permissions.filter(|value| !value.is_empty()) {
         // Truncate the composed segment, not the bare value: prefixing
         // after truncation made the segment wider than the whole row.
-        let text =
-            crate::ui::truncate_end(&format!("permissions {permissions}"), usize::from(width));
+        let text = crate::ui::truncate_end(
+            &format!("permissions {}", crate::app::draw::safe_text(permissions)),
+            usize::from(width),
+        );
         if !text.is_empty() {
             candidates.push(Candidate {
                 segment: FooterSegment {
@@ -190,13 +192,21 @@ pub fn footer_segments(facts: &FooterFacts<'_>, width: u16) -> Vec<FooterSegment
                 .variant
                 .as_ref()
                 .map_or_else(String::new, |variant| format!("#{variant}"));
-            format!("{}/{}", model.provider_id, model.id) + &variant
+            format!(
+                "{}/{}",
+                crate::app::draw::safe_text(&model.provider_id),
+                crate::app::draw::safe_text(&model.id)
+            ) + &crate::app::draw::safe_text(&variant)
         } else {
             let variant = model
                 .variant
                 .as_ref()
                 .map_or_else(String::new, |variant| format!("#{variant}"));
-            format!("{}{variant}", model.id)
+            format!(
+                "{}{}",
+                crate::app::draw::safe_text(&model.id),
+                crate::app::draw::safe_text(&variant)
+            )
         };
         candidates.push(Candidate {
             segment: FooterSegment {
@@ -408,6 +418,17 @@ mod tests {
             cost,
             stale: false,
         }
+    }
+
+    #[test]
+    fn server_text_is_sanitized_before_it_is_measured() {
+        let facts = facts(Some("a\u{1}b"), None, None, None);
+        let segments = footer_segments(&facts, 200);
+        let agent = segments
+            .iter()
+            .find(|segment| segment.role == SegmentRole::Agent)
+            .expect("agent segment");
+        assert!(!agent.text.contains('\u{1}'), "{:?}", agent.text);
     }
 
     fn roles(width: u16, facts: &FooterFacts<'_>) -> Vec<SegmentRole> {

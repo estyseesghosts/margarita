@@ -31,8 +31,13 @@ pub fn lines(usage: &UsageSnapshot) -> Vec<Line<'static>> {
                     .as_ref()
                     .map(|m| format!(" · {}/{}", m.provider, m.model))
                     .unwrap_or_default();
+                let percent_text = if percent.is_finite() && *percent >= 0.0 {
+                    format!("{percent:.0}%")
+                } else {
+                    "unknown".to_owned()
+                };
                 format!(
-                    "{} / {} tokens ({percent:.0}%){model}",
+                    "{} / {} tokens ({percent_text}){model}",
                     number(*tokens),
                     number(*limit as f64)
                 )
@@ -265,6 +270,28 @@ mod tests {
                 .any(|l| l.contains("loaded history only · may be stale")),
             "{text:?}"
         );
+    }
+
+    #[test]
+    fn a_non_finite_percent_is_shown_as_unknown_not_nan() {
+        let text = lines(&UsageSnapshot {
+            lifetime: Usage::default(),
+            cost: None,
+            context: Context::Measured {
+                tokens: 10.0,
+                limit: Some(100),
+                percent: Some(f64::NAN),
+                model: None,
+            },
+            messages: MessageUsage::default(),
+            loaded_only: false,
+            stale: false,
+        })
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>();
+        assert!(text[0].contains("unknown"), "{:?}", text);
+        assert!(!text[0].contains("NaN"), "{:?}", text);
     }
 
     #[test]

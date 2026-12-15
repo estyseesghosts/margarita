@@ -117,6 +117,7 @@ impl RewindView {
         mode: RewindMode,
     ) -> Option<Self> {
         let mut boundaries: Vec<Boundary> = Vec::new();
+        let mut seen: std::collections::HashSet<MessageId> = std::collections::HashSet::new();
         for item in items {
             if item.kind != ItemKind::UserText {
                 continue;
@@ -125,7 +126,7 @@ impl RewindView {
                 continue;
             };
             let message = message.message().clone();
-            if boundaries.iter().any(|known| known.message == message) {
+            if !seen.insert(message.clone()) {
                 continue;
             }
             boundaries.push(Boundary {
@@ -397,11 +398,14 @@ impl RewindView {
             let labels: Vec<String> = boundaries
                 .iter()
                 .map(|b| {
-                    format!(
-                        "{} {}",
-                        b.created_ms,
-                        crate::app::draw::safe_text(&b.text.replace(['\n', '\r'], " "))
-                    )
+                    let text = crate::app::draw::safe_text(&b.text.replace(['\n', '\r'], " "));
+                    // created_ms 0 is the unknown-timestamp sentinel recorded
+                    // by from_items; omit the stamp instead of printing it.
+                    if b.created_ms == 0 {
+                        text
+                    } else {
+                        format!("{} {text}", b.created_ms)
+                    }
                 })
                 .collect();
             let label_width = labels

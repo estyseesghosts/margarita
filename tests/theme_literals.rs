@@ -294,6 +294,52 @@ fn parse_use_aliases(tokens: &[String]) -> UseAliases {
     let rest = &tokens[use_index + 1..];
     let mut index = 0usize;
     while index < rest.len() {
+        if rest[index] == "style" {
+            match (rest.get(index + 1).map(String::as_str), rest.get(index + 2)) {
+                (Some("::"), Some(open)) if open == "{" => {
+                    // `use ratatui::style::{Color, Rgb}`: the group hangs
+                    // off `style`, so its items are variants imported by
+                    // name, not `Color` variants, and the Color branch
+                    // below never sees them.
+                    let mut item: Vec<String> = Vec::new();
+                    let mut depth = 0usize;
+                    let mut cursor = index + 3;
+                    while cursor < rest.len() {
+                        let token = &rest[cursor];
+                        match token.as_str() {
+                            "{" => {
+                                depth += 1;
+                                item.push(token.clone());
+                            }
+                            "}" if depth == 0 => {
+                                record_style_group_item(&item, &mut found);
+                                cursor += 1;
+                                break;
+                            }
+                            "}" => {
+                                depth -= 1;
+                                item.push(token.clone());
+                            }
+                            "," if depth == 0 => {
+                                record_style_group_item(&item, &mut found);
+                                item.clear();
+                            }
+                            _ => item.push(token.clone()),
+                        }
+                        cursor += 1;
+                    }
+                    index = cursor;
+                    continue;
+                }
+                (Some("::"), Some(variant)) if is_forbidden_variant(variant) => {
+                    found.bare_variants.insert(variant.clone(), variant.clone());
+                    found.imported_variants.push(canonical_violation(variant));
+                    index += 3;
+                    continue;
+                }
+                _ => {}
+            }
+        }
         if rest[index] != "Color" {
             index += 1;
             continue;
@@ -337,6 +383,52 @@ fn parse_use_aliases(tokens: &[String]) -> UseAliases {
         }
     }
     found
+}
+
+/// One item of a `style::{...}` group: either a variant imported by
+/// name (`Rgb`, `Rgb as MyRgb`), a `Color` alias (`Color as Colour`),
+/// or a nested `Color::{...}` group whose variants are handled by
+/// the usual group recording.
+fn record_style_group_item(item: &[String], found: &mut UseAliases) {
+    if item.is_empty() {
+        return;
+    }
+    if item[0] == "Color" {
+        if let Some(alias) = item
+            .iter()
+            .position(|token| token == "as")
+            .and_then(|at| item.get(at + 1))
+            .filter(|alias| is_identifier(alias))
+        {
+            found.type_aliases.insert(alias.clone());
+            return;
+        }
+        if let Some(open) = item.iter().position(|token| token == "{") {
+            let mut sub: Vec<String> = Vec::new();
+            let mut depth = 0usize;
+            for token in &item[open + 1..] {
+                match token.as_str() {
+                    "{" => {
+                        depth += 1;
+                        sub.push(token.clone());
+                    }
+                    "}" if depth == 0 => break,
+                    "}" => {
+                        depth -= 1;
+                        sub.push(token.clone());
+                    }
+                    "," if depth == 0 => {
+                        record_group_item(&sub, found);
+                        sub.clear();
+                    }
+                    _ => sub.push(token.clone()),
+                }
+            }
+            record_group_item(&sub, found);
+        }
+        return;
+    }
+    record_group_item(item, found);
 }
 
 fn record_group_item(item: &[String], found: &mut UseAliases) {
@@ -640,6 +732,24 @@ mod tests {
                 "synthetic.rs:2: Color::Indexed(".to_owned(),
                 "synthetic.rs:3: Color::Red".to_owned(),
             ]
+        );
+    }
+
+    #[test]
+    fn grouped_style_imports_are_found() {
+        let source = concat!(
+            "use ratatui::style::{Color, Rgb};\n",
+            "let c = Rgb(1, 2, 3);\n",
+            "let d = Color::Reset;\n",
+        );
+        let found = violations_in(source, "synthetic.rs");
+        assert_eq!(
+            found,
+            vec![
+                "synthetic.rs:1: Color::Rgb(".to_owned(),
+                "synthetic.rs:2: Color::Rgb(".to_owned(),
+            ],
+            "a variant imported through the style group is still a literal"
         );
     }
 

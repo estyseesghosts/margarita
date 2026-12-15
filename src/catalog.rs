@@ -429,6 +429,9 @@ impl CatalogPicker {
         let Some(selected) = self.selected else {
             return;
         };
+        if shown.is_empty() {
+            return;
+        }
         let position = shown
             .iter()
             .position(|index| *index == selected)
@@ -768,11 +771,11 @@ fn note_skipped_models(skipped_kinds: &[String]) {
     distinct.sort();
     distinct.dedup();
     let signature = distinct.join("\u{1f}");
-    let should_log = {
-        let mut last = LAST_LOGGED_SKIPPED
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        should_log_skipped(&mut last, &signature)
+    // A poisoned dedupe lock means its contents cannot be trusted;
+    // skip the update (and the log line) rather than reaching inside.
+    let should_log = match LAST_LOGGED_SKIPPED.lock() {
+        Ok(mut last) => should_log_skipped(&mut last, &signature),
+        Err(_) => false,
     };
     if should_log {
         crate::log::append(&format!(
@@ -820,6 +823,9 @@ fn model_kind_is_chat(model: &ModelInfo) -> bool {
 }
 
 fn stepped_index(selected: usize, len: usize, delta: isize) -> usize {
+    if len == 0 {
+        return 0;
+    }
     let current = isize::try_from(selected.min(len)).unwrap_or(isize::MAX);
     let length = isize::try_from(len).unwrap_or(isize::MAX);
     usize::try_from((current + delta).rem_euclid(length)).unwrap_or(0)
@@ -1205,6 +1211,20 @@ mod tests {
             super::PickerAction::Moved,
             "Enter cannot submit a filter with no matches"
         );
+    }
+
+    #[test]
+    fn stepping_with_no_visible_rows_does_not_panic() {
+        let wire: Vec<protocol_v2::ModelInfo> = serde_json::from_str(
+            r#"[{"modelID": "a", "providerID": "p", "name": "Alpha", "type": "chat", "enabled": true}]"#,
+        )
+        .expect("models");
+        let mut picker = test_picker(&wire);
+        type_text(&mut picker, "zzz-no-match");
+        assert!(!picker.has_selection());
+        picker.step(1);
+        picker.step(-1);
+        picker.step_variant(1);
     }
 
     #[test]

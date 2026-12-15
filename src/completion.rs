@@ -168,10 +168,18 @@ pub fn mention_items(
     agents: &[harness_api::AgentInfo],
     files: &[harness_api::FsEntry],
 ) -> Vec<Item> {
+    let mut cursor = cursor.min(text.len());
+    while cursor > 0 && !text.is_char_boundary(cursor) {
+        cursor -= 1;
+    }
     let Some(mention) = client_core::file_reference::active_mention(text, cursor) else {
         return Vec::new();
     };
-    let before = &text[..mention.start];
+    let mut start = mention.start.min(cursor);
+    while start > 0 && !text.is_char_boundary(start) {
+        start -= 1;
+    }
+    let before = &text[..start];
     let after = &text[cursor..];
     let spacer = if after.starts_with(char::is_whitespace) {
         ""
@@ -315,6 +323,13 @@ mod tests {
         );
         assert!(items[0].selectable);
         assert!(mention_items("plain text", 5, &agents, &files).is_empty());
+    }
+
+    #[test]
+    fn mention_items_tolerates_out_of_range_and_mid_codepoint_cursors() {
+        let _ = mention_items("see @a", usize::MAX, &[], &[]);
+        let _ = mention_items("é@a", 1, &[], &[]);
+        let _ = mention_items("é@a", 999, &[], &[]);
     }
 
     #[test]

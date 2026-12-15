@@ -126,12 +126,28 @@ pub async fn run(
         loop {
             let snapshot = updates.borrow_and_update().clone();
             if snapshot.status == ConnectionStatus::Ready {
+                let parents = snapshot_parent_links(&snapshot);
+                let known: Vec<identity::SessionKey> = snapshot
+                    .sessions
+                    .iter()
+                    .map(|summary| summary.key.clone())
+                    .collect();
                 if snapshot.permissions.iter().any(|request| {
                     !request.stale
-                        && is_self_or_descendant(request.target.session(), &session, &snapshot)
+                        && is_self_or_descendant(
+                            request.target.session(),
+                            &session,
+                            &parents,
+                            &known,
+                        )
                 }) || snapshot.forms.iter().any(|request| {
                     !request.stale
-                        && is_self_or_descendant(request.target.session(), &session, &snapshot)
+                        && is_self_or_descendant(
+                            request.target.session(),
+                            &session,
+                            &parents,
+                            &known,
+                        )
                 }) {
                     anyhow::bail!("session {session} is waiting for input; reopen it in Margarita");
                 }
@@ -208,19 +224,10 @@ fn opening_timeout_message() -> &'static str {
 fn is_self_or_descendant(
     candidate: &identity::SessionKey,
     ancestor: &identity::SessionKey,
-    snapshot: &ServerSnapshot,
+    parents: &[(identity::SessionKey, identity::SessionKey)],
+    known: &[identity::SessionKey],
 ) -> bool {
-    let known: Vec<identity::SessionKey> = snapshot
-        .sessions
-        .iter()
-        .map(|summary| summary.key.clone())
-        .collect();
-    ancestry_blocks(
-        candidate,
-        ancestor,
-        &snapshot_parent_links(snapshot),
-        &known,
-    )
+    ancestry_blocks(candidate, ancestor, parents, known)
 }
 
 fn snapshot_parent_links(

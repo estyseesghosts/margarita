@@ -13,15 +13,17 @@ use runtime::ServerHandle;
 use tempfile::NamedTempFile;
 
 /// How long an export may wait on the server before it is given up
-/// locally. The server-side export is not cancelled by this bound:
-/// it may still finish into the staging directory after we stop
-/// waiting, so a timeout is reported as an uncertain outcome.
+/// locally. The server-side export is not cancelled by this bound,
+/// but its staging directory is dropped when this returns, so a
+/// late server-side write lands in a deleted staging directory and
+/// never reaches the destination. Whether the server accepted the
+/// export at all is uncertain, so a timeout is reported as such.
 const EXPORT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 
 /// The uncertain-outcome wording for an export that outlived its bound.
 fn export_timeout_message(timeout: std::time::Duration) -> String {
     format!(
-        "transcript export timed out after {}s; the outcome is uncertain because the server may still finish the export; check the destination before retrying",
+        "transcript export timed out after {}s; the outcome is uncertain because the server may still be working on the export, but its staging copy is discarded when we stop waiting; check the destination before retrying",
         timeout.as_secs()
     )
 }
@@ -122,6 +124,6 @@ mod tests {
         let message = export_timeout_message(std::time::Duration::from_secs(120));
         assert!(message.contains("120s"), "{message}");
         assert!(message.contains("uncertain"), "{message}");
-        assert!(message.contains("may still finish"), "{message}");
+        assert!(message.contains("staging copy is discarded"), "{message}");
     }
 }

@@ -80,10 +80,16 @@ impl ChangesPanel {
             DiffOutcome::Loaded { files } => {
                 self.files = files;
                 self.unavailable = None;
+                // A new diff for the same selected index must not reuse
+                // the previous diff's cached patch line count.
+                self.patch_file_index = None;
+                self.patch_line_count = 0;
             }
             DiffOutcome::Unavailable { reason } => {
                 self.files.clear();
                 self.unavailable = Some(reason);
+                self.patch_file_index = None;
+                self.patch_line_count = 0;
             }
         }
         self.review.clamp_selection(self.files.len());
@@ -340,18 +346,18 @@ fn patch_lines(patch: &str, skip: usize, take: usize, width: usize) -> Vec<Line<
         let (old_line, new_line) = match kind {
             projection::DiffLineKind::Add => {
                 let n = new_no;
-                new_no += 1;
+                new_no = new_no.saturating_add(1);
                 (None, Some(n))
             }
             projection::DiffLineKind::Remove => {
                 let n = old_no;
-                old_no += 1;
+                old_no = old_no.saturating_add(1);
                 (Some(n), None)
             }
             _ => {
                 let n = new_no;
-                old_no += 1;
-                new_no += 1;
+                old_no = old_no.saturating_add(1);
+                new_no = new_no.saturating_add(1);
                 (Some(n), Some(n))
             }
         };
@@ -433,6 +439,10 @@ mod tests {
     use identity::SessionKey;
     use runtime::DiffOutcome;
 
+    use harness_api::FileDiff;
+    use harness_api::FileStatus;
+
+    use super::patch_lines;
     use super::ChangesPanel;
 
     #[test]
@@ -469,6 +479,64 @@ mod tests {
         assert!(
             status.contains("the server reconnected"),
             "the harness's own reason is shown: {status}"
+        );
+    }
+
+    #[test]
+    fn a_new_diff_at_the_same_index_replaces_the_cached_patch_line_count() {
+        let session = SessionKey::new(
+            ServerId::new(),
+            SessionId::try_new("ses_changes").expect("session"),
+        );
+        let file = |patch: &str| FileDiff {
+            file: "a.rs".to_owned(),
+            patch: patch.to_owned(),
+            additions: 0,
+            deletions: 0,
+            status: FileStatus::Modified,
+            more: false,
+        };
+        let mut panel = ChangesPanel::new();
+        let first = panel.begin_turn(session.clone(), None);
+        assert!(panel.apply_result(
+            first,
+            DiffOutcome::Loaded {
+                files: vec![file("one\ntwo\nthree")]
+            }
+        ));
+        assert_eq!(panel.patch_line_count, 3);
+        let second = panel.review.begin(session, None, None);
+        assert!(panel.apply_result(
+            second,
+            DiffOutcome::Loaded {
+                files: vec![file(
+                    "1
+2
+3
+4
+5
+6
+7
+8"
+                )]
+            }
+        ));
+        assert_eq!(panel.patch_line_count, 8);
+    }
+
+    #[test]
+    fn a_hostile_hunk_header_at_u32_max_does_not_overflow_line_numbers() {
+        let patch = "@@ -4294967295 +4294967295 @@\n+one\n+two\n";
+        let lines = patch_lines(patch, 0, 10, 80);
+        let text: String = lines
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("4294967295"), "{text}");
+        assert!(
+            !text.contains(" 0 one"),
+            "second line must not wrap to 0: {text}"
         );
     }
 

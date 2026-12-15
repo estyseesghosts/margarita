@@ -2658,7 +2658,7 @@ impl App {
             Some(runtime::ExecutionResult::Failed) => (crate::throbber::Phase::Failed, ()),
             _ => (crate::throbber::Phase::Completed, ()),
         };
-        let now = time::OffsetDateTime::now_local().unwrap_or(time::OffsetDateTime::UNIX_EPOCH);
+        let now = time::OffsetDateTime::now_local().ok();
         Some(crate::throbber::Facts {
             phase,
             started_at_ms: started,

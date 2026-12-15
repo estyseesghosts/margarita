@@ -121,7 +121,7 @@ impl Selection {
                 };
                 let symbol = cell.symbol();
                 row.push_str(symbol);
-                x += u16::try_from(symbol.width().max(1)).unwrap_or(1);
+                x = x.saturating_add(u16::try_from(symbol.width().max(1)).unwrap_or(1));
             }
             rows.push(row.trim_end().to_owned());
         }

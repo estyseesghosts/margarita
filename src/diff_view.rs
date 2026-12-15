@@ -294,7 +294,6 @@ fn row_styles(kind: DiffLineKind) -> (Style, Style, Style) {
     } else {
         text_style.bg(bg)
     };
-    let _ = word;
     (mark_style, text_style, Style::default().bg(word))
 }
 
@@ -508,21 +507,12 @@ pub(crate) fn paint(
                 " ".repeat(gutter_digits)
             };
             spans.push(Span::styled(label, mark_style));
-            spans.push(Span::styled(
-                "  ",
-                pad_style(row.kind, mark_style, text_style),
-            ));
+            spans.push(Span::styled("  ", text_style));
         } else {
-            spans.push(Span::styled(
-                "  ",
-                pad_style(row.kind, mark_style, text_style),
-            ));
+            spans.push(Span::styled("  ", text_style));
         }
         spans.push(Span::styled(marker.to_owned(), mark_style));
-        spans.push(Span::styled(
-            " ",
-            pad_style(row.kind, mark_style, text_style),
-        ));
+        spans.push(Span::styled(" ", text_style));
         // Text with word highlights, slicing only on normalized ranges.
         let mut cursor = byte_range.start;
         let mut col = gutter_width;
@@ -566,8 +556,4 @@ pub(crate) fn paint(
         out.push(ratatui::text::Line::from(spans));
     }
     out
-}
-fn pad_style(kind: DiffLineKind, _mark: Style, text: Style) -> Style {
-    let _ = kind;
-    text
 }
