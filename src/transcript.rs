@@ -1045,6 +1045,19 @@ impl TranscriptView {
         self.paint_new_pill(frame, inner);
     }
 
+    /// Largest laid-out line count of any single presentation row.
+    /// Row budgets bound one row's layout, not the transcript total:
+    /// ten thousand short messages legitimately lay out ten thousand
+    /// two-line rows, while a 400-line diff painting unbounded would
+    /// put hundreds of lines into one row.
+    #[must_use]
+    pub(crate) fn largest_row_line_count(&self, width: u16) -> usize {
+        (0..self.state.ids().len())
+            .map(|index| self.row_lines(index, width).len())
+            .max()
+            .unwrap_or(0)
+    }
+
     /// While reading history, rows that arrived since leaving the tail are
     /// counted in a small pill centered on the bottom row. Clicking it (or
     /// Ctrl+End) returns to the tail.

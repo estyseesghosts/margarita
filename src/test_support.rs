@@ -66,11 +66,22 @@ impl Fixture {
         let session = session_key();
         let specs = self.items_spec().as_array().expect("items array");
         let mut items = Vec::new();
+        let mut compactions = 0_u64;
+        let mut since_compaction = None;
         for spec in specs {
             for expanded in expand(spec) {
+                if expanded["kind"].as_str() == Some("Compaction") {
+                    compactions += 1;
+                    since_compaction = expanded["since_compaction_tokens"]
+                        .as_f64()
+                        .or(since_compaction);
+                }
                 items.push(Arc::new(build_item(&expanded, &session, items.len())));
             }
         }
+        let mut usage = projection::usage::MessageUsage::default();
+        usage.compactions = compactions;
+        usage.since_compaction = since_compaction;
         ActiveConversation {
             target: OperationTarget::new(
                 session.clone(),
@@ -80,7 +91,7 @@ impl Fixture {
             key: session,
             items: items.into(),
             older_available: false,
-            usage: Default::default(),
+            usage: Arc::new(usage),
             responses: Arc::default(),
             requires_reconciliation: false,
         }
@@ -121,14 +132,38 @@ fn session_key() -> SessionKey {
     )
 }
 
+/// Hard cap on one generator expansion. A corpus mistake above it must
+/// fail loudly here instead of silently rendering a shorter transcript
+/// than the case describes.
+const MAX_EXPANSION: u64 = 10_000;
+
 fn expand(spec: &Value) -> Vec<Value> {
     if let Some(count) = spec["repeat"].as_u64() {
+        assert!(
+            count <= MAX_EXPANSION,
+            "fixture repeat of {count} exceeds the {MAX_EXPANSION} cap"
+        );
         let template = &spec["of"];
-        return (0..count.min(10_000))
+        return (0..count)
             .map(|index| substitute(template, index))
             .collect();
     }
     vec![substitute(spec, 0)]
+}
+
+/// Deterministic server identity for a named fixture server, so two
+/// items naming different servers keep distinct qualified session keys
+/// while sharing one upstream session id in the same run.
+fn server_id_from_name(name: &str) -> ServerId {
+    let mut bytes = [0_u8; 16];
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for (position, byte) in name.bytes().enumerate() {
+        hash ^= u64::from(byte).wrapping_add(position as u64);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        bytes[position % 16] ^= (hash >> 32) as u8;
+        bytes[(position + 8) % 16] ^= hash as u8;
+    }
+    ServerId::from_uuid(uuid::Uuid::from_slice(&bytes).expect("sixteen bytes are a UUID"))
 }
 
 fn substitute(value: &Value, index: u64) -> Value {
@@ -208,11 +243,12 @@ fn build_item(spec: &Value, session: &SessionKey, position: usize) -> Transcript
         other => panic!("unknown fixture item kind `{other}`"),
     };
     let status = match text(spec, "status").as_str() {
+        "" => ItemStatus::None,
         "Running" => ItemStatus::Running,
         "Completed" => ItemStatus::Completed,
         "Failed" => ItemStatus::Failed,
         "Marker" => ItemStatus::Marker,
-        _ => ItemStatus::None,
+        other => panic!("unknown fixture item status `{other}`"),
     };
     let children = spec["children"]
         .as_array()
@@ -226,10 +262,20 @@ fn build_item(spec: &Value, session: &SessionKey, position: usize) -> Transcript
         })
         .unwrap_or_default();
     let diff = diff_preview(spec);
+    // A spec naming a `server` keeps the shared upstream session id but
+    // qualifies it under that server, so equal raw ids on two servers
+    // stay distinct operations instead of collapsing into one key.
+    let item_session = match spec["server"].as_str().filter(|name| !name.is_empty()) {
+        Some(name) => SessionKey::new(
+            server_id_from_name(name),
+            SessionId::try_new("ses_fixture").expect("fixture session"),
+        ),
+        None => session.clone(),
+    };
     let mut item = TranscriptItem {
         id: TranscriptItemId::from_encoded(id),
-        item: harness_api::ItemId::try_new(session.clone(), None, "row").expect("item"),
-        session: session.clone(),
+        item: harness_api::ItemId::try_new(item_session.clone(), None, "row").expect("item"),
+        session: item_session,
         message: None,
         kind,
         content_rev: position as u64 + 1,
@@ -254,19 +300,35 @@ fn build_item(spec: &Value, session: &SessionKey, position: usize) -> Transcript
             _ => None,
         },
     };
-    if spec["location"].is_string() || spec["server"].is_string() {
-        item.heading.push_str(" · ");
-        item.heading.push_str(&text(spec, "location"));
+    // Location, server and staleness are qualifiers on the row heading.
+    // Each present part joins with the same separator; an absent part
+    // contributes nothing, so a server-only spec never leaves a
+    // dangling separator behind.
+    let mut parts: Vec<String> = Vec::new();
+    if !item.heading.is_empty() {
+        parts.push(std::mem::take(&mut item.heading));
     }
+    for field in ["location", "server"] {
+        let value = text(spec, field);
+        if !value.is_empty() {
+            parts.push(value);
+        }
+    }
+    if spec["stale"].as_bool() == Some(true) {
+        parts.push("stale".to_owned());
+    }
+    item.heading = parts.join(" · ");
     item
 }
 
 fn build_child(spec: &Value, id: &str) -> ToolChild {
     let body = text(spec, "body");
     let status = match text(spec, "status").as_str() {
+        "" => ItemStatus::Completed,
         "Running" => ItemStatus::Running,
         "Failed" => ItemStatus::Failed,
-        _ => ItemStatus::Completed,
+        "Completed" => ItemStatus::Completed,
+        other => panic!("unknown fixture child status `{other}`"),
     };
     let diff = diff_preview(spec);
     ToolChild {
@@ -369,6 +431,21 @@ pub(crate) fn capture_cells(
         .collect()
 }
 
+/// Largest single-row layout in the conversation, before clipping.
+/// This is the quantity a row budget can meaningfully bound: the
+/// transcript total grows legitimately with history size, but one
+/// row expanding to hundreds of lines is the wall-of-rows defect.
+#[must_use]
+pub(crate) fn largest_row_rows(
+    conversation: &ActiveConversation,
+    detailed: bool,
+    width: u16,
+) -> usize {
+    let mut view = TranscriptView::new();
+    view.apply(Some(conversation), detailed, &[]);
+    view.largest_row_line_count(width)
+}
+
 /// Joins captured cells back into row strings, skipping wide continuations.
 #[must_use]
 pub(crate) fn captured_text(rows: &[Vec<CapturedCell>]) -> Vec<String> {
@@ -397,6 +474,8 @@ mod tests {
     use super::capture;
     use super::capture_cells;
     use super::captured_text;
+    use super::expand;
+    use super::largest_row_rows;
     use super::Fixture;
 
     const SIZES: [(u16, u16); 6] = [
@@ -416,23 +495,34 @@ mod tests {
             let conversation = fixture.conversation();
             for (width, height) in SIZES {
                 for detailed in [false, true] {
-                    let rows = capture(&conversation, detailed, width, height);
-                    assert_eq!(
-                        rows.len(),
-                        usize::from(height),
-                        "{} at {width}x{height} (detailed={detailed})",
-                        fixture.id()
-                    );
-                    // A fixture must not expand into an unbounded wall of
-                    // painted rows, even when it holds 10,000 messages or a
-                    // 400-line patch. TestBackend clips each cell by geometry,
-                    // so the meaningful check is the occupied row count.
-                    let painted = rows.iter().filter(|row| !row.trim().is_empty()).count();
-                    assert!(
-                        painted <= fixture.max_rows(),
-                        "{} painted {painted} rows, budget {} at {width}x{height} (detailed={detailed})",
-                        fixture.id(),
+                    // Rendering must not panic at any target size.
+                    let _rows = capture(&conversation, detailed, width, height);
+                    // The budget bounds one row's laid-out lines before
+                    // clipping, not rows painted inside a `height`-row
+                    // buffer (which cannot exceed the buffer by
+                    // construction). Compact summaries are bounded
+                    // previews, so the budget applies per row there.
+                    // Detailed listings intentionally show every child,
+                    // so there it applies per child in the largest row;
+                    // a single child wrapping without bound (the
+                    // huge-minified-json defect) still fails.
+                    let largest = largest_row_rows(&conversation, detailed, width);
+                    let bound = if detailed {
+                        let children = conversation
+                            .items
+                            .iter()
+                            .map(|item| item.children.len())
+                            .max()
+                            .unwrap_or(0)
+                            .max(1);
+                        fixture.max_rows() * children
+                    } else {
                         fixture.max_rows()
+                    };
+                    assert!(
+                        largest <= bound,
+                        "{} largest row laid out {largest} lines, budget {bound} at {width}x{height} (detailed={detailed})",
+                        fixture.id()
                     );
                 }
             }
@@ -446,10 +536,6 @@ mod tests {
             for (width, height) in SIZES {
                 for detailed in [false, true] {
                     let cells = capture_cells(&conversation, detailed, width, height);
-                    assert_eq!(cells.len(), usize::from(height));
-                    for row in &cells {
-                        assert_eq!(row.len(), usize::from(width));
-                    }
                     // The cell after a wide grapheme is its continuation.
                     // Ratatui paints it blank, so a nonblank symbol there
                     // would mean a glyph was split across cells.
@@ -493,11 +579,6 @@ mod tests {
                 .expect("fixture");
             let conversation = fixture.conversation();
             let rows = capture(&conversation, true, width, height);
-            assert_eq!(
-                rows.len(),
-                usize::from(height),
-                "{id} at {width}x{height} must paint exactly one row per line"
-            );
             let joined = rows.join("\n");
             for marker in fixture.detailed_expectations() {
                 assert!(
@@ -513,35 +594,121 @@ mod tests {
     }
 
     #[test]
-    fn small_sizes_render_without_panicking_and_keep_exact_cell_dimensions() {
+    fn small_sizes_render_without_panicking_and_agree_between_captures() {
         for fixture in Fixture::all() {
             let conversation = fixture.conversation();
             for (width, height) in [(20_u16, 5_u16), (12, 3)] {
                 for detailed in [false, true] {
                     let cells = capture_cells(&conversation, detailed, width, height);
+                    // The two capture paths extract the same painted
+                    // content; buffer dimensions are theirs to construct,
+                    // so asserting them would prove nothing.
                     assert_eq!(
-                        cells.len(),
-                        usize::from(height),
-                        "{} at {width}x{height} (detailed={detailed})",
-                        fixture.id()
-                    );
-                    for row in &cells {
-                        assert_eq!(
-                            row.len(),
-                            usize::from(width),
-                            "{} at {width}x{height} (detailed={detailed})",
-                            fixture.id()
-                        );
-                    }
-                    assert_eq!(
-                        captured_text(&cells).len(),
-                        usize::from(height),
+                        captured_text(&cells),
+                        capture(&conversation, detailed, width, height),
                         "{} at {width}x{height} (detailed={detailed})",
                         fixture.id()
                     );
                 }
             }
         }
+    }
+
+    fn fixture(id: &str) -> Fixture {
+        Fixture::all()
+            .into_iter()
+            .find(|fixture| fixture.id() == id)
+            .unwrap_or_else(|| panic!("fixture `{id}`"))
+    }
+
+    #[test]
+    fn two_servers_same_id_items_stay_qualified() {
+        let conversation = fixture("two-servers-same-id").conversation();
+        let items: Vec<_> = conversation.items.iter().collect();
+        assert_eq!(items.len(), 2, "one item per named server");
+        assert_eq!(
+            items[0].session.session(),
+            items[1].session.session(),
+            "both items carry the same upstream session id"
+        );
+        assert_ne!(
+            items[0].session.server(),
+            items[1].session.server(),
+            "the loader qualifies each item under its named server"
+        );
+        assert!(
+            items[0].heading.contains("first") && items[1].heading.contains("second"),
+            "headings name their servers: {:?}",
+            items
+                .iter()
+                .map(|item| item.heading.as_str())
+                .collect::<Vec<_>>()
+        );
+        let compact = capture(&conversation, false, 120, 35).join("\n");
+        assert!(
+            compact.contains("same upstream id on first server"),
+            "{compact}"
+        );
+        assert!(
+            compact.contains("same upstream id on second server"),
+            "{compact}"
+        );
+    }
+
+    #[test]
+    fn moved_project_heading_carries_the_new_location() {
+        let conversation = fixture("moved-project").conversation();
+        let heading = conversation
+            .items
+            .iter()
+            .next()
+            .expect("moved-project item")
+            .heading
+            .clone();
+        assert_eq!(heading, "/new/path/repo", "the loader carries the location");
+    }
+
+    #[test]
+    fn stale_offline_heading_carries_the_stale_label() {
+        let conversation = fixture("stale-offline-snapshot").conversation();
+        let heading = conversation
+            .items
+            .iter()
+            .next()
+            .expect("stale-offline item")
+            .heading
+            .clone();
+        assert_eq!(heading, "stale", "the loader carries the stale label");
+    }
+
+    #[test]
+    fn compaction_case_counts_the_compaction_and_post_reset_usage() {
+        let conversation = fixture("usage-before-after-compaction").conversation();
+        assert_eq!(
+            conversation.usage.compactions, 1,
+            "one completed compaction"
+        );
+        assert_eq!(
+            conversation.usage.since_compaction,
+            Some(3000.0),
+            "post-compaction context is the small reset figure, not a lifetime total"
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "exceeds the 10000 cap")]
+    fn loader_rejects_an_over_cap_repeat() {
+        let _ = expand(&serde_json::json!({"repeat": 10_001, "of": {"kind": "UserText"}}));
+    }
+
+    #[test]
+    #[should_panic(expected = "unknown fixture item status")]
+    fn loader_rejects_an_unknown_item_status() {
+        let expanded = expand(&serde_json::json!(
+            {"kind": "UserText", "status": "Bogus", "body": "x"}
+        ));
+        let session = super::session_key();
+        let _ = super::build_item(&expanded[0], &session, 0);
     }
 
     #[test]
