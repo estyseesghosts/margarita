@@ -780,6 +780,11 @@ struct App {
     /// the catalog has not listed yet, so discovering one takes an
     /// explicit ask; this bounds how often refresh asks.
     parent_children_listed_at: Option<Instant>,
+    /// Consecutive `list_children` failures for the watched root,
+    /// reset on success (audit2 #109); logged on the first failure
+    /// and every 60th after that so a persistently failing listing
+    /// is visible without flooding the log.
+    child_listing_failures: u32,
     /// Server files matching the `@reference` being typed: the query they
     /// answer, the query last asked for, and the entries.
     mention_files: (String, String, Vec<harness_api::FsEntry>),
@@ -927,6 +932,19 @@ fn select_launch_server(app: &mut App, service: &mut ClientService, server: Serv
             "Could not select the launch server · {error} (details in margarita.log)"
         ));
     }
+}
+
+/// Grace granted to the exit flush before effects are aborted
+/// (audit2 #113): a 2-second base plus 50 ms per flushed draft/model
+/// write, capped at 10 seconds. A write blocked on the storage
+/// queue drains as the worker works through queued entries, so the
+/// budget scales with how much was flushed instead of being a flat
+/// 2 seconds that a full queue could outlast.
+fn exit_flush_grace(flushed_writes: usize) -> Duration {
+    let millis = 2_000u64
+        .saturating_add((flushed_writes as u64).saturating_mul(50))
+        .min(10_000);
+    Duration::from_millis(millis)
 }
 
 pub(crate) async fn run(
@@ -1117,13 +1135,25 @@ pub(crate) async fn run(
     crate::log::append(&format!("event loop ended: {loop_reason}"));
     // Flush pending drafts (bounded, so a quick exit cannot hang) before
     // retiring unfinished operations; the registry stops its client
-    // workers after the terminal is restored.
+    // workers after the terminal is restored. The grace scales with
+    // the number of writes flushed (see `exit_flush_grace`); writes
+    // already queued in storage survive an abort, but a write still
+    // blocked on sending into a full queue does not, so a timeout
+    // with writes outstanding is logged instead of silent.
+    let flushed_writes = app.draft_saves.len() + app.pending_model_saves.len();
     app.flush_due_drafts(&mut effects, true);
     app.flush_pending_models(&mut effects);
-    let _ = tokio::time::timeout(Duration::from_secs(2), async {
+    let grace = exit_flush_grace(flushed_writes);
+    let timed_out = tokio::time::timeout(grace, async {
         while effects.join_next().await.is_some() {}
     })
-    .await;
+    .await
+    .is_err();
+    if timed_out && flushed_writes > 0 {
+        crate::log::append(&format!(
+            "exit flush timed out after {grace:?} with {flushed_writes} draft/model writes outstanding; aborting remaining effects"
+        ));
+    }
     effects.abort_all();
     while effects.join_next().await.is_some() {}
     Ok(())
@@ -1388,6 +1418,7 @@ impl App {
             agent_hits: Vec::new(),
             watched_root: None,
             parent_children_listed_at: None,
+            child_listing_failures: 0,
         }
     }
 
@@ -3332,7 +3363,26 @@ impl App {
     /// parent (Amaretto), and the runtime drops a listing that races a
     /// catalog refresh, so this asks again on each update until they appear.
     /// A harness that lists children in its main catalog never triggers it.
-    async fn list_missing_children(&self, service: &ClientService) {
+    /// Records one `list_children` outcome (audit2 #109). Failures are
+    /// counted and logged on the first and every 60th consecutive
+    /// failure; success resets the count. The listing is re-polled
+    /// regardless, so this only adds visibility.
+    fn record_child_listing(&mut self, root: &SessionKey, result: Result<(), String>) {
+        match result {
+            Ok(()) => self.child_listing_failures = 0,
+            Err(error) => {
+                self.child_listing_failures = self.child_listing_failures.saturating_add(1);
+                let count = self.child_listing_failures;
+                if count == 1 || count.is_multiple_of(60) {
+                    crate::log::append(&format!(
+                        "list_children failed for {root:?}: {error} ({count} consecutive)"
+                    ));
+                }
+            }
+        }
+    }
+
+    async fn list_missing_children(&mut self, service: &ClientService) {
         let Some(root) = self.watched_root.clone() else {
             return;
         };
@@ -3357,7 +3407,12 @@ impl App {
             .handle(root.server())
             .cloned()
         {
-            let _ = handle.list_children(root).await;
+            let result = handle
+                .list_children(root.clone())
+                .await
+                .map(|_| ())
+                .map_err(|error| error.to_string());
+            self.record_child_listing(&root, result);
         }
     }
 
@@ -3389,7 +3444,12 @@ impl App {
                             .handle(root.server())
                             .cloned()
                         {
-                            let _ = handle.list_children(root).await;
+                            let result = handle
+                                .list_children(root.clone())
+                                .await
+                                .map(|_| ())
+                                .map_err(|error| error.to_string());
+                            self.record_child_listing(&root, result);
                         }
                     }
                 }
@@ -7611,6 +7671,31 @@ mod tests {
         );
         assert!(matches!(app.route, Route::Conversation));
         service.shutdown().await.expect("shut down fixture client");
+    }
+
+    #[test]
+    fn exit_flush_grace_scales_with_flushed_writes() {
+        assert_eq!(super::exit_flush_grace(0), Duration::from_secs(2));
+        assert_eq!(super::exit_flush_grace(20), Duration::from_secs(3));
+        assert_eq!(
+            super::exit_flush_grace(usize::MAX),
+            Duration::from_secs(10),
+            "the grace is capped so a quick exit still cannot hang"
+        );
+    }
+
+    #[test]
+    fn child_listing_failures_are_counted_and_reset() {
+        let session = SessionKey::new(
+            ServerId::new(),
+            SessionId::try_new("ses_listing").expect("fixture id"),
+        );
+        let mut app = App::new(None, None);
+        app.record_child_listing(&session, Err("boom".to_owned()));
+        app.record_child_listing(&session, Err("boom".to_owned()));
+        assert_eq!(app.child_listing_failures, 2);
+        app.record_child_listing(&session, Ok(()));
+        assert_eq!(app.child_listing_failures, 0, "success resets the count");
     }
 
     #[test]
