@@ -485,9 +485,6 @@ struct NewDraft {
     literal: bool,
 }
 
-/// An Unknown creation outcome whose reconciled session listing has
-/// not landed yet. Parked instead of guessed at: each refresh checks
-/// the listing again and lands (or gives up) when it can.
 /// A forked session waiting for the refreshed listing to name it.
 /// Parked instead of polled inline: each refresh checks the listing
 /// again and lands (or gives up) when it can.
@@ -496,6 +493,27 @@ struct PendingForkLanding {
     checks: u8,
 }
 
+/// Sessions already listed at `location` in `snapshot`, for the
+/// Unknown-outcome create baseline. `None` (no snapshot for the
+/// server) is an error, never an empty baseline: an empty guess
+/// would let any pre-existing session at the location pass for the
+/// newly created one.
+fn create_baseline_from(
+    snapshot: Option<&ServerSnapshot>,
+    location: &LocationKey,
+) -> Result<BTreeSet<SessionKey>> {
+    let snapshot = snapshot.context("The selected server is not ready")?;
+    Ok(snapshot
+        .sessions
+        .iter()
+        .filter(|summary| summary.location == location.as_str())
+        .map(|summary| summary.key.clone())
+        .collect())
+}
+
+/// An Unknown creation outcome whose reconciled session listing has
+/// not landed yet. Parked instead of guessed at: each refresh checks
+/// the listing again and lands (or gives up) when it can.
 struct PendingUnknownCreate {
     baseline: BTreeSet<SessionKey>,
     intent: client_core::NavigationIntent,
@@ -804,6 +822,13 @@ struct App {
     /// the catalog has not listed yet, so discovering one takes an
     /// explicit ask; this bounds how often refresh asks.
     parent_children_listed_at: Option<Instant>,
+    /// Last throttled missing-child listing attempt, so a persistently
+    /// missing child summary does not pay a `list_children` RPC on
+    /// every refresh.
+    missing_children_listed_at: Option<Instant>,
+    /// Last failed child-watch enable (root, when), throttling its
+    /// retry to once a second instead of one refused RPC per refresh.
+    child_watch_enable_failed_at: Option<(SessionKey, Instant)>,
     /// Consecutive `list_children` failures for the watched root,
     /// reset on success (audit2 #109); logged on the first failure
     /// and every 60th after that so a persistently failing listing
@@ -897,6 +922,7 @@ fn snapshot_painted_changed(
         || !arc_opt_ptr_eq(&previous.live, &next.live)
         || previous.compaction != next.compaction
         || previous.capabilities != next.capabilities
+        || previous.prompt_policy != next.prompt_policy
         || previous.child_activity != next.child_activity
 }
 
@@ -920,10 +946,6 @@ fn service_stopped_error() -> anyhow::Error {
     anyhow::anyhow!("the client service stopped unexpectedly")
 }
 
-/// Selects the launch server for navigation-intent capture. A failure
-/// (the server is not attached) is logged and shown instead of being
-/// swallowed: a silently unselected launch degrades later create and
-/// fork landings to misleading draft-kept notices.
 /// Applies a child-watch disable outcome: success clears the recorded
 /// root and lets the caller proceed; failure keeps the old root recorded
 /// (and logs), so the next refresh retries the disable. Returns whether
@@ -949,6 +971,10 @@ fn settle_child_watch_disable(
     }
 }
 
+/// Selects the launch server for navigation-intent capture. A failure
+/// (the server is not attached) is logged and shown instead of being
+/// swallowed: a silently unselected launch degrades later create and
+/// fork landings to misleading draft-kept notices.
 fn select_launch_server(app: &mut App, service: &mut ClientService, server: ServerId) {
     if let Err(error) = service.coordinator_mut().select_server(server) {
         crate::log::append(&format!("launch server selection failed: {error}"));
@@ -969,6 +995,29 @@ fn exit_flush_grace(flushed_writes: usize) -> Duration {
         .saturating_add((flushed_writes as u64).saturating_mul(50))
         .min(10_000);
     Duration::from_millis(millis)
+}
+
+/// Exit flush shared by every run-loop exit (normal, service stop,
+/// draw/input failure): flush due drafts and pending-model saves
+/// under a bounded grace before aborting remaining effects, so a
+/// failure exit loses no more than a normal exit would.
+async fn flush_on_exit(app: &mut App, effects: &mut JoinSet<Completion>) {
+    let flushed_writes = app.draft_saves.len() + app.pending_model_saves.len();
+    app.flush_due_drafts(effects, true);
+    app.flush_pending_models(effects);
+    let grace = exit_flush_grace(flushed_writes);
+    let timed_out = tokio::time::timeout(grace, async {
+        while effects.join_next().await.is_some() {}
+    })
+    .await
+    .is_err();
+    if timed_out && flushed_writes > 0 {
+        crate::log::append(&format!(
+            "exit flush timed out after {grace:?} with {flushed_writes} draft/model writes outstanding; aborting remaining effects"
+        ));
+    }
+    effects.abort_all();
+    while effects.join_next().await.is_some() {}
 }
 
 pub(crate) async fn run(
@@ -1030,6 +1079,7 @@ pub(crate) async fn run(
     }
     let mut needs_draw = true;
     let mut loop_reason = "user exit";
+    let mut exit_error: Option<anyhow::Error> = None;
     loop {
         app.flush_due_drafts(&mut effects, false);
         app.flush_pending_models(&mut effects);
@@ -1055,7 +1105,11 @@ pub(crate) async fn run(
         }
         app.retire_notice();
         if std::mem::take(&mut needs_draw) {
-            draw(terminal, &mut app)?;
+            if let Err(error) = draw(terminal, &mut app) {
+                loop_reason = "draw failed";
+                exit_error = Some(error);
+                break;
+            }
         }
         tokio::select! {
             () = live_redraw(app.next_wakeup()) => {
@@ -1070,7 +1124,14 @@ pub(crate) async fn run(
                     loop_reason = "input stream ended";
                     break;
                 };
-                let event = event.context("read terminal input")?;
+                let event = match event.context("read terminal input") {
+                    Ok(event) => event,
+                    Err(error) => {
+                        loop_reason = "input read failed";
+                        exit_error = Some(error);
+                        break;
+                    }
+                };
                 if event_needs_draw(&event) {
                     needs_draw = true;
                 }
@@ -1126,7 +1187,9 @@ pub(crate) async fn run(
                             }
                         }
                         if closed {
-                            return Err(service_stopped_error());
+                            loop_reason = "update stream closed";
+                            exit_error = Some(service_stopped_error());
+                            break;
                         }
                         app.refresh(service, server).await;
                         if std::mem::take(&mut app.refresh_dirty) {
@@ -1134,7 +1197,9 @@ pub(crate) async fn run(
                         }
                     }
                     Err(RecvError::Closed) => {
-                        return Err(service_stopped_error());
+                        loop_reason = "update stream closed";
+                        exit_error = Some(service_stopped_error());
+                        break;
                     }
                 }
             }
@@ -1163,24 +1228,13 @@ pub(crate) async fn run(
     // the number of writes flushed (see `exit_flush_grace`); writes
     // already queued in storage survive an abort, but a write still
     // blocked on sending into a full queue does not, so a timeout
-    // with writes outstanding is logged instead of silent.
-    let flushed_writes = app.draft_saves.len() + app.pending_model_saves.len();
-    app.flush_due_drafts(&mut effects, true);
-    app.flush_pending_models(&mut effects);
-    let grace = exit_flush_grace(flushed_writes);
-    let timed_out = tokio::time::timeout(grace, async {
-        while effects.join_next().await.is_some() {}
-    })
-    .await
-    .is_err();
-    if timed_out && flushed_writes > 0 {
-        crate::log::append(&format!(
-            "exit flush timed out after {grace:?} with {flushed_writes} draft/model writes outstanding; aborting remaining effects"
-        ));
+    // with writes outstanding is logged instead of silent. Every exit
+    // reaches this flush, including failure exits carrying an error.
+    flush_on_exit(&mut app, &mut effects).await;
+    match exit_error {
+        Some(error) => Err(error),
+        None => Ok(()),
     }
-    effects.abort_all();
-    while effects.join_next().await.is_some() {}
-    Ok(())
 }
 
 /// `strings.notices.session.exitHint('Ctrl+C')`.
@@ -1444,6 +1498,8 @@ impl App {
             agent_hits: Vec::new(),
             watched_root: None,
             parent_children_listed_at: None,
+            missing_children_listed_at: None,
+            child_watch_enable_failed_at: None,
             child_listing_failures: 0,
         }
     }
@@ -2604,13 +2660,11 @@ impl App {
             .as_deref()
             .filter(|snapshot| snapshot.status == runtime::ConnectionStatus::Ready);
         for (key, pending) in &self.pending_interrupts {
-            if now >= pending.deadline {
-                resolved.push((
-                    key.clone(),
-                    Some(Notice::error("Interrupt not confirmed".to_owned())),
-                ));
-                continue;
-            }
+            // Epoch, absence, and a confirmed outcome are judged
+            // against a ready snapshot before the deadline: a press
+            // from a stale epoch (or a session already gone) expires
+            // silently, and a turn that did end Interrupted confirms,
+            // even when the deadline has also passed in between.
             let Some(snapshot) = ready else {
                 continue;
             };
@@ -2626,6 +2680,12 @@ impl App {
                 continue;
             };
             if summary.activity.is_working() {
+                if now >= pending.deadline {
+                    resolved.push((
+                        key.clone(),
+                        Some(Notice::error("Interrupt not confirmed".to_owned())),
+                    ));
+                }
                 continue;
             }
             match summary.last_execution {
@@ -2638,7 +2698,14 @@ impl App {
                         Some(Notice::error("Interrupt not confirmed".to_owned())),
                     ));
                 }
-                None => continue,
+                None => {
+                    if now >= pending.deadline {
+                        resolved.push((
+                            key.clone(),
+                            Some(Notice::error("Interrupt not confirmed".to_owned())),
+                        ));
+                    }
+                }
             }
         }
         for (key, text) in resolved {
@@ -3198,19 +3265,10 @@ impl App {
             self.pending_unknown_create = None;
             // Baseline for an Unknown outcome: sessions already listed
             // at this target are not the one this dispatch may have made.
-            self.create_baseline = Some(
-                service
-                    .snapshot(server)
-                    .map(|snapshot| {
-                        snapshot
-                            .sessions
-                            .iter()
-                            .filter(|summary| summary.location == location.as_str())
-                            .map(|summary| summary.key.clone())
-                            .collect::<BTreeSet<SessionKey>>()
-                    })
-                    .unwrap_or_default(),
-            );
+            self.create_baseline = Some(create_baseline_from(
+                service.snapshot(server).as_deref(),
+                location,
+            )?);
             self.creating = true;
             let task = effects.spawn(async move {
                 Completion::Created {
@@ -3496,6 +3554,13 @@ impl App {
         if !missing {
             return;
         }
+        let due = self
+            .missing_children_listed_at
+            .is_none_or(|at| at.elapsed() >= Duration::from_secs(1));
+        if !due {
+            return;
+        }
+        self.missing_children_listed_at = Some(Instant::now());
         if let Some(handle) = service
             .coordinator()
             .servers()
@@ -3582,12 +3647,33 @@ impl App {
         // above does not fire and the next refresh retries instead of
         // assuming a watch that was never turned on.
         if let (Some(root), Some(server)) = (want, server) {
-            let enabled = match service.coordinator().servers().handle(server).cloned() {
-                Some(handle) => handle.watch_children(root.clone(), true).await.is_ok(),
-                None => false,
+            let throttled =
+                self.child_watch_enable_failed_at
+                    .as_ref()
+                    .is_some_and(|(failed_root, at)| {
+                        failed_root == &root && at.elapsed() < Duration::from_secs(1)
+                    });
+            if throttled {
+                return;
+            }
+            let result = match service.coordinator().servers().handle(server).cloned() {
+                Some(handle) => handle
+                    .watch_children(root.clone(), true)
+                    .await
+                    .map_err(|error| error.to_string()),
+                None => Err("no attached server handle".to_owned()),
             };
-            if enabled {
-                self.watched_root = Some(root);
+            match result {
+                Ok(()) => {
+                    self.child_watch_enable_failed_at = None;
+                    self.watched_root = Some(root);
+                }
+                Err(error) => {
+                    crate::log::append(&format!(
+                        "enabling child watch for {root:?} failed: {error}"
+                    ));
+                    self.child_watch_enable_failed_at = Some((root, Instant::now()));
+                }
             }
         }
     }
@@ -3696,10 +3782,9 @@ impl App {
                 transcript: previous_transcript,
                 jobs: retained_jobs,
             });
-        } else if let Some(p) = &mut self.parent {
+        } else {
             // Keep root parent session; discard sibling transcript (root transcript retained).
-            let _ = previous_transcript;
-            let _ = &p.transcript;
+            drop(previous_transcript);
         }
         Ok(())
     }
@@ -3872,13 +3957,10 @@ impl App {
                 // true over the conversation and gate the mouse.
                 self.close_overlay();
             }
-            QuestionAction::CancelRequested
-                if key.kind == KeyEventKind::Press
-                    && self
-                        .session
-                        .as_ref()
-                        .is_none_or(|session| !self.interaction_pending.contains(session)) =>
-            {
+            QuestionAction::CancelRequested if key.kind == KeyEventKind::Press => {
+                // Guard on the form's own session, not the displayed
+                // one: a sibling form can be presented over another
+                // session while its first dispatch is still in flight.
                 let session = session_view
                     .as_ref()
                     .map(|view| view.target.session().clone())
@@ -3888,6 +3970,9 @@ impl App {
                         })
                     })
                     .context("select a session first")?;
+                if self.interaction_pending.contains(&session) {
+                    return Ok(());
+                }
                 let displayed = Self::ownership_anchor(
                     self.snapshot
                         .as_ref()
@@ -3938,13 +4023,10 @@ impl App {
                     );
                 }
             }
-            QuestionAction::SubmitRequested
-                if key.kind == KeyEventKind::Press
-                    && self
-                        .session
-                        .as_ref()
-                        .is_none_or(|session| !self.interaction_pending.contains(session)) =>
-            {
+            QuestionAction::SubmitRequested if key.kind == KeyEventKind::Press => {
+                // Guard on the form's own session, not the displayed
+                // one: a sibling form can be presented over another
+                // session while its first dispatch is still in flight.
                 let session = session_view
                     .as_ref()
                     .map(|view| view.target.session().clone())
@@ -3954,6 +4036,9 @@ impl App {
                         })
                     })
                     .context("select a session first")?;
+                if self.interaction_pending.contains(&session) {
+                    return Ok(());
+                }
                 let displayed = Self::ownership_anchor(
                     self.snapshot
                         .as_ref()
@@ -4315,18 +4400,22 @@ mod tests {
         app.open(&mut service, session.clone())
             .await
             .expect("open fixture conversation");
-        for _ in 0..50 {
-            tokio::task::yield_now().await;
-            app.refresh(&mut service, server).await;
-            if app
-                .snapshot
-                .as_ref()
-                .and_then(|s| s.active.as_ref())
-                .is_some()
-            {
-                break;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                app.refresh(&mut service, server).await;
+                if app
+                    .snapshot
+                    .as_ref()
+                    .and_then(|s| s.active.as_ref())
+                    .is_some()
+                {
+                    break;
+                }
+                updates.recv().await.expect("active conversation update");
             }
-        }
+        })
+        .await
+        .expect("the active conversation publishes");
         app.edit(&mut service, |editor| {
             editor.set_text("a draft stays behind the popup".to_owned());
             true
@@ -4844,9 +4933,15 @@ mod tests {
             .expect("stop effect")
             .expect("stop task");
         app.complete(&mut service, completion).await;
-        assert_ne!(
-            app.notice.text, "Shell killed",
-            "a failed stop must not report success"
+        assert_eq!(
+            app.notice.tone,
+            super::Tone::Error,
+            "a failed stop reports an error notice, not silence"
+        );
+        assert!(
+            !app.notice.text.is_empty() && app.notice.text != "Shell killed",
+            "a failed stop names its failure instead of claiming success: {:?}",
+            app.notice.text
         );
         service.shutdown().await.expect("shut down fixture client");
     }
@@ -5722,6 +5817,98 @@ mod tests {
             panic!("a form is presented")
         };
         assert_eq!(question.form().session_id.as_str(), "ses_child_idle");
+        service.shutdown().await.expect("shut down fixture client");
+    }
+
+    #[tokio::test]
+    async fn sibling_form_double_submit_dispatches_once() {
+        let mut config = acceptance_without_tree_prompts();
+        config.forms.insert(
+            "ses_child_idle".to_owned(),
+            vec![serde_json::json!({
+                "id": "form_1", "sessionID": "ses_child_idle",
+                "title": "Which cache should the workflow keep?",
+                "fields": [
+                    {"key": "reason", "type": "string", "title": "Reason", "required": true},
+                    {"key": "include_target", "type": "boolean", "title": "Cache target/"},
+                    {"key": "scope", "type": "string", "title": "Scope", "required": true,
+                     "options": [{"value": "lock", "label": "Lockfile"}, {"value": "all", "label": "Whole workspace"}, {"value": "none", "label": "No cache"}]},
+                    {"key": "notes", "type": "multiselect", "title": "Notes",
+                     "options": [{"value": "linux", "label": "Linux"}, {"value": "windows", "label": "Windows"}, {"value": "macos", "label": "macOS"}]}
+                ]
+            })],
+        );
+        let fake = FakeServer::start(config).await.expect("fake OpenCode");
+        let (_state, mut service, session) = connect_fake(&fake);
+        let server = session.server();
+        service
+            .ready_snapshot(server)
+            .await
+            .expect("fake server ready");
+        let idle = SessionKey::new(
+            server,
+            SessionId::try_new("ses_child_idle").expect("sibling"),
+        );
+        let running = SessionKey::new(
+            server,
+            SessionId::try_new("ses_child_running").expect("child"),
+        );
+        let mut app = App::new(None, None);
+        seed_request_for(&mut app, &mut service, server, &idle).await;
+        app.open(&mut service, running.clone())
+            .await
+            .expect("open the running child");
+        let mut updates = service.subscribe();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                app.refresh(&mut service, server).await;
+                if matches!(app.route, Route::Question(_)) {
+                    break;
+                }
+                updates.recv().await.expect("form update");
+            }
+        })
+        .await
+        .expect("the sibling form presents over the child");
+        assert_eq!(app.session, Some(running.clone()));
+        let Route::Question(question) = &mut app.route else {
+            panic!("a form is presented");
+        };
+        question.insert_text("because cache");
+        // Tab past the boolean to the scope select, then pick an option.
+        question.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        question.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        question.handle_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
+        let mut effects = JoinSet::new();
+        let submit = KeyEvent::new(KeyCode::F(6), KeyModifiers::NONE);
+        app.question_key(&mut service, &mut effects, submit)
+            .expect("first submit dispatches");
+        assert!(
+            app.interaction_pending.contains(&idle),
+            "the form session is pending after the first submit"
+        );
+        app.question_key(&mut service, &mut effects, submit)
+            .expect("second submit is a no-op while pending");
+        assert_eq!(
+            effects.len(),
+            1,
+            "a second submit while the first is in flight dispatches nothing"
+        );
+        let completion = tokio::time::timeout(Duration::from_secs(5), effects.join_next())
+            .await
+            .expect("reply settles")
+            .expect("one interaction effect")
+            .expect("the interaction task");
+        app.complete(&mut service, completion).await;
+        {
+            let state = fake.state();
+            let state = state.lock().await;
+            assert_eq!(
+                state.form_replies.len(),
+                1,
+                "exactly one form reply is sent"
+            );
+        }
         service.shutdown().await.expect("shut down fixture client");
     }
 
@@ -7410,6 +7597,39 @@ mod tests {
             "[Pasted text #7 unfinished stored text",
             "digits with no closing bracket of their own do not swallow a later paste"
         );
+    }
+
+    #[tokio::test]
+    async fn exit_flush_stores_a_due_draft() {
+        let fake = FakeServer::start(FakeConfig::long(1))
+            .await
+            .expect("fake OpenCode");
+        let (_state, mut service, session) = connect_fake(&fake);
+        service
+            .ready_snapshot(session.server())
+            .await
+            .expect("fake server ready");
+        let mut app = App::new(None, Some(service.storage()));
+        app.open(&mut service, session.clone())
+            .await
+            .expect("open fixture conversation");
+        app.paste(&mut service, "draft kept by the exit flush")
+            .await;
+        assert!(
+            !app.draft_saves.is_empty(),
+            "the paste schedules a draft save"
+        );
+        let mut effects = JoinSet::new();
+        super::flush_on_exit(&mut app, &mut effects).await;
+        let scope = draft_store::scope(&session);
+        let stored = service
+            .storage()
+            .read_draft(session.server(), scope.key())
+            .await
+            .expect("read stored draft")
+            .expect("the exit flush stores the draft");
+        assert_eq!(stored.text, "draft kept by the exit flush");
+        service.shutdown().await.expect("shut down fixture client");
     }
 
     #[tokio::test]
@@ -9494,6 +9714,138 @@ mod tests {
             "a press from the old epoch confirms nothing: {:?}",
             app.notice
         );
+    }
+
+    #[test]
+    fn pending_interrupt_confirmed_after_deadline_still_announces_interrupted() {
+        let server = ServerId::new();
+        let key = SessionKey::new(server, SessionId::try_new("ses_late").expect("fixture id"));
+        let mut app = App::new(None, None);
+        app.session = Some(key.clone());
+        app.snapshot = Some(pending_snapshot(
+            server,
+            identity::ConnectionEpoch::INITIAL,
+            vec![pending_summary(&key, runtime::SessionActivity::Busy, None)],
+        ));
+        app.track_pending_interrupt(key.clone());
+        app.pending_interrupts
+            .get_mut(&key)
+            .expect("tracked press")
+            .deadline = Instant::now() - Duration::from_secs(1);
+        // The deadline passed during a disconnect gap, but the ready
+        // snapshot on the same epoch shows the turn did end
+        // Interrupted: that confirmation wins over the deadline.
+        app.snapshot = Some(pending_snapshot(
+            server,
+            identity::ConnectionEpoch::INITIAL,
+            vec![pending_summary(
+                &key,
+                runtime::SessionActivity::Idle,
+                Some(runtime::ExecutionResult::Interrupted),
+            )],
+        ));
+        app.note_pending_interrupts();
+        assert_eq!(app.notice.text, "Interrupted");
+        assert_eq!(app.notice.tone, super::Tone::Info);
+        assert!(app.pending_interrupts.is_empty());
+    }
+
+    #[test]
+    fn pending_interrupt_deadline_after_epoch_change_expires_silently() {
+        let server = ServerId::new();
+        let key = SessionKey::new(
+            server,
+            SessionId::try_new("ses_reconnect").expect("fixture id"),
+        );
+        let mut app = App::new(None, None);
+        app.session = Some(key.clone());
+        app.snapshot = Some(pending_snapshot(
+            server,
+            identity::ConnectionEpoch::INITIAL,
+            vec![pending_summary(&key, runtime::SessionActivity::Busy, None)],
+        ));
+        app.track_pending_interrupt(key.clone());
+        app.pending_interrupts
+            .get_mut(&key)
+            .expect("tracked press")
+            .deadline = Instant::now() - Duration::from_secs(1);
+        // Reconnected on a new epoch with a passed deadline: the
+        // stale press expires silently instead of announcing a
+        // false "Interrupt not confirmed" for the new connection.
+        let next_epoch = identity::ConnectionEpoch::INITIAL
+            .checked_next()
+            .expect("next epoch");
+        app.snapshot = Some(pending_snapshot(
+            server,
+            next_epoch,
+            vec![pending_summary(
+                &key,
+                runtime::SessionActivity::Idle,
+                Some(runtime::ExecutionResult::Interrupted),
+            )],
+        ));
+        app.note_pending_interrupts();
+        assert!(app.pending_interrupts.is_empty());
+        assert!(
+            app.notice.is_empty(),
+            "a stale-epoch press past its deadline claims nothing: {:?}",
+            app.notice
+        );
+    }
+
+    #[test]
+    fn painted_change_detects_prompt_policy_only_change() {
+        let server = ServerId::new();
+        let key = SessionKey::new(
+            server,
+            SessionId::try_new("ses_policy").expect("fixture id"),
+        );
+        let base = pending_snapshot(
+            server,
+            identity::ConnectionEpoch::INITIAL,
+            vec![pending_summary(&key, runtime::SessionActivity::Idle, None)],
+        );
+        assert!(
+            !super::snapshot_painted_changed(&Some(base.clone()), &Some(base.clone())),
+            "identical snapshots paint no change"
+        );
+        let mut changed: runtime::ServerSnapshot = (*base).clone();
+        changed.prompt_policy = harness_api::PromptPolicy {
+            mention_dialect: harness_api::MentionDialect::OpenCodeUri,
+            ..harness_api::PromptPolicy::default()
+        };
+        assert!(
+            super::snapshot_painted_changed(&Some(base), &Some(Arc::new(changed))),
+            "a prompt-policy-only change must repaint (Help reads it)"
+        );
+    }
+
+    #[test]
+    fn create_baseline_without_a_snapshot_is_an_error_not_empty() {
+        let location = LocationKey::try_new("/work").expect("fixture directory");
+        assert!(
+            super::create_baseline_from(None, &location).is_err(),
+            "no snapshot must not guess an empty baseline"
+        );
+        let server = ServerId::new();
+        let here = SessionKey::new(server, SessionId::try_new("ses_here").expect("fixture id"));
+        let mut other_summary = pending_summary(
+            &SessionKey::new(server, SessionId::try_new("ses_there").expect("fixture id")),
+            runtime::SessionActivity::Idle,
+            None,
+        );
+        other_summary.location = "/elsewhere".to_owned();
+        let snapshot = pending_snapshot(
+            server,
+            identity::ConnectionEpoch::INITIAL,
+            vec![
+                pending_summary(&here, runtime::SessionActivity::Idle, None),
+                other_summary,
+            ],
+        );
+        let baseline = super::create_baseline_from(Some(&snapshot), &location)
+            .expect("baseline from a ready snapshot");
+        assert_eq!(baseline, std::collections::BTreeSet::from([here]));
     }
 
     #[tokio::test]
