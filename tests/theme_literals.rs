@@ -318,6 +318,10 @@ fn parse_use_aliases(tokens: &[String]) -> UseAliases {
                 record_group_item(&item, &mut found);
                 index = cursor + 1;
             }
+            (Some("::"), Some(star)) if star == "*" => {
+                found.imported_variants.push(canonical_violation("*"));
+                index += 3;
+            }
             (Some("::"), Some(variant)) if is_forbidden_variant(variant) => {
                 let imported = match (rest.get(index + 3).map(String::as_str), rest.get(index + 4))
                 {
@@ -337,6 +341,10 @@ fn parse_use_aliases(tokens: &[String]) -> UseAliases {
 
 fn record_group_item(item: &[String], found: &mut UseAliases) {
     if item.is_empty() {
+        return;
+    }
+    if item[0] == "*" {
+        found.imported_variants.push(canonical_violation("*"));
         return;
     }
     if item[0] == "self" {
@@ -400,6 +408,11 @@ fn violations_in(source: &str, display: &str) -> Vec<String> {
     let mut pending_test_module = false;
     let mut type_aliases: BTreeSet<String> = BTreeSet::from(["Color".to_owned()]);
     let mut bare_variants: BTreeMap<String, String> = BTreeMap::new();
+    // Tokens of a `use` item not yet closed by its semicolon. A grouped
+    // import may span lines; accumulating until `;` keeps its aliases
+    // from escaping detection on the later lines.
+    let mut pending_use: Vec<String> = Vec::new();
+    let mut pending_use_line = 0usize;
     for (index, line) in source.lines().enumerate() {
         let (code, events) = strip_line(line, &mut lex);
         let trimmed = code.trim();
@@ -477,11 +490,21 @@ fn violations_in(source: &str, display: &str) -> Vec<String> {
                 .zip(tokens.get(1).map(String::as_str))
                 .is_some_and(|(first, second)| first == "pub" && second == "use");
         let mut imported_here: Vec<String> = Vec::new();
-        if is_use_line {
-            let aliases = parse_use_aliases(&tokens);
-            type_aliases.extend(aliases.type_aliases);
-            bare_variants.extend(aliases.bare_variants);
-            imported_here = aliases.imported_variants;
+        let mut imported_line = index + 1;
+        let in_use_item = is_use_line || !pending_use.is_empty();
+        if in_use_item {
+            if pending_use.is_empty() {
+                pending_use_line = index + 1;
+            }
+            pending_use.extend(tokens.iter().cloned());
+            if tokens.iter().any(|token| token == ";") {
+                let aliases = parse_use_aliases(&pending_use);
+                type_aliases.extend(aliases.type_aliases);
+                bare_variants.extend(aliases.bare_variants);
+                imported_here = aliases.imported_variants;
+                imported_line = pending_use_line;
+                pending_use.clear();
+            }
         } else if let Some(alias) = type_alias_of(&tokens) {
             type_aliases.insert(alias);
         }
@@ -502,9 +525,9 @@ fn violations_in(source: &str, display: &str) -> Vec<String> {
             }
         }
         for imported in &imported_here {
-            violations.push(format!("{}:{}: {}", display, index + 1, imported));
+            violations.push(format!("{}:{}: {}", display, imported_line, imported));
         }
-        if !is_use_line {
+        if !in_use_item {
             for (position, token) in tokens.iter().enumerate() {
                 let Some(variant) = bare_variants.get(token) else {
                     continue;
@@ -680,6 +703,60 @@ mod tests {
                 "synthetic.rs:2: Color::Magenta".to_owned(),
                 "synthetic.rs:3: Color::Indexed(".to_owned(),
             ]
+        );
+    }
+
+    #[test]
+    fn multi_line_grouped_import_is_found() {
+        let source = concat!(
+            "use ratatui::style::Color::{\n",
+            "    self as C,\n",
+            "    Red as R,\n",
+            "    Blue,\n",
+            "};\n",
+            "let a = C::Green;\n",
+            "let b = R;\n",
+            "let c = Blue;\n",
+            "let allowed = C::Reset;\n",
+        );
+        assert_eq!(
+            violations_in(source, "synthetic.rs"),
+            vec![
+                "synthetic.rs:1: Color::Red".to_owned(),
+                "synthetic.rs:1: Color::Blue".to_owned(),
+                "synthetic.rs:6: Color::Green".to_owned(),
+                "synthetic.rs:7: Color::Red".to_owned(),
+                "synthetic.rs:8: Color::Blue".to_owned(),
+            ]
+        );
+
+        let source = concat!(
+            "use ratatui::style::{\n",
+            "    Color as Colour,\n",
+            "};\n",
+            "let a = Colour::Magenta;\n",
+        );
+        assert_eq!(
+            violations_in(source, "synthetic.rs"),
+            vec!["synthetic.rs:4: Color::Magenta".to_owned()]
+        );
+    }
+
+    #[test]
+    fn glob_import_of_colour_is_found() {
+        let source = concat!(
+            "use ratatui::style::Color::*;\n",
+            "let allowed = Color::Reset;\n",
+        );
+        assert_eq!(
+            violations_in(source, "synthetic.rs"),
+            vec!["synthetic.rs:1: Color::*".to_owned()]
+        );
+
+        let source = concat!("use ratatui::style::Color::{*};\n",);
+        assert_eq!(
+            violations_in(source, "synthetic.rs"),
+            vec!["synthetic.rs:1: Color::*".to_owned()]
         );
     }
 
