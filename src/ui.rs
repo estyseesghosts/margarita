@@ -10,11 +10,12 @@ use ratatui::style::Modifier;
 use ratatui::style::Style;
 use ratatui::text::Line;
 use ratatui::text::Span;
+use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthChar;
 use unicode_width::UnicodeWidthStr;
 
-fn char_width(character: char) -> usize {
-    character.width().unwrap_or(0)
+fn grapheme_width(grapheme: &str) -> usize {
+    UnicodeWidthStr::width(grapheme)
 }
 
 /// The prefix of `text` fitting in `cells`, by display cells.
@@ -24,13 +25,13 @@ fn take_cells(text: &str, cells: usize) -> String {
     }
     let mut out = String::new();
     let mut used = 0usize;
-    for character in text.chars() {
-        let width = char_width(character);
+    for grapheme in text.graphemes(true) {
+        let width = grapheme_width(grapheme);
         if used + width > cells {
             break;
         }
         used += width;
-        out.push(character);
+        out.push_str(grapheme);
     }
     out
 }
@@ -40,17 +41,18 @@ fn take_last_cells(text: &str, cells: usize) -> String {
     if text.width() <= cells {
         return text.to_owned();
     }
-    let mut reversed = String::new();
+    let graphemes: Vec<&str> = text.graphemes(true).collect();
+    let mut suffix: Vec<&str> = Vec::new();
     let mut used = 0usize;
-    for character in text.chars().rev() {
-        let width = char_width(character);
+    for grapheme in graphemes.iter().rev() {
+        let width = grapheme_width(grapheme);
         if used + width > cells {
             break;
         }
         used += width;
-        reversed.push(character);
+        suffix.push(grapheme);
     }
-    reversed.chars().rev().collect()
+    suffix.iter().rev().copied().collect()
 }
 
 /// Cuts to `cells`, ending with `…` when cut.
@@ -87,7 +89,7 @@ pub fn truncate_start(text: &str, cells: usize) -> String {
 #[must_use]
 pub fn rule(width: u16, glyph: char, color: Color) -> Line<'static> {
     let cells = usize::from(width);
-    let glyph_width = char_width(glyph);
+    let glyph_width = glyph.width().unwrap_or(0);
     // A zero-width (or unknown-width) glyph paints nothing: repeating
     // it could only build a long invisible string. A wide glyph
     // repeats floor(cells / glyph_width) times, never split, so the
@@ -196,13 +198,13 @@ fn clip_spans(spans: Vec<Span<'static>>, width: usize) -> Vec<Span<'static>> {
             continue;
         }
         let mut text = String::new();
-        for character in span.content.chars() {
-            let cell = char_width(character);
+        for grapheme in span.content.as_ref().graphemes(true) {
+            let cell = grapheme_width(grapheme);
             if used + cell > width {
                 break;
             }
             used += cell;
-            text.push(character);
+            text.push_str(grapheme);
         }
         if !text.is_empty() {
             out.push(Span::styled(text, span.style));
@@ -282,6 +284,38 @@ mod tests {
         assert_eq!(truncate_end("😀x", 2), "…");
         assert_eq!(truncate_end("😀x", 3), "😀x");
         assert_eq!(truncate_end("", 0), "");
+    }
+
+    #[test]
+    fn truncation_never_splits_a_grapheme_cluster() {
+        let family = "👨‍👩‍👧‍👦";
+        assert_eq!(truncate_end(family, 2), family);
+        // One 2-cell grapheme plus ASCII: budgets inside the sequence
+        // keep the whole family or drop it, never an orphaned joiner.
+        assert_eq!(
+            truncate_end(&format!("{family}xy"), 3),
+            format!("{family}…")
+        );
+        assert_eq!(
+            truncate_end(&format!("{family}xyz"), 4),
+            format!("{family}x…")
+        );
+        assert_eq!(
+            truncate_start(&format!("xy{family}"), 3),
+            format!("…{family}")
+        );
+        // Combining marks stay with their base.
+        assert_eq!(truncate_end("e\u{301}xy", 2), "e\u{301}…");
+        assert_eq!(truncate_start("xye\u{301}", 2), "…e\u{301}");
+        // The styled-span clip path goes through the same helpers.
+        let row = Row {
+            label: &format!("{family}{family}"),
+            detail: "",
+            selected: false,
+            enabled: true,
+        };
+        let clipped = list_row(&row, 3, 20);
+        assert_eq!(text(&clipped), format!("  {family}…"), "{}", text(&clipped));
     }
 
     #[test]
