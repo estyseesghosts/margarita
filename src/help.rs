@@ -115,7 +115,7 @@ pub fn rows(server: &[CommandInfo], unavailable: &Unavailable<'_>) -> Vec<(Strin
     if !unavailable.keys.contains(&"!<command>") {
         rows.push((
             "!<command>".to_owned(),
-            "Run a shell command through OpenCode".to_owned(),
+            "Run a shell command through the server".to_owned(),
         ));
     }
     rows.push(("//<text>".to_owned(), "Send a literal slash".to_owned()));
@@ -130,6 +130,21 @@ pub fn rows(server: &[CommandInfo], unavailable: &Unavailable<'_>) -> Vec<(Strin
         rows.push(((*key).to_owned(), UNAVAILABLE.to_owned()));
     }
     rows
+}
+
+/// Whether a reported command catalog offers permission cycling.
+///
+/// A loaded, non-empty catalog that names no `permissions` command
+/// means the harness does not offer the cycle, so neither the key nor
+/// its help row may advertise it. An unloaded or empty catalog says
+/// nothing either way and stays permissive: dispatch then surfaces
+/// the daemon's own refusal instead of a guessed gate.
+#[must_use]
+pub fn permissions_cycle_offered(commands: Option<&[CommandInfo]>) -> bool {
+    match commands {
+        Some(list) if !list.is_empty() => list.iter().any(|command| command.name == "permissions"),
+        _ => true,
+    }
 }
 
 /// Server text on one row without terminal controls (same rule as
@@ -198,6 +213,39 @@ mod tests {
         );
     }
 
+    #[test]
+    fn permission_cycling_is_offered_only_when_the_catalog_says_so() {
+        let command = |name: &str| CommandInfo {
+            name: name.to_owned(),
+            description: None,
+        };
+        assert!(
+            super::permissions_cycle_offered(None),
+            "unloaded says nothing"
+        );
+        assert!(
+            super::permissions_cycle_offered(Some(&[])),
+            "empty says nothing"
+        );
+        assert!(super::permissions_cycle_offered(Some(&[command(
+            "permissions"
+        )])));
+        assert!(!super::permissions_cycle_offered(Some(&[command("model")])));
+        // The shell row is harness-neutral: it runs through whichever
+        // server is attached, not through one named harness.
+        let rows = rows(
+            &[],
+            &super::Unavailable {
+                commands: &[],
+                keys: &[],
+            },
+        );
+        let (_, description) = rows
+            .iter()
+            .find(|(label, _)| label == "!<command>")
+            .expect("the shell row is listed");
+        assert_eq!(description, "Run a shell command through the server");
+    }
     #[test]
     fn unavailable_commands_and_keys_carry_a_one_line_reason() {
         let rows = rows(
