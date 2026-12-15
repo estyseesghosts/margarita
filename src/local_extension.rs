@@ -73,7 +73,7 @@ pub(crate) fn parse(input: &str) -> Option<LocalExtension> {
     match command {
         "/undo" => Some(LocalExtension::Undo(rest.to_owned())),
         "/redo" => Some(LocalExtension::Redo(rest.to_owned())),
-        // A bare `/diff` keeps the shared whole-session path.
+        // A bare `/diff` keeps the shared path, which the server reads as its newest turn.
         "/diff" if rest == "turn" => Some(LocalExtension::DiffTurn),
         "/diff" if rest == "working" || rest == "all" => {
             Some(LocalExtension::DiffScope(rest.to_owned()))

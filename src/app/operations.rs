@@ -493,7 +493,7 @@ impl App {
             LocalExtension::DiffTurn => {
                 let from = self.newest_user_message();
                 if from.is_none() {
-                    self.notice_info("No user message is loaded; showing the whole session.");
+                    self.notice_info("No user message is loaded; showing the newest turn.");
                 }
                 self.request_changes(service, effects, from)?;
             }
