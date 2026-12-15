@@ -56,6 +56,7 @@ fn acquire_cross_process_lock(directory: &Path) -> Option<std::fs::File> {
     let file = OpenOptions::new()
         .create(true)
         .write(true)
+        .truncate(false)
         .open(directory.join("margarita.log.lock"))
         .ok()?;
     file.lock_exclusive().ok()?;
@@ -199,6 +200,7 @@ mod tests {
         let lock_file = std::fs::OpenOptions::new()
             .create(true)
             .write(true)
+            .truncate(false)
             .open(path.join("margarita.log.lock"))
             .expect("lock file");
         lock_file.lock_exclusive().expect("take the lock");

@@ -541,7 +541,7 @@ mod tests {
         }
 
         fn flush(&mut self) -> io::Result<()> {
-            Err(io::Error::new(io::ErrorKind::Other, "flush refused"))
+            Err(io::Error::other("flush refused"))
         }
     }
 
