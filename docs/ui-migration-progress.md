@@ -90,8 +90,10 @@ are supplied for each layout change instead.
   routing patch text through the prose wrapper; padding carries the same row
   style; `clip()` reserves the ellipsis cell so a clipped row never overflows.
   No line numbers are invented because `DiffLine` carries none.
-- **Positive/negative tests:** `diff_rows_clip_to_one_physical_row_and_fill_their_background`
-  (10,000-character line and a short line), `inline_diff_uses_full_width_add_remove_backgrounds`.
+- **Positive/negative tests:** `transcript::tests::inline_diff_uses_full_width_add_remove_backgrounds`
+  (add/remove backgrounds reach the allocated right edge). Long diff lines now
+  wrap under the C2-06 decision recorded in `tests/fixtures/defects.md`, so the
+  clip-only wording above is historical on that point.
 - **Commit:** `1556230`
 
 ## TASK 11 — Shell live/final lifecycle
