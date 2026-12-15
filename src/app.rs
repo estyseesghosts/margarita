@@ -3694,6 +3694,10 @@ impl App {
                     return Ok(());
                 };
                 self.requests.stash_question(request_key, *question);
+                // Dismissing closes the overlay like Esc on a permission:
+                // leaving the overlay base set would keep overlay_active
+                // true over the conversation and gate the mouse.
+                self.close_overlay();
             }
             QuestionAction::CancelRequested
                 if key.kind == KeyEventKind::Press
@@ -4415,6 +4419,7 @@ mod tests {
         if let Route::Question(question) = &mut app.route {
             question.insert_text("kept");
         }
+        app.overlay_base = Some(super::OverlayBase::Conversation);
         let mut effects = JoinSet::new();
         app.key(
             &mut service,
@@ -4426,6 +4431,10 @@ mod tests {
         .await
         .expect("dismiss the form");
         assert!(matches!(app.route, Route::Conversation));
+        assert_eq!(
+            app.overlay_base, None,
+            "dismissing a question form must not leak the overlay base"
+        );
         assert!(effects.is_empty(), "dismissing sends nothing");
 
         app.key(

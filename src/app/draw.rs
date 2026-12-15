@@ -49,7 +49,10 @@ fn agent_rows_wanted(count: usize, height: u16) -> u16 {
     if count == 0 {
         return 0;
     }
-    let capped = (count as u16).min((height / 4).max(1)).min(7);
+    let capped = u16::try_from(count)
+        .unwrap_or(u16::MAX)
+        .min((height / 4).max(1))
+        .min(7);
     // Keep transcript>=2, composer>=3, footer 1: shrink like layout shrink order.
     let mut agents = capped;
     while agents > 0 && height < 2 + 1 + 3 + 1 + agents {
@@ -3073,6 +3076,15 @@ mod tests {
                 "the footer must occupy exactly the last row at {width}x{height}"
             );
         }
+    }
+
+    #[test]
+    fn agent_rows_wanted_saturates_instead_of_wrapping() {
+        // 65,536 would wrap to 0 under a truncating cast; the cap is 7
+        // rows and a tall frame has room for all of them.
+        assert_eq!(super::agent_rows_wanted(65_536, 100), 7);
+        assert_eq!(super::agent_rows_wanted(usize::MAX, 100), 7);
+        assert_eq!(super::agent_rows_wanted(0, 100), 0);
     }
 
     #[test]
