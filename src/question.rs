@@ -103,6 +103,20 @@ pub struct QuestionView {
     selected_options: BTreeMap<String, usize>,
 }
 
+/// The text a free-form editor starts with for one field: its server
+/// default, so an untouched field shows and submits what the server
+/// declared instead of an empty string.
+fn field_default_text(field: &FormField) -> String {
+    match &field.default {
+        Some(AnswerValue::Text(value)) => value.clone(),
+        Some(AnswerValue::Number(value)) if value.is_finite() => format!("{value}"),
+        Some(AnswerValue::Integer(value)) => value.to_string(),
+        Some(AnswerValue::Boolean(value)) => value.to_string(),
+        Some(AnswerValue::List(values)) => values.join(", "),
+        _ => String::new(),
+    }
+}
+
 impl QuestionView {
     /// Captures the exact form and target published by the runtime.
     #[must_use]
@@ -141,7 +155,12 @@ impl QuestionView {
                 (field.kind == "number"
                     || field.kind == "integer"
                     || (field.kind == "string" && field.options.is_empty()))
-                .then(|| (field.key.clone(), Editor::new()))
+                .then(|| {
+                    (
+                        field.key.clone(),
+                        Editor::with_text(field_default_text(field)),
+                    )
+                })
             })
             .collect();
         let selected_field = visible_fields.first().copied();
@@ -369,6 +388,8 @@ impl QuestionView {
             KeyCode::Right if kind == "string" && has_options => self.move_option(&key, true),
             KeyCode::Left if kind == "multiselect" => self.move_option(&key, false),
             KeyCode::Right if kind == "multiselect" => self.move_option(&key, true),
+            KeyCode::Left if kind == "select" => self.move_option(&key, false),
+            KeyCode::Right if kind == "select" => self.move_option(&key, true),
             KeyCode::Char(' ') if kind == "boolean" => self.toggle_boolean(&key),
             KeyCode::Char(' ') if kind == "multiselect" => self.toggle_focused_option(&key),
             KeyCode::Char(character)
@@ -485,7 +506,7 @@ impl QuestionView {
             None if forward => 0,
             None => option_count - 1,
         };
-        if field.kind == "string" {
+        if field.kind == "string" || field.kind == "select" {
             let value = field.options[next].value.clone();
             if self.editor.set_selection(key, value).is_err() {
                 return QuestionAction::Ignored;
@@ -598,7 +619,7 @@ impl QuestionView {
                 };
                 lines.push(Line::from(Span::styled(choices, value_style)));
             }
-            "string" | "multiselect" => {
+            "string" | "select" | "multiselect" => {
                 let selected_index = self.selected_options.get(&field.key).copied();
                 if field.options.is_empty() {
                     lines.push(Line::from(Span::styled(
@@ -662,6 +683,7 @@ enum TextEdit {
 mod tests {
     use harness_api::FormField;
     use harness_api::FormInfo;
+    use harness_api::FormOption;
     use identity::BindingRevision;
     use identity::ConnectionEpoch;
     use identity::FormId;
@@ -825,6 +847,148 @@ mod tests {
         assert!(question.validated_answer().is_err());
     }
 
+    fn field(
+        key: &str,
+        kind: &str,
+        required: bool,
+        default: Option<harness_api::AnswerValue>,
+        options: Vec<FormOption>,
+    ) -> FormField {
+        FormField {
+            key: key.to_owned(),
+            kind: kind.to_owned(),
+            title: Some(key.to_owned()),
+            description: None,
+            required,
+            hidden: false,
+            options,
+            multiline: false,
+            when: Vec::new(),
+            default,
+            custom: false,
+        }
+    }
+
+    fn question_with(fields: Vec<FormField>) -> QuestionView {
+        let session = SessionKey::new(
+            ServerId::new(),
+            SessionId::try_new("session_1").expect("session id"),
+        );
+        let target =
+            OperationTarget::new(session, BindingRevision::new(2), ConnectionEpoch::new(3));
+        QuestionView::new(FormView {
+            form: FormInfo {
+                id: FormId::try_new("form_1").expect("form id"),
+                session_id: SessionId::try_new("session_1").expect("session id"),
+                title: "Choices".to_owned(),
+                fields,
+            },
+            target,
+            stale: false,
+        })
+    }
+
+    #[test]
+    fn untouched_fields_submit_their_server_defaults() {
+        let question = question_with(vec![
+            field(
+                "name",
+                "string",
+                true,
+                Some(harness_api::AnswerValue::Text("Ada".to_owned())),
+                Vec::new(),
+            ),
+            field(
+                "count",
+                "integer",
+                true,
+                Some(harness_api::AnswerValue::Integer(3)),
+                Vec::new(),
+            ),
+            field(
+                "ratio",
+                "number",
+                false,
+                Some(harness_api::AnswerValue::Number(2.5)),
+                Vec::new(),
+            ),
+        ]);
+        assert_eq!(question.text_input("name"), "Ada");
+        assert_eq!(question.text_input("count"), "3");
+        assert_eq!(question.text_input("ratio"), "2.5");
+        let answer = question
+            .validated_answer()
+            .expect("defaults satisfy the required fields untouched");
+        assert_eq!(
+            answer.get("name"),
+            Some(&harness_api::AnswerValue::Text("Ada".into()))
+        );
+        assert_eq!(
+            answer.get("count"),
+            Some(&harness_api::AnswerValue::Integer(3))
+        );
+        assert_eq!(
+            answer.get("ratio"),
+            Some(&harness_api::AnswerValue::Number(2.5))
+        );
+    }
+
+    #[test]
+    fn select_fields_render_options_and_accept_a_choice() {
+        let option = |value: &str| FormOption {
+            value: value.to_owned(),
+            label: value.to_owned(),
+            description: None,
+        };
+        let mut question = question_with(vec![field(
+            "mode",
+            "select",
+            true,
+            None,
+            vec![option("safe"), option("fast")],
+        )]);
+        let rendered: Vec<String> = question
+            .overlay_lines()
+            .lines
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        assert!(
+            rendered.iter().any(|line| line.contains("safe")),
+            "{rendered:?}"
+        );
+        assert!(
+            !rendered
+                .iter()
+                .any(|line| line.contains("Unsupported field type")),
+            "{rendered:?}"
+        );
+        assert_eq!(
+            question.handle_key(crossterm::event::KeyEvent::new(
+                crossterm::event::KeyCode::Right,
+                crossterm::event::KeyModifiers::NONE,
+            )),
+            QuestionAction::Changed
+        );
+        assert_eq!(
+            question
+                .validated_answer()
+                .expect("a chosen option validates")
+                .get("mode"),
+            Some(&harness_api::AnswerValue::Text("safe".into()))
+        );
+        question.handle_key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Right,
+            crossterm::event::KeyModifiers::NONE,
+        ));
+        assert_eq!(
+            question
+                .validated_answer()
+                .expect("the next option validates")
+                .get("mode"),
+            Some(&harness_api::AnswerValue::Text("fast".into()))
+        );
+    }
     #[test]
     fn field_navigation_skips_hidden_fields() {
         let mut question = question();
