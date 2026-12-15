@@ -48,7 +48,6 @@ const KEY_ROWS: &[(&str, &str)] = &[
     ("Left on an empty prompt", "Open the overview"),
     ("F7", "Create an empty session from the overview"),
     ("F4 or /requests", "Review a pending permission or question"),
-    ("F5", "Interrupt the current session"),
     ("F9", "Open or close changes for the latest turn"),
     ("F12", "Review jobs and shell output"),
     (
@@ -177,6 +176,25 @@ mod tests {
         assert!(
             rows.iter().any(|(label, _)| label == "? or F1"),
             "the B14 help alternative is listed"
+        );
+    }
+
+    #[test]
+    fn no_help_row_advertises_the_unbound_f5_key() {
+        // G4: no `KeyCode::F(5)` arm exists in src/app/input.rs, so an F5
+        // row advertised a key that does nothing.
+        let rows = rows(
+            &[],
+            &super::Unavailable {
+                commands: &[],
+                keys: &[],
+            },
+        );
+        assert!(
+            !rows
+                .iter()
+                .any(|(label, _)| label.split(" / ").any(|key| key == "F5")),
+            "no row may list the unbound F5 key: {rows:?}"
         );
     }
 
