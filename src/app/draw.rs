@@ -355,8 +355,8 @@ impl App {
     /// The open conversation's live state, when the snapshot's active
     /// conversation is the open session.
     pub(super) fn live_state(&self) -> Option<std::sync::Arc<runtime::LiveState>> {
-        let session = self.session.as_ref()?;
-        let snapshot = self.snapshot.as_ref()?;
+        let session = self.conversation.session.as_ref()?;
+        let snapshot = self.conversation.snapshot.as_ref()?;
         let active = snapshot.active.as_ref()?;
         (active.key == *session)
             .then(|| snapshot.live.clone())
@@ -368,8 +368,9 @@ impl App {
     /// one-time notice that first reports a failed load retires,
     /// and an empty pane would otherwise say nothing forever.
     pub(super) fn session_history_error(&self) -> Option<String> {
-        let session = self.session.as_ref()?;
-        self.snapshot
+        let session = self.conversation.session.as_ref()?;
+        self.conversation
+            .snapshot
             .as_ref()?
             .resources
             .iter()
@@ -378,11 +379,7 @@ impl App {
     }
 
     pub(super) fn session_summary(&self) -> Option<&SessionSummary> {
-        self.snapshot
-            .as_ref()?
-            .sessions
-            .iter()
-            .find(|summary| Some(&summary.key) == self.session.as_ref())
+        self.conversation.summary()
     }
 
     /// Cache key for the slash-command names: snapshot epoch and
@@ -392,7 +389,7 @@ impl App {
         use std::hash::Hash;
         use std::hash::Hasher;
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        match self.snapshot.as_deref() {
+        match self.conversation.snapshot.as_deref() {
             Some(snapshot) => {
                 snapshot.epoch.get().hash(&mut hasher);
                 snapshot.catalog_revision.hash(&mut hasher);
@@ -403,6 +400,7 @@ impl App {
                 // must be rebuilt. Transcript revisions deliberately
                 // do not participate (they move on every message).
                 match self
+                    .conversation
                     .session
                     .as_ref()
                     .and_then(|session| snapshot.catalog_for(session))
@@ -422,7 +420,7 @@ impl App {
             }
             None => 0u64.hash(&mut hasher),
         }
-        match self.session.as_ref() {
+        match self.conversation.session.as_ref() {
             Some(key) => {
                 format!("{:?}", key.server()).hash(&mut hasher);
                 format!("{:?}", key.session()).hash(&mut hasher);
@@ -448,10 +446,11 @@ impl App {
                 .map(|c| c.name().to_owned())
                 .collect();
             if let Some(server) = self
+                .conversation
                 .snapshot
                 .as_ref()
                 .filter(|s| s.status == runtime::ConnectionStatus::Ready)
-                .zip(self.session.as_ref())
+                .zip(self.conversation.session.as_ref())
                 .and_then(|(s, session)| s.catalog_for(session))
                 .and_then(|c| c.commands.loaded())
             {
@@ -472,7 +471,7 @@ impl App {
         let Some(root) = self.root_session_key() else {
             return Vec::new();
         };
-        let snapshot = self.snapshot.as_deref();
+        let snapshot = self.conversation.snapshot.as_deref();
         let mut rows = vec![AgentRowData::Main];
         let mut child_jobs: Vec<&runtime::JobInfo> = self
             .root_jobs()
@@ -526,7 +525,7 @@ impl App {
         if area.is_empty() {
             return;
         }
-        let viewing_root = self.parent.is_none();
+        let viewing_root = self.conversation.parent.is_none();
         let width = usize::from(area.width);
         for (index, row) in rows.iter().enumerate().take(usize::from(area.height)) {
             let y = area.y + index as u16;
@@ -582,7 +581,7 @@ impl App {
                     tokens_output,
                     ..
                 } => {
-                    let is_viewed = self.session.as_ref() == Some(child_key);
+                    let is_viewed = self.conversation.session.as_ref() == Some(child_key);
                     let glyph = if is_viewed { "●" } else { "○" };
                     let glyph_style = if is_viewed {
                         Style::default()
@@ -668,11 +667,16 @@ impl App {
         let status = if choosing {
             &self.new_snapshot
         } else {
-            &self.snapshot
+            &self.conversation.snapshot
         }
         .as_ref()
         .map(|snapshot| snapshot.status);
-        let state = if !overview && self.requests.needs_input(self.session.as_ref()) {
+        let state = if !overview
+            && self
+                .permissions
+                .requests
+                .needs_input(self.conversation.session.as_ref())
+        {
             ExecutionState::NeedsInput
         } else {
             match status {
@@ -717,6 +721,7 @@ impl App {
                 }),
             // A deferred choice is what the next message will use.
             model: self
+                .conversation
                 .session
                 .as_ref()
                 .filter(|_| !choosing)
@@ -816,7 +821,7 @@ impl App {
     /// The reference session header for the open session, or for a new
     /// session in the launch directory when none is open yet.
     pub(super) fn welcome_lines(&mut self, width: usize) -> Arc<[Line<'static>]> {
-        let greeting = match self.session.clone() {
+        let greeting = match self.conversation.session.clone() {
             Some(key) => {
                 if !self.greetings.contains_key(&key) {
                     let pick = margarita_ui::welcome::greeting(&self.recent_greetings);
@@ -830,7 +835,7 @@ impl App {
             }
             None => self.fresh_greeting.clone(),
         };
-        let summary = if self.session.is_some() {
+        let summary = if self.conversation.session.is_some() {
             self.session_summary()
         } else {
             None
@@ -846,6 +851,7 @@ impl App {
             |item| item.location.as_str().to_owned(),
         );
         let model = self
+            .conversation
             .session
             .as_ref()
             .and_then(|session| self.composer.pending_models.get(session))
@@ -876,7 +882,7 @@ impl App {
             (Some(agent), Some(model)) => format!("{agent} · {model}"),
             (Some(agent), None) => agent,
             (None, Some(model)) => model,
-            (None, None) if self.snapshot.is_none() => "connecting…".to_owned(),
+            (None, None) if self.conversation.snapshot.is_none() => "connecting…".to_owned(),
             (None, None) => "agent unavailable".to_owned(),
         };
         let directory = safe_text(&directory);
@@ -917,10 +923,11 @@ impl App {
 
     /// Server commands for Help rows (same filter as completion).
     fn help_server_commands(&self) -> Vec<harness_api::CommandInfo> {
-        self.snapshot
+        self.conversation
+            .snapshot
             .as_ref()
             .filter(|snapshot| snapshot.status == runtime::ConnectionStatus::Ready)
-            .zip(self.session.as_ref())
+            .zip(self.conversation.session.as_ref())
             .and_then(|(snapshot, session)| snapshot.catalog_for(session))
             .and_then(|catalog| catalog.commands.loaded())
             .unwrap_or_default()
@@ -1132,10 +1139,14 @@ impl App {
     /// Requests body: the displayed tree's pending rows as list rows (C1-06).
     fn requests_overlay_lines(&self) -> super::overlay::LinesContent {
         use super::overlay::LinesContent;
-        let pending = self.requests.pending_for_tree(self.session.as_ref());
-        let selected = self
+        let pending = self
+            .permissions
             .requests
-            .selected_index_for(self.session.as_ref())
+            .pending_for_tree(self.conversation.session.as_ref());
+        let selected = self
+            .permissions
+            .requests
+            .selected_index_for(self.conversation.session.as_ref())
             .min(pending.len().saturating_sub(1));
         let mut lines = Vec::new();
         if pending.is_empty() {
@@ -1188,7 +1199,7 @@ impl App {
         // Subtitle: action keeping its end, plus child title suffix.
         let request = &screen.view.request;
         // The suffix names the session that asked, which is not always the viewed one.
-        let requester = self.snapshot.as_ref().and_then(|snapshot| {
+        let requester = self.conversation.snapshot.as_ref().and_then(|snapshot| {
             snapshot
                 .sessions
                 .iter()
@@ -1290,8 +1301,8 @@ impl App {
         screen: &PermissionScreen,
         width: usize,
     ) -> Option<Vec<Line<'static>>> {
-        let active = self.snapshot.as_deref()?.active.as_ref()?;
-        if Some(&active.key) != self.session.as_ref() {
+        let active = self.conversation.snapshot.as_deref()?.active.as_ref()?;
+        if Some(&active.key) != self.conversation.session.as_ref() {
             return None;
         }
         let resources: Vec<String> = screen
@@ -1414,7 +1425,9 @@ impl App {
                         "Status: {}",
                         crate::jobs::status_label(&job.status)
                     )];
-                    if let (Some(snap), Some(child_id)) = (&self.snapshot, &job.child_session_id) {
+                    if let (Some(snap), Some(child_id)) =
+                        (&self.conversation.snapshot, &job.child_session_id)
+                    {
                         if let Ok(cid) = identity::SessionId::try_new(child_id.clone()) {
                             let key = identity::SessionKey::new(snap.server, cid);
                             if let Some(summary) = snap.sessions.iter().find(|s| s.key == key) {
@@ -1525,13 +1538,13 @@ impl App {
 
     /// Status body lines (C1-06): key-value rows, MCP lines as today.
     fn status_lines(&self) -> Vec<Line<'static>> {
-        let Some(snapshot) = &self.snapshot else {
+        let Some(snapshot) = &self.conversation.snapshot else {
             return Vec::new();
         };
         let Some(summary) = snapshot
             .sessions
             .iter()
-            .find(|summary| Some(&summary.key) == self.session.as_ref())
+            .find(|summary| Some(&summary.key) == self.conversation.session.as_ref())
         else {
             return Vec::new();
         };
@@ -1566,7 +1579,7 @@ impl App {
                 .count();
             let waiting = children
                 .iter()
-                .filter(|child| self.requests.needs_input_in_subtree(&child.key))
+                .filter(|child| self.permissions.requests.needs_input_in_subtree(&child.key))
                 .count();
             let mut parts = vec![format!("{} total", children.len())];
             if running > 0 {
@@ -1602,7 +1615,8 @@ impl App {
             ));
         }
         if let Some(policy) = self
-            .permission_policy
+            .permissions
+            .policy
             .as_ref()
             .filter(|policy| policy.session == summary.key)
         {
@@ -1743,7 +1757,7 @@ impl App {
             self.render_conversation(frame, conversation, agent_rows, overlay_rows);
             self.changes.render(frame, changes);
         } else {
-            self.transcript_area = Rect::default();
+            self.conversation.transcript_area = Rect::default();
             self.changes_focused = true;
             self.changes.render(frame, area);
         }
@@ -1760,6 +1774,7 @@ impl App {
         // Transcript content is inset one column on each side.
         let header = self.welcome_lines(usize::from(area.width.saturating_sub(2)));
         let draft = self
+            .conversation
             .session
             .as_ref()
             .and_then(|session| self.composer.drafts.get(session));
@@ -1863,16 +1878,16 @@ impl App {
             }
             _ => transcript,
         };
-        self.transcript.set_header(header);
-        self.transcript_area = transcript;
-        self.transcript.set_activity(activity);
+        self.conversation.transcript.set_header(header);
+        self.conversation.transcript_area = transcript;
+        self.conversation.transcript.set_activity(activity);
         // The in-flight turn's ephemeral surface (streamed text, tool
         // tails, task lines, command output), from the open
         // conversation's snapshot live state. It paints transiently
         // after the canonical tail and clears when the snapshot drops
         // it at turn end; it never becomes a transcript row.
-        self.transcript.set_live(self.live_state());
-        self.transcript.render(frame, transcript);
+        self.conversation.transcript.set_live(self.live_state());
+        self.conversation.transcript.render(frame, transcript);
         if overlay_open {
             // The overlay owns the bottom rows: the transcript above
             // it is already painted (via the shrunken rect) and the
@@ -1975,8 +1990,8 @@ impl App {
     /// Admitted but not yet delivered prompts for the open session, oldest
     /// first, from whichever authority publishes the queue.
     fn queued_projection(&self) -> Option<QueueProjection> {
-        let session = self.session.as_ref()?;
-        let snapshot = self.snapshot.as_deref()?;
+        let session = self.conversation.session.as_ref()?;
+        let snapshot = self.conversation.snapshot.as_deref()?;
         let projection = QueueProjection::for_session(snapshot, session)?;
         // The conversation preview and the footer count follow the same
         // rule as the queue panel: no inbox feature, no queue shown.
@@ -1984,7 +1999,10 @@ impl App {
     }
 
     fn has_notice(&self) -> bool {
-        !self.notice.is_empty() || self.creating || self.opening.is_some() || self.parent.is_some()
+        !self.notice.is_empty()
+            || self.creating
+            || self.persistence.opening.is_some()
+            || self.conversation.parent.is_some()
     }
 
     /// Facts for the waiting slot when root is idle but children run (C3-04).
@@ -2010,6 +2028,7 @@ impl App {
             .iter()
             .filter_map(|r| match r {
                 AgentRowData::Child { child_key, .. } => self
+                    .conversation
                     .snapshot
                     .as_deref()
                     .and_then(|snap| snap.sessions.iter().find(|s| &s.key == child_key))
@@ -2049,7 +2068,11 @@ impl App {
         &mut self,
         agent_rows: &[AgentRowData],
     ) -> Option<margarita_ui::throbber::Facts> {
-        if self.requests.needs_input(self.session.as_ref()) {
+        if self
+            .permissions
+            .requests
+            .needs_input(self.conversation.session.as_ref())
+        {
             return None;
         }
         let busy = matches!(
@@ -2088,16 +2111,18 @@ impl App {
             }
         };
         let activity = self
+            .conversation
             .session
             .as_ref()
-            .zip(self.snapshot.as_ref()?.active.as_ref())
+            .zip(self.conversation.snapshot.as_ref()?.active.as_ref())
             .filter(|(session, active)| *session == &active.key)
             .and_then(|(_, active)| running_activity(&active.items));
         let activity = self.activity.steady_activity(activity);
         let output_tokens = self
+            .conversation
             .session
             .as_ref()
-            .zip(self.snapshot.as_deref())
+            .zip(self.conversation.snapshot.as_deref())
             .filter(|(session, snap)| {
                 snap.active
                     .as_ref()
@@ -2123,9 +2148,9 @@ impl App {
 
     /// The open session's goal badge, painted on the row above the prompt.
     fn goal_badge(&self) -> Option<(String, bool)> {
-        let snapshot = self.snapshot.as_ref()?;
+        let snapshot = self.conversation.snapshot.as_ref()?;
         let active = snapshot.active.as_ref()?;
-        if Some(&active.key) != self.session.as_ref() {
+        if Some(&active.key) != self.conversation.session.as_ref() {
             return None;
         }
         let advertised = snapshot.catalog_for(&active.key).is_some_and(|catalog| {
@@ -2163,17 +2188,17 @@ impl App {
 
     /// Root session for the agent list: the opened session, or the parent when viewing a child.
     pub(super) fn root_session_key(&self) -> Option<identity::SessionKey> {
-        if let Some(parent) = &self.parent {
+        if let Some(parent) = &self.conversation.parent {
             Some(parent.session.clone())
         } else {
-            self.session.clone()
+            self.conversation.session.clone()
         }
     }
 
     /// Jobs rooted at the parent while a child is displayed: the retained
     /// parent jobs, not the child's own snapshot jobs.
     pub(super) fn root_jobs(&self) -> &crate::jobs::JobsView {
-        if let Some(parent) = &self.parent {
+        if let Some(parent) = &self.conversation.parent {
             &parent.jobs
         } else {
             &self.jobs
@@ -2182,7 +2207,7 @@ impl App {
 
     /// Mutable counterpart of [`Self::root_jobs`], for selection.
     pub(super) fn root_jobs_mut(&mut self) -> &mut crate::jobs::JobsView {
-        if let Some(parent) = &mut self.parent {
+        if let Some(parent) = &mut self.conversation.parent {
             &mut parent.jobs
         } else {
             &mut self.jobs
@@ -2198,8 +2223,8 @@ impl App {
             // skip the goal-badge and notice prep entirely.
             return;
         }
-        let compaction_pending = self.session.as_ref().and_then(|session| {
-            match super::compaction::phase(self.snapshot.as_deref(), session) {
+        let compaction_pending = self.conversation.session.as_ref().and_then(|session| {
+            match super::compaction::phase(self.conversation.snapshot.as_deref(), session) {
                 Some(runtime::CompactionPhase::Requested) => Some("Compaction pending"),
                 Some(runtime::CompactionPhase::Running) => Some("Compacting the context…"),
                 _ => None,
@@ -2209,6 +2234,7 @@ impl App {
         // conversation passes the once-per-frame agent rows, the
         // overview its preview check.
         let viewing = self
+            .conversation
             .parent
             .as_ref()
             .filter(|_| !agent_list_visible)
@@ -2222,7 +2248,10 @@ impl App {
             });
         let waiting_permission = if self.overlay_base.is_none()
             && matches!(self.route, Route::Conversation)
-            && self.requests.needs_input(self.session.as_ref())
+            && self
+                .permissions
+                .requests
+                .needs_input(self.conversation.session.as_ref())
         {
             Some("Waiting for permission…")
         } else {
@@ -2233,7 +2262,7 @@ impl App {
                 waiting
             } else if !self.notice.is_empty() {
                 &self.notice.text
-            } else if self.opening.is_some() {
+            } else if self.persistence.opening.is_some() {
                 "Opening session…"
             } else if self.creating {
                 "Creating session…"
@@ -3023,7 +3052,7 @@ mod tests {
             unresolved_work: true,
             readiness: runtime::SessionReadiness::Ready,
         };
-        let snapshot = Arc::make_mut(app.snapshot.as_mut().expect("snapshot"));
+        let snapshot = Arc::make_mut(app.conversation.snapshot.as_mut().expect("snapshot"));
         snapshot.resources = Arc::from(vec![resource]);
         let mut terminal = Terminal::new(TestBackend::new(100, 24)).expect("test backend");
         terminal.draw(|frame| app.render(frame)).expect("draw");
@@ -3160,8 +3189,8 @@ mod tests {
         summary.pending_agent = Some("plan".to_owned());
         let mut app = App::new(None, None);
         app.route = Route::Conversation;
-        app.session = Some(session);
-        app.snapshot = Some(snapshot_with(summary));
+        app.conversation.session = Some(session);
+        app.conversation.snapshot = Some(snapshot_with(summary));
         let mut terminal = Terminal::new(TestBackend::new(120, 24)).expect("test backend");
         terminal.draw(|frame| app.render(frame)).expect("draw wide");
         let footer = screen_row(terminal.backend().buffer(), 23);
@@ -3289,8 +3318,8 @@ mod tests {
         );
         let mut app = App::new(None, None);
         app.route = Route::Conversation;
-        app.session = Some(session.clone());
-        app.snapshot = Some(snapshot_with(summary_for(&session, "margarita-redo")));
+        app.conversation.session = Some(session.clone());
+        app.conversation.snapshot = Some(snapshot_with(summary_for(&session, "margarita-redo")));
         app.composer.drafts.insert(
             session.clone(),
             Draft {
@@ -3423,7 +3452,7 @@ mod tests {
     #[test]
     fn notice_truncates_before_goal_badge_and_badge_colour_follows_active() {
         let (mut app, _session) = composer_app("");
-        let mut snap = app.snapshot.clone().expect("snapshot");
+        let mut snap = app.conversation.snapshot.clone().expect("snapshot");
         Arc::make_mut(&mut snap).goal =
             runtime::NativeGoalState::Verified(harness_api::GoalState {
                 id: "g1".to_owned(),
@@ -3446,7 +3475,7 @@ mod tests {
             responses: Arc::default(),
             requires_reconciliation: false,
         }));
-        app.snapshot = Some(snap);
+        app.conversation.snapshot = Some(snap);
         app.notice_info("a very long notice that would fill the whole narrow row");
         let mut terminal = Terminal::new(TestBackend::new(40, 12)).expect("backend");
         terminal.draw(|f| app.render(f)).expect("draw");
@@ -3525,8 +3554,8 @@ mod tests {
         ]);
         let mut app = App::new(None, None);
         app.route = Route::Conversation;
-        app.session = Some(root.clone());
-        app.snapshot = Some(Arc::new(snap));
+        app.conversation.session = Some(root.clone());
+        app.conversation.snapshot = Some(Arc::new(snap));
         app.composer.drafts.insert(root.clone(), Draft::default());
         // jobs: two running subagents
         let job1 = runtime::JobInfo {
@@ -3611,7 +3640,7 @@ mod tests {
         let (mut app, _root, child1, _child2) = app_with_children();
         // Eight CJK chars are 16 cells: the title column must pad to
         // 24 cells, not 24 chars, or the right-aligned tokens clip off.
-        let mut snap = (*app.snapshot.expect("snapshot")).clone();
+        let mut snap = (*app.conversation.snapshot.expect("snapshot")).clone();
         snap.sessions = Arc::from(
             snap.sessions
                 .iter()
@@ -3626,7 +3655,7 @@ mod tests {
                 .collect::<Vec<_>>(),
         );
         snap.child_activity.remove(&child1);
-        app.snapshot = Some(Arc::new(snap));
+        app.conversation.snapshot = Some(Arc::new(snap));
         let mut terminal = Terminal::new(TestBackend::new(60, 12)).expect("backend");
         terminal.draw(|f| app.render(f)).expect("draw");
         let b = terminal.backend().buffer();
@@ -3720,7 +3749,7 @@ mod tests {
         };
 
         // The viewed session is a root and the requesting session is a child.
-        app.snapshot = Some(snapshot_with(SessionSummary {
+        app.conversation.snapshot = Some(snapshot_with(SessionSummary {
             parent: Some(viewed.session().clone()),
             ..summary_for(&requester, "Child task")
         }));
@@ -3731,7 +3760,7 @@ mod tests {
         );
 
         // The viewed session is a child and the requesting session is not listed.
-        app.snapshot = Some(snapshot_with(SessionSummary {
+        app.conversation.snapshot = Some(snapshot_with(SessionSummary {
             parent: Some(requester.session().clone()),
             ..summary_for(&viewed, "Viewed child")
         }));
@@ -3788,7 +3817,7 @@ mod tests {
 
         let (mut app, session) = composer_app("");
         let screen = permission_screen();
-        let mut snap = app.snapshot.clone().expect("snapshot");
+        let mut snap = app.conversation.snapshot.clone().expect("snapshot");
         Arc::make_mut(&mut snap).active = Some(Arc::new(runtime::ActiveConversation {
             key: session.clone(),
             target: identity::OperationTarget::new(
@@ -3809,7 +3838,7 @@ mod tests {
             responses: Arc::default(),
             requires_reconciliation: false,
         }));
-        app.snapshot = Some(snap);
+        app.conversation.snapshot = Some(snap);
         let content = app.permission_overlay_lines(&screen, 80, 24);
         let body: String = content
             .lines
@@ -3936,7 +3965,7 @@ mod tests {
             SessionId::try_new("ses_draw").expect("session"),
         );
         let mut app = App::new(None, None);
-        app.session = Some(session.clone());
+        app.conversation.session = Some(session.clone());
         app.route = Route::Conversation;
         app.changes_open = true;
         app.composer.drafts.insert(
@@ -3951,12 +3980,15 @@ mod tests {
         narrow
             .draw(|frame| app.render(frame))
             .expect("draw narrow changes");
-        assert!(app.transcript_area.is_empty(), "narrow diff owns the body");
+        assert!(
+            app.conversation.transcript_area.is_empty(),
+            "narrow diff owns the body"
+        );
 
         let mut wide = Terminal::new(TestBackend::new(136, 24)).expect("wide backend");
         wide.draw(|frame| app.render(frame))
             .expect("draw split changes");
-        assert!(app.transcript_area.width >= 72);
+        assert!(app.conversation.transcript_area.width >= 72);
         assert_eq!(
             app.composer
                 .drafts

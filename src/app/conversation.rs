@@ -1,0 +1,95 @@
+//! The open conversation: which session is shown, the snapshot that
+//! describes it, the transcript reading state and the parent stack.
+//!
+//! Everything here is keyed by the open session. A snapshot, a detail
+//! subscription or a transcript without that key is meaningless, so they
+//! live together and move together when the reader switches sessions.
+
+use std::sync::Arc;
+
+use identity::SessionKey;
+use ratatui::buffer::Buffer;
+use ratatui::layout::Rect;
+use runtime::ServerSnapshot;
+use runtime::SessionActivity;
+use runtime::SessionViewSnapshot;
+
+use margarita_transcript::TranscriptView;
+
+use crate::jobs::JobsView;
+use crate::selection::Selection;
+
+use super::UsageLimitView;
+
+/// A conversation the reader came from, kept while a child is displayed.
+pub(super) struct ParentConversation {
+    pub(super) session: SessionKey,
+    pub(super) transcript: TranscriptView,
+    /// The parent session's jobs retained when the child was opened and
+    /// reconciled against each new snapshot while the child is
+    /// displayed. The agent list is rooted at the parent, so it reads
+    /// these while a child is displayed instead of the child's own
+    /// (usually empty) jobs.
+    pub(super) jobs: JobsView,
+}
+
+/// The open session and everything read from it.
+pub(crate) struct Conversation {
+    pub(super) session: Option<SessionKey>,
+    pub(super) initial: Option<SessionKey>,
+    pub(super) snapshot: Option<Arc<ServerSnapshot>>,
+    /// The open session's independently subscribed detail stream, used for
+    /// authoritative usage even while a popup or another route is shown.
+    pub(super) detail: Option<(
+        SessionKey,
+        tokio::sync::watch::Receiver<Arc<SessionViewSnapshot>>,
+    )>,
+    pub(super) transcript: TranscriptView,
+    pub(super) parent: Option<ParentConversation>,
+    pub(super) restoring_parent: Option<ParentConversation>,
+    pub(super) loading_older: bool,
+    /// The current drag selection and the last painted frame it reads from.
+    pub(super) selection: Option<Selection>,
+    pub(super) last_frame: Option<Buffer>,
+    /// The open session's last authoritative account usage-window read.
+    pub(super) usage_limits: Option<UsageLimitView>,
+    pub(super) transcript_area: Rect,
+}
+
+impl Conversation {
+    pub(super) fn new() -> Self {
+        Self {
+            session: None,
+            initial: None,
+            snapshot: None,
+            detail: None,
+            transcript: TranscriptView::new(),
+            parent: None,
+            restoring_parent: None,
+            loading_older: false,
+            selection: None,
+            last_frame: None,
+            usage_limits: None,
+            transcript_area: Rect::default(),
+        }
+    }
+
+    /// The open session's summary from the latest snapshot, if both exist.
+    pub(super) fn summary(&self) -> Option<&runtime::SessionSummary> {
+        let session = self.session.as_ref()?;
+        self.snapshot
+            .as_ref()?
+            .sessions
+            .iter()
+            .find(|summary| &summary.key == session)
+    }
+
+    /// The open session's activity, when the server is connected.
+    pub(super) fn activity(&self) -> Option<&SessionActivity> {
+        let snapshot = self.snapshot.as_ref()?;
+        if snapshot.status != runtime::ConnectionStatus::Ready {
+            return None;
+        }
+        self.summary().map(|summary| &summary.activity)
+    }
+}

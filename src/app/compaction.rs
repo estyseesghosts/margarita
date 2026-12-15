@@ -119,7 +119,9 @@ impl App {
             draft.pending = false;
             accepted && draft.revision == revision
         });
-        if self.session.as_ref() == Some(&session) && matches!(self.route, Route::Conversation) {
+        if self.conversation.session.as_ref() == Some(&session)
+            && matches!(self.route, Route::Conversation)
+        {
             match outcome.result {
                 Ok(CommandOutcome::Succeeded) => {
                     let snapshot = service.snapshot(session.server());

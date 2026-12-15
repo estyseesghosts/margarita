@@ -127,6 +127,7 @@ async fn catalog_popup_keeps_the_conversation_and_restores_it_on_escape() {
         loop {
             app.refresh(&mut service, server).await;
             if app
+                .conversation
                 .snapshot
                 .as_ref()
                 .and_then(|s| s.active.as_ref())
@@ -147,6 +148,7 @@ async fn catalog_popup_keeps_the_conversation_and_restores_it_on_escape() {
         loop {
             app.refresh(&mut service, server).await;
             if app
+                .conversation
                 .snapshot
                 .as_ref()
                 .and_then(|snapshot| snapshot.catalog_for(&session))
@@ -444,6 +446,7 @@ async fn a_dismissed_form_reopens_from_f4_with_its_edits() {
     .expect("open the request picker");
     assert!(matches!(app.route, Route::Requests));
     let form_index = app
+        .permissions
         .requests
         .pending()
         .iter()
@@ -452,7 +455,7 @@ async fn a_dismissed_form_reopens_from_f4_with_its_edits() {
                 && request.kind == crate::requests::RequestKind::Form
         })
         .expect("the child form is in the picker");
-    app.requests.select(form_index);
+    app.permissions.requests.select(form_index);
     app.key(
         &mut service,
         &mut effects,
@@ -519,13 +522,14 @@ async fn f4_lists_a_child_permission_and_dismissal_is_per_instance() {
     .expect("dismiss the permission");
     assert!(matches!(app.route, Route::Conversation));
     let permission_index = app
+        .permissions
         .requests
         .pending()
         .iter()
         .position(|request| request.kind == crate::requests::RequestKind::Permission)
         .expect("the child permission is in the inbox");
     assert!(
-        app.requests.pending()[permission_index].child,
+        app.permissions.requests.pending()[permission_index].child,
         "the request is identified with its child owner"
     );
 
@@ -539,7 +543,7 @@ async fn f4_lists_a_child_permission_and_dismissal_is_per_instance() {
     .await
     .expect("the picker keeps a dismissed request actionable");
     assert!(matches!(app.route, Route::Requests));
-    app.requests.select(permission_index);
+    app.permissions.requests.select(permission_index);
     app.key(
         &mut service,
         &mut effects,
@@ -598,7 +602,7 @@ async fn ctrl_x_cancels_the_exact_form_without_sending_an_answer() {
     .await
     .expect("cancel the form");
     assert!(matches!(app.route, Route::Conversation));
-    assert!(app.interaction_pending.contains(&child));
+    assert!(app.permissions.interaction_pending.contains(&child));
     let interaction = tokio::time::timeout(Duration::from_secs(5), effects.join_next())
         .await
         .expect("the cancel settles")
@@ -789,10 +793,10 @@ async fn a_committed_fork_rewind_lands_in_the_fork() {
     )
     .await;
     // Parking lands on the next refresh, never inline in complete.
-    assert_eq!(app.session, Some(session.clone()));
+    assert_eq!(app.conversation.session, Some(session.clone()));
     app.refresh(&mut service, server).await;
     assert_eq!(
-        app.session,
+        app.conversation.session,
         Some(fork),
         "a committed rewind that forked lands in the fork"
     );
@@ -842,7 +846,7 @@ async fn a_revert_fork_does_not_steal_a_newer_navigation() {
     )
     .await;
     assert_eq!(
-        app.session,
+        app.conversation.session,
         Some(other),
         "the later navigation keeps the visible session"
     );
@@ -872,7 +876,7 @@ async fn a_fork_completion_does_not_open_over_a_newer_navigation() {
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             app.refresh(&mut service, server).await;
-            if app.snapshot.as_ref().is_some_and(|snapshot| {
+            if app.conversation.snapshot.as_ref().is_some_and(|snapshot| {
                 snapshot
                     .sessions
                     .iter()
@@ -907,7 +911,7 @@ async fn a_fork_completion_does_not_open_over_a_newer_navigation() {
         .expect("fork task");
     app.complete(&mut service, mutation).await;
     assert_eq!(
-        app.session,
+        app.conversation.session,
         Some(second),
         "the later navigation owns the visible session"
     );
@@ -944,12 +948,11 @@ async fn queue_mutation_refuses_a_row_that_is_no_longer_pending() {
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             app.refresh(&mut service, server).await;
-            if app.snapshot.as_ref().is_some_and(|snapshot| {
+            if app.conversation.snapshot.as_ref().is_some_and(|snapshot| {
                 !snapshot.inbox.is_empty()
-                    && snapshot
-                        .active
-                        .as_ref()
-                        .is_some_and(|active| Some(&active.key) == app.session.as_ref())
+                    && snapshot.active.as_ref().is_some_and(|active| {
+                        Some(&active.key) == app.conversation.session.as_ref()
+                    })
             }) {
                 break;
             }
@@ -1009,8 +1012,8 @@ async fn busy_enter_queues_and_f6_steers_explicitly() {
     summary.activity = SessionActivity::Busy;
 
     let mut app = App::new(None, None);
-    app.session = Some(session.clone());
-    app.snapshot = Some(Arc::new(snapshot));
+    app.conversation.session = Some(session.clone());
+    app.conversation.snapshot = Some(Arc::new(snapshot));
     app.composer
         .drafts
         .insert(session.clone(), Draft::default());
@@ -1065,8 +1068,8 @@ async fn a_dead_dispatch_releases_its_draft_so_enter_sends_again() {
         .expect("ready fake session");
 
     let mut app = App::new(None, None);
-    app.session = Some(session.clone());
-    app.snapshot = Some(snapshot);
+    app.conversation.session = Some(session.clone());
+    app.conversation.snapshot = Some(snapshot);
     app.composer
         .drafts
         .insert(session.clone(), Draft::default());
@@ -1157,8 +1160,8 @@ async fn busy_server_command_takes_the_composer_delivery_and_client_commands_run
     summary.activity = SessionActivity::Busy;
 
     let mut app = App::new(None, None);
-    app.session = Some(session.clone());
-    app.snapshot = Some(Arc::new(snapshot));
+    app.conversation.session = Some(session.clone());
+    app.conversation.snapshot = Some(Arc::new(snapshot));
     app.composer
         .drafts
         .insert(session.clone(), Draft::default());
@@ -1289,7 +1292,7 @@ async fn pending_permission_never_replaces_a_typed_draft() {
         "half-written prompt",
         "the request never overwrites the draft"
     );
-    assert!(app.requests.needs_input(Some(&child)));
+    assert!(app.permissions.requests.needs_input(Some(&child)));
     service.shutdown().await.expect("shut down fixture client");
 }
 
@@ -1327,7 +1330,7 @@ async fn child_permission_auto_presents_while_parent_is_displayed() {
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             app.refresh(&mut service, server).await;
-            if app.requests.needs_input(Some(&child)) {
+            if app.permissions.requests.needs_input(Some(&child)) {
                 break;
             }
             updates.recv().await.expect("permission update");
@@ -1356,9 +1359,9 @@ async fn child_permission_auto_presents_while_parent_is_displayed() {
     })
     .await
     .expect("the child's permission presents over the parent");
-    assert_eq!(app.session, Some(parent.clone()));
-    assert!(app.requests.needs_input(Some(&parent)));
-    assert!(app.requests.needs_input(Some(&child)));
+    assert_eq!(app.conversation.session, Some(parent.clone()));
+    assert!(app.permissions.requests.needs_input(Some(&parent)));
+    assert!(app.permissions.requests.needs_input(Some(&child)));
     service.shutdown().await.expect("shut down fixture client");
 }
 
@@ -1389,8 +1392,11 @@ async fn child_permission_auto_presents_while_child_is_displayed() {
     app.open_child_session(&mut service, &child)
         .await
         .expect("open the child conversation");
-    assert_eq!(app.session, Some(child.clone()));
-    assert!(app.parent.is_some(), "viewing the child keeps its parent");
+    assert_eq!(app.conversation.session, Some(child.clone()));
+    assert!(
+        app.conversation.parent.is_some(),
+        "viewing the child keeps its parent"
+    );
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             app.refresh(&mut service, server).await;
@@ -1402,7 +1408,7 @@ async fn child_permission_auto_presents_while_child_is_displayed() {
     })
     .await
     .expect("the child's permission presents over the child");
-    assert_eq!(app.session, Some(child));
+    assert_eq!(app.conversation.session, Some(child));
     service.shutdown().await.expect("shut down fixture client");
 }
 
@@ -1427,6 +1433,7 @@ async fn seed_request_for(
     loop {
         app.refresh(service, server).await;
         if app
+            .permissions
             .requests
             .pending()
             .iter()
@@ -1496,7 +1503,7 @@ async fn parent_permission_auto_presents_while_a_child_is_displayed() {
     })
     .await
     .expect("the parent permission presents over the child");
-    assert_eq!(app.session, Some(child));
+    assert_eq!(app.conversation.session, Some(child));
     let Route::Permission(screen) = &app.route else {
         panic!("a permission is presented")
     };
@@ -1554,7 +1561,7 @@ async fn sibling_form_auto_presents_while_a_child_is_displayed() {
     })
     .await
     .expect("the sibling form presents over the child");
-    assert_eq!(app.session, Some(running));
+    assert_eq!(app.conversation.session, Some(running));
     let Route::Question(question) = &app.route else {
         panic!("a form is presented")
     };
@@ -1612,7 +1619,7 @@ async fn sibling_form_double_submit_dispatches_once() {
     })
     .await
     .expect("the sibling form presents over the child");
-    assert_eq!(app.session, Some(running.clone()));
+    assert_eq!(app.conversation.session, Some(running.clone()));
     let Route::Question(question) = &mut app.route else {
         panic!("a form is presented");
     };
@@ -1626,7 +1633,7 @@ async fn sibling_form_double_submit_dispatches_once() {
     app.question_key(&mut service, &mut effects, submit)
         .expect("first submit dispatches");
     assert!(
-        app.interaction_pending.contains(&idle),
+        app.permissions.interaction_pending.contains(&idle),
         "the form session is pending after the first submit"
     );
     app.question_key(&mut service, &mut effects, submit)
@@ -1686,12 +1693,19 @@ async fn foreign_tree_request_never_presents_or_counts_for_this_tree() {
         matches!(app.route, Route::Conversation),
         "the foreign prompt never presents"
     );
-    assert!(!app.requests.needs_input(Some(&child)));
-    assert!(!app.requests.needs_input(Some(&parent)));
-    assert!(app.requests.needs_input(Some(&foreign)));
-    assert!(app.requests.needs_input(None), "retained for the overview");
-    assert!(app.requests.first_visible_for(&child).is_none());
-    assert!(app.requests.pending_for_tree(Some(&child)).is_empty());
+    assert!(!app.permissions.requests.needs_input(Some(&child)));
+    assert!(!app.permissions.requests.needs_input(Some(&parent)));
+    assert!(app.permissions.requests.needs_input(Some(&foreign)));
+    assert!(
+        app.permissions.requests.needs_input(None),
+        "retained for the overview"
+    );
+    assert!(app.permissions.requests.first_visible_for(&child).is_none());
+    assert!(app
+        .permissions
+        .requests
+        .pending_for_tree(Some(&child))
+        .is_empty());
     let mut effects = JoinSet::new();
     app.key(
         &mut service,
@@ -1750,8 +1764,9 @@ async fn f4_lists_only_the_displayed_trees_requests() {
     .expect("open the picker");
     assert!(matches!(app.route, Route::Requests));
     let listed: Vec<SessionKey> = app
+        .permissions
         .requests
-        .pending_for_tree(app.session.as_ref())
+        .pending_for_tree(app.conversation.session.as_ref())
         .iter()
         .map(|r| r.session.clone())
         .collect();
@@ -1768,8 +1783,9 @@ async fn f4_lists_only_the_displayed_trees_requests() {
     .await
     .expect("move within the tree list");
     let selected = app
+        .permissions
         .requests
-        .selected_request(app.session.as_ref())
+        .selected_request(app.conversation.session.as_ref())
         .expect("a tree row is selected");
     assert!(
         selected.session == running || selected.session == idle,
@@ -1814,12 +1830,11 @@ async fn queue_overlay_cancels_the_exact_second_entry() {
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             app.refresh(&mut service, server).await;
-            if app.snapshot.as_ref().is_some_and(|snapshot| {
+            if app.conversation.snapshot.as_ref().is_some_and(|snapshot| {
                 snapshot.inbox.len() == 2
-                    && snapshot
-                        .active
-                        .as_ref()
-                        .is_some_and(|active| Some(&active.key) == app.session.as_ref())
+                    && snapshot.active.as_ref().is_some_and(|active| {
+                        Some(&active.key) == app.conversation.session.as_ref()
+                    })
             }) {
                 break;
             }
@@ -1910,7 +1925,7 @@ async fn a_refused_goal_change_puts_the_typed_command_back() {
         SessionId::try_new("ses_goal").expect("session"),
     );
     let mut app = App::new(None, None);
-    app.session = Some(session.clone());
+    app.conversation.session = Some(session.clone());
     app.composer
         .drafts
         .insert(session.clone(), Draft::default());
@@ -1951,7 +1966,7 @@ async fn a_recall_updates_the_captured_session_after_a_route_switch() {
     let visible = SessionKey::new(server, SessionId::try_new("ses_visible").expect("session"));
     let captured = SessionKey::new(server, SessionId::try_new("ses_captured").expect("session"));
     let mut app = App::new(None, None);
-    app.session = Some(visible.clone());
+    app.conversation.session = Some(visible.clone());
     app.composer
         .drafts
         .insert(visible.clone(), Draft::default());
@@ -2003,7 +2018,7 @@ async fn a_stale_permission_policy_never_replaces_the_visible_session() {
     let visible = SessionKey::new(server, SessionId::try_new("ses_visible").expect("session"));
     let child = SessionKey::new(server, SessionId::try_new("ses_child").expect("session"));
     let mut app = App::new(None, None);
-    app.session = Some(visible.clone());
+    app.conversation.session = Some(visible.clone());
     app.complete(
         &mut service,
         super::Completion::PermissionPolicy {
@@ -2017,7 +2032,7 @@ async fn a_stale_permission_policy_never_replaces_the_visible_session() {
     )
     .await;
     assert!(
-        app.permission_policy.is_none(),
+        app.permissions.policy.is_none(),
         "a child read never describes the visible session"
     );
     app.complete(
@@ -2032,7 +2047,7 @@ async fn a_stale_permission_policy_never_replaces_the_visible_session() {
         },
     )
     .await;
-    let policy = app.permission_policy.as_ref().expect("visible policy");
+    let policy = app.permissions.policy.as_ref().expect("visible policy");
     assert_eq!(policy.location, "/srv/visible");
     assert!(matches!(
         policy.result,
@@ -2057,8 +2072,8 @@ async fn an_unsupported_native_review_explains_itself() {
         .await
         .expect("ready fake session");
     let mut app = App::new(None, None);
-    app.session = Some(session.clone());
-    app.snapshot = Some(snapshot);
+    app.conversation.session = Some(session.clone());
+    app.conversation.snapshot = Some(snapshot);
     app.composer.drafts.insert(
         session,
         Draft {
@@ -2112,8 +2127,8 @@ async fn review_falls_back_to_an_advertised_server_command() {
     .await
     .expect("location catalog publishes");
     let mut app = App::new(None, None);
-    app.session = Some(session.clone());
-    app.snapshot = Some(snapshot);
+    app.conversation.session = Some(session.clone());
+    app.conversation.snapshot = Some(snapshot);
     app.composer.drafts.insert(
         session,
         Draft {
@@ -2202,7 +2217,7 @@ async fn two_pending_interactions_settle_out_of_order_by_session() {
     )
     .await
     .expect("refuse the first permission");
-    assert!(app.interaction_pending.contains(&running));
+    assert!(app.permissions.interaction_pending.contains(&running));
     app.open(&mut service, idle.clone())
         .await
         .expect("open the idle child");
@@ -2235,7 +2250,7 @@ async fn two_pending_interactions_settle_out_of_order_by_session() {
     )
     .await
     .expect("refuse the second permission");
-    assert!(app.interaction_pending.contains(&idle));
+    assert!(app.permissions.interaction_pending.contains(&idle));
     let mut completions = Vec::new();
     for _ in 0..2 {
         completions.push(
@@ -2265,12 +2280,12 @@ async fn two_pending_interactions_settle_out_of_order_by_session() {
     app.complete(&mut service, idle_completion).await;
     assert_eq!(app.notice.text, "Reply recorded");
     assert!(
-        app.interaction_pending.contains(&running),
+        app.permissions.interaction_pending.contains(&running),
         "the other session's reply is still pending"
     );
     app.complete(&mut service, running_completion).await;
     assert!(
-        app.interaction_pending.is_empty(),
+        app.permissions.interaction_pending.is_empty(),
         "both replies have settled"
     );
     assert_eq!(
@@ -2373,7 +2388,11 @@ async fn a_cross_host_child_is_refused_rather_than_opened_on_the_wrong_host() {
         message.contains("not in the server snapshot"),
         "the refusal names the missing local session: {message}"
     );
-    assert_eq!(app.session, Some(parent), "the parent stays visible");
+    assert_eq!(
+        app.conversation.session,
+        Some(parent),
+        "the parent stays visible"
+    );
     assert!(
         service.snapshot(second_server).is_some_and(|snapshot| {
             snapshot.sessions.iter().any(|summary| summary.key == cross)
@@ -2622,7 +2641,7 @@ mod amaretto_subagents {
         app.open_child(&mut service)
             .await
             .expect("open the completed child");
-        assert_eq!(app.session, Some(child_key(server, DONE)));
+        assert_eq!(app.conversation.session, Some(child_key(server, DONE)));
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         loop {
             let answered = service.snapshot(server).is_some_and(|snapshot| {
@@ -2746,7 +2765,7 @@ mod amaretto_subagents {
         app.open_child_session(service, &child)
             .await
             .expect("open the running child");
-        assert_eq!(app.session, Some(child.clone()));
+        assert_eq!(app.conversation.session, Some(child.clone()));
         child
     }
 
@@ -2795,11 +2814,14 @@ mod amaretto_subagents {
         .await
         .expect("esc in the busy child");
         assert_eq!(
-            app.session,
+            app.conversation.session,
             Some(child.clone()),
             "esc in a working child stops it and stays in the child"
         );
-        assert!(app.parent.is_some(), "the parent is still retained");
+        assert!(
+            app.conversation.parent.is_some(),
+            "the parent is still retained"
+        );
         let completion = effects
             .join_next()
             .await
@@ -2843,7 +2865,7 @@ mod amaretto_subagents {
         app.open_child_session(&mut service, &child)
             .await
             .expect("open the idle child");
-        assert_eq!(app.session, Some(child));
+        assert_eq!(app.conversation.session, Some(child));
         let location =
             identity::LocationKey::try_new("/srv/child-idle-esc").expect("fixture directory");
         let mut effects = JoinSet::new();
@@ -2860,11 +2882,14 @@ mod amaretto_subagents {
         .await
         .expect("esc in the idle child");
         assert_eq!(
-            app.session,
+            app.conversation.session,
             Some(parent),
             "esc in an idle child returns to the parent"
         );
-        assert!(app.parent.is_none(), "no longer viewing a child");
+        assert!(
+            app.conversation.parent.is_none(),
+            "no longer viewing a child"
+        );
         assert!(effects.is_empty(), "an idle child dispatches no interrupt");
         service.shutdown().await.expect("shut down fixture client");
     }
@@ -2922,7 +2947,11 @@ mod amaretto_subagents {
         )
         .await
         .expect("enter on the Main row");
-        assert_eq!(app.session, Some(parent), "Main returns to the parent");
+        assert_eq!(
+            app.conversation.session,
+            Some(parent),
+            "Main returns to the parent"
+        );
         service.shutdown().await.expect("shut down fixture client");
     }
 
@@ -2940,7 +2969,7 @@ mod amaretto_subagents {
         let mut app = App::new(None, None);
         let viewed = open_running_child(&mut app, &mut service, server, &parent).await;
         assert!(
-            app.parent.is_some(),
+            app.conversation.parent.is_some(),
             "the retained parent view must exist while viewing a child"
         );
 
@@ -3050,7 +3079,7 @@ mod amaretto_subagents {
             effects.is_empty(),
             "a finished child spawns no stop dispatch"
         );
-        assert_eq!(app.session, Some(viewed));
+        assert_eq!(app.conversation.session, Some(viewed));
         service.shutdown().await.expect("shut down fixture client");
     }
 
@@ -3085,19 +3114,19 @@ mod amaretto_subagents {
         app.open_child(&mut service)
             .await
             .expect("open the completed child");
-        assert_eq!(app.session, Some(child_key(server, DONE)));
+        assert_eq!(app.conversation.session, Some(child_key(server, DONE)));
         assert!(
-            app.pending_interrupts.is_empty(),
+            app.permissions.pending_interrupts.is_empty(),
             "switching away expires the parent press"
         );
         app.return_to_parent(&mut service)
             .await
             .expect("return to the parent");
-        assert_eq!(app.session, Some(parent));
+        assert_eq!(app.conversation.session, Some(parent));
         app.notice.clear();
         app.refresh(&mut service, server).await;
         assert!(
-            app.pending_interrupts.is_empty(),
+            app.permissions.pending_interrupts.is_empty(),
             "switching back does not resurrect the press"
         );
         assert_ne!(
@@ -3218,6 +3247,7 @@ async fn measure_long_session_draw_latency() {
         loop {
             app.refresh(&mut service, server).await;
             if app
+                .conversation
                 .snapshot
                 .as_ref()
                 .and_then(|snapshot| snapshot.active.as_ref())
@@ -3241,8 +3271,11 @@ async fn measure_long_session_draw_latency() {
     let mut samples = Vec::with_capacity(100);
     for index in 0..100 {
         let shift = if index % 2 == 0 { 3 } else { -3 };
-        app.transcript
-            .scroll(shift, app.transcript_area.width, app.transcript_area.height);
+        app.conversation.transcript.scroll(
+            shift,
+            app.conversation.transcript_area.width,
+            app.conversation.transcript_area.height,
+        );
         let started = std::time::Instant::now();
         terminal
             .draw(|frame| app.render(frame))
@@ -3255,8 +3288,11 @@ async fn measure_long_session_draw_latency() {
     let mut cold_samples = Vec::with_capacity(20);
     for index in 0..20 {
         let shift = if index % 2 == 0 { -3 } else { 3 };
-        app.transcript
-            .scroll(shift, app.transcript_area.width, app.transcript_area.height);
+        app.conversation.transcript.scroll(
+            shift,
+            app.conversation.transcript_area.width,
+            app.conversation.transcript_area.height,
+        );
         let mut fresh = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 36))
             .expect("cold benchmark backend");
         let started = std::time::Instant::now();
@@ -3266,6 +3302,7 @@ async fn measure_long_session_draw_latency() {
     cold_samples.sort_unstable();
     let cold_at = |percent: usize| cold_samples[cold_samples.len() * percent / 100];
     let row_count = app
+        .conversation
         .snapshot
         .as_ref()
         .and_then(|snapshot| snapshot.active.as_ref())
@@ -3368,7 +3405,7 @@ async fn a_service_stop_exit_flushes_the_outstanding_draft() {
     app.paste(&mut service, "draft kept by the exit flush")
         .await;
     assert!(
-        !app.draft_saves.is_empty(),
+        !app.persistence.draft_saves.is_empty(),
         "the paste schedules a draft save that is not yet due"
     );
     // Drive the real event loop with a never-yielding input stream
@@ -3593,7 +3630,7 @@ async fn a_draft_save_error_for_another_session_keeps_the_visible_notice() {
         .await
         .expect("fake server ready");
     let mut app = App::new(None, Some(service.storage()));
-    app.session = Some(session.clone());
+    app.conversation.session = Some(session.clone());
     app.notice_error("visible notice".to_owned());
     let other = SessionKey::new(
         session.server(),
@@ -3635,7 +3672,7 @@ async fn a_failed_agent_switch_keeps_the_typed_command() {
         .await
         .expect("fake server ready");
     let mut app = App::new(None, Some(service.storage()));
-    app.session = Some(session.clone());
+    app.conversation.session = Some(session.clone());
     let mut draft = Draft::default();
     draft.editor.set_text("/agent plan".to_owned());
     draft.revision = 7;
@@ -3868,7 +3905,11 @@ async fn opening_a_then_b_quickly_ignores_the_late_completion() {
     app.begin_open(&mut service, &mut effects, session.clone())
         .await
         .expect("begin open A");
-    assert_eq!(app.opening, Some(session.clone()), "opening A is in flight");
+    assert_eq!(
+        app.persistence.opening,
+        Some(session.clone()),
+        "opening A is in flight"
+    );
     assert_eq!(
         app.composer
             .drafts
@@ -3894,9 +3935,9 @@ async fn opening_a_then_b_quickly_ignores_the_late_completion() {
             Err(_) => panic!("open effects settle"),
         }
     }
-    assert_eq!(app.session.as_ref(), Some(&other));
+    assert_eq!(app.conversation.session.as_ref(), Some(&other));
     assert_eq!(
-        app.opening, None,
+        app.persistence.opening, None,
         "no open remains in flight after completions"
     );
     service.shutdown().await.expect("shut down fixture client");
@@ -4127,7 +4168,8 @@ async fn space_is_never_swallowed_by_a_focused_group() {
     app.open(&mut service, session.clone())
         .await
         .expect("open fixture conversation");
-    app.transcript
+    app.conversation
+        .transcript
         .move_focus(margarita_transcript::FocusStep::Previous, 80, 24);
     let location = LocationKey::try_new("/srv/long").expect("fixture directory");
     let mut effects = JoinSet::new();
@@ -4405,6 +4447,7 @@ async fn a_long_permission_can_be_answered_at_tiny_sizes() {
         .collect::<Vec<_>>()
         .join("\n");
     let snapshot = app
+        .conversation
         .snapshot
         .as_mut()
         .expect("a permission snapshot exists to mutate");
@@ -4607,8 +4650,8 @@ async fn a_stale_open_completion_keeps_the_newer_opening_indicator() {
         SessionId::try_new("ses_second").expect("fixture id"),
     );
     let mut app = App::new(None, None);
-    app.session = Some(other.clone());
-    app.opening = Some(other.clone());
+    app.conversation.session = Some(other.clone());
+    app.persistence.opening = Some(other.clone());
     app.complete_opened(
         &mut service,
         Completion::Opened {
@@ -4625,7 +4668,7 @@ async fn a_stale_open_completion_keeps_the_newer_opening_indicator() {
     )
     .await;
     assert_eq!(
-        app.opening,
+        app.persistence.opening,
         Some(other.clone()),
         "a stale open must not hide the newer open still in flight"
     );
@@ -4644,7 +4687,10 @@ async fn a_stale_open_completion_keeps_the_newer_opening_indicator() {
         },
     )
     .await;
-    assert_eq!(app.opening, None, "the matching open clears the flag");
+    assert_eq!(
+        app.persistence.opening, None,
+        "the matching open clears the flag"
+    );
     service.shutdown().await.expect("shut down fixture client");
 }
 
@@ -4660,8 +4706,8 @@ async fn a_failed_detail_subscription_surfaces_a_notice() {
         .await
         .expect("fake server ready");
     let mut app = App::new(None, None);
-    app.session = Some(session.clone());
-    app.opening = Some(session.clone());
+    app.conversation.session = Some(session.clone());
+    app.persistence.opening = Some(session.clone());
     app.complete_opened(
         &mut service,
         Completion::Opened {
@@ -4712,9 +4758,11 @@ async fn a_dead_guarded_task_releases_its_flag() {
     for (name, kind, case_session) in cases {
         app.creating = true;
         app.queue.set_pending(true);
-        app.loading_older = true;
+        app.conversation.loading_older = true;
         if let Some(case_session) = &case_session {
-            app.interaction_pending.insert(case_session.clone());
+            app.permissions
+                .interaction_pending
+                .insert(case_session.clone());
         }
         let mut effects: JoinSet<Completion> = JoinSet::new();
         let task = effects.spawn(async move {
@@ -4743,29 +4791,29 @@ async fn a_dead_guarded_task_releases_its_flag() {
             "creating" => {
                 assert!(!app.creating, "creating released");
                 assert!(
-                    app.queue.pending() && app.loading_older,
+                    app.queue.pending() && app.conversation.loading_older,
                     "creating failure releases no other flag"
                 );
             }
             "queue" => {
                 assert!(!app.queue.pending(), "queue_pending released");
                 assert!(
-                    app.creating && app.loading_older,
+                    app.creating && app.conversation.loading_older,
                     "queue failure releases no other flag"
                 );
             }
             "interaction" => {
                 assert!(
-                    !app.interaction_pending.contains(&session),
+                    !app.permissions.interaction_pending.contains(&session),
                     "interaction_pending released"
                 );
                 assert!(
-                    app.creating && app.queue.pending() && app.loading_older,
+                    app.creating && app.queue.pending() && app.conversation.loading_older,
                     "interaction failure releases no other flag"
                 );
             }
             _ => {
-                assert!(!app.loading_older, "loading_older released");
+                assert!(!app.conversation.loading_older, "loading_older released");
                 assert!(
                     app.creating && app.queue.pending(),
                     "older-history failure releases no other flag"
@@ -4815,7 +4863,7 @@ async fn a_saved_background_draft_is_evicted_after_a_switch() {
             Err(_) => panic!("open effects settle"),
         }
     }
-    assert_eq!(app.session.as_ref(), Some(&other));
+    assert_eq!(app.conversation.session.as_ref(), Some(&other));
     assert!(
         !app.composer.drafts.contains_key(&session),
         "the saved background draft is evicted once storage owns it"
@@ -4895,7 +4943,7 @@ async fn a_failed_pending_model_load_clears_the_guard_and_can_retry() {
         .expect("fake OpenCode");
     let (_state, mut service, session) = connect_fake(&fake);
     let mut app = App::new(None, Some(service.storage()));
-    app.session = Some(session.clone());
+    app.conversation.session = Some(session.clone());
     app.composer.pending_model_loads.insert(session.clone());
     app.complete(
         &mut service,
@@ -5012,8 +5060,8 @@ fn the_daemon_pending_model_shows_when_no_local_choice_exists() {
     let mut summary = pending_summary(&session, runtime::SessionActivity::Idle, None);
     summary.pending_model = Some(daemon_pending.clone());
     let mut app = App::new(None, None);
-    app.session = Some(session.clone());
-    app.snapshot = Some(pending_snapshot(
+    app.conversation.session = Some(session.clone());
+    app.conversation.snapshot = Some(pending_snapshot(
         server,
         identity::ConnectionEpoch::INITIAL,
         vec![summary],
@@ -5049,8 +5097,8 @@ fn the_daemon_pending_agent_is_read() {
     summary.agent = Some("build".to_owned());
     summary.pending_agent = Some("plan".to_owned());
     let mut app = App::new(None, None);
-    app.session = Some(session.clone());
-    app.snapshot = Some(pending_snapshot(
+    app.conversation.session = Some(session.clone());
+    app.conversation.snapshot = Some(pending_snapshot(
         server,
         identity::ConnectionEpoch::INITIAL,
         vec![summary],
@@ -5166,9 +5214,9 @@ async fn help_scrolls_and_lists_generated_rows() {
         app.overlay_area
     );
     assert!(
-        app.transcript_area.height <= 3,
+        app.conversation.transcript_area.height <= 3,
         "transcript keeps only its clamped rows above the pane: {:?}",
-        app.transcript_area
+        app.conversation.transcript_area
     );
     let first: String = (0..24)
         .map(|row| row_text(buffer, row))
@@ -5337,9 +5385,9 @@ fn interrupt_notice_waits_for_the_confirmed_outcome() {
     let server = ServerId::new();
     let key = SessionKey::new(server, SessionId::try_new("ses_cut").expect("fixture id"));
     let mut app = App::new(None, None);
-    app.session = Some(key.clone());
+    app.conversation.session = Some(key.clone());
     app.track_pending_interrupt(key.clone());
-    app.snapshot = Some(pending_snapshot(
+    app.conversation.snapshot = Some(pending_snapshot(
         server,
         identity::ConnectionEpoch::INITIAL,
         vec![pending_summary(
@@ -5355,10 +5403,10 @@ fn interrupt_notice_waits_for_the_confirmed_outcome() {
         app.notice
     );
     assert!(
-        app.pending_interrupts.contains_key(&key),
+        app.permissions.pending_interrupts.contains_key(&key),
         "still pending while working"
     );
-    app.snapshot = Some(pending_snapshot(
+    app.conversation.snapshot = Some(pending_snapshot(
         server,
         identity::ConnectionEpoch::INITIAL,
         vec![pending_summary(
@@ -5371,12 +5419,12 @@ fn interrupt_notice_waits_for_the_confirmed_outcome() {
     assert_eq!(app.notice.text, "Interrupted");
     assert_eq!(app.notice.tone, super::Tone::Info);
     assert!(
-        app.pending_interrupts.is_empty(),
+        app.permissions.pending_interrupts.is_empty(),
         "confirmed outcome clears the pending entry"
     );
     app.notice.clear();
     app.track_pending_interrupt(key.clone());
-    app.snapshot = Some(pending_snapshot(
+    app.conversation.snapshot = Some(pending_snapshot(
         server,
         identity::ConnectionEpoch::INITIAL,
         vec![pending_summary(
@@ -5388,7 +5436,7 @@ fn interrupt_notice_waits_for_the_confirmed_outcome() {
     app.note_pending_interrupts();
     assert_eq!(app.notice.text, "Interrupt not confirmed");
     assert_eq!(app.notice.tone, super::Tone::Error);
-    assert!(app.pending_interrupts.is_empty());
+    assert!(app.permissions.pending_interrupts.is_empty());
 }
 
 fn pending_summary(
@@ -5477,19 +5525,19 @@ fn pending_interrupt_expires_when_its_session_is_absent() {
     let server = ServerId::new();
     let key = SessionKey::new(server, SessionId::try_new("ses_gone").expect("fixture id"));
     let mut app = App::new(None, None);
-    app.session = Some(key.clone());
+    app.conversation.session = Some(key.clone());
     app.track_pending_interrupt(key.clone());
     // A ready snapshot that no longer lists the session: the press
     // must expire silently instead of waiting to announce whatever
     // a later turn does.
-    app.snapshot = Some(pending_snapshot(
+    app.conversation.snapshot = Some(pending_snapshot(
         server,
         identity::ConnectionEpoch::INITIAL,
         vec![],
     ));
     app.note_pending_interrupts();
     assert!(
-        app.pending_interrupts.is_empty(),
+        app.permissions.pending_interrupts.is_empty(),
         "absent session expires the pending press"
     );
     assert!(app.notice.is_empty(), "absent expiry claims nothing");
@@ -5500,20 +5548,21 @@ fn pending_interrupt_expires_on_its_deadline() {
     let server = ServerId::new();
     let key = SessionKey::new(server, SessionId::try_new("ses_slow").expect("fixture id"));
     let mut app = App::new(None, None);
-    app.session = Some(key.clone());
+    app.conversation.session = Some(key.clone());
     app.track_pending_interrupt(key.clone());
-    app.pending_interrupts
+    app.permissions
+        .pending_interrupts
         .get_mut(&key)
         .expect("tracked press")
         .deadline = Instant::now() - Duration::from_secs(1);
-    app.snapshot = Some(pending_snapshot(
+    app.conversation.snapshot = Some(pending_snapshot(
         server,
         identity::ConnectionEpoch::INITIAL,
         vec![pending_summary(&key, runtime::SessionActivity::Busy, None)],
     ));
     app.note_pending_interrupts();
     assert!(
-        app.pending_interrupts.is_empty(),
+        app.permissions.pending_interrupts.is_empty(),
         "an overdue press expires even while the turn still runs"
     );
     assert_eq!(app.notice.text, "Interrupt not confirmed");
@@ -5525,8 +5574,8 @@ fn pending_interrupt_expires_on_epoch_change() {
     let server = ServerId::new();
     let key = SessionKey::new(server, SessionId::try_new("ses_epoch").expect("fixture id"));
     let mut app = App::new(None, None);
-    app.session = Some(key.clone());
-    app.snapshot = Some(pending_snapshot(
+    app.conversation.session = Some(key.clone());
+    app.conversation.snapshot = Some(pending_snapshot(
         server,
         identity::ConnectionEpoch::INITIAL,
         vec![pending_summary(&key, runtime::SessionActivity::Busy, None)],
@@ -5538,7 +5587,7 @@ fn pending_interrupt_expires_on_epoch_change() {
     let next_epoch = identity::ConnectionEpoch::INITIAL
         .checked_next()
         .expect("next epoch");
-    app.snapshot = Some(pending_snapshot(
+    app.conversation.snapshot = Some(pending_snapshot(
         server,
         next_epoch,
         vec![pending_summary(
@@ -5548,7 +5597,7 @@ fn pending_interrupt_expires_on_epoch_change() {
         )],
     ));
     app.note_pending_interrupts();
-    assert!(app.pending_interrupts.is_empty());
+    assert!(app.permissions.pending_interrupts.is_empty());
     assert!(
         app.notice.is_empty(),
         "a press from the old epoch confirms nothing: {:?}",
@@ -5561,21 +5610,22 @@ fn pending_interrupt_confirmed_after_deadline_still_announces_interrupted() {
     let server = ServerId::new();
     let key = SessionKey::new(server, SessionId::try_new("ses_late").expect("fixture id"));
     let mut app = App::new(None, None);
-    app.session = Some(key.clone());
-    app.snapshot = Some(pending_snapshot(
+    app.conversation.session = Some(key.clone());
+    app.conversation.snapshot = Some(pending_snapshot(
         server,
         identity::ConnectionEpoch::INITIAL,
         vec![pending_summary(&key, runtime::SessionActivity::Busy, None)],
     ));
     app.track_pending_interrupt(key.clone());
-    app.pending_interrupts
+    app.permissions
+        .pending_interrupts
         .get_mut(&key)
         .expect("tracked press")
         .deadline = Instant::now() - Duration::from_secs(1);
     // The deadline passed during a disconnect gap, but the ready
     // snapshot on the same epoch shows the turn did end
     // Interrupted: that confirmation wins over the deadline.
-    app.snapshot = Some(pending_snapshot(
+    app.conversation.snapshot = Some(pending_snapshot(
         server,
         identity::ConnectionEpoch::INITIAL,
         vec![pending_summary(
@@ -5587,7 +5637,7 @@ fn pending_interrupt_confirmed_after_deadline_still_announces_interrupted() {
     app.note_pending_interrupts();
     assert_eq!(app.notice.text, "Interrupted");
     assert_eq!(app.notice.tone, super::Tone::Info);
-    assert!(app.pending_interrupts.is_empty());
+    assert!(app.permissions.pending_interrupts.is_empty());
 }
 
 #[test]
@@ -5598,14 +5648,15 @@ fn pending_interrupt_deadline_after_epoch_change_expires_silently() {
         SessionId::try_new("ses_reconnect").expect("fixture id"),
     );
     let mut app = App::new(None, None);
-    app.session = Some(key.clone());
-    app.snapshot = Some(pending_snapshot(
+    app.conversation.session = Some(key.clone());
+    app.conversation.snapshot = Some(pending_snapshot(
         server,
         identity::ConnectionEpoch::INITIAL,
         vec![pending_summary(&key, runtime::SessionActivity::Busy, None)],
     ));
     app.track_pending_interrupt(key.clone());
-    app.pending_interrupts
+    app.permissions
+        .pending_interrupts
         .get_mut(&key)
         .expect("tracked press")
         .deadline = Instant::now() - Duration::from_secs(1);
@@ -5615,7 +5666,7 @@ fn pending_interrupt_deadline_after_epoch_change_expires_silently() {
     let next_epoch = identity::ConnectionEpoch::INITIAL
         .checked_next()
         .expect("next epoch");
-    app.snapshot = Some(pending_snapshot(
+    app.conversation.snapshot = Some(pending_snapshot(
         server,
         next_epoch,
         vec![pending_summary(
@@ -5625,7 +5676,7 @@ fn pending_interrupt_deadline_after_epoch_change_expires_silently() {
         )],
     ));
     app.note_pending_interrupts();
-    assert!(app.pending_interrupts.is_empty());
+    assert!(app.permissions.pending_interrupts.is_empty());
     assert!(
         app.notice.is_empty(),
         "a stale-epoch press past its deadline claims nothing: {:?}",
@@ -5707,7 +5758,7 @@ async fn a_failed_interrupt_prepare_leaves_no_pending_entry() {
     let result = app.interrupt(&mut service, &mut effects, foreign);
     assert!(result.is_err(), "preparing an unknown server must fail");
     assert!(
-        app.pending_interrupts.is_empty(),
+        app.permissions.pending_interrupts.is_empty(),
         "a prepare failure leaves nothing pending to fire later"
     );
     service.shutdown().await.expect("shut down fixture client");
@@ -5725,7 +5776,7 @@ async fn a_dispatch_error_settles_only_its_own_press() {
         .await
         .expect("fake server ready");
     let mut app = App::new(None, None);
-    app.session = Some(session.clone());
+    app.conversation.session = Some(session.clone());
     let first = app.track_pending_interrupt(session.clone());
     let second = app.track_pending_interrupt(session.clone());
     // The first press fails after the second replaced it: the
@@ -5740,7 +5791,8 @@ async fn a_dispatch_error_settles_only_its_own_press() {
     )
     .await;
     assert_eq!(
-        app.pending_interrupts
+        app.permissions
+            .pending_interrupts
             .get(&session)
             .map(|pending| pending.press),
         Some(second),
@@ -5753,7 +5805,7 @@ async fn a_dispatch_error_settles_only_its_own_press() {
     );
     // Confirmation lands, then the same press's late dispatch
     // error arrives: it must not overwrite the confirmed notice.
-    app.snapshot = Some(pending_snapshot(
+    app.conversation.snapshot = Some(pending_snapshot(
         server,
         identity::ConnectionEpoch::INITIAL,
         vec![pending_summary(
@@ -5810,7 +5862,7 @@ async fn a_failed_child_watch_enable_is_retried_on_the_next_refresh() {
         ServerId::new(),
         SessionId::try_new("ses_foreign_root").expect("fixture id"),
     );
-    app.session = Some(foreign_root.clone());
+    app.conversation.session = Some(foreign_root.clone());
     app.jobs.update(
         &foreign_root,
         &runtime::JobsState::Confirmed(vec![running_child.clone()]),
@@ -5822,7 +5874,7 @@ async fn a_failed_child_watch_enable_is_retried_on_the_next_refresh() {
         "a failed enable must not be recorded as watching"
     );
     // The retry against the attached server records the watch.
-    app.session = Some(session.clone());
+    app.conversation.session = Some(session.clone());
     app.jobs.update(
         &session,
         &runtime::JobsState::Confirmed(vec![running_child]),
@@ -5883,7 +5935,7 @@ fn a_new_last_error_becomes_an_error_notice_once() {
         publication_revision: 0,
     };
     let mut app = App::new(None, None);
-    app.snapshot = Some(Arc::new(snapshot.clone()));
+    app.conversation.snapshot = Some(Arc::new(snapshot.clone()));
     app.retire_notice();
     assert_eq!(app.notice.text, "the server stopped");
     assert_eq!(app.notice.tone, super::Tone::Error);
@@ -5902,7 +5954,7 @@ fn a_new_last_error_becomes_an_error_notice_once() {
     );
     // A new, different error does become a red notice.
     snapshot.last_error = Some("the connection was lost".to_owned());
-    app.snapshot = Some(Arc::new(snapshot));
+    app.conversation.snapshot = Some(Arc::new(snapshot));
     app.retire_notice();
     assert_eq!(app.notice.text, "the connection was lost");
     assert_eq!(app.notice.tone, super::Tone::Error);
@@ -6008,7 +6060,7 @@ async fn typing_does_not_wait_for_storage() {
         .expect("type a character");
     }
     assert_eq!(
-        app.draft_saves.len(),
+        app.persistence.draft_saves.len(),
         1,
         "50 keystrokes keep one pending save"
     );
@@ -6033,11 +6085,11 @@ async fn typing_does_not_wait_for_storage() {
         50
     );
     // Backdate the due time and flush as the loop top does.
-    for due in app.draft_saves.values_mut() {
+    for due in app.persistence.draft_saves.values_mut() {
         *due = Instant::now() - Duration::from_secs(1);
     }
     app.flush_due_drafts(&mut effects, false);
-    assert!(app.draft_saves.is_empty());
+    assert!(app.persistence.draft_saves.is_empty());
     let done = tokio::time::timeout(Duration::from_secs(5), effects.join_next())
         .await
         .expect("draft save settles")
@@ -6072,7 +6124,7 @@ async fn a_submit_is_never_resurrected_by_a_late_draft_save() {
         editor.set_text("a prompt that will be sent".to_owned());
         true
     });
-    assert_eq!(app.draft_saves.len(), 1);
+    assert_eq!(app.persistence.draft_saves.len(), 1);
     let mut effects = JoinSet::new();
     app.submit(&mut service, &mut effects, false)
         .await
@@ -6127,7 +6179,7 @@ async fn exit_flushes_pending_drafts() {
         editor.set_text("typed just before exit".to_owned());
         true
     });
-    assert_eq!(app.draft_saves.len(), 1);
+    assert_eq!(app.persistence.draft_saves.len(), 1);
     let mut effects = JoinSet::new();
     app.flush_due_drafts(&mut effects, true);
     while let Some(done) = tokio::time::timeout(Duration::from_secs(5), effects.join_next())
@@ -6169,6 +6221,7 @@ async fn measure_key_latency_with_storage() {
         loop {
             app.refresh(&mut service, server).await;
             if app
+                .conversation
                 .snapshot
                 .as_ref()
                 .and_then(|snapshot| snapshot.active.as_ref())
@@ -6242,6 +6295,7 @@ async fn measure_session_switch_memory_and_operations() {
         loop {
             app.refresh(&mut service, server).await;
             if app
+                .conversation
                 .snapshot
                 .as_ref()
                 .and_then(|snapshot| snapshot.active.as_ref())
@@ -6287,6 +6341,7 @@ async fn measure_session_switch_memory_and_operations() {
     let switch_elapsed = started.elapsed();
     let after = resident_bytes();
     let rows = app
+        .conversation
         .snapshot
         .as_ref()
         .and_then(|snapshot| snapshot.active.as_ref())
@@ -6371,7 +6426,7 @@ async fn modeled_initial_prompt_creates_one_session_and_sends_once() {
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             app.refresh(&mut service, server).await;
-            if app.snapshot.as_ref().is_some_and(|snapshot| {
+            if app.conversation.snapshot.as_ref().is_some_and(|snapshot| {
                 snapshot
                     .sessions
                     .iter()
@@ -6510,7 +6565,10 @@ async fn unknown_create_with_a_concurrent_creation_opens_none_and_keeps_the_draf
     .await
     .expect("both new sessions publish");
     app.complete(&mut service, created).await;
-    assert!(app.session.is_none(), "ambiguous candidates open nothing");
+    assert!(
+        app.conversation.session.is_none(),
+        "ambiguous candidates open nothing"
+    );
     assert!(app.pending_unknown_create.is_none());
     assert!(matches!(app.route, Route::Overview));
     assert_eq!(
@@ -6619,9 +6677,9 @@ async fn history_retry_without_a_resolvable_target_says_why() {
     );
     let mut app = App::new(None, None);
     app.route = Route::Conversation;
-    app.session = Some(bogus.clone());
-    app.snapshot = service.snapshot(server);
-    let snapshot = std::sync::Arc::make_mut(app.snapshot.as_mut().expect("snapshot"));
+    app.conversation.session = Some(bogus.clone());
+    app.conversation.snapshot = service.snapshot(server);
+    let snapshot = std::sync::Arc::make_mut(app.conversation.snapshot.as_mut().expect("snapshot"));
     let mut resources = snapshot.resources.to_vec();
     resources.push(runtime::SessionResource {
         key: bogus.clone(),
@@ -6751,13 +6809,16 @@ async fn unknown_create_lands_when_the_reconciled_listing_arrives() {
         app.pending_unknown_create.is_some(),
         "an unreconciled Unknown parks instead of stranding or guessing"
     );
-    assert!(app.session.is_none(), "nothing opened before the listing");
+    assert!(
+        app.conversation.session.is_none(),
+        "nothing opened before the listing"
+    );
     // The listing lands; refresh resolves the parked outcome.
     gate.release.add_permits(1);
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             app.refresh(&mut service, server).await;
-            if app.session.is_some() {
+            if app.conversation.session.is_some() {
                 break;
             }
             updates.recv().await.expect("reconciled listing update");
@@ -6766,7 +6827,11 @@ async fn unknown_create_lands_when_the_reconciled_listing_arrives() {
     .await
     .expect("the parked outcome lands when the listing arrives");
     assert!(app.pending_unknown_create.is_none());
-    let landed = app.session.clone().expect("the created session opened");
+    let landed = app
+        .conversation
+        .session
+        .clone()
+        .expect("the created session opened");
     assert_ne!(
         landed.session().as_str(),
         "ses_long",
@@ -7014,6 +7079,7 @@ async fn local_history_plan_and_rewind_use_bounded_views_without_prompt_admissio
         loop {
             app.refresh(&mut service, server).await;
             if app
+                .conversation
                 .snapshot
                 .as_ref()
                 .and_then(|snapshot| snapshot.active.as_ref())
@@ -7144,6 +7210,7 @@ async fn open_loaded_idle(
         loop {
             app.refresh(service, server).await;
             if app
+                .conversation
                 .snapshot
                 .as_ref()
                 .and_then(|snapshot| snapshot.active.as_ref())
@@ -7248,7 +7315,7 @@ async fn conversation_only_is_not_offered_on_a_staged_files_harness() {
         assert!(state.admitted_prompts.is_empty());
     }
     assert_eq!(
-        app.session.as_ref(),
+        app.conversation.session.as_ref(),
         Some(&session),
         "the source session stays visible after the refusal"
     );
@@ -7699,8 +7766,8 @@ async fn new_session_reads_follow_the_selected_host_and_restore_its_draft() {
     let location = LocationKey::try_new("/srv/long").expect("same directory on both hosts");
     let mut app = App::new(None, None);
     app.home = Some((location.clone(), primary.server()));
-    app.session = Some(primary.clone());
-    app.snapshot = service.snapshot(primary.server());
+    app.conversation.session = Some(primary.clone());
+    app.conversation.snapshot = service.snapshot(primary.server());
     app.sync_new_location(&service);
     app.edit_overview(|editor| editor.insert("primary draft"));
     app.overview_project = Some((location, remote));
@@ -7709,7 +7776,10 @@ async fn new_session_reads_follow_the_selected_host_and_restore_its_draft() {
     app.drive_new_location(&service, &mut effects);
     assert_eq!(effects.len(), 1, "one read effect for the target epoch");
     assert_eq!(
-        app.snapshot.as_ref().map(|snapshot| snapshot.server),
+        app.conversation
+            .snapshot
+            .as_ref()
+            .map(|snapshot| snapshot.server),
         Some(primary.server())
     );
     assert_eq!(
@@ -7767,7 +7837,7 @@ async fn compaction_acknowledgement_reports_pending_and_blocks_duplicates() {
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             app.refresh(&mut service, server).await;
-            if app.snapshot.as_ref().is_some_and(|snapshot| {
+            if app.conversation.snapshot.as_ref().is_some_and(|snapshot| {
                 snapshot.compaction == Some(runtime::CompactionPhase::Requested)
             }) {
                 break;
@@ -8005,8 +8075,8 @@ async fn escape_closes_search_then_interrupts_the_busy_root_without_editing_draf
     fake.state().lock().await.running = true;
 
     let mut app = App::new(None, None);
-    app.session = Some(session.clone());
-    app.snapshot = Some(Arc::new(snapshot));
+    app.conversation.session = Some(session.clone());
+    app.conversation.snapshot = Some(Arc::new(snapshot));
     app.route = Route::Search(Editor::new());
     app.composer.drafts.insert(
         session.clone(),
@@ -8089,8 +8159,8 @@ async fn native_goal_commands_use_prepared_operations_and_never_admit_a_prompt()
     .expect("location catalog publishes");
 
     let mut app = App::new(None, None);
-    app.session = Some(session.clone());
-    app.snapshot = Some(snapshot);
+    app.conversation.session = Some(session.clone());
+    app.conversation.snapshot = Some(snapshot);
     app.route = Route::Conversation;
     app.composer.drafts.insert(
         session.clone(),
@@ -8173,8 +8243,8 @@ async fn an_unsupported_native_goal_explains_itself_and_sends_nothing() {
     let mut snapshot = (*snapshot).clone();
     snapshot.capabilities = runtime::Capabilities::default();
     let mut app = App::new(None, None);
-    app.session = Some(session.clone());
-    app.snapshot = Some(Arc::new(snapshot));
+    app.conversation.session = Some(session.clone());
+    app.conversation.snapshot = Some(Arc::new(snapshot));
     app.composer.drafts.insert(
         session,
         Draft {
@@ -8210,8 +8280,8 @@ async fn an_unsupported_agent_picker_explains_itself() {
     let mut snapshot = (*snapshot).clone();
     snapshot.capabilities = runtime::Capabilities::default();
     let mut app = App::new(None, None);
-    app.session = Some(session);
-    app.snapshot = Some(Arc::new(snapshot));
+    app.conversation.session = Some(session);
+    app.conversation.snapshot = Some(Arc::new(snapshot));
     let error = app
         .open_catalog(crate::catalog::CatalogKind::Agent)
         .expect_err("an unsupported picker is refused");
@@ -8231,8 +8301,8 @@ async fn app_without_capabilities(service: &ClientService, session: SessionKey) 
     let mut snapshot = (*snapshot).clone();
     snapshot.capabilities = runtime::Capabilities::default();
     let mut app = super::App::new(None, None);
-    app.session = Some(session);
-    app.snapshot = Some(Arc::new(snapshot));
+    app.conversation.session = Some(session);
+    app.conversation.snapshot = Some(Arc::new(snapshot));
     app
 }
 
@@ -8320,10 +8390,14 @@ async fn wire_and_picker_follow_the_target_policy_not_the_visible_default() {
     // the visible snapshot; dispatch and the rewind picker read
     // the target session. This fixture runs no plain-text
     // harness: it pins that split.
-    let mut plain: runtime::ServerSnapshot =
-        (**app.snapshot.as_ref().expect("visible snapshot")).clone();
+    let mut plain: runtime::ServerSnapshot = (**app
+        .conversation
+        .snapshot
+        .as_ref()
+        .expect("visible snapshot"))
+    .clone();
     plain.prompt_policy = harness_api::PromptPolicy::default();
-    app.snapshot = Some(Arc::new(plain));
+    app.conversation.snapshot = Some(Arc::new(plain));
     assert_eq!(
         app.visible_rewind_model(),
         harness_api::RewindModel::None,
@@ -8407,8 +8481,8 @@ async fn target_policy_resolves_the_target_server_not_the_visible_snapshot() {
     let mut visible: runtime::ServerSnapshot = ready.as_ref().clone();
     visible.prompt_policy = harness_api::PromptPolicy::default();
     let mut app = App::new(None, None);
-    app.session = Some(session.clone());
-    app.snapshot = Some(Arc::new(visible));
+    app.conversation.session = Some(session.clone());
+    app.conversation.snapshot = Some(Arc::new(visible));
     assert_eq!(
         app.visible_prompt_policy(),
         harness_api::PromptPolicy::default(),
@@ -8490,6 +8564,7 @@ async fn supported_queue_and_jobs_panels_open() {
         loop {
             app.refresh(&mut service, server).await;
             if app
+                .conversation
                 .snapshot
                 .as_ref()
                 .and_then(|snapshot| snapshot.active.as_ref())
@@ -8543,6 +8618,7 @@ async fn a_bare_effort_on_a_model_without_variants_opens_no_picker() {
         loop {
             app.refresh(&mut service, server).await;
             if app
+                .conversation
                 .snapshot
                 .as_ref()
                 .and_then(|snapshot| snapshot.active.as_ref())
@@ -8693,8 +8769,8 @@ async fn help_unavailable_names_the_hidden_surface() {
         .await
         .expect("ready fake session");
     let mut shown = App::new(None, None);
-    shown.session = Some(session);
-    shown.snapshot = Some(ready);
+    shown.conversation.session = Some(session);
+    shown.conversation.snapshot = Some(ready);
     let (commands, keys) = shown.help_unavailable();
     assert_eq!(
             commands, ["revert"],
@@ -8724,6 +8800,7 @@ async fn opened_fake_app(service: &mut ClientService, session: SessionKey) -> Ap
         loop {
             app.refresh(service, server).await;
             if app
+                .conversation
                 .snapshot
                 .as_ref()
                 .and_then(|snapshot| snapshot.active.as_ref())
@@ -9107,7 +9184,7 @@ async fn unsupported_new_session_catalogs_stay_hidden() {
     );
 
     let mut shown = opened_fake_app(&mut service, session.clone()).await;
-    shown.new_snapshot = shown.snapshot.clone();
+    shown.new_snapshot = shown.conversation.snapshot.clone();
     shown.home = Some((location, server));
     shown
         .open_new_catalog(crate::catalog::CatalogKind::Model)
@@ -9141,6 +9218,7 @@ async fn open_app_without_visible_capabilities(
         loop {
             app.refresh(service, server).await;
             if app
+                .conversation
                 .snapshot
                 .as_ref()
                 .and_then(|snapshot| snapshot.active.as_ref())
@@ -9153,10 +9231,10 @@ async fn open_app_without_visible_capabilities(
     })
     .await
     .expect("the conversation becomes active");
-    let visible = app.snapshot.clone().expect("visible snapshot");
+    let visible = app.conversation.snapshot.clone().expect("visible snapshot");
     let mut snapshot = (*visible).clone();
     snapshot.capabilities = runtime::Capabilities::default();
-    app.snapshot = Some(Arc::new(snapshot));
+    app.conversation.snapshot = Some(Arc::new(snapshot));
     app
 }
 
@@ -9224,6 +9302,7 @@ async fn cycle_effort_refuses_a_model_without_variants() {
         loop {
             app.refresh(&mut service, server).await;
             if app
+                .conversation
                 .snapshot
                 .as_ref()
                 .and_then(|snapshot| snapshot.active.as_ref())
@@ -9378,6 +9457,7 @@ async fn a_bare_effort_opens_the_existing_picker_on_the_current_model() {
         loop {
             app.refresh(&mut service, server).await;
             if app
+                .conversation
                 .snapshot
                 .as_ref()
                 .and_then(|snapshot| snapshot.active.as_ref())
@@ -9752,13 +9832,20 @@ async fn children_switches_to_the_only_child_and_parent_returns() {
     let mut effects = JoinSet::new();
     submit_text(&mut app, &mut service, &mut effects, "/children").await;
     assert_eq!(
-        app.session,
+        app.conversation.session,
         Some(kid.clone()),
         "/children opens the only child"
     );
-    assert!(app.parent.is_some(), "the parent is kept for the return");
+    assert!(
+        app.conversation.parent.is_some(),
+        "the parent is kept for the return"
+    );
     submit_text(&mut app, &mut service, &mut effects, "/parent").await;
-    assert_eq!(app.session, Some(session.clone()), "/parent returns");
+    assert_eq!(
+        app.conversation.session,
+        Some(session.clone()),
+        "/parent returns"
+    );
     submit_text(&mut app, &mut service, &mut effects, "/parent").await;
     assert!(
         app.notice.text.contains("no parent"),
@@ -9805,7 +9892,7 @@ async fn attach_by_unique_prefix_ambiguous_prefix_and_info() {
     }
     submit_text(&mut app, &mut service, &mut effects, "/children").await;
     assert_eq!(
-        app.session,
+        app.conversation.session,
         Some(parent.clone()),
         "two children are named, not guessed between"
     );
@@ -9816,7 +9903,7 @@ async fn attach_by_unique_prefix_ambiguous_prefix_and_info() {
     );
     submit_text(&mut app, &mut service, &mut effects, "/attach ses_child_").await;
     assert_eq!(
-        app.session,
+        app.conversation.session,
         Some(parent.clone()),
         "an ambiguous prefix moves nothing"
     );
@@ -9839,7 +9926,7 @@ async fn attach_by_unique_prefix_ambiguous_prefix_and_info() {
         SessionId::try_new("ses_child_idle").expect("idle child"),
     );
     assert_eq!(
-        app.session,
+        app.conversation.session,
         Some(idle),
         "a unique prefix resumes that session"
     );
@@ -9877,8 +9964,8 @@ fn focus_events_and_draft_deadlines_stay_out_of_the_visual_wakeup() {
         ServerId::new(),
         SessionId::try_new("ses_focus").expect("session id"),
     );
-    app.draft_saves.insert(session, due);
-    assert_eq!(app.next_draft_deadline(), Some(due));
+    app.persistence.draft_saves.insert(session, due);
+    assert_eq!(app.persistence.next_draft_deadline(), Some(due));
     assert!(
         app.next_wakeup().is_none(),
         "a draft deadline alone never forces a repaint"
@@ -9904,7 +9991,7 @@ async fn refresh_flags_only_painted_changes_and_drops_the_selection() {
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             app.refresh(&mut service, server).await;
-            if app.snapshot.is_some() {
+            if app.conversation.snapshot.is_some() {
                 break;
             }
             updates.recv().await.expect("fixture snapshot");
@@ -9914,27 +10001,27 @@ async fn refresh_flags_only_painted_changes_and_drops_the_selection() {
     .expect("fixture snapshot loads");
     let begin = ratatui::layout::Position::new(0, 0);
     app.refresh_dirty = false;
-    app.selection = Some(crate::selection::Selection::begin(begin));
+    app.conversation.selection = Some(crate::selection::Selection::begin(begin));
     app.refresh(&mut service, server).await;
     assert!(
         !app.refresh_dirty,
         "an unchanged snapshot must not flag a repaint"
     );
     assert!(
-        app.selection.is_some(),
+        app.conversation.selection.is_some(),
         "an unchanged refresh keeps the selection"
     );
     let mut changed: runtime::ServerSnapshot =
-        (**app.snapshot.as_ref().expect("loaded snapshot")).clone();
+        (**app.conversation.snapshot.as_ref().expect("loaded snapshot")).clone();
     changed.transcript_revision = changed.transcript_revision.saturating_add(1);
-    app.snapshot = Some(Arc::new(changed));
+    app.conversation.snapshot = Some(Arc::new(changed));
     app.refresh(&mut service, server).await;
     assert!(
         app.refresh_dirty,
         "a painted-relevant change flags the repaint"
     );
     assert!(
-        app.selection.is_none(),
+        app.conversation.selection.is_none(),
         "a painted change drops the stale selection"
     );
     service.shutdown().await.expect("shut down fixture client");
@@ -9956,9 +10043,9 @@ async fn wheel_scroll_and_completed_copy_clear_the_selection() {
         .await
         .expect("open fixture conversation");
     let mut effects = JoinSet::new();
-    app.transcript_area = ratatui::layout::Rect::new(0, 0, 80, 20);
+    app.conversation.transcript_area = ratatui::layout::Rect::new(0, 0, 80, 20);
     let begin = ratatui::layout::Position::new(0, 0);
-    app.selection = Some(crate::selection::Selection::begin(begin));
+    app.conversation.selection = Some(crate::selection::Selection::begin(begin));
     let wheel = crossterm::event::MouseEvent {
         kind: MouseEventKind::ScrollDown,
         column: 1,
@@ -9966,15 +10053,18 @@ async fn wheel_scroll_and_completed_copy_clear_the_selection() {
         modifiers: KeyModifiers::NONE,
     };
     app.mouse(&mut service, &mut effects, wheel).await;
-    assert!(app.selection.is_none(), "scrolling drops the selection");
+    assert!(
+        app.conversation.selection.is_none(),
+        "scrolling drops the selection"
+    );
     // A completed copy (even an unavailable clipboard) clears too.
     let mut buffer = ratatui::buffer::Buffer::empty(ratatui::layout::Rect::new(0, 0, 80, 25));
     buffer.set_string(0, 0, "hello world", ratatui::style::Style::default());
-    app.last_frame = Some(buffer);
+    app.conversation.last_frame = Some(buffer);
     let mut selection = crate::selection::Selection::begin(begin);
     selection.drag(ratatui::layout::Position::new(5, 0));
     assert!(selection.dragged());
-    app.selection = Some(selection);
+    app.conversation.selection = Some(selection);
     let release = crossterm::event::MouseEvent {
         kind: MouseEventKind::Up(MouseButton::Left),
         column: 5,
@@ -9983,7 +10073,7 @@ async fn wheel_scroll_and_completed_copy_clear_the_selection() {
     };
     app.mouse(&mut service, &mut effects, release).await;
     assert!(
-        app.selection.is_none(),
+        app.conversation.selection.is_none(),
         "a completed copy drops the selection"
     );
     service.shutdown().await.expect("shut down fixture client");

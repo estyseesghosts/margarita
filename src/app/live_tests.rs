@@ -86,7 +86,7 @@ async fn wait_until<F>(
     tokio::time::timeout(WAIT, async {
         loop {
             app.refresh(service, server).await;
-            if app.snapshot.as_deref().is_some_and(&mut found) {
+            if app.conversation.snapshot.as_deref().is_some_and(&mut found) {
                 break;
             }
             updates.recv().await.expect("next Amaretto snapshot");
@@ -96,7 +96,10 @@ async fn wait_until<F>(
     .unwrap_or_else(|_| {
         panic!(
             "timed out waiting for {what}; live: {:?}",
-            app.snapshot.as_ref().and_then(|s| s.live.clone())
+            app.conversation
+                .snapshot
+                .as_ref()
+                .and_then(|s| s.live.clone())
         )
     })
 }
@@ -261,6 +264,7 @@ async fn streamed_text_tool_tail_and_tasks_paint_then_clear_at_turn_end() {
     .await;
 
     let live = app
+        .conversation
         .snapshot
         .as_ref()
         .and_then(|s| s.live.clone())
@@ -272,6 +276,7 @@ async fn streamed_text_tool_tail_and_tasks_paint_then_clear_at_turn_end() {
         .expect("answer block");
     assert_eq!(answer.text, "hello", "deltas accumulate in arrival order");
     let committed: Vec<String> = app
+        .conversation
         .snapshot
         .as_ref()
         .and_then(|s| s.active.as_ref())

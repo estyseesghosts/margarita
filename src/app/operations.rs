@@ -188,9 +188,10 @@ impl App {
     }
 
     pub(super) fn action(&self, steer: bool) -> client_core::ComposerAction {
-        let busy = self.snapshot.as_ref().is_some_and(|snapshot| {
+        let busy = self.conversation.snapshot.as_ref().is_some_and(|snapshot| {
             snapshot.sessions.iter().any(|summary| {
-                Some(&summary.key) == self.session.as_ref() && summary.activity.is_working()
+                Some(&summary.key) == self.conversation.session.as_ref()
+                    && summary.activity.is_working()
             })
         });
         client_core::resolve_composer_action(busy, steer)
@@ -213,7 +214,7 @@ impl App {
         steer: bool,
         literal: bool,
     ) -> Result<()> {
-        let Some(session) = self.session.clone() else {
+        let Some(session) = self.conversation.session.clone() else {
             return Ok(());
         };
         let Some(draft) = self.composer.drafts.get(&session) else {
@@ -236,7 +237,7 @@ impl App {
                 // The visible snapshot is the one the reader acted on; refuse
                 // before dispatch when it says this harness has no goals.
                 if matches!(command, Ok(crate::goal::GoalCommand::Change(_))) {
-                    if let Some(reason) = self.snapshot.as_ref().and_then(|snapshot| {
+                    if let Some(reason) = self.conversation.snapshot.as_ref().and_then(|snapshot| {
                         snapshot
                             .capabilities
                             .state(harness_api::Feature::Goals)
@@ -516,6 +517,7 @@ impl App {
                 // `/revert` removes turns only; it needs the harness's
                 // history-only operation, not staged rewinds.
                 let snapshot = self
+                    .conversation
                     .snapshot
                     .as_ref()
                     .context("waiting for the server snapshot")?;
@@ -588,7 +590,7 @@ impl App {
     /// `/attach` is at hand.
     async fn children_command(&mut self, service: &mut ClientService) -> Result<()> {
         let root = self.root_session_key().context("select a session first")?;
-        let Some(snapshot) = self.snapshot.clone() else {
+        let Some(snapshot) = self.conversation.snapshot.clone() else {
             self.notice_info("Waiting for the server snapshot.");
             return Ok(());
         };
@@ -633,7 +635,7 @@ impl App {
     /// `/parent`: return from a viewed child to its parent, the
     /// command form of Esc.
     async fn parent_command(&mut self, service: &mut ClientService) {
-        if self.parent.is_none() {
+        if self.conversation.parent.is_none() {
             self.notice_info("This session has no parent to return to.");
             return;
         }
@@ -651,7 +653,7 @@ impl App {
             self.notice_info("Usage: /attach <session-id-prefix>");
             return;
         }
-        let Some(snapshot) = self.snapshot.clone() else {
+        let Some(snapshot) = self.conversation.snapshot.clone() else {
             self.notice_info("Waiting for the server snapshot.");
             return;
         };
@@ -672,11 +674,11 @@ impl App {
             }
             1 => {
                 let target = matches[0].key.clone();
-                let saved_parent = self.parent.take();
-                let saved_restoring = self.restoring_parent.take();
+                let saved_parent = self.conversation.parent.take();
+                let saved_restoring = self.conversation.restoring_parent.take();
                 if let Err(error) = self.open(service, target).await {
-                    self.parent = saved_parent;
-                    self.restoring_parent = saved_restoring;
+                    self.conversation.parent = saved_parent;
+                    self.conversation.restoring_parent = saved_restoring;
                     self.notice_error(error.to_string());
                 }
             }
@@ -722,7 +724,7 @@ impl App {
             self.notice_info("Usage: /model default [show|set|clear] [user|project]");
             return Ok(());
         };
-        let Some(storage) = self.storage.clone() else {
+        let Some(storage) = self.persistence.storage.clone() else {
             self.notice_info("Local storage is not available.");
             return Ok(());
         };
@@ -926,7 +928,7 @@ impl App {
         // resolved against this session's location, as Sandcat desktop
         // sends them. A reference that cannot be sent stops the send.
         let references = {
-            let snapshot = self.snapshot.as_ref();
+            let snapshot = self.conversation.snapshot.as_ref();
             let directory = snapshot
                 .and_then(|snapshot| snapshot.sessions.iter().find(|item| &item.key == session))
                 .map(|summary| summary.location.clone())
@@ -958,7 +960,7 @@ impl App {
             .coordinator_mut()
             .prepare_prompt(session, action, input, draft)?;
         let operation = prepared.operation();
-        if let Some(storage) = self.storage.clone() {
+        if let Some(storage) = self.persistence.storage.clone() {
             // Keep the prompt recoverable until the server proves admission.
             // The record is separate from the unsent draft, so newer typing is
             // never overwritten and accepting this prompt removes only it.
@@ -1155,7 +1157,7 @@ impl App {
         let Some(pending) = self.submitted.remove(&outcome.operation) else {
             return Ok(());
         };
-        let Some(storage) = self.storage.clone() else {
+        let Some(storage) = self.persistence.storage.clone() else {
             return Ok(());
         };
         let scope = draft_store::scope(session);
@@ -1237,7 +1239,7 @@ impl App {
         // A bare child id proves nothing on its own: the same id on the
         // parent's server could name an unrelated session. Only stop a
         // child the snapshot lists as this root's own child.
-        let proven = self.snapshot.as_ref().is_some_and(|snapshot| {
+        let proven = self.conversation.snapshot.as_ref().is_some_and(|snapshot| {
             snapshot.sessions.iter().any(|summary| {
                 summary.key == child && summary.parent.as_ref() == Some(parent.session())
             })
@@ -1246,7 +1248,11 @@ impl App {
             proven,
             "cannot prove this child belongs to this session; not stopping it"
         );
-        let notice_session = self.session.clone().unwrap_or_else(|| parent.clone());
+        let notice_session = self
+            .conversation
+            .session
+            .clone()
+            .unwrap_or_else(|| parent.clone());
         Self::spawn_child_interrupt(service, effects, child, notice_session)
     }
 
@@ -1290,7 +1296,11 @@ impl App {
         job: &runtime::JobInfo,
     ) -> Result<()> {
         let shell_id = job.shell_id.clone().context("this job has no shell")?;
-        let session = self.session.clone().context("select a session first")?;
+        let session = self
+            .conversation
+            .session
+            .clone()
+            .context("select a session first")?;
         let coordinator = service.coordinator();
         let target = coordinator.action_target(&session)?;
         let handle = coordinator
@@ -1319,6 +1329,7 @@ impl App {
         from: Option<identity::MessageId>,
     ) -> Result<()> {
         let session = self
+            .conversation
             .session
             .clone()
             .context("open a session to read its changes")?;
@@ -1351,19 +1362,25 @@ impl App {
     /// diff endpoint names. `None` when no user turn is loaded yet.
     pub(super) fn newest_user_message(&self) -> Option<identity::MessageId> {
         let active = self
+            .conversation
             .snapshot
             .as_ref()?
             .active
             .as_ref()
-            .filter(|active| Some(&active.key) == self.session.as_ref())?;
+            .filter(|active| Some(&active.key) == self.conversation.session.as_ref())?;
         newest_user_message_from(&active.items)
     }
 
     /// A bare `/effort` opens the existing model picker on the current
     /// model's variants. The default row clears an explicit variant.
     pub(super) fn open_effort(&mut self) -> Result<()> {
-        let session = self.session.clone().context("select a session first")?;
+        let session = self
+            .conversation
+            .session
+            .clone()
+            .context("select a session first")?;
         let snapshot = self
+            .conversation
             .snapshot
             .as_ref()
             .context("waiting for the server snapshot")?;
@@ -1407,7 +1424,11 @@ impl App {
         path: &str,
     ) -> Result<()> {
         anyhow::ensure!(!path.trim().is_empty(), "enter a local export destination");
-        let session = self.session.clone().context("select a session first")?;
+        let session = self
+            .conversation
+            .session
+            .clone()
+            .context("select a session first")?;
         let coordinator = service.coordinator();
         let target = coordinator.action_target(&session)?;
         let handle = coordinator
@@ -1439,7 +1460,7 @@ impl App {
         service: &ClientService,
         effects: &mut JoinSet<Completion>,
     ) -> Result<()> {
-        if self.loading_older || !self.transcript.at_oldest() {
+        if self.conversation.loading_older || !self.conversation.transcript.at_oldest() {
             return Ok(());
         }
         self.load_older_now(service, effects)
@@ -1453,14 +1474,14 @@ impl App {
         service: &ClientService,
         effects: &mut JoinSet<Completion>,
     ) -> Result<()> {
-        if self.loading_older {
+        if self.conversation.loading_older {
             return Ok(());
         }
-        let Some(session) = self.session.clone() else {
+        let Some(session) = self.conversation.session.clone() else {
             return Ok(());
         };
         let access = service.coordinator().session_access(&session)?;
-        self.loading_older = true;
+        self.conversation.loading_older = true;
         let task = effects.spawn(async move {
             let text = match access.load_older().await {
                 Ok(runtime::HistoryOutcome::Loaded { added, more }) => {
@@ -1493,7 +1514,11 @@ impl App {
         effects: &mut JoinSet<Completion>,
         delta: isize,
     ) -> Result<()> {
-        let session = self.session.clone().context("select a session first")?;
+        let session = self
+            .conversation
+            .session
+            .clone()
+            .context("select a session first")?;
         if let Some(reason) = self.feature_reason(harness_api::Feature::AgentSelection) {
             anyhow::bail!("the selected harness does not offer agent selection: {reason}");
         }
@@ -1533,7 +1558,11 @@ impl App {
         service: &mut ClientService,
         effects: &mut JoinSet<Completion>,
     ) -> Result<()> {
-        let session = self.session.clone().context("select a session first")?;
+        let session = self
+            .conversation
+            .session
+            .clone()
+            .context("select a session first")?;
         let snapshot = service
             .snapshot(session.server())
             .context("waiting for the server snapshot")?;
@@ -1597,7 +1626,11 @@ impl App {
     /// Cycles model variants for the open session's model (or the change
     /// already waiting for the next message). Nothing is sent until then.
     pub(super) fn cycle_effort(&mut self, service: &mut ClientService, delta: isize) -> Result<()> {
-        let session = self.session.clone().context("select a session first")?;
+        let session = self
+            .conversation
+            .session
+            .clone()
+            .context("select a session first")?;
         if let Some(reason) = self.feature_reason(harness_api::Feature::ModelSelection) {
             self.notice_info(format!(
                 "Model selection is not available on this harness · {reason}"
@@ -1629,10 +1662,11 @@ impl App {
     /// `/copy`: the whole latest response, byte for byte.
     fn copy_last_response(&self) -> Notice {
         let Some(active) = self
+            .conversation
             .snapshot
             .as_ref()
             .and_then(|snapshot| snapshot.active.as_ref())
-            .filter(|active| Some(&active.key) == self.session.as_ref())
+            .filter(|active| Some(&active.key) == self.conversation.session.as_ref())
         else {
             return Notice::info("No response to copy yet.".to_owned());
         };
@@ -1720,7 +1754,7 @@ impl App {
     /// dirty session. A deferred choice must survive a quit or crash
     /// before the next message, not live only in this map.
     pub(super) fn flush_pending_models(&mut self, effects: &mut JoinSet<Completion>) {
-        let Some(storage) = self.storage.clone() else {
+        let Some(storage) = self.persistence.storage.clone() else {
             return;
         };
         let dirty: Vec<SessionKey> = std::mem::take(&mut self.composer.pending_model_saves)
@@ -1768,7 +1802,7 @@ impl App {
         effects: &mut JoinSet<Completion>,
         session: &SessionKey,
     ) {
-        let Some(storage) = self.storage.clone() else {
+        let Some(storage) = self.persistence.storage.clone() else {
             return;
         };
         if !self.composer.pending_model_loads.insert(session.clone()) {
@@ -1969,7 +2003,7 @@ impl App {
         let request = service.request_location_catalogs(scope.server, scope.location.clone());
         let default =
             service.request_default_model(scope.server, scope.location.as_str().to_owned());
-        let storage = self.storage.clone();
+        let storage = self.persistence.storage.clone();
         let pin_server = scope.server;
         let pin_location = scope.location.as_str().to_owned();
         effects.spawn(async move {
@@ -2179,7 +2213,7 @@ impl App {
     /// This is best-effort: a preference write failure never turns a confirmed
     /// model switch into a user-visible failure.
     pub(super) async fn remember_model(&self, server: ServerId, model: ModelRef) {
-        let Some(storage) = self.storage.clone() else {
+        let Some(storage) = self.persistence.storage.clone() else {
             return;
         };
         let mut recents = client_core::model_choice::RecentModels::default();
@@ -2230,7 +2264,8 @@ impl App {
     /// Why a feature cannot be used on the visible snapshot, when it
     /// cannot.
     pub(super) fn feature_reason(&self, feature: harness_api::Feature) -> Option<&'static str> {
-        self.snapshot
+        self.conversation
+            .snapshot
             .as_ref()
             .and_then(|snapshot| snapshot.capabilities.state(feature).reason())
     }
@@ -2247,7 +2282,8 @@ impl App {
     /// unattached target or a harness that reports nothing falls
     /// back to the fail-closed default (plain text, no rewind).
     pub(super) fn visible_prompt_policy(&self) -> harness_api::PromptPolicy {
-        self.snapshot
+        self.conversation
+            .snapshot
             .as_ref()
             .map(|snapshot| snapshot.prompt_policy())
             .unwrap_or_default()
@@ -2264,10 +2300,10 @@ impl App {
     /// counts as true here: help only hides the effort keys on positive
     /// evidence, and the picker paths recheck against their own rows.
     pub(super) fn current_model_has_variants(&self) -> bool {
-        let Some(snapshot) = self.snapshot.as_ref() else {
+        let Some(snapshot) = self.conversation.snapshot.as_ref() else {
             return true;
         };
-        let Some(session) = self.session.as_ref() else {
+        let Some(session) = self.conversation.session.as_ref() else {
             return true;
         };
         let Some(summary) = snapshot
@@ -2306,6 +2342,7 @@ impl App {
         let mut keys: Vec<&'static str> = Vec::new();
         if self.feature_reason(harness_api::Feature::Inbox).is_some()
             && self
+                .conversation
                 .snapshot
                 .as_ref()
                 .is_some_and(|snapshot| snapshot.queue.is_none())
@@ -2382,9 +2419,10 @@ impl App {
             keys.push("!<command>");
         }
         let commands_offered = self
+            .conversation
             .snapshot
             .as_ref()
-            .zip(self.session.as_ref())
+            .zip(self.conversation.session.as_ref())
             .and_then(|(snapshot, session)| snapshot.catalog_for(session))
             .and_then(|catalog| catalog.commands.loaded());
         if !crate::help::permissions_cycle_offered(commands_offered) {
@@ -2395,14 +2433,15 @@ impl App {
 
     /// Whether the jobs panel may be shown for the visible harness.
     pub(super) fn jobs_supported(&self) -> bool {
-        self.snapshot.is_some() && self.feature_reason(harness_api::Feature::Jobs).is_none()
+        self.conversation.snapshot.is_some()
+            && self.feature_reason(harness_api::Feature::Jobs).is_none()
     }
 
     /// Opens the jobs panel, or explains in one line why it is hidden.
     /// A harness that advertises no jobs gets no panel and no fake
     /// empty list behind F12 or the footer.
     pub(super) fn open_jobs(&mut self) {
-        if self.snapshot.is_none() {
+        if self.conversation.snapshot.is_none() {
             return;
         }
         if let Some(reason) = self.feature_reason(harness_api::Feature::Jobs) {
@@ -2426,8 +2465,9 @@ impl App {
             return;
         }
         if self
+            .permissions
             .requests
-            .pending_for_tree(self.session.as_ref())
+            .pending_for_tree(self.conversation.session.as_ref())
             .is_empty()
         {
             self.notice_info("No request is waiting for input.");
@@ -2438,8 +2478,13 @@ impl App {
     }
 
     pub(super) fn open_catalog(&mut self, kind: CatalogKind) -> Result<()> {
-        let session = self.session.as_ref().context("select a session first")?;
+        let session = self
+            .conversation
+            .session
+            .as_ref()
+            .context("select a session first")?;
         let snapshot = self
+            .conversation
             .snapshot
             .as_ref()
             .context("waiting for the server snapshot")?;
@@ -2532,9 +2577,9 @@ impl App {
     /// subscribed detail still describes the same target as the live snapshot.
     #[must_use]
     pub(super) fn usage_now(&self) -> Option<projection::usage::UsageSnapshot> {
-        let session = self.session.as_ref()?;
-        let snapshot = self.snapshot.as_ref()?;
-        let (key, receiver) = self.detail.as_ref()?;
+        let session = self.conversation.session.as_ref()?;
+        let snapshot = self.conversation.snapshot.as_ref()?;
+        let (key, receiver) = self.conversation.detail.as_ref()?;
         if key != session {
             return None;
         }
@@ -2556,8 +2601,9 @@ impl App {
     /// the read for this exact session succeeded. The footer shows
     /// only this reported value, never a guessed mode.
     pub(super) fn permission_policy_now(&self) -> Option<harness_api::PermissionPolicy> {
-        let session = self.session.as_ref()?;
-        self.permission_policy
+        let session = self.conversation.session.as_ref()?;
+        self.permissions
+            .policy
             .as_ref()
             .filter(|view| &view.session == session)
             .and_then(|view| match &view.result {
@@ -2569,8 +2615,9 @@ impl App {
     /// The account usage windows, only while they describe the open session.
     #[must_use]
     pub(super) fn usage_limits_now(&self) -> Option<&Result<Vec<harness_api::UsageLimit>, String>> {
-        let session = self.session.as_ref()?;
-        self.usage_limits
+        let session = self.conversation.session.as_ref()?;
+        self.conversation
+            .usage_limits
             .as_ref()
             .filter(|view| &view.session == session)
             .map(|view| &view.result)
@@ -2583,7 +2630,11 @@ impl App {
         service: &ClientService,
         effects: &mut JoinSet<Completion>,
     ) -> Result<()> {
-        let session = self.session.clone().context("select a session first")?;
+        let session = self
+            .conversation
+            .session
+            .clone()
+            .context("select a session first")?;
         self.overlay_base = Some(super::OverlayBase::Conversation);
         self.status_scroll = 0;
         self.route = Route::Status;
@@ -2628,8 +2679,13 @@ impl App {
     /// Returns `false` when this harness has no native review but advertises a
     /// `review` command, so the ordinary command path can run it instead.
     fn open_review(&mut self) -> Result<bool> {
-        let session = self.session.as_ref().context("select a session first")?;
+        let session = self
+            .conversation
+            .session
+            .as_ref()
+            .context("select a session first")?;
         let snapshot = self
+            .conversation
             .snapshot
             .as_ref()
             .context("waiting for the server snapshot")?;
@@ -2684,7 +2740,11 @@ impl App {
                         return Ok(());
                     }
                 };
-                let session = self.session.clone().context("select a session first")?;
+                let session = self
+                    .conversation
+                    .session
+                    .clone()
+                    .context("select a session first")?;
                 let snapshot = service
                     .snapshot(session.server())
                     .context("waiting for the server snapshot")?;
@@ -2740,14 +2800,15 @@ impl App {
         effects: &mut JoinSet<Completion>,
     ) -> Result<()> {
         let session = self
+            .conversation
             .session
             .clone()
             .context("open a session to read usage")?;
         self.overlay_base = Some(super::OverlayBase::Conversation);
         self.route = Route::Usage;
-        self.usage_limits = None;
+        self.conversation.usage_limits = None;
         if let Some(reason) = self.feature_reason(harness_api::Feature::UsageLimits) {
-            self.usage_limits = Some(super::UsageLimitView {
+            self.conversation.usage_limits = Some(super::UsageLimitView {
                 session,
                 result: Err(reason.to_owned()),
             });
@@ -2759,7 +2820,7 @@ impl App {
             .handle(session.server())
             .cloned()
         else {
-            self.usage_limits = Some(super::UsageLimitView {
+            self.conversation.usage_limits = Some(super::UsageLimitView {
                 session,
                 result: Err("the harness is not attached".to_owned()),
             });
@@ -2778,8 +2839,13 @@ impl App {
     /// Opens the bounded prompt-history picker from the loaded canonical
     /// user messages (the same prompts the portable history navigates).
     pub(super) fn open_history(&mut self) -> Result<()> {
-        let session = self.session.clone().context("open a session first")?;
+        let session = self
+            .conversation
+            .session
+            .clone()
+            .context("open a session first")?;
         let active = self
+            .conversation
             .snapshot
             .as_ref()
             .and_then(|snapshot| snapshot.active.as_ref())
@@ -2820,7 +2886,7 @@ impl App {
                     };
                     view.selected().map(str::to_owned)
                 };
-                if let (Some(text), Some(session)) = (selected, self.session.clone()) {
+                if let (Some(text), Some(session)) = (selected, self.conversation.session.clone()) {
                     self.edit_session(service, &session, |editor| {
                         editor.set_text(text);
                         true
@@ -2849,8 +2915,13 @@ impl App {
         effects: &mut JoinSet<Completion>,
         mode: RewindMode,
     ) -> Result<()> {
-        let session = self.session.clone().context("open a session first")?;
+        let session = self
+            .conversation
+            .session
+            .clone()
+            .context("open a session first")?;
         let snapshot = self
+            .conversation
             .snapshot
             .as_ref()
             .context("waiting for the server snapshot")?;
@@ -2885,6 +2956,7 @@ impl App {
             }
         }
         let items = self
+            .conversation
             .snapshot
             .as_ref()
             .and_then(|snapshot| snapshot.active.as_ref())
@@ -3458,7 +3530,7 @@ Reply with the numbered steps only; do not start working yet.";
             self.session_summary()
                 .map_or_else(String::new, |summary| summary.title.clone()),
         )));
-        let Some(storage) = self.storage.clone() else {
+        let Some(storage) = self.persistence.storage.clone() else {
             if let Route::Plan(view) = &mut self.route {
                 view.set_state(PlanState::Missing);
             }
@@ -3492,7 +3564,7 @@ Reply with the numbered steps only; do not start working yet.";
         edit: client_core::PlanEdit,
         done: String,
     ) {
-        let Some(storage) = self.storage.clone() else {
+        let Some(storage) = self.persistence.storage.clone() else {
             self.notice_info("Local storage is not available.");
             return;
         };
@@ -3501,6 +3573,7 @@ Reply with the numbered steps only; do not start working yet.";
         // own key. Anything less certain than a non-empty project from
         // that summary leaves the stored project alone.
         let project = self
+            .conversation
             .snapshot
             .as_ref()
             .and_then(|snapshot| {
@@ -3537,10 +3610,11 @@ Reply with the numbered steps only; do not start working yet.";
 
     fn steps_from_last_response(&self) -> Result<Vec<String>> {
         let active = self
+            .conversation
             .snapshot
             .as_ref()
             .and_then(|snapshot| snapshot.active.as_ref())
-            .filter(|active| Some(&active.key) == self.session.as_ref())
+            .filter(|active| Some(&active.key) == self.conversation.session.as_ref())
             .context("No complete assistant response is loaded.")?;
         let latest = active
             .items
@@ -3598,7 +3672,11 @@ Reply with the numbered steps only; do not start working yet.";
                 let snapshot = service
                     .snapshot(session.server())
                     .context("waiting for the server snapshot")?;
-                let current = self.session.as_ref().context("select a session first")?;
+                let current = self
+                    .conversation
+                    .session
+                    .as_ref()
+                    .context("select a session first")?;
                 let choice = picker
                     .selected_if_current(&snapshot, Some(current))
                     .context("the selected catalog entry is unavailable")?;
@@ -3774,7 +3852,7 @@ Reply with the numbered steps only; do not start working yet.";
         match completion {
             Completion::Prompt { result, revision } => {
                 let session = result.session.clone();
-                let current = session.is_some() && self.session == session;
+                let current = session.is_some() && self.conversation.session == session;
                 let mut notice = match &result.result {
                     Ok(SubmissionOutcome::Accepted { .. }) => {
                         Notice::info("Prompt accepted".to_owned())
@@ -3794,10 +3872,11 @@ Reply with the numbered steps only; do not start working yet.";
                         ));
                     }
                 }
-                let _ =
-                    service
-                        .coordinator_mut()
-                        .settle_prompt(*result, self.session.as_ref(), false);
+                let _ = service.coordinator_mut().settle_prompt(
+                    *result,
+                    self.conversation.session.as_ref(),
+                    false,
+                );
                 if current {
                     self.notice = notice;
                 }
@@ -3909,17 +3988,17 @@ Reply with the numbered steps only; do not start working yet.";
                     runtime::SessionMutationOutcome::Failed { reason }
                     | runtime::SessionMutationOutcome::Unknown { reason },
                 ) => {
-                    if result.session == self.session {
+                    if result.session == self.conversation.session {
                         self.notice_error(reason);
                     }
                 }
                 Ok(runtime::SessionMutationOutcome::LocalOverload { reason }) => {
-                    if result.session == self.session {
+                    if result.session == self.conversation.session {
                         self.notice_error(reason);
                     }
                 }
                 Err(error) => {
-                    if result.session == self.session {
+                    if result.session == self.conversation.session {
                         self.notice_error(error.to_string());
                     }
                 }
@@ -3929,7 +4008,7 @@ Reply with the numbered steps only; do not start working yet.";
                 state,
                 notice,
             } => {
-                if self.session.as_ref() == Some(&session) {
+                if self.conversation.session.as_ref() == Some(&session) {
                     if let Route::Plan(view) = &mut self.route {
                         view.set_state(state);
                     } else if !notice.is_empty() {
@@ -4022,13 +4101,13 @@ Reply with the numbered steps only; do not start working yet.";
                         }
                     }
                 }
-                if !reason.is_empty() && self.session.as_ref() == Some(&session) {
+                if !reason.is_empty() && self.conversation.session.as_ref() == Some(&session) {
                     self.notice_error(reason);
                 }
                 // A committed fork-checkpoint rewind left the source live;
                 // land in the fork the way a fork mutation does.
                 if let Some(fork) = forked {
-                    if self.session.as_ref() == Some(&session) {
+                    if self.conversation.session.as_ref() == Some(&session) {
                         self.park_forked(fork);
                     }
                 }
@@ -4040,7 +4119,7 @@ Reply with the numbered steps only; do not start working yet.";
                         view.finish_remove();
                     }
                 }
-                if self.session.as_ref() == Some(&session) {
+                if self.conversation.session.as_ref() == Some(&session) {
                     match result {
                         Ok(runtime::SessionMutationOutcome::Succeeded) => {
                             self.close_overlay();
@@ -4061,8 +4140,8 @@ Reply with the numbered steps only; do not start working yet.";
                 location,
                 result,
             } => {
-                if self.session.as_ref() == Some(&session) {
-                    self.permission_policy = Some(super::PolicyView {
+                if self.conversation.session.as_ref() == Some(&session) {
+                    self.permissions.policy = Some(super::PolicyView {
                         session,
                         location,
                         result,
@@ -4075,7 +4154,7 @@ Reply with the numbered steps only; do not start working yet.";
                 dispatch,
                 policy,
             } => {
-                if self.session.as_ref() == Some(&session) {
+                if self.conversation.session.as_ref() == Some(&session) {
                     let notice = match (&dispatch, &policy) {
                         (Ok(()), Ok(reported)) => Notice::info(format!(
                             "Permissions · {}",
@@ -4084,7 +4163,7 @@ Reply with the numbered steps only; do not start working yet.";
                         (Ok(()), Err(_)) => Notice::info("Permissions cycled".to_owned()),
                         (Err(reason), _) => Notice::error(reason.clone()),
                     };
-                    self.permission_policy = Some(super::PolicyView {
+                    self.permissions.policy = Some(super::PolicyView {
                         session,
                         location,
                         result: policy,
@@ -4093,8 +4172,9 @@ Reply with the numbered steps only; do not start working yet.";
                 }
             }
             Completion::UsageLimits { session, result } => {
-                if self.session.as_ref() == Some(&session) {
-                    self.usage_limits = Some(super::UsageLimitView { session, result });
+                if self.conversation.session.as_ref() == Some(&session) {
+                    self.conversation.usage_limits =
+                        Some(super::UsageLimitView { session, result });
                 }
             }
             Completion::Compaction {
@@ -4198,7 +4278,7 @@ Reply with the numbered steps only; do not start working yet.";
                         ));
                     }
                 }
-                if result.session == self.session {
+                if result.session == self.conversation.session {
                     self.notice = notice;
                 }
             }
@@ -4227,13 +4307,13 @@ Reply with the numbered steps only; do not start working yet.";
                         true
                     });
                 }
-                if self.session.as_ref() == Some(&session) {
+                if self.conversation.session.as_ref() == Some(&session) {
                     self.notice = text;
                 }
             }
             Completion::Interaction { session, result } => {
-                self.interaction_pending.remove(&session);
-                if self.session.as_ref() == Some(&session) {
+                self.permissions.interaction_pending.remove(&session);
+                if self.conversation.session.as_ref() == Some(&session) {
                     match result.result {
                         Ok(InteractionReplyOutcome::Settled) => {
                             if matches!(self.route, Route::Question(_)) {
@@ -4273,12 +4353,12 @@ Reply with the numbered steps only; do not start working yet.";
                         true
                     });
                 }
-                if self.session.as_ref() == Some(&session) {
+                if self.conversation.session.as_ref() == Some(&session) {
                     self.notice = text;
                 }
             }
             Completion::Notice { session, text } => {
-                if session == self.session {
+                if session == self.conversation.session {
                     self.notice = text;
                 }
             }
@@ -4291,7 +4371,7 @@ Reply with the numbered steps only; do not start working yet.";
                 let _ = self
                     .finish_command_draft(service, &session, revision, succeeded)
                     .await;
-                if self.session.as_ref() == Some(&session) {
+                if self.conversation.session.as_ref() == Some(&session) {
                     self.notice = text;
                 }
             }
@@ -4307,12 +4387,13 @@ Reply with the numbered steps only; do not start working yet.";
                     // failure), or a newer press may have replaced it
                     // (its entry and pending outcome stay untouched).
                     let own_press = self
+                        .permissions
                         .pending_interrupts
                         .get(&session)
                         .is_some_and(|pending| pending.press == press);
                     if own_press {
-                        self.pending_interrupts.remove(&session);
-                        if self.session.as_ref() == Some(&session) {
+                        self.permissions.pending_interrupts.remove(&session);
+                        if self.conversation.session.as_ref() == Some(&session) {
                             self.notice = Notice::error(error);
                         }
                     }
@@ -4326,7 +4407,8 @@ Reply with the numbered steps only; do not start working yet.";
                 query,
                 result,
             } => {
-                if self.session.as_ref() == Some(&session) && query == self.composer.mention_files.1
+                if self.conversation.session.as_ref() == Some(&session)
+                    && query == self.composer.mention_files.1
                 {
                     self.composer.mention_lookup = None;
                     match result {
@@ -4341,8 +4423,8 @@ Reply with the numbered steps only; do not start working yet.";
                 }
             }
             Completion::OlderLoaded { session, text } => {
-                self.loading_older = false;
-                if Some(session) == self.session {
+                self.conversation.loading_older = false;
+                if Some(session) == self.conversation.session {
                     self.notice = text;
                 }
             }
@@ -4353,7 +4435,7 @@ Reply with the numbered steps only; do not start working yet.";
                 self.composer.pending_model_save_inflight.remove(&session);
                 if let Err(error) = result {
                     self.composer.pending_model_saves.insert(session.clone());
-                    if self.session.as_ref() == Some(&session) {
+                    if self.conversation.session.as_ref() == Some(&session) {
                         self.notice_error(format!(
                             "Pending model could not be saved \u{b7} {error}"
                         ));
@@ -4374,7 +4456,7 @@ Reply with the numbered steps only; do not start working yet.";
                     }
                     Ok(None) => {}
                     Err(error) => {
-                        if self.session.as_ref() == Some(&session) {
+                        if self.conversation.session.as_ref() == Some(&session) {
                             self.notice_error(format!(
                                 "Stored pending model could not be loaded \u{b7} {error}"
                             ));
@@ -4386,7 +4468,7 @@ Reply with the numbered steps only; do not start working yet.";
                 if result.is_ok() {
                     self.evict_saved_draft(&session);
                 }
-                if self.session.as_ref() == Some(&session) {
+                if self.conversation.session.as_ref() == Some(&session) {
                     if let Err(error) = result {
                         self.notice_error(format!("Draft could not be saved · {error}"));
                     }

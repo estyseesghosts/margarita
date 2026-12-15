@@ -177,6 +177,7 @@ async fn mid_turn_model_and_effort_defer_until_the_next_message() {
         loop {
             app.refresh(&mut service, server).await;
             if app
+                .conversation
                 .snapshot
                 .as_ref()
                 .and_then(|snapshot| snapshot.active.as_ref())
@@ -231,6 +232,7 @@ async fn mid_turn_model_and_effort_defer_until_the_next_message() {
             app.refresh(&mut service, server).await;
             // A session not yet listed counts as still working.
             let working = app
+                .conversation
                 .snapshot
                 .as_ref()
                 .and_then(|snapshot| snapshot.sessions.iter().find(|item| item.key == session))
@@ -326,6 +328,7 @@ async fn mid_turn_steer_leaves_the_deferred_model_pending() {
         loop {
             app.refresh(&mut service, server).await;
             if app
+                .conversation
                 .snapshot
                 .as_ref()
                 .and_then(|snapshot| snapshot.active.as_ref())
@@ -465,6 +468,7 @@ async fn ctrl_shift_tab_cycles_permissions_and_shift_tab_still_cycles_the_agent(
         loop {
             app.refresh(&mut service, server).await;
             if app
+                .conversation
                 .snapshot
                 .as_ref()
                 .and_then(|snapshot| snapshot.active.as_ref())
@@ -641,6 +645,7 @@ async fn open_rewind_picker(
             daemon.broadcast_state(SESSION_ID, idle_state());
             app.refresh(service, server).await;
             let loaded = app
+                .conversation
                 .snapshot
                 .as_ref()
                 .and_then(|snapshot| snapshot.active.as_ref())
@@ -839,13 +844,13 @@ async fn conversation_only_rewind_stages_and_forks_on_amaretto() {
     // Fork landing is parked and lands from refresh, not inline.
     for _ in 0..100 {
         app.refresh(&mut service, server).await;
-        if app.session.as_ref() != Some(&session) {
+        if app.conversation.session.as_ref() != Some(&session) {
             break;
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     assert_ne!(
-        app.session.as_ref(),
+        app.conversation.session.as_ref(),
         Some(&session),
         "a conversation-only rewind lands in the fork (notice: {})",
         app.notice.text

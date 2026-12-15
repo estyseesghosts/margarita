@@ -129,6 +129,7 @@ impl App {
     fn queue_visible(&self, snapshot: &ServerSnapshot, projection: &QueueProjection) -> bool {
         Self::queue_shown(snapshot, projection)
             && self
+                .conversation
                 .snapshot
                 .as_ref()
                 .is_some_and(|visible| Self::queue_shown(visible, projection))
@@ -136,7 +137,8 @@ impl App {
 
     pub(super) fn open_queue(&mut self) {
         let shown = self.queue_projection().is_some_and(|(_, projection)| {
-            self.snapshot
+            self.conversation
+                .snapshot
                 .as_ref()
                 .is_some_and(|snapshot| Self::queue_shown(snapshot, &projection))
         });
@@ -158,8 +160,8 @@ impl App {
 
     /// The queue of the open session from whichever authority publishes it.
     pub(super) fn queue_projection(&self) -> Option<(SessionKey, QueueProjection)> {
-        let session = self.session.clone()?;
-        let snapshot = self.snapshot.as_deref()?;
+        let session = self.conversation.session.clone()?;
+        let snapshot = self.conversation.snapshot.as_deref()?;
         QueueProjection::for_session(snapshot, &session).map(|projection| (session, projection))
     }
 
@@ -175,7 +177,7 @@ impl App {
             }
             return Ok(());
         }
-        let Some(session) = self.session.clone() else {
+        let Some(session) = self.conversation.session.clone() else {
             return Ok(());
         };
         let Some(snapshot) = service.snapshot(session.server()) else {
@@ -349,7 +351,7 @@ impl App {
     }
 
     fn queue_view(&self, service: &ClientService) -> Option<(SessionKey, Arc<ServerSnapshot>)> {
-        let session = self.session.clone()?;
+        let session = self.conversation.session.clone()?;
         let snapshot = service.snapshot(session.server())?;
         Some((session, snapshot))
     }

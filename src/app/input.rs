@@ -179,17 +179,18 @@ impl App {
             return Ok(());
         }
         if key.code == KeyCode::F(2) {
-            self.initial = None;
+            self.conversation.initial = None;
             self.fresh = false;
             let _ = service.coordinator_mut().invalidate_navigation();
-            self.route = if matches!(self.route, Route::Overview) && self.session.is_some() {
-                Route::Conversation
-            } else {
-                if let Some(session) = &self.session {
-                    self.overview.select_session(session);
-                }
-                Route::Overview
-            };
+            self.route =
+                if matches!(self.route, Route::Overview) && self.conversation.session.is_some() {
+                    Route::Conversation
+                } else {
+                    if let Some(session) = &self.conversation.session {
+                        self.overview.select_session(session);
+                    }
+                    Route::Overview
+                };
             return Ok(());
         }
         if matches!(self.route, Route::Overview) {
@@ -277,7 +278,10 @@ impl App {
             self.cycle_agent(service, effects, if backwards { -1 } else { 1 })?;
             return Ok(());
         }
-        if self.changes_open && key.code == KeyCode::Tab && self.transcript_area.width > 0 {
+        if self.changes_open
+            && key.code == KeyCode::Tab
+            && self.conversation.transcript_area.width > 0
+        {
             self.changes_focused = !self.changes_focused;
             return Ok(());
         }
@@ -309,8 +313,10 @@ impl App {
             // never swallowed: it is the first character of a prompt.
             KeyCode::Enter
                 if modifiers.is_empty()
-                    && self.composer.draft_is_empty(self.session.as_ref())
-                    && self.transcript.toggle_focused() => {}
+                    && self
+                        .composer
+                        .draft_is_empty(self.conversation.session.as_ref())
+                    && self.conversation.transcript.toggle_focused() => {}
             // Reference keymap `composer.steer`: F6, Ctrl+Enter and Alt+Enter.
             // An empty composer steers the next queued prompt instead.
             KeyCode::Enter if modifiers.intersects(KeyModifiers::ALT | KeyModifiers::CONTROL) => {
@@ -323,7 +329,7 @@ impl App {
                 if modifiers.is_empty()
                     && self
                         .composer
-                        .draft_ends_with_backslash(self.session.as_ref()) =>
+                        .draft_ends_with_backslash(self.conversation.session.as_ref()) =>
             {
                 self.edit(service, |editor| {
                     editor.backspace();
@@ -345,16 +351,19 @@ impl App {
                     .session_activity()
                     .is_some_and(SessionActivity::is_working)
                 {
-                    if let Some(session) = self.session.clone() {
-                        if self.parent.is_some() {
+                    if let Some(session) = self.conversation.session.clone() {
+                        if self.conversation.parent.is_some() {
                             Self::stop_viewed_child(service, effects, session)?;
                         } else {
                             self.interrupt(service, effects, session)?;
                         }
                     }
-                } else if self.parent.is_some() {
+                } else if self.conversation.parent.is_some() {
                     self.return_to_parent(service).await?;
-                } else if !self.composer.draft_is_empty(self.session.as_ref()) {
+                } else if !self
+                    .composer
+                    .draft_is_empty(self.conversation.session.as_ref())
+                {
                     // Double Esc clears the draft; the first press only arms.
                     let armed = self
                         .composer
@@ -391,12 +400,13 @@ impl App {
             KeyCode::Left
                 if modifiers.is_empty()
                     && self
+                        .conversation
                         .session
                         .as_ref()
                         .and_then(|session| self.composer.drafts.get(session))
                         .is_none_or(|draft| draft.editor.text().is_empty()) =>
             {
-                if let Some(session) = &self.session {
+                if let Some(session) = &self.conversation.session {
                     self.overview.select_session(session);
                 }
                 self.route = Route::Overview;
@@ -420,8 +430,11 @@ impl App {
             // the first/last visual row do they walk history.
             KeyCode::Up | KeyCode::Down
                 if modifiers.is_empty()
-                    && !self.composer.draft_is_empty(self.session.as_ref())
+                    && !self
+                        .composer
+                        .draft_is_empty(self.conversation.session.as_ref())
                     && self
+                        .conversation
                         .session
                         .as_ref()
                         .and_then(|session| self.composer.drafts.get_mut(session))
@@ -434,19 +447,23 @@ impl App {
             // Reference keymap: Ctrl+Up/Down select transcript items; plain
             // Up/Down and Ctrl+P/N walk prompt history.
             KeyCode::Up | KeyCode::Down if modifiers.contains(KeyModifiers::CONTROL) => {
-                let area = self.transcript_area;
+                let area = self.conversation.transcript_area;
                 let step = if key.code == KeyCode::Up {
                     FocusStep::Previous
                 } else {
                     FocusStep::Next
                 };
-                self.transcript.move_focus(step, area.width, area.height);
+                self.conversation
+                    .transcript
+                    .move_focus(step, area.width, area.height);
             }
             // ↓ on an empty draft focuses the agent list (C3-04), replacing
             // the old ↓ jobs panel. ↓ browsing history forwards history.
             KeyCode::Down
                 if modifiers.is_empty()
-                    && self.composer.draft_is_empty(self.session.as_ref())
+                    && self
+                        .composer
+                        .draft_is_empty(self.conversation.session.as_ref())
                     && !self.agent_rows().is_empty() =>
             {
                 self.refresh_jobs();
@@ -459,7 +476,9 @@ impl App {
             // newest queued prompt, and walks history when nothing is queued.
             KeyCode::Up
                 if modifiers.is_empty()
-                    && self.composer.draft_is_empty(self.session.as_ref())
+                    && self
+                        .composer
+                        .draft_is_empty(self.conversation.session.as_ref())
                     && self.recall_newest_queued(service, effects)? => {}
             KeyCode::Up | KeyCode::Down if modifiers.is_empty() => {
                 self.history(key.code == KeyCode::Up).await?;
@@ -467,11 +486,14 @@ impl App {
             KeyCode::Char('p' | 'n') if modifiers == KeyModifiers::CONTROL => {
                 self.history(key.code == KeyCode::Char('p')).await?;
             }
-            KeyCode::F(8) => self.transcript.toggle_top(),
+            KeyCode::F(8) => self.conversation.transcript.toggle_top(),
             KeyCode::F(10) => self.open_catalog(CatalogKind::Model)?,
             KeyCode::F(11) => self.open_catalog(CatalogKind::Agent)?,
             KeyCode::Char('?')
-                if modifiers.is_empty() && self.composer.draft_is_empty(self.session.as_ref()) =>
+                if modifiers.is_empty()
+                    && self
+                        .composer
+                        .draft_is_empty(self.conversation.session.as_ref()) =>
             {
                 self.open_help();
             }
@@ -483,17 +505,16 @@ impl App {
             }
             KeyCode::F(12) => self.open_jobs(),
             KeyCode::F(4)
-                if self
-                    .session
-                    .as_ref()
-                    .is_none_or(|session| !self.interaction_pending.contains(session)) =>
+                if self.conversation.session.as_ref().is_none_or(|session| {
+                    !self.permissions.interaction_pending.contains(session)
+                }) =>
             {
                 // The picker lists the requests of the displayed session's
                 // tree, including dismissed ones. Other trees stay out.
                 self.open_requests();
             }
             KeyCode::PageUp if modifiers.contains(KeyModifiers::CONTROL) => {
-                if let Some(session) = self.session.clone() {
+                if let Some(session) = self.conversation.session.clone() {
                     if self.session_history_error().is_some() {
                         // A failed tail load has no older-page cursor to
                         // walk: this same key retries the history tail.
@@ -530,19 +551,21 @@ impl App {
                 }
             }
             KeyCode::PageUp | KeyCode::PageDown => {
-                let area = self.transcript_area;
+                let area = self.conversation.transcript_area;
                 let page = i64::from(area.height.saturating_sub(1).max(1));
                 let rows = if key.code == KeyCode::PageUp {
                     page
                 } else {
                     -page
                 };
-                self.selection = None;
-                self.transcript.scroll(rows, area.width, area.height);
+                self.conversation.selection = None;
+                self.conversation
+                    .transcript
+                    .scroll(rows, area.width, area.height);
                 self.maybe_load_older(service, effects)?;
             }
             KeyCode::End if modifiers.contains(KeyModifiers::CONTROL) => {
-                self.transcript.jump_to_tail()
+                self.conversation.transcript.jump_to_tail()
             }
             KeyCode::Char('a') if modifiers == KeyModifiers::CONTROL => {
                 self.move_cursor(Editor::home);
@@ -591,12 +614,14 @@ impl App {
             KeyCode::Char('[' | ']')
                 if modifiers.is_empty()
                     && self
+                        .conversation
                         .session
                         .as_ref()
                         .and_then(|session| self.composer.drafts.get(session))
                         .is_none_or(|draft| draft.editor.text().is_empty()) =>
             {
-                self.transcript
+                self.conversation
+                    .transcript
                     .page_children(if key.code == KeyCode::Char('[') {
                         -1
                     } else {
@@ -607,7 +632,7 @@ impl App {
                 if !ch.is_control()
                     && !modifiers.intersects(KeyModifiers::ALT | KeyModifiers::CONTROL) =>
             {
-                self.transcript.clear_focus();
+                self.conversation.transcript.clear_focus();
                 self.edit(service, |editor| editor.insert(ch.encode_utf8(&mut [0; 4])));
             }
             _ => {}
