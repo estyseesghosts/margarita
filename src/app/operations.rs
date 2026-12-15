@@ -373,7 +373,8 @@ impl App {
                             .map(|location| (location, session.server()));
                         self.fresh = true;
                         self.overview_focused = true;
-                        self.fresh_greeting = crate::welcome::greeting(&self.recent_greetings);
+                        self.fresh_greeting =
+                            margarita_ui::welcome::greeting(&self.recent_greetings);
                         self.route = Route::Overview;
                     }
                     LocalInvocation::Fork => {

@@ -105,7 +105,7 @@ pub fn rule(width: u16, glyph: char, color: Color) -> Line<'static> {
 /// Joins the non-empty parts with " · ", all in DIM.
 #[must_use]
 pub fn byline(parts: &[&str]) -> Line<'static> {
-    let style = Style::default().fg(margarita_ui::theme::DIM);
+    let style = Style::default().fg(crate::theme::DIM);
     let mut spans = Vec::new();
     for part in parts.iter().filter(|part| !part.is_empty()) {
         if !spans.is_empty() {
@@ -144,22 +144,18 @@ pub fn list_row(row: &Row<'_>, label_width: usize, width: usize) -> Line<'static
         )
     };
     let (prefix_style, label_style, detail_style) = if !row.enabled {
-        let dim = Style::default().fg(margarita_ui::theme::DIM);
+        let dim = Style::default().fg(crate::theme::DIM);
         (dim, dim, dim)
     } else if row.selected {
         let selected = Style::default()
-            .fg(margarita_ui::theme::SELECTION)
+            .fg(crate::theme::SELECTION)
             .add_modifier(Modifier::BOLD);
-        (
-            selected,
-            selected,
-            Style::default().fg(margarita_ui::theme::DIM),
-        )
+        (selected, selected, Style::default().fg(crate::theme::DIM))
     } else {
         (
-            Style::default().fg(margarita_ui::theme::TEXT),
-            Style::default().fg(margarita_ui::theme::TEXT),
-            Style::default().fg(margarita_ui::theme::DIM),
+            Style::default().fg(crate::theme::TEXT),
+            Style::default().fg(crate::theme::TEXT),
+            Style::default().fg(crate::theme::DIM),
         )
     };
     let mut spans = vec![
@@ -237,11 +233,8 @@ pub fn key_value(key: &str, value: &str, key_width: usize) -> Line<'static> {
         format!("{}{}", key, " ".repeat(key_width - key.width()))
     };
     Line::from(vec![
-        Span::styled(key_column, Style::default().fg(margarita_ui::theme::DIM)),
-        Span::styled(
-            value.to_owned(),
-            Style::default().fg(margarita_ui::theme::TEXT),
-        ),
+        Span::styled(key_column, Style::default().fg(crate::theme::DIM)),
+        Span::styled(value.to_owned(), Style::default().fg(crate::theme::TEXT)),
     ])
 }
 
@@ -327,21 +320,18 @@ mod tests {
 
     #[test]
     fn rule_repeats_the_glyph_to_the_width() {
-        let line = rule(5, '▔', margarita_ui::theme::PERMISSION);
+        let line = rule(5, '▔', crate::theme::PERMISSION);
         assert_eq!(text(&line), "▔▔▔▔▔");
-        assert_eq!(
-            line.spans[0].style.fg,
-            Some(margarita_ui::theme::PERMISSION)
-        );
-        assert_eq!(text(&rule(0, '─', margarita_ui::theme::DIM)), "");
-        assert_eq!(text(&rule(3, '─', margarita_ui::theme::DIM)), "───");
+        assert_eq!(line.spans[0].style.fg, Some(crate::theme::PERMISSION));
+        assert_eq!(text(&rule(0, '─', crate::theme::DIM)), "");
+        assert_eq!(text(&rule(3, '─', crate::theme::DIM)), "───");
         // Wide glyphs are never split: floor(5/2) copies, 4 cells.
-        let wide = rule(5, '界', margarita_ui::theme::DIM);
+        let wide = rule(5, '界', crate::theme::DIM);
         assert_eq!(text(&wide), "界界");
         assert_eq!(text(&wide).width(), 4);
-        assert_eq!(text(&rule(1, '界', margarita_ui::theme::DIM)), "");
+        assert_eq!(text(&rule(1, '界', crate::theme::DIM)), "");
         // Zero-width glyphs paint nothing instead of a long invisible string.
-        assert_eq!(text(&rule(5, '\u{200b}', margarita_ui::theme::DIM)), "");
+        assert_eq!(text(&rule(5, '\u{200b}', crate::theme::DIM)), "");
     }
 
     #[test]
@@ -349,12 +339,7 @@ mod tests {
         let line = byline(&["↑/↓ to select", "", "esc to close"]);
         assert_eq!(text(&line), "↑/↓ to select · esc to close");
         for span in &line.spans {
-            assert_eq!(
-                span.style.fg,
-                Some(margarita_ui::theme::DIM),
-                "{}",
-                span.content
-            );
+            assert_eq!(span.style.fg, Some(crate::theme::DIM), "{}", span.content);
         }
         assert_eq!(text(&byline(&[])), "");
         assert_eq!(text(&byline(&["", ""])), "");
@@ -372,7 +357,7 @@ mod tests {
         let line = list_row(&selected, 10, 40);
         assert_eq!(text(&line), "❯ model-a      provider");
         let label_span = &line.spans[1];
-        assert_eq!(label_span.style.fg, Some(margarita_ui::theme::SELECTION));
+        assert_eq!(label_span.style.fg, Some(crate::theme::SELECTION));
         assert!(label_span.style.add_modifier.contains(Modifier::BOLD));
 
         let plain = Row {
@@ -391,12 +376,7 @@ mod tests {
         };
         let line = list_row(&disabled, 10, 40);
         for span in &line.spans {
-            assert_eq!(
-                span.style.fg,
-                Some(margarita_ui::theme::DIM),
-                "{}",
-                span.content
-            );
+            assert_eq!(span.style.fg, Some(crate::theme::DIM), "{}", span.content);
         }
 
         // Clipping never exceeds the width and never splits a wide char.
@@ -428,8 +408,8 @@ mod tests {
     fn key_value_pads_the_key_column() {
         let line = key_value("Model", "opus", 10);
         assert_eq!(text(&line), "Model     opus");
-        assert_eq!(line.spans[0].style.fg, Some(margarita_ui::theme::DIM));
-        assert_eq!(line.spans[1].style.fg, Some(margarita_ui::theme::TEXT));
+        assert_eq!(line.spans[0].style.fg, Some(crate::theme::DIM));
+        assert_eq!(line.spans[1].style.fg, Some(crate::theme::TEXT));
         assert_eq!(text(&key_value("LongerKey", "v", 4)), "Lon…v");
         assert_eq!(text(&key_value("界", "v", 4)), "界  v");
     }

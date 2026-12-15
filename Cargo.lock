@@ -1466,6 +1466,7 @@ dependencies = [
  "harness-api",
  "identity",
  "interactions",
+ "margarita-transcript",
  "margarita-ui",
  "platform-api",
  "presentation",
@@ -1488,9 +1489,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "margarita-transcript"
+version = "0.2.2"
+dependencies = [
+ "harness-api",
+ "identity",
+ "margarita-ui",
+ "presentation",
+ "projection",
+ "pulldown-cmark",
+ "ratatui",
+ "runtime",
+ "serde_json",
+ "unicode-segmentation",
+ "unicode-width",
+ "uuid",
+]
+
+[[package]]
 name = "margarita-ui"
 version = "0.2.2"
 dependencies = [
+ "fastrand",
+ "harness-api",
  "projection",
  "ratatui",
  "time",

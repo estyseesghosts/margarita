@@ -443,8 +443,8 @@ impl RewindView {
                 .unwrap_or(0)
                 .max(1);
             for (index, label) in labels.iter().enumerate() {
-                lines.push(crate::ui::list_row(
-                    &crate::ui::Row {
+                lines.push(margarita_ui::ui::list_row(
+                    &margarita_ui::ui::Row {
                         label,
                         detail: "",
                         selected: index == self.review.selected_index(),

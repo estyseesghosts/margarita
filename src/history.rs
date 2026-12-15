@@ -172,8 +172,8 @@ impl HistoryView {
             let sel_pos = shown.iter().position(|i| *i == self.selected).unwrap_or(0);
             for (pos, i) in shown.iter().enumerate() {
                 let label = crate::app::draw::safe_text(&self.entries[*i]);
-                lines.push(crate::ui::list_row(
-                    &crate::ui::Row {
+                lines.push(margarita_ui::ui::list_row(
+                    &margarita_ui::ui::Row {
                         label: &label,
                         detail: "",
                         selected: pos == sel_pos,

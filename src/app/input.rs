@@ -20,7 +20,7 @@ use crate::catalog::CatalogKind;
 use crate::editor::Editor;
 use crate::rewind::RewindMode;
 use crate::service::ClientService;
-use crate::transcript::FocusStep;
+use margarita_transcript::FocusStep;
 
 use super::App;
 use super::Completion;

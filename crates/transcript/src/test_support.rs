@@ -28,9 +28,9 @@ use ratatui::Terminal;
 use runtime::ActiveConversation;
 use serde_json::Value;
 
-use crate::transcript::TranscriptView;
+use crate::TranscriptView;
 
-const CORPUS: &str = include_str!("../tests/fixtures/corpus.json");
+const CORPUS: &str = include_str!("../../../tests/fixtures/corpus.json");
 
 /// One canonical case, borrowed from the parsed corpus.
 #[derive(Clone, Copy)]
@@ -750,7 +750,7 @@ mod tests {
             loaded_only: false,
             stale: false,
         };
-        let usage_text = crate::usage::lines(&snapshot)
+        let usage_text = margarita_ui::usage::lines(&snapshot)
             .iter()
             .map(ToString::to_string)
             .collect::<Vec<_>>()

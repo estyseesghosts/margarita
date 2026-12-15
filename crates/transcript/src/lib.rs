@@ -2,6 +2,8 @@
 
 mod blocks;
 mod markdown;
+#[cfg(test)]
+mod test_support;
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -2265,7 +2267,7 @@ fn byte_of_char(source: &str, index: usize) -> usize {
 
 /// Display width of one extended grapheme cluster. A tab is handled by
 /// callers, which know the current column.
-pub(super) fn grapheme_width(grapheme: &str) -> usize {
+pub(crate) fn grapheme_width(grapheme: &str) -> usize {
     if grapheme == "\t" {
         return 0;
     }
@@ -2274,7 +2276,7 @@ pub(super) fn grapheme_width(grapheme: &str) -> usize {
 
 /// Display width of a whole string, expanding tabs to the next multiple
 /// of four columns from column zero.
-pub(super) fn display_width(text: &str) -> usize {
+pub(crate) fn display_width(text: &str) -> usize {
     display_width_at(text, 0)
 }
 
@@ -2296,7 +2298,7 @@ fn display_width_at(text: &str, start_column: usize) -> usize {
 /// room left by the spans before it, and spans past the budget drop out.
 /// The result never exceeds `width` unless a single span's first grapheme
 /// cannot fit at all, in which case it clips to the ellipsis.
-pub(super) fn fit_spans(spans: Vec<Span<'static>>, width: usize) -> Vec<Span<'static>> {
+pub(crate) fn fit_spans(spans: Vec<Span<'static>>, width: usize) -> Vec<Span<'static>> {
     let mut fitted: Vec<Span<'static>> = Vec::with_capacity(spans.len());
     let mut used = 0usize;
     for span in spans {
@@ -4873,8 +4875,8 @@ line two"
         }
         // C2-11 session header at 40 and 120 columns (via welcome::lines).
         for w in [40usize, 120] {
-            let header = crate::welcome::lines(
-                &crate::welcome::Facts {
+            let header = margarita_ui::welcome::lines(
+                &margarita_ui::welcome::Facts {
                     greeting: "hey!",
                     detail: "build · anthropic/claude#fast".to_owned(),
                     directory: "/work/margarita",

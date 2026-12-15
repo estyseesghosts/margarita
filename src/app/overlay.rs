@@ -17,7 +17,7 @@ use ratatui::text::Span;
 use ratatui::widgets::Clear;
 use ratatui::Frame;
 
-use crate::ui;
+use margarita_ui::ui;
 
 /// Line-list content: title/subtitle/hints plus prebuilt body lines.
 /// `scroll` is clamped in `paint_overlay` so the last row can show.

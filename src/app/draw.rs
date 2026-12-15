@@ -310,7 +310,7 @@ impl App {
         } else {
             rows
         };
-        let start = crate::ui::centred_window(selected, items.len(), content_rows);
+        let start = margarita_ui::ui::centred_window(selected, items.len(), content_rows);
         let label_width = items
             .iter()
             .map(|i| unicode_width::UnicodeWidthStr::width(i.label.as_str()))
@@ -600,7 +600,7 @@ impl App {
                     }
                     let right = right_parts.join(" · ");
                     let show_activity = width >= 60;
-                    let title_text = crate::ui::truncate_end(&safe_text(title), 24);
+                    let title_text = margarita_ui::ui::truncate_end(&safe_text(title), 24);
                     let title_pad = 24usize.saturating_sub(title_text.width());
                     let title_padded = format!("{title_text}{}", " ".repeat(title_pad));
                     let activity = if show_activity {
@@ -608,7 +608,7 @@ impl App {
                     } else {
                         String::new()
                     };
-                    let activity = crate::ui::truncate_end(
+                    let activity = margarita_ui::ui::truncate_end(
                         &safe_text(&activity),
                         width.saturating_sub(1 + 1 + 1 + 24 + 2),
                     );
@@ -816,7 +816,7 @@ impl App {
         let greeting = match self.session.clone() {
             Some(key) => {
                 if !self.greetings.contains_key(&key) {
-                    let pick = crate::welcome::greeting(&self.recent_greetings);
+                    let pick = margarita_ui::welcome::greeting(&self.recent_greetings);
                     self.recent_greetings.push(pick.clone());
                     if self.recent_greetings.len() > 8 {
                         self.recent_greetings.remove(0);
@@ -889,8 +889,8 @@ impl App {
             self.counters.welcome_rebuilds = self.counters.welcome_rebuilds.saturating_add(1);
         }
         let built: Arc<[Line<'static>]> = Arc::from(
-            crate::welcome::lines(
-                &crate::welcome::Facts {
+            margarita_ui::welcome::lines(
+                &margarita_ui::welcome::Facts {
                     greeting: &greeting,
                     detail: detail.clone(),
                     directory: &directory,
@@ -989,8 +989,8 @@ impl App {
             Route::Usage => {
                 let lines = match self.usage_now() {
                     Some(usage) => {
-                        let mut lines = crate::usage::lines(&usage);
-                        lines.extend(crate::usage::limit_lines(self.usage_limits_now()));
+                        let mut lines = margarita_ui::usage::lines(&usage);
+                        lines.extend(margarita_ui::usage::limit_lines(self.usage_limits_now()));
                         lines
                     }
                     None => vec![
@@ -1075,8 +1075,8 @@ impl App {
                     .unwrap_or(0)
                     .max(1);
                 for (index, entry) in p.entries.iter().enumerate() {
-                    lines.push(crate::ui::list_row(
-                        &crate::ui::Row {
+                    lines.push(margarita_ui::ui::list_row(
+                        &margarita_ui::ui::Row {
                             label: &entry.state,
                             detail: &entry.text,
                             selected: selected == Some(index),
@@ -1146,8 +1146,8 @@ impl App {
                     request.session.to_string()
                 };
                 let label = format!("{} · {}", request.kind.label(), request.title);
-                lines.push(crate::ui::list_row(
-                    &crate::ui::Row {
+                lines.push(margarita_ui::ui::list_row(
+                    &margarita_ui::ui::Row {
                         label: &label,
                         detail: &owner,
                         selected: index == selected,
@@ -1196,8 +1196,10 @@ impl App {
             String::new()
         };
         let subtitle_raw = format!("{}{child_suffix}", safe_text(&request.action));
-        let subtitle =
-            crate::ui::truncate_start(&subtitle_raw, usize::from(width).saturating_sub(24).max(8));
+        let subtitle = margarita_ui::ui::truncate_start(
+            &subtitle_raw,
+            usize::from(width).saturating_sub(24).max(8),
+        );
         // Body text: the request message and resources always paint;
         // a matching transcript diff preview follows below them, never
         // replaces them (the user approves the request, not the diff).
@@ -1468,8 +1470,8 @@ impl App {
                 crate::jobs::kind_word(&job.kind),
                 crate::jobs::status_label(&job.status)
             );
-            let mut line = crate::ui::list_row(
-                &crate::ui::Row {
+            let mut line = margarita_ui::ui::list_row(
+                &margarita_ui::ui::Row {
                     label: &label,
                     detail: &detail,
                     selected,
@@ -1616,7 +1618,7 @@ impl App {
             + 2;
         let mut lines: Vec<Line<'static>> = rows
             .iter()
-            .map(|(k, v)| crate::ui::key_value(k, v, key_width))
+            .map(|(k, v)| margarita_ui::ui::key_value(k, v, key_width))
             .collect();
         lines.push(Line::from(""));
         lines.push(
@@ -1633,7 +1635,7 @@ impl App {
                     .add_modifier(ratatui::style::Modifier::BOLD),
             );
             for diag in snapshot.diagnostics.iter() {
-                lines.push(crate::ui::key_value(
+                lines.push(margarita_ui::ui::key_value(
                     "Diagnostic",
                     &safe_text(&format!("{} · {}", diag.text, diag.at_ms)),
                     key_width,
@@ -1650,7 +1652,7 @@ impl App {
         snapshot: &runtime::ServerSnapshot,
         session: &identity::SessionKey,
     ) -> Vec<Line<'static>> {
-        let kv = |value: &str| crate::ui::key_value("MCP", value, 11);
+        let kv = |value: &str| margarita_ui::ui::key_value("MCP", value, 11);
         if let Some(reason) = snapshot
             .capabilities
             .state(harness_api::Feature::Mcp)
@@ -1707,7 +1709,7 @@ impl App {
                         harness_api::McpStatus::NeedsAuth { error } => ("needs auth", error),
                         _ => continue,
                     };
-                    lines.push(crate::ui::key_value(
+                    lines.push(margarita_ui::ui::key_value(
                         "",
                         &safe_text(&format!("{} · {state} · {}", server.name, reason)),
                         11,
@@ -1836,7 +1838,7 @@ impl App {
         // existing older-history key, retries the tail load below.
         let transcript = match self.session_history_error() {
             Some(error) if transcript.height > 2 => {
-                let text = crate::ui::truncate_end(
+                let text = margarita_ui::ui::truncate_end(
                     &format!(
                         "History failed to load · {} · Ctrl+Page Up to retry",
                         safe_text(&error)
@@ -2258,7 +2260,7 @@ impl App {
         let badge_width = badge.as_ref().map_or(0, |(text, _)| text.width());
         let notice_width = usize::from(inset.width);
         let allowed = notice_width.saturating_sub(badge_width);
-        let notice_text = crate::ui::truncate_end(&notice_text, allowed);
+        let notice_text = margarita_ui::ui::truncate_end(&notice_text, allowed);
         frame.render_widget(Line::from(notice_text).fg(tone), inset);
         if let Some((badge_text, active)) = badge {
             let colour = if active {
@@ -2524,7 +2526,7 @@ fn help_lines(rows: &[(String, String)], frame_width: u16) -> Vec<Line<'static>>
                 continue;
             };
             let cell = format!("{label} {desc}");
-            let clipped = crate::ui::truncate_end(&cell, w);
+            let clipped = margarita_ui::ui::truncate_end(&cell, w);
             let pad = w.saturating_sub(unicode_width::UnicodeWidthStr::width(clipped.as_str()));
             spans.push(Span::styled(
                 clipped,
@@ -2571,14 +2573,14 @@ fn prompt_box(frame: &mut Frame<'_>, area: Rect, title: Option<&str>, bash: Opti
     };
     // Top rule, with the session title cut into its right end (C3-01).
     frame.render_widget(
-        crate::ui::rule(area.width, '─', rule_color),
+        margarita_ui::ui::rule(area.width, '─', rule_color),
         Rect::new(area.x, area.y, area.width, 1),
     );
     if let Some(title) = title {
         if area.width >= 30 {
             let text = format!(
                 " {} ",
-                crate::ui::truncate_end(&safe_text(title), usize::from(area.width / 2))
+                margarita_ui::ui::truncate_end(&safe_text(title), usize::from(area.width / 2))
             );
             let title_cells = u32::try_from(text.width()).unwrap_or(u32::MAX) as u16;
             let x = area.x + area.width.saturating_sub(2).saturating_sub(title_cells);
@@ -2600,7 +2602,7 @@ fn prompt_box(frame: &mut Frame<'_>, area: Rect, title: Option<&str>, bash: Opti
     );
     if area.height >= 2 {
         frame.render_widget(
-            crate::ui::rule(area.width, '─', rule_color),
+            margarita_ui::ui::rule(area.width, '─', rule_color),
             Rect::new(area.x, area.y + area.height - 1, area.width, 1),
         );
     }
@@ -3906,7 +3908,9 @@ mod tests {
         assert_eq!(lines60.len(), 30);
         // Status keys DIM via ui::key_value (checked in ui tests + usage popup paint).
         assert_eq!(
-            crate::ui::key_value("Session", "x", 9).spans[0].style.fg,
+            margarita_ui::ui::key_value("Session", "x", 9).spans[0]
+                .style
+                .fg,
             Some(margarita_ui::theme::DIM)
         );
     }

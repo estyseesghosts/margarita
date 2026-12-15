@@ -7,3 +7,6 @@
 pub mod diff_view;
 pub mod theme;
 pub mod throbber;
+pub mod ui;
+pub mod usage;
+pub mod welcome;

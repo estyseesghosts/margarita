@@ -7,6 +7,8 @@ license = "MIT OR Apache-2.0"
 description = "Reusable terminal renderers and the palette for Margarita."
 
 [dependencies]
+fastrand = "2"
+harness-api = { workspace = true }
 projection = { workspace = true }
 ratatui = { workspace = true, features = ["std"] }
 time = { workspace = true }

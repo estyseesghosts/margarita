@@ -154,7 +154,8 @@ const SEPARATOR: &str = " · ";
 pub fn footer_segments(facts: &FooterFacts<'_>, width: u16) -> Vec<FooterSegment> {
     let mut candidates = Vec::new();
     if let Some(agent) = facts.agent {
-        let name = crate::ui::truncate_end(&crate::app::draw::safe_text(agent), usize::from(width));
+        let name =
+            margarita_ui::ui::truncate_end(&crate::app::draw::safe_text(agent), usize::from(width));
         if !name.is_empty() {
             candidates.push(Candidate {
                 segment: FooterSegment {
@@ -170,7 +171,7 @@ pub fn footer_segments(facts: &FooterFacts<'_>, width: u16) -> Vec<FooterSegment
     if let Some(permissions) = facts.permissions.filter(|value| !value.is_empty()) {
         // Truncate the composed segment, not the bare value: prefixing
         // after truncation made the segment wider than the whole row.
-        let text = crate::ui::truncate_end(
+        let text = margarita_ui::ui::truncate_end(
             &format!("permissions {}", crate::app::draw::safe_text(permissions)),
             usize::from(width),
         );
@@ -210,7 +211,7 @@ pub fn footer_segments(facts: &FooterFacts<'_>, width: u16) -> Vec<FooterSegment
         };
         candidates.push(Candidate {
             segment: FooterSegment {
-                text: crate::ui::truncate_end(&text, usize::from(width)),
+                text: margarita_ui::ui::truncate_end(&text, usize::from(width)),
                 role: SegmentRole::Model,
                 action: Some(FooterAction::ModelPicker),
             },
@@ -224,7 +225,7 @@ pub fn footer_segments(facts: &FooterFacts<'_>, width: u16) -> Vec<FooterSegment
     }
     candidates.push(Candidate {
         segment: FooterSegment {
-            text: crate::ui::truncate_end(&state, usize::from(width)),
+            text: margarita_ui::ui::truncate_end(&state, usize::from(width)),
             role: SegmentRole::State,
             action: Some(FooterAction::Status),
         },
@@ -275,7 +276,7 @@ pub fn footer_segments(facts: &FooterFacts<'_>, width: u16) -> Vec<FooterSegment
                 if remaining < usize::from(candidate.min_width) {
                     continue;
                 }
-                segment.text = crate::ui::truncate_end(&segment.text, remaining);
+                segment.text = margarita_ui::ui::truncate_end(&segment.text, remaining);
             }
         }
         let needed = segment.text.width() + separator;

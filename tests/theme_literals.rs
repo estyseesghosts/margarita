@@ -639,7 +639,7 @@ fn violations_in(source: &str, display: &str) -> Vec<String> {
 #[test]
 fn no_colour_literals_outside_theme_rs() {
     let mut files = Vec::new();
-    for root in ["src", "crates/ui/src"] {
+    for root in ["src", "crates/transcript/src", "crates/ui/src"] {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join(root);
         source_files(&root, &mut files);
     }

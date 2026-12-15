@@ -654,8 +654,8 @@ impl CatalogPicker {
                 let sel_pos = shown.iter().position(|i| Some(*i) == self.selected);
                 for (pos, i) in shown.iter().enumerate() {
                     let e = &self.entries[*i];
-                    lines.push(crate::ui::list_row(
-                        &crate::ui::Row {
+                    lines.push(margarita_ui::ui::list_row(
+                        &margarita_ui::ui::Row {
                             label: &e.label,
                             detail: &e.detail,
                             selected: sel_pos == Some(pos),

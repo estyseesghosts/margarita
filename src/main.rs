@@ -26,13 +26,6 @@ mod selection;
 mod service;
 mod session_overview;
 mod startup;
-#[cfg(test)]
-mod test_support;
-mod transcript;
-mod ui;
-mod usage;
-mod welcome;
-
 use std::collections::BTreeSet;
 use std::env;
 use std::fs;

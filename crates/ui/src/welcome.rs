@@ -7,7 +7,7 @@ use ratatui::style::Style;
 use ratatui::text::Line;
 use ratatui::text::Span;
 
-use margarita_ui::theme;
+use crate::theme;
 #[cfg(test)]
 use unicode_width::UnicodeWidthStr;
 
