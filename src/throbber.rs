@@ -188,7 +188,13 @@ pub fn compact_tokens(count: u64) -> String {
         return count.to_string();
     }
     if count < 1_000_000 {
-        return format!("{}k", trim_zero(count as f64 / 1000.0));
+        let thousands = count as f64 / 1000.0;
+        // 999.95k rounds to 1000.0k at one decimal; promote to 1M
+        // instead of showing the meaningless 1000k.
+        if format!("{thousands:.1}") == "1000.0" {
+            return "1M".to_owned();
+        }
+        return format!("{}k", trim_zero(thousands));
     }
     format!("{}M", trim_zero(count as f64 / 1_000_000.0))
 }
@@ -448,6 +454,13 @@ mod tests {
         assert_eq!(compact_tokens(950), "950");
         assert_eq!(compact_tokens(63_600), "63.6k");
         assert_eq!(compact_tokens(1_200_000), "1.2M");
+        assert_eq!(compact_tokens(999_949), "999.9k");
+        assert_eq!(
+            compact_tokens(999_950),
+            "1M",
+            "rounded-up thousands promote to millions"
+        );
+        assert_eq!(compact_tokens(999_999), "1M");
 
         let first = describe(&running(), NOW, 80);
         let second = describe(&running(), NOW, 80);
