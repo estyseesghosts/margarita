@@ -79,9 +79,11 @@ impl Fixture {
                 items.push(Arc::new(build_item(&expanded, &session, items.len())));
             }
         }
-        let mut usage = projection::usage::MessageUsage::default();
-        usage.compactions = compactions;
-        usage.since_compaction = since_compaction;
+        let usage = projection::usage::MessageUsage {
+            compactions,
+            since_compaction,
+            ..Default::default()
+        };
         ActiveConversation {
             target: OperationTarget::new(
                 session.clone(),
