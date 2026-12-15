@@ -105,6 +105,14 @@ pub async fn export(
     Ok(messages)
 }
 
+fn destination_exists(path: &Path) -> Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error).with_context(|| format!("inspect {}", path.display())),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::export_timeout_message;
@@ -115,13 +123,5 @@ mod tests {
         assert!(message.contains("120s"), "{message}");
         assert!(message.contains("uncertain"), "{message}");
         assert!(message.contains("may still finish"), "{message}");
-    }
-}
-
-fn destination_exists(path: &Path) -> Result<bool> {
-    match fs::symlink_metadata(path) {
-        Ok(_) => Ok(true),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(error).with_context(|| format!("inspect {}", path.display())),
     }
 }

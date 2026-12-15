@@ -78,6 +78,9 @@ pub(crate) fn key(scope: DefaultScope, server: ServerId, location: &str) -> Stri
 }
 
 /// Reads a pin, including records from before revisions were stored.
+/// Test-only since the new-session path moved to decode_for_new_session,
+/// which keeps corruption distinct from absence.
+#[cfg(test)]
 pub(crate) fn decode(stored: Option<&str>) -> Option<SessionPreference> {
     stored
         .and_then(PinRecord::decode)

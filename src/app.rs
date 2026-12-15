@@ -1891,22 +1891,25 @@ impl App {
                         }
                     }
                 }
-                (SettlingKind::GoalChange { restore }, Some(session)) => {
-                    if let Some(restore) = restore {
-                        // Put the eagerly cleared command back, exactly as
-                        // the goal completion restores it on failure.
-                        if let Some(draft) = self.drafts.get_mut(session) {
-                            let joined = if draft.editor.text().is_empty() {
-                                restore
-                            } else {
-                                format!("{}\n{restore}", draft.editor.text())
-                            };
-                            draft.editor.set_text(joined);
-                            draft.history = None;
-                            draft.revision = draft.revision.wrapping_add(1);
-                        }
-                        self.schedule_draft_save(session.clone());
+                (
+                    SettlingKind::GoalChange {
+                        restore: Some(restore),
+                    },
+                    Some(session),
+                ) => {
+                    // Put the eagerly cleared command back, exactly as
+                    // the goal completion restores it on failure.
+                    if let Some(draft) = self.drafts.get_mut(session) {
+                        let joined = if draft.editor.text().is_empty() {
+                            restore
+                        } else {
+                            format!("{}\n{restore}", draft.editor.text())
+                        };
+                        draft.editor.set_text(joined);
+                        draft.history = None;
+                        draft.revision = draft.revision.wrapping_add(1);
                     }
+                    self.schedule_draft_save(session.clone());
                 }
                 _ => {}
             }

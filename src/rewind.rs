@@ -332,7 +332,7 @@ impl RewindView {
             }
             crossterm::event::KeyCode::Char('o' | 'O')
                 if self.mode == RewindMode::Staged
-                    && self.conversation_only_offered
+                    && self.conversation_only_offered()
                     && self.staged.is_none()
                     && !self.staging() =>
             {
@@ -493,7 +493,7 @@ impl RewindView {
                             "↑/↓ to select turn".to_owned(),
                             "s to stage after preview".to_owned(),
                         ];
-                        if self.conversation_only_offered {
+                        if self.conversation_only_offered() {
                             hints.push("o conversation only".to_owned());
                         }
                         hints.push("esc to close".to_owned());
