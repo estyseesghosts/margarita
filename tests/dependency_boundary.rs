@@ -205,9 +205,8 @@ fn renderer_must_be_reachable_from_margarita_not_just_present() {
         ("other".to_owned(), vec!["renderer".to_owned()]),
         ("renderer".to_owned(), Vec::new()),
     ]);
-    assert_eq!(
-        reaches_named("app", "ratatui", &names, &graph).expect("complete graph"),
-        false,
+    assert!(
+        !reaches_named("app", "ratatui", &names, &graph).expect("complete graph"),
         "a renderer reachable only through another crate must not satisfy the check"
     );
 
@@ -216,8 +215,5 @@ fn renderer_must_be_reachable_from_margarita_not_just_present() {
         ("other".to_owned(), Vec::new()),
         ("renderer".to_owned(), Vec::new()),
     ]);
-    assert_eq!(
-        reaches_named("app", "ratatui", &names, &graph).expect("complete graph"),
-        true
-    );
+    assert!(reaches_named("app", "ratatui", &names, &graph).expect("complete graph"));
 }
