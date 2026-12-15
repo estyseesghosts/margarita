@@ -1,11 +1,19 @@
 //! C1-01 guard: every colour comes from `src/theme.rs` roles.
 //!
-//! Reads every `src/**/*.rs` file and fails if it finds `Color::Rgb(`,
-//! `Color::Indexed(` or any named `Color::` variant other than
-//! `Color::Reset` outside `src/theme.rs`. Lines inside a
-//! `#[cfg(test)] mod` are skipped by brace-depth tracking, so production
-//! code after a test module is still scanned.
+//! Reads every `src/**/*.rs` file and fails if it finds `Color::Rgb`,
+//! `Color::Indexed` or any named `Color::` variant other than
+//! `Color::Reset` outside `src/theme.rs`. The scan runs over the
+//! stripped code text (string literals and comments blanked out), so
+//! colour names inside strings or comments never count, and spacing
+//! around `::` or before `(` does not hide a literal. Aliases for
+//! `Color` itself (an import alias such as `Color as Colour`, a
+//! grouped `self as C`, or a `type C = Color;` alias) and variants
+//! imported by name are tracked, so an aliased literal is caught like
+//! a direct one. Lines inside a `#[cfg(test)] mod` are skipped by
+//! brace-depth tracking, so production code after a test module is
+//! still scanned.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::path::PathBuf;
 
@@ -217,6 +225,169 @@ fn attribute_carries_module(trimmed: &str) -> bool {
     trimmed.contains("] mod ") || trimmed.contains("]\tmod")
 }
 
+/// True for a variant that must come from \`src/theme.rs\`: every named
+/// variant plus the two data-carrying ones. \`Reset\` is allowed.
+fn is_forbidden_variant(name: &str) -> bool {
+    NAMED.contains(&name) || matches!(name, "Rgb" | "Indexed")
+}
+
+/// The canonical report text for a forbidden variant, whatever alias or
+/// spacing the source used.
+fn canonical_violation(variant: &str) -> String {
+    match variant {
+        "Rgb" => "Color::Rgb(".to_owned(),
+        "Indexed" => "Color::Indexed(".to_owned(),
+        other => format!("Color::{other}"),
+    }
+}
+
+/// Splits stripped code into identifier and punctuation tokens, dropping
+/// whitespace, so \`Color :: Rgb (\` and \`Color::Rgb(\` tokenise alike.
+fn tokenize(code: &str) -> Vec<String> {
+    let chars: Vec<char> = code.chars().collect();
+    let mut tokens = Vec::new();
+    let mut index = 0usize;
+    while index < chars.len() {
+        let ch = chars[index];
+        if ch.is_whitespace() {
+            index += 1;
+        } else if ch.is_ascii_alphabetic() || ch == '_' {
+            let start = index;
+            while index < chars.len()
+                && (chars[index].is_ascii_alphanumeric() || chars[index] == '_')
+            {
+                index += 1;
+            }
+            tokens.push(chars[start..index].iter().collect());
+        } else if ch == ':' && chars.get(index + 1) == Some(&':') {
+            tokens.push("::".to_owned());
+            index += 2;
+        } else if ch.is_ascii_digit() {
+            // Numbers carry no colour meaning; keep them out of identifiers.
+            while index < chars.len() && chars[index].is_ascii_alphanumeric() {
+                index += 1;
+            }
+        } else {
+            tokens.push(ch.to_string());
+            index += 1;
+        }
+    }
+    tokens
+}
+
+/// What one \`use\` line teaches the scan: \`Color\` aliases to track,
+/// variants imported by name (imported name -> canonical variant), and
+/// grouped variant imports, which are violations on the import line
+/// itself.
+#[derive(Default)]
+struct UseAliases {
+    type_aliases: BTreeSet<String>,
+    bare_variants: BTreeMap<String, String>,
+    imported_variants: Vec<String>,
+}
+
+fn parse_use_aliases(tokens: &[String]) -> UseAliases {
+    let mut found = UseAliases::default();
+    let Some(use_index) = tokens.iter().position(|token| token == "use") else {
+        return found;
+    };
+    let rest = &tokens[use_index + 1..];
+    let mut index = 0usize;
+    while index < rest.len() {
+        if rest[index] != "Color" {
+            index += 1;
+            continue;
+        }
+        match (rest.get(index + 1).map(String::as_str), rest.get(index + 2)) {
+            (Some("as"), Some(alias)) if is_identifier(alias) => {
+                found.type_aliases.insert(alias.clone());
+                index += 3;
+            }
+            (Some("::"), Some(open)) if open == "{" => {
+                let mut item: Vec<String> = Vec::new();
+                let mut cursor = index + 3;
+                while cursor < rest.len() && rest[cursor] != "}" {
+                    if rest[cursor] == "," {
+                        record_group_item(&item, &mut found);
+                        item.clear();
+                    } else {
+                        item.push(rest[cursor].clone());
+                    }
+                    cursor += 1;
+                }
+                record_group_item(&item, &mut found);
+                index = cursor + 1;
+            }
+            (Some("::"), Some(variant)) if is_forbidden_variant(variant) => {
+                let imported = match (rest.get(index + 3).map(String::as_str), rest.get(index + 4))
+                {
+                    (Some("as"), Some(alias)) if is_identifier(alias) => alias.clone(),
+                    _ => variant.clone(),
+                };
+                found.bare_variants.insert(imported, variant.clone());
+                index += 3;
+            }
+            _ => {
+                index += 1;
+            }
+        }
+    }
+    found
+}
+
+fn record_group_item(item: &[String], found: &mut UseAliases) {
+    if item.is_empty() {
+        return;
+    }
+    if item[0] == "self" {
+        if let Some(alias) = item
+            .iter()
+            .position(|token| token == "as")
+            .and_then(|at| item.get(at + 1))
+            .filter(|alias| is_identifier(alias))
+        {
+            found.type_aliases.insert(alias.clone());
+        }
+        return;
+    }
+    if is_forbidden_variant(&item[0]) {
+        let imported = item
+            .iter()
+            .position(|token| token == "as")
+            .and_then(|at| item.get(at + 1))
+            .filter(|alias| is_identifier(alias))
+            .cloned()
+            .unwrap_or_else(|| item[0].clone());
+        found.bare_variants.insert(imported, item[0].clone());
+        found.imported_variants.push(canonical_violation(&item[0]));
+    }
+}
+
+fn is_identifier(token: &str) -> bool {
+    token
+        .chars()
+        .next()
+        .is_some_and(|ch| ch.is_ascii_alphabetic() || ch == '_')
+}
+
+/// The \`Color\` alias declared by a \`type C = ...Color...;\` line, if any.
+fn type_alias_of(tokens: &[String]) -> Option<String> {
+    let type_index = tokens.iter().position(|token| token == "type")?;
+    let alias = tokens.get(type_index + 1)?;
+    if !is_identifier(alias) || tokens.get(type_index + 2).map(String::as_str) != Some("=") {
+        return None;
+    }
+    let rhs = &tokens[type_index + 3..];
+    let end = rhs
+        .iter()
+        .position(|token| token == ";")
+        .unwrap_or(rhs.len());
+    rhs[..end]
+        .iter()
+        .any(|token| token == "Color")
+        .then(|| alias.clone())
+}
+
 /// Finds colour literals outside `#[cfg(test)]` modules in one source text.
 /// The scan resumes at the line after a test module's closing brace, so
 /// production code between or after test modules is still checked.
@@ -227,6 +398,8 @@ fn violations_in(source: &str, display: &str) -> Vec<String> {
     let mut test_depth: Option<i64> = None;
     let mut pending_cfg_test = false;
     let mut pending_test_module = false;
+    let mut type_aliases: BTreeSet<String> = BTreeSet::from(["Color".to_owned()]);
+    let mut bare_variants: BTreeMap<String, String> = BTreeMap::new();
     for (index, line) in source.lines().enumerate() {
         let (code, events) = strip_line(line, &mut lex);
         let trimmed = code.trim();
@@ -292,14 +465,56 @@ fn violations_in(source: &str, display: &str) -> Vec<String> {
         if skip_line {
             continue;
         }
-        for needle in ["Color::Rgb(", "Color::Indexed("] {
-            if line.contains(needle) {
-                violations.push(format!("{}:{}: {needle}", display, index + 1));
+        // Scan the stripped code, never the raw line: literals and
+        // comments are blank in `code`, so they cannot produce (or
+        // hide) a violation. Tokenising also makes the scan blind to
+        // spacing around `::` and before `(`.
+        let tokens = tokenize(&code);
+        let is_use_line = tokens.first().map(String::as_str) == Some("use")
+            || tokens
+                .first()
+                .map(String::as_str)
+                .zip(tokens.get(1).map(String::as_str))
+                .is_some_and(|(first, second)| first == "pub" && second == "use");
+        let mut imported_here: Vec<String> = Vec::new();
+        if is_use_line {
+            let aliases = parse_use_aliases(&tokens);
+            type_aliases.extend(aliases.type_aliases);
+            bare_variants.extend(aliases.bare_variants);
+            imported_here = aliases.imported_variants;
+        } else if let Some(alias) = type_alias_of(&tokens) {
+            type_aliases.insert(alias);
+        }
+        let report = |violations: &mut Vec<String>, variant: &str| {
+            violations.push(format!(
+                "{}:{}: {}",
+                display,
+                index + 1,
+                canonical_violation(variant)
+            ));
+        };
+        for window in tokens.windows(3) {
+            if type_aliases.contains(&window[0])
+                && window[1] == "::"
+                && is_forbidden_variant(&window[2])
+            {
+                report(&mut violations, &window[2]);
             }
         }
-        for name in NAMED {
-            if line.contains(&format!("Color::{name}")) {
-                violations.push(format!("{}:{}: Color::{name}", display, index + 1));
+        for imported in &imported_here {
+            violations.push(format!("{}:{}: {}", display, index + 1, imported));
+        }
+        if !is_use_line {
+            for (position, token) in tokens.iter().enumerate() {
+                let Some(variant) = bare_variants.get(token) else {
+                    continue;
+                };
+                // A `::` or `.` directly before the name means the
+                // qualified scan above already judged this occurrence.
+                if position > 0 && (tokens[position - 1] == "::" || tokens[position - 1] == ".") {
+                    continue;
+                }
+                report(&mut violations, variant);
             }
         }
     }
@@ -368,6 +583,102 @@ mod tests {
             vec![
                 "synthetic.rs:3: Color::Green".to_owned(),
                 "synthetic.rs:5: Color::Rgb(".to_owned(),
+            ]
+        );
+    }
+
+    #[test]
+    fn colour_names_in_strings_and_comments_do_not_count() {
+        let source = concat!(
+            "const TEXT: &str = \"Color::Red Color::Rgb(1, 2, 3)\";\n",
+            "// Color::Blue in a comment\n",
+            "/* Color::Green */\n",
+            "const OTHER: &str = r#\"Color::Indexed(4)\"#;\n",
+            "let unrelated = MyColor::Red;\n",
+        );
+        assert_eq!(
+            violations_in(source, "synthetic.rs"),
+            Vec::<String>::new(),
+            "the scan must run on stripped code, not raw lines"
+        );
+    }
+
+    #[test]
+    fn spaced_colour_literals_are_found() {
+        let source = concat!(
+            "let a = Color::Rgb (1, 2, 3);\n",
+            "let b = Color :: Indexed (4);\n",
+            "let c = Color :: Red;\n",
+        );
+        assert_eq!(
+            violations_in(source, "synthetic.rs"),
+            vec![
+                "synthetic.rs:1: Color::Rgb(".to_owned(),
+                "synthetic.rs:2: Color::Indexed(".to_owned(),
+                "synthetic.rs:3: Color::Red".to_owned(),
+            ]
+        );
+    }
+
+    #[test]
+    fn aliased_colour_imports_are_found() {
+        let source = concat!(
+            "use ratatui::style::Color as Colour;\n",
+            "let a = Colour::Red;\n",
+            "let b = Colour :: Rgb (0, 0, 0);\n",
+            "let allowed = Colour::Reset;\n",
+        );
+        assert_eq!(
+            violations_in(source, "synthetic.rs"),
+            vec![
+                "synthetic.rs:2: Color::Red".to_owned(),
+                "synthetic.rs:3: Color::Rgb(".to_owned(),
+            ]
+        );
+    }
+
+    #[test]
+    fn grouped_and_bare_variant_imports_are_found() {
+        let source = concat!(
+            "use ratatui::style::Color::{self as C, Red as R, Blue};\n",
+            "let a = C::Green;\n",
+            "let b = R;\n",
+            "let c = Blue;\n",
+            "let allowed = C::Reset;\n",
+        );
+        assert_eq!(
+            violations_in(source, "synthetic.rs"),
+            vec![
+                "synthetic.rs:1: Color::Red".to_owned(),
+                "synthetic.rs:1: Color::Blue".to_owned(),
+                "synthetic.rs:2: Color::Green".to_owned(),
+                "synthetic.rs:3: Color::Red".to_owned(),
+                "synthetic.rs:4: Color::Blue".to_owned(),
+            ]
+        );
+
+        let source = concat!("use ratatui::style::Color::Yellow;\n", "let a = Yellow;\n",);
+        assert_eq!(
+            violations_in(source, "synthetic.rs"),
+            vec![
+                "synthetic.rs:1: Color::Yellow".to_owned(),
+                "synthetic.rs:2: Color::Yellow".to_owned(),
+            ]
+        );
+    }
+
+    #[test]
+    fn type_alias_for_colour_is_found() {
+        let source = concat!(
+            "type Shade = Color;\n",
+            "let a = Shade::Magenta;\n",
+            "let b = Shade :: Indexed (2);\n",
+        );
+        assert_eq!(
+            violations_in(source, "synthetic.rs"),
+            vec![
+                "synthetic.rs:2: Color::Magenta".to_owned(),
+                "synthetic.rs:3: Color::Indexed(".to_owned(),
             ]
         );
     }

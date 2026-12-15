@@ -12,7 +12,7 @@ use serde_json::json;
 fn help_and_version_do_not_open_state_or_require_a_terminal() {
     let root = tempfile::tempdir().expect("isolated startup state");
     let state = root.path().join("margarita");
-    for (flag, expected) in [("--help", "Usage: marg"), ("--version", "marg 0.")] {
+    for flag in ["--help", "--version"] {
         let output = Command::new(env!("CARGO_BIN_EXE_marg"))
             .arg(flag)
             .env("XDG_STATE_HOME", root.path())
@@ -24,9 +24,90 @@ fn help_and_version_do_not_open_state_or_require_a_terminal() {
             "{flag} failed: {:?}",
             output.stderr
         );
-        assert!(String::from_utf8_lossy(&output.stdout).starts_with(expected));
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        if flag == "--help" {
+            assert!(
+                stdout.starts_with("Usage: marg"),
+                "unexpected help: {stdout}"
+            );
+        } else {
+            // Pin the whole line, not a prefix: a truncated or padded
+            // version string must fail here.
+            assert_eq!(stdout, format!("marg {}\n", env!("CARGO_PKG_VERSION")));
+        }
         assert!(!state.exists(), "{flag} created application state");
     }
+}
+
+#[tokio::test]
+async fn print_refusal_for_unknown_resume_session_writes_no_stdout() {
+    let fake = FakeServer::start(FakeConfig {
+        sessions: vec![json!({
+            "id": "ses_other", "projectID": "prj_print", "agent": "build",
+            "model": {"id": "model", "providerID": "provider"},
+            "cost": 0, "tokens": {"input": 0, "output": 0, "reasoning": 0, "cache": {"read": 0, "write": 0}},
+            "time": {"created": 1.0, "updated": 3.0, "idle": 3.0},
+            "title": "Other session", "location": {"directory": "/srv/print"}, "outcome": "succeeded"
+        })],
+        models: vec![json!({
+            "providerID": "anthropic", "modelID": "claude-sonnet", "name": "Claude Sonnet",
+            "enabled": true, "limit": {"context": 200000}, "variants": [{"id": "high"}]
+        })],
+        ..FakeConfig::default()
+    })
+    .await
+    .expect("fake service");
+
+    let directory = tempfile::tempdir().expect("temporary state");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_marg"))
+        .args([
+            "--print",
+            "test prompt",
+            "--json",
+            "--allow-plaintext",
+            &fake.base_url(),
+            "/srv/print",
+            "ses_missing",
+        ])
+        .env("XDG_STATE_HOME", directory.path())
+        .env("MARGARITA_STATE_DIR", directory.path())
+        .env_remove("MARGARITA_PASSWORD")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("start Margarita without a terminal");
+    let exited = tokio::time::timeout(Duration::from_secs(15), async {
+        while child.try_wait().expect("poll Margarita").is_none() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    if exited.is_err() {
+        let _ = child.kill();
+    }
+    let output = child.wait_with_output().expect("collect output");
+    assert!(
+        !output.status.success(),
+        "an unknown resume session must be refused, stdout: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert!(
+        output.stdout.is_empty(),
+        "a refusal must not write a response (JSON or otherwise) to stdout: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("unavailable"),
+        "stderr should name the refusal: {stderr}"
+    );
+    let state = fake.state();
+    let state = state.lock().await;
+    assert!(
+        state.admitted_prompts.is_empty(),
+        "a refused print must not admit a prompt"
+    );
 }
 
 #[tokio::test]
