@@ -1,10 +1,10 @@
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod amaretto_defer_tests;
 mod compaction;
 pub(crate) mod draw;
 mod input;
 mod layout;
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod live_tests;
 mod operations;
 pub(crate) mod overlay;
@@ -11634,8 +11634,7 @@ mod tests {
         service.shutdown().await.expect("shut down fixture client");
     }
 
-    /// An app over the fake server with every capability unsupported,
-    /// the Amaretto shape for inbox, rewind and jobs.
+    /// An app over the fake server with every capability unsupported.
     async fn app_without_capabilities(service: &ClientService, session: SessionKey) -> super::App {
         let snapshot = service
             .ready_snapshot(session.server())
@@ -12009,7 +12008,7 @@ mod tests {
         unsupported.capabilities = runtime::Capabilities::default();
         assert!(
             App::queue_shown(&unsupported, &local),
-            "a published durable local queue stays visible with no inbox feature (the Codex and busy-Amaretto shape)"
+            "a published durable local queue stays visible with no inbox feature"
         );
         assert!(
             !App::queue_shown(&unsupported, &server),

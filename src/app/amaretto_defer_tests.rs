@@ -2,6 +2,13 @@
 //! the choice stays client-side while the turn runs, and reaches the daemon
 //! as `session.model.set` only when the next message is sent, ahead of that
 //! message.
+//!
+//! Windows waiver (2026-12-15, audit2 #41): every test here drives
+//! the fake daemon over a Unix-domain socket, and the Amaretto
+//! backend transport is Unix-only, so the whole module is gated to
+//! Unix at the top of this file. Windows therefore runs none of
+//! these tests. Revisit when fake-amaretto grows a Windows transport.
+#![cfg(unix)]
 
 use std::time::Duration;
 
@@ -211,7 +218,7 @@ async fn mid_turn_model_and_effort_defer_until_the_next_message() {
 
     // The turn closes; the next message is an ordinary send, so the
     // deferred choice goes out first. A message sent while the turn runs
-    // would steer into it (Amaretto has no inbox), which is not the next
+    // would steer into the running turn instead, which is not the next
     // user message this test is about.
     daemon.broadcast_event(
         SESSION_ID,
