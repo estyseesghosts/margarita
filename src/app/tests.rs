@@ -6398,8 +6398,8 @@ async fn modeled_initial_prompt_creates_one_session_and_sends_once() {
     let mut app = App::new(None, None);
     app.home = Some((location.clone(), server));
     app.new_choice_target = app.home.clone();
-    app.overview_project = Some((location.clone(), server));
-    app.overview_focused = true;
+    app.overview.project = Some((location.clone(), server));
+    app.overview.focused = true;
     app.screen.route = Route::Overview;
     service
         .coordinator_mut()
@@ -6513,8 +6513,8 @@ async fn unknown_create_with_a_concurrent_creation_opens_none_and_keeps_the_draf
     let mut app = App::new(None, None);
     app.home = Some((location.clone(), server));
     app.new_choice_target = app.home.clone();
-    app.overview_project = Some((location.clone(), server));
-    app.overview_focused = true;
+    app.overview.project = Some((location.clone(), server));
+    app.overview.focused = true;
     app.screen.route = Route::Overview;
     app.refresh(&mut service, server).await;
     service
@@ -6585,7 +6585,7 @@ async fn unknown_create_with_a_concurrent_creation_opens_none_and_keeps_the_draf
     assert!(app.pending_unknown_create.is_none());
     assert!(matches!(app.screen.route, Route::Overview));
     assert_eq!(
-        app.overview_editor.text(),
+        app.overview.editor.text(),
         "my prompt here",
         "the draft is kept"
     );
@@ -6790,8 +6790,8 @@ async fn unknown_create_lands_when_the_reconciled_listing_arrives() {
     let mut app = App::new(None, None);
     app.home = Some((location.clone(), server));
     app.new_choice_target = app.home.clone();
-    app.overview_project = Some((location.clone(), server));
-    app.overview_focused = true;
+    app.overview.project = Some((location.clone(), server));
+    app.overview.focused = true;
     app.screen.route = Route::Overview;
     app.refresh(&mut service, server).await;
     service
@@ -6854,7 +6854,7 @@ async fn unknown_create_lands_when_the_reconciled_listing_arrives() {
     // Identity from a listing alone is not proof: the prompt was
     // kept in the draft, never staged into the candidate.
     assert_eq!(
-        app.overview_editor.text(),
+        app.overview.editor.text(),
         "my prompt here",
         "the initial draft is kept, not sent"
     );
@@ -6904,7 +6904,7 @@ async fn delayed_new_catalogs_coalesce_and_keep_keys_responsive() {
     )
     .await
     .expect("keys are not blocked by the catalog read");
-    assert_eq!(app.overview_editor.text(), "x");
+    assert_eq!(app.overview.editor.text(), "x");
 
     gate.release.add_permits(1);
     let read = tokio::time::timeout(Duration::from_secs(5), effects.join_next())
@@ -7783,7 +7783,7 @@ async fn new_session_reads_follow_the_selected_host_and_restore_its_draft() {
     app.conversation.snapshot = service.snapshot(primary.server());
     app.sync_new_location(&service);
     app.edit_overview(|editor| editor.insert("primary draft"));
-    app.overview_project = Some((location, remote));
+    app.overview.project = Some((location, remote));
     let mut effects = JoinSet::new();
     app.drive_new_location(&service, &mut effects);
     app.drive_new_location(&service, &mut effects);
@@ -7799,21 +7799,21 @@ async fn new_session_reads_follow_the_selected_host_and_restore_its_draft() {
         app.new_snapshot.as_ref().map(|snapshot| snapshot.server),
         Some(remote)
     );
-    assert!(app.overview_editor.text().is_empty());
+    assert!(app.overview.editor.text().is_empty());
     app.edit_overview(|editor| editor.insert("remote draft"));
-    let remote_target = app.overview_project.take();
+    let remote_target = app.overview.project.take();
     app.sync_new_location(&service);
-    assert_eq!(app.overview_editor.text(), "primary draft");
+    assert_eq!(app.overview.editor.text(), "primary draft");
     let done = tokio::time::timeout(Duration::from_secs(5), effects.join_next())
         .await
         .expect("remote read settles")
         .expect("remote effect")
         .expect("remote effect succeeds");
     app.complete(&mut service, done).await;
-    assert_eq!(app.overview_editor.text(), "primary draft");
-    app.overview_project = remote_target;
+    assert_eq!(app.overview.editor.text(), "primary draft");
+    app.overview.project = remote_target;
     app.sync_new_location(&service);
-    assert_eq!(app.overview_editor.text(), "remote draft");
+    assert_eq!(app.overview.editor.text(), "remote draft");
     service.shutdown().await.expect("shut down fixture client");
 }
 

@@ -344,7 +344,7 @@ impl App {
                             .await?
                     }
                     LocalInvocation::Sessions => {
-                        self.overview.select_session(&session);
+                        self.overview.view.select_session(&session);
                         self.screen.route = Route::Overview;
                     }
                     LocalInvocation::Help => self.screen.open_help(),
@@ -366,14 +366,14 @@ impl App {
                     LocalInvocation::New => {
                         // A blank new session in this conversation's directory,
                         // created on the server with its first prompt.
-                        self.overview_project = self
+                        self.overview.project = self
                             .session_summary()
                             .and_then(|summary| {
                                 identity::LocationKey::try_new(summary.location.clone()).ok()
                             })
                             .map(|location| (location, session.server()));
                         self.screen.fresh = true;
-                        self.overview_focused = true;
+                        self.overview.focused = true;
                         self.fresh_greeting =
                             margarita_ui::welcome::greeting(&self.recent_greetings);
                         self.screen.route = Route::Overview;
@@ -1824,7 +1824,7 @@ impl App {
 
     /// The location and server a blank new session will be created at.
     pub(super) fn new_target(&self) -> Option<(LocationKey, ServerId)> {
-        self.overview_project.clone().or_else(|| self.home.clone())
+        self.overview.project.clone().or_else(|| self.home.clone())
     }
 
     /// Reads the blank session's starting agent and model once its server
@@ -1851,18 +1851,18 @@ impl App {
                 self.new_editors.insert(
                     previous,
                     NewEditor {
-                        editor: std::mem::take(&mut self.overview_editor),
-                        revision: std::mem::take(&mut self.overview_revision),
-                        literal: std::mem::take(&mut self.overview_literal),
+                        editor: std::mem::take(&mut self.overview.editor),
+                        revision: std::mem::take(&mut self.overview.revision),
+                        literal: std::mem::take(&mut self.overview.literal),
                     },
                 );
             }
             if let Some(target) = &target {
                 self.new_choice = self.new_choices.remove(target).unwrap_or_default();
                 if let Some(draft) = self.new_editors.remove(target) {
-                    self.overview_editor = draft.editor;
-                    self.overview_revision = draft.revision;
-                    self.overview_literal = draft.literal;
+                    self.overview.editor = draft.editor;
+                    self.overview.revision = draft.revision;
+                    self.overview.literal = draft.literal;
                 }
             }
             self.new_choice.seeded = false;
@@ -3686,12 +3686,12 @@ Reply with the numbered steps only; do not start working yet.";
                     {
                         Ok(()) => {
                             if self.new_choice_target.as_ref() == Some(&draft.target)
-                                && self.overview_revision == draft.revision
+                                && self.overview.revision == draft.revision
                             {
-                                self.overview_editor = Editor::new();
-                                self.overview_literal = false;
+                                self.overview.editor = Editor::new();
+                                self.overview.literal = false;
                             }
-                            self.overview_focused = false;
+                            self.overview.focused = false;
                         }
                         Err(error) => self.notice_error(error.to_string()),
                     }

@@ -1,0 +1,35 @@
+//! The session list view: its group/selection state, the prompt editor,
+//! and the captured project the list was read for.
+//!
+//! The revision and literal flags describe the editor text at the time it was
+//! submitted, so a listing that lands later can tell whether the reader has
+//! typed since.
+
+use identity::LocationKey;
+use identity::ServerId;
+
+use crate::editor::Editor;
+use crate::session_overview::SessionOverviewView;
+
+/// The session-overview screen.
+pub(crate) struct Overview {
+    pub(super) view: SessionOverviewView,
+    pub(super) editor: Editor,
+    pub(super) revision: u64,
+    pub(super) literal: bool,
+    pub(super) project: Option<(LocationKey, ServerId)>,
+    pub(super) focused: bool,
+}
+
+impl Overview {
+    pub(super) fn new(focused: bool) -> Self {
+        Self {
+            view: SessionOverviewView::new(),
+            editor: Editor::new(),
+            revision: 0,
+            literal: false,
+            project: None,
+            focused,
+        }
+    }
+}

@@ -11,6 +11,7 @@ mod layout;
 mod live_tests;
 mod operations;
 pub(crate) mod overlay;
+mod overview;
 mod permissions;
 mod persistence;
 mod queue;
@@ -73,7 +74,6 @@ use crate::question::QuestionAction;
 use crate::question::QuestionView;
 use crate::service::ClientService;
 use crate::session_overview::OverviewAction;
-use crate::session_overview::SessionOverviewView;
 use conversation::ParentConversation;
 use harness_api::ModelRef;
 use permissions::PendingInterrupt;
@@ -567,18 +567,13 @@ struct NewLocationDefaults {
 
 struct App {
     composer: composer::Composer,
+    overview: overview::Overview,
     screen: screen::Screen,
     conversation: conversation::Conversation,
     persistence: persistence::Persistence,
     permissions: permissions::Permissions,
     activity: activity::Activity,
     working_directory: String,
-    overview: SessionOverviewView,
-    overview_editor: Editor,
-    overview_revision: u64,
-    overview_literal: bool,
-    overview_project: Option<(LocationKey, ServerId)>,
-    overview_focused: bool,
     /// The agent and model a blank new session will start with: the last
     /// session's here (else on this server), or the server's own default
     /// when there is none. Changed with the usual keys before it exists.
@@ -908,9 +903,9 @@ where
         if let Some(session) = session {
             resumed_prompt = Some((session, prompt));
         } else {
-            app.overview_editor.set_text(prompt);
-            app.overview_literal = true;
-            app.overview_focused = true;
+            app.overview.editor.set_text(prompt);
+            app.overview.literal = true;
+            app.overview.focused = true;
             if let Err(error) = app
                 .overview_key(
                     service,
@@ -1251,12 +1246,6 @@ impl App {
         let fresh = initial.is_none();
         Self {
             working_directory: String::new(),
-            overview: SessionOverviewView::new(),
-            overview_editor: Editor::new(),
-            overview_revision: 0,
-            overview_literal: false,
-            overview_project: None,
-            overview_focused: fresh,
             new_choice: NewChoice::default(),
             new_choice_target: None,
             new_choices: BTreeMap::new(),
@@ -1283,6 +1272,7 @@ impl App {
             persistence: persistence::Persistence::new(storage),
             conversation: conversation::Conversation::new(),
             screen: screen::Screen::new(fresh),
+            overview: overview::Overview::new(fresh),
             composer: composer::Composer::new(),
             submitted: BTreeMap::new(),
             compaction_requests: BTreeSet::new(),
@@ -1317,10 +1307,11 @@ impl App {
         let overview_changed = service.coordinator_mut().refresh_overview();
         for snapshot in service.coordinator().servers().snapshots() {
             self.overview
+                .view
                 .note_server_now(snapshot.server, snapshot.server_now_ms);
         }
         if overview_changed {
-            self.overview.sync(service.coordinator().overview());
+            self.overview.view.sync(service.coordinator().overview());
         }
         let display_server = self
             .conversation
@@ -2158,7 +2149,7 @@ impl App {
                 self.edit(service, |editor| editor.insert(&text));
             }
             Route::Overview if !self.creating => {
-                self.overview_focused = true;
+                self.overview.focused = true;
                 self.edit_overview(|editor| editor.insert(&text));
             }
             Route::Question(question) => {
@@ -3029,20 +3020,21 @@ impl App {
             }
         }
         if key.code == KeyCode::Tab {
-            self.overview_focused = !self.overview_focused;
+            self.overview.focused = !self.overview.focused;
             return Ok(());
         }
         if self.creating {
             return Ok(());
         }
-        let send_prompt = self.overview_focused
+        let send_prompt = self.overview.focused
             && key.code == KeyCode::Enter
             && !key.modifiers.contains(KeyModifiers::SHIFT)
-            && !self.overview_editor.text().trim().is_empty();
+            && !self.overview.editor.text().trim().is_empty();
         if key.code == KeyCode::F(7) || send_prompt {
             self.conversation.initial = None;
             let (location, server) = self
-                .overview_project
+                .overview
+                .project
                 .as_ref()
                 .map_or((location, server), |(directory, owner)| (directory, *owner));
             anyhow::ensure!(
@@ -3055,9 +3047,9 @@ impl App {
             let agent = self.new_choice.agent.clone();
             let draft = send_prompt.then(|| NewDraft {
                 target: (location.clone(), server),
-                text: self.overview_editor.text().to_owned(),
-                revision: self.overview_revision,
-                literal: self.overview_literal,
+                text: self.overview.editor.text().to_owned(),
+                revision: self.overview.revision,
+                literal: self.overview.literal,
             });
             let prepared = service
                 .coordinator_mut()
@@ -3088,16 +3080,16 @@ impl App {
             );
             return Ok(());
         }
-        if self.overview_focused {
+        if self.overview.focused {
             match key.code {
                 // `← overview`: leave the blank new session for the list.
                 KeyCode::Left | KeyCode::Esc | KeyCode::Up
-                    if self.screen.fresh && self.overview_editor.text().is_empty() =>
+                    if self.screen.fresh && self.overview.editor.text().is_empty() =>
                 {
                     self.screen.fresh = false;
-                    self.overview_focused = false;
+                    self.overview.focused = false;
                 }
-                KeyCode::Esc | KeyCode::Up if !self.screen.fresh => self.overview_focused = false,
+                KeyCode::Esc | KeyCode::Up if !self.screen.fresh => self.overview.focused = false,
                 KeyCode::Enter if key.modifiers.contains(KeyModifiers::SHIFT) => {
                     self.edit_overview(|editor| editor.insert("\n"));
                 }
@@ -3108,16 +3100,16 @@ impl App {
                     self.edit_overview(Editor::delete);
                 }
                 KeyCode::Left => {
-                    self.overview_editor.move_left();
+                    self.overview.editor.move_left();
                 }
                 KeyCode::Right => {
-                    self.overview_editor.move_right();
+                    self.overview.editor.move_right();
                 }
                 KeyCode::Home => {
-                    self.overview_editor.home();
+                    self.overview.editor.home();
                 }
                 KeyCode::End => {
-                    self.overview_editor.end();
+                    self.overview.editor.end();
                 }
                 KeyCode::Char(character)
                     if !key
@@ -3135,17 +3127,18 @@ impl App {
                 .modifiers
                 .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
             {
-                self.overview_focused = true;
+                self.overview.focused = true;
                 self.edit_overview(|editor| editor.insert(character.encode_utf8(&mut [0; 4])));
             }
         } else {
-            match self.overview.handle_key(key) {
+            match self.overview.view.handle_key(key) {
                 OverviewAction::Moved
                     if matches!(key.code, KeyCode::Up | KeyCode::Down | KeyCode::Enter) =>
                 {
-                    if self.overview_editor.text().is_empty() {
-                        self.overview_project = self
+                    if self.overview.editor.text().is_empty() {
+                        self.overview.project = self
                             .overview
+                            .view
                             .selected_location()
                             .map(|(location, server)| (location.clone(), server));
                     }
@@ -3163,8 +3156,8 @@ impl App {
     }
 
     fn edit_overview(&mut self, edit: impl FnOnce(&mut Editor) -> bool) {
-        if edit(&mut self.overview_editor) {
-            self.overview_revision = self.overview_revision.wrapping_add(1);
+        if edit(&mut self.overview.editor) {
+            self.overview.revision = self.overview.revision.wrapping_add(1);
         }
     }
 

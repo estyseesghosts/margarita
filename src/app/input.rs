@@ -198,7 +198,7 @@ impl App {
                 Route::Conversation
             } else {
                 if let Some(session) = &self.conversation.session {
-                    self.overview.select_session(session);
+                    self.overview.view.select_session(session);
                 }
                 Route::Overview
             };
@@ -418,7 +418,7 @@ impl App {
                         .is_none_or(|draft| draft.editor.text().is_empty()) =>
             {
                 if let Some(session) = &self.conversation.session {
-                    self.overview.select_session(session);
+                    self.overview.view.select_session(session);
                 }
                 self.screen.route = Route::Overview;
             }

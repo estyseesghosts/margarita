@@ -204,8 +204,8 @@ impl App {
             cursor_row: row,
             cursor_column: column,
         } = composer_lines(
-            self.overview_editor.text(),
-            self.overview_editor.cursor(),
+            self.overview.editor.text(),
+            self.overview.editor.cursor(),
             usize::from(width),
         );
         let rows = lines.len().min(usize::from((area.height / 4).max(1))) as u16;
@@ -225,20 +225,23 @@ impl App {
             );
             super::overlay::paint_lines(frame, inset, &header, 0);
         } else {
-            self.overview.render(frame, list, !self.overview_focused);
+            self.overview
+                .view
+                .render(frame, list, !self.overview.focused);
         }
         self.render_notice(frame, notice, self.agent_list_visible());
         let inner = prompt_box(frame, composer, None, None);
         let location = self
-            .overview_project
+            .overview
+            .project
             .as_ref()
             .map_or(self.working_directory.as_str(), |(location, _)| {
                 location.as_str()
             });
         let directory = directory_name(location);
-        let overview_marker = if self.overview_editor.text().starts_with('!') {
+        let overview_marker = if self.overview.editor.text().starts_with('!') {
             Span::styled("!", Style::default().fg(margarita_ui::theme::SHELL))
-        } else if self.overview_focused {
+        } else if self.overview.focused {
             Span::styled(
                 "❯",
                 Style::default()
@@ -264,7 +267,7 @@ impl App {
             return;
         }
         let offset = row.saturating_sub(usize::from(input.height.saturating_sub(1)));
-        if self.overview_editor.text().is_empty() {
+        if self.overview.editor.text().is_empty() {
             frame.render_widget(
                 Line::from(if self.screen.fresh {
                     format!("working in {directory} · ← overview")
@@ -283,7 +286,7 @@ impl App {
                 .collect::<Vec<_>>();
             frame.render_widget(Paragraph::new(visible), input);
         }
-        if self.overview_focused && !self.creating {
+        if self.overview.focused && !self.creating {
             self.composer.soft_cursor = cursor_pos(input, column, row.saturating_sub(offset));
         }
     }
@@ -845,7 +848,8 @@ impl App {
         };
         let directory = summary.map_or_else(
             || {
-                self.overview_project
+                self.overview
+                    .project
                     .as_ref()
                     .map_or(self.working_directory.clone(), |(location, _)| {
                         location.as_str().to_owned()
@@ -3128,7 +3132,7 @@ mod tests {
         let mut app = App::new(None, None);
         app.working_directory = "/work/margarita".to_owned();
         app.screen.fresh = false;
-        app.overview_focused = false;
+        app.overview.focused = false;
         terminal
             .draw(|frame| app.render(frame))
             .expect("draw overview");
