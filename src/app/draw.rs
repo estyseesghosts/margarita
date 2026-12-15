@@ -1158,13 +1158,18 @@ impl App {
         use super::overlay::LinesContent;
         // Subtitle: action keeping its end, plus child title suffix.
         let request = &screen.view.request;
-        let _ = &request.session_id;
-        let child_suffix =
-            if let Some(summary) = self.session_summary().filter(|s| s.parent.is_some()) {
-                format!(" · {}", safe_text(&summary.title))
-            } else {
-                String::new()
-            };
+        // The suffix names the session that asked, which is not always the viewed one.
+        let requester = self.snapshot.as_ref().and_then(|snapshot| {
+            snapshot
+                .sessions
+                .iter()
+                .find(|summary| summary.key.session() == &request.session_id)
+        });
+        let child_suffix = if let Some(summary) = requester.filter(|s| s.parent.is_some()) {
+            format!(" · {}", safe_text(&summary.title))
+        } else {
+            String::new()
+        };
         let subtitle_raw = format!("{}{child_suffix}", safe_text(&request.action));
         let subtitle =
             crate::ui::truncate_start(&subtitle_raw, usize::from(width).saturating_sub(24).max(8));
@@ -3439,6 +3444,43 @@ mod tests {
             target,
             stale: false,
         })
+    }
+
+    #[test]
+    fn permission_subtitle_names_the_requesting_session_not_the_viewed_one() {
+        let (mut app, viewed) = composer_app("");
+        let screen = permission_screen();
+        let requester = SessionKey::new(
+            viewed.server(),
+            SessionId::try_new("ses_perm").expect("session"),
+        );
+        let subtitle = |app: &App| {
+            app.permission_overlay_lines(&screen, 80, 24)
+                .subtitle
+                .unwrap_or_default()
+        };
+
+        // The viewed session is a root and the requesting session is a child.
+        app.snapshot = Some(snapshot_with(SessionSummary {
+            parent: Some(viewed.session().clone()),
+            ..summary_for(&requester, "Child task")
+        }));
+        assert!(
+            subtitle(&app).ends_with("· Child task"),
+            "the request's own child title labels it: {}",
+            subtitle(&app)
+        );
+
+        // The viewed session is a child and the requesting session is not listed.
+        app.snapshot = Some(snapshot_with(SessionSummary {
+            parent: Some(requester.session().clone()),
+            ..summary_for(&viewed, "Viewed child")
+        }));
+        assert!(
+            !subtitle(&app).contains("Viewed child"),
+            "the viewed session's title does not label another session's request: {}",
+            subtitle(&app)
+        );
     }
 
     #[test]
