@@ -1713,17 +1713,31 @@ impl TranscriptView {
                             }
                         };
                         lines.extend(prefix_lines.iter().cloned());
+                        // The split sits on a blank-line separator, but
+                        // rendering trims the prefix's trailing newlines
+                        // and the tail starts at the next paragraph, so
+                        // without a synthesized blank layout line the two
+                        // paragraphs merge. The whole-message render
+                        // separates them with two newlines: the first
+                        // ends the prefix line, the second is the blank.
+                        let separator_len = 2usize;
+                        lines.push(LayoutLine {
+                            spans: vec![Span::raw("  ")],
+                            start: rendered_len + 1,
+                            hit: None,
+                        });
                         let tail = markdown::render(&source[split..], width_cells);
                         let mut tail_lines =
                             wrap_text(&tail.text, &tail.styles, width_cells, Some("  "));
                         // Tail starts index into the rendered tail text;
-                        // rebase by the rendered prefix length, never by
-                        // the source split, or the starts go non-monotonic
-                        // wherever rendering changed the prefix length.
+                        // rebase by the rendered prefix length plus the
+                        // synthesized separator, never by the source
+                        // split, or the starts go non-monotonic wherever
+                        // rendering changed the prefix length.
                         for line in &mut tail_lines {
-                            line.start += rendered_len;
+                            line.start += rendered_len + separator_len;
                         }
-                        let rendered_total = rendered_len + tail.text.len();
+                        let rendered_total = rendered_len + separator_len + tail.text.len();
                         lines.extend(tail_lines);
                         rendered_total
                     } else {
@@ -4227,6 +4241,46 @@ line two"
                 "tail rebased after prefix"
             );
             let _ = super::line_index_at(&lines, lines[tail_index].start);
+        }
+    }
+
+    #[test]
+    fn stream_split_keeps_the_paragraph_break_at_the_seam() {
+        // Long enough to take the cached-prefix split: the paragraph
+        // after the split must still be preceded by a blank layout
+        // line, exactly as the whole-message render separates them.
+        let mut body = String::new();
+        for index in 0..80 {
+            body.push_str(&format!(
+                "paragraph {index} has several ordinary words in it\n\n"
+            ));
+        }
+        body.push_str("tailmarker paragraph follows here");
+        assert!(
+            TranscriptView::stream_split(&body, 2048).is_some(),
+            "fixture exercises the stream split"
+        );
+        let key = session("ses_stream");
+        let conv = conversation_items(key, vec![item("a0", &body)]);
+        let mut view = TranscriptView::new();
+        view.apply(Some(&conv), false, &[]);
+        for _ in 0..2 {
+            // Twice: the second pass takes the cached-prefix path.
+            let lines = view.row_lines(0, 80);
+            let tail_index = lines
+                .iter()
+                .position(|line| line_text(line).contains("tailmarker"))
+                .expect("tail paints");
+            let before = line_text(&lines[tail_index - 1]);
+            assert!(
+                before.trim().is_empty(),
+                "blank separator before the tail paragraph: {before:?}"
+            );
+            let starts: Vec<usize> = lines.iter().map(|line| line.start).collect();
+            assert!(
+                starts.windows(2).all(|pair| pair[0] <= pair[1]),
+                "monotonic starts across the seam: {starts:?}"
+            );
         }
     }
 
