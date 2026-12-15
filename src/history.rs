@@ -54,9 +54,24 @@ impl HistoryView {
         if query.is_empty() {
             return (0..self.entries.len()).collect();
         }
-        let matched = self.history.search(&query);
+        // Consume each search result once, so every shown row is backed
+        // by its own match. Duplicate prompts each need their own
+        // result; text membership alone would show (or hide) all of
+        // them together regardless of how many actually matched.
+        let mut matched = self.history.search(&query);
         (0..self.entries.len())
-            .filter(|index| matched.iter().any(|entry| entry == &self.entries[*index]))
+            .filter(|index| {
+                match matched
+                    .iter()
+                    .position(|entry| entry == &self.entries[*index])
+                {
+                    Some(position) => {
+                        matched.remove(position);
+                        true
+                    }
+                    None => false,
+                }
+            })
             .collect()
     }
 
@@ -259,5 +274,32 @@ mod tests {
             view.handle_key(KeyEvent::from(KeyCode::Esc)),
             HistoryAction::Cancel
         );
+    }
+
+    #[test]
+    fn duplicate_prompts_match_per_entry() {
+        let mut view = HistoryView::new(
+            vec![
+                "same prompt".to_owned(),
+                "other prompt".to_owned(),
+                "same prompt".to_owned(),
+            ],
+            "fixture".to_owned(),
+        );
+        text(&mut view, "same");
+        assert_eq!(view.shown(), vec![0, 2]);
+        assert_eq!(view.selected(), Some("same prompt"));
+
+        let mut view = HistoryView::new(
+            vec![
+                "same prompt".to_owned(),
+                "other prompt".to_owned(),
+                "same prompt".to_owned(),
+            ],
+            "fixture".to_owned(),
+        );
+        text(&mut view, "other");
+        assert_eq!(view.shown(), vec![1]);
+        assert_eq!(view.selected(), Some("other prompt"));
     }
 }
