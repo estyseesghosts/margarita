@@ -379,18 +379,21 @@ fn endpoint_id(endpoint: &ServerEndpoint) -> ServerId {
 
 pub(crate) fn state_directory() -> Result<PathBuf> {
     if let Some(directory) = env::var_os("MARGARITA_STATE_DIR") {
-        return Ok(PathBuf::from(directory));
+        return startup::require_absolute_path(PathBuf::from(directory), "MARGARITA_STATE_DIR");
     }
     if cfg!(windows) {
-        return env::var_os("LOCALAPPDATA")
-            .map(|path| PathBuf::from(path).join("margarita"))
-            .context("set LOCALAPPDATA or MARGARITA_STATE_DIR");
+        let base =
+            env::var_os("LOCALAPPDATA").context("set LOCALAPPDATA or MARGARITA_STATE_DIR")?;
+        return startup::require_absolute_path(PathBuf::from(base), "LOCALAPPDATA")
+            .map(|path| path.join("margarita"));
     }
-    env::var_os("XDG_STATE_HOME")
-        .map(PathBuf::from)
-        .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/state")))
-        .map(|path| path.join("margarita"))
-        .context("set XDG_STATE_HOME, HOME, or MARGARITA_STATE_DIR")
+    if let Some(base) = env::var_os("XDG_STATE_HOME") {
+        return startup::require_absolute_path(PathBuf::from(base), "XDG_STATE_HOME")
+            .map(|path| path.join("margarita"));
+    }
+    let home = env::var_os("HOME").context("set XDG_STATE_HOME, HOME, or MARGARITA_STATE_DIR")?;
+    startup::require_absolute_path(PathBuf::from(home), "HOME")
+        .map(|path| path.join(".local/state").join("margarita"))
 }
 
 async fn run_terminal(

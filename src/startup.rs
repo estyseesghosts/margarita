@@ -739,19 +739,38 @@ fn setup_reason(server: &profiles::StoredServer) -> String {
 /// see the same saved profiles.
 pub(crate) fn profile_database_path() -> Result<PathBuf> {
     if let Some(path) = env::var_os("MARGARITA_PROFILE_DB").filter(|value| !value.is_empty()) {
-        return Ok(PathBuf::from(path));
+        return require_absolute_path(PathBuf::from(path), "MARGARITA_PROFILE_DB");
     }
     let base = if cfg!(windows) {
-        env::var_os("LOCALAPPDATA")
-            .or_else(|| env::var_os("APPDATA"))
-            .map(PathBuf::from)
+        match env::var_os("LOCALAPPDATA").or_else(|| env::var_os("APPDATA")) {
+            Some(base) => require_absolute_path(PathBuf::from(base), "LOCALAPPDATA")?,
+            None => anyhow::bail!(
+                "set MARGARITA_PROFILE_DB when no platform data directory is available"
+            ),
+        }
+    } else if let Some(base) = env::var_os("XDG_DATA_HOME") {
+        require_absolute_path(PathBuf::from(base), "XDG_DATA_HOME")?
+    } else if let Some(home) = env::var_os("HOME") {
+        require_absolute_path(PathBuf::from(home), "HOME")?.join(".local/share")
     } else {
-        env::var_os("XDG_DATA_HOME")
-            .map(PathBuf::from)
-            .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share")))
-    }
-    .context("set MARGARITA_PROFILE_DB when no platform data directory is available")?;
+        anyhow::bail!("set MARGARITA_PROFILE_DB when no platform data directory is available");
+    };
     Ok(base.join("sandcat").join("profiles.redb"))
+}
+
+/// Returns the path unchanged when it is absolute, and refuses a relative
+/// one naming the variable it came from. State identity must not change
+/// with the working directory, and the XDG basedirectory specification
+/// requires absolute paths; the same rule is applied to the explicit
+/// Margarita overrides so a relative value can never silently mean
+/// wherever the process happened to start.
+pub(crate) fn require_absolute_path(path: PathBuf, variable: &str) -> Result<PathBuf> {
+    anyhow::ensure!(
+        path.is_absolute(),
+        "the {variable} directory {} is relative; the XDG basedirectory specification requires absolute paths, so set an absolute {variable}",
+        path.display()
+    );
+    Ok(path)
 }
 
 #[cfg(test)]
@@ -762,6 +781,24 @@ mod saved_profile_tests {
 
     use super::SavedProfiles;
     use crate::cli::Harness;
+
+    #[test]
+    fn relative_state_paths_are_refused_and_absolute_ones_pass() {
+        let err = super::require_absolute_path(
+            std::path::PathBuf::from("relative/state"),
+            "MARGARITA_STATE_DIR",
+        )
+        .expect_err("a relative state path must be refused");
+        let message = err.to_string();
+        assert!(message.contains("MARGARITA_STATE_DIR"), "{message}");
+        assert!(message.contains("relative"), "{message}");
+        let absolute = super::require_absolute_path(
+            std::path::PathBuf::from("/tmp/margarita-state"),
+            "MARGARITA_PROFILE_DB",
+        )
+        .expect("an absolute path passes unchanged");
+        assert_eq!(absolute, std::path::PathBuf::from("/tmp/margarita-state"));
+    }
 
     fn open(directory: &std::path::Path) -> (Store, Box<dyn platform_api::SecretStore>) {
         let store = Store::open(&directory.join("profiles.redb")).expect("profile store");
