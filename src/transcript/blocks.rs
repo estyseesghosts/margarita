@@ -1094,7 +1094,8 @@ fn diff_body(
             word_ranges: &ranges,
         };
         let painted = crate::diff_view::paint(&row, gutter_digits, width);
-        let take = painted.len().min(budget - painted_rows);
+        let painted_len = painted.len();
+        let take = painted_len.min(budget - painted_rows);
         for pl in painted.into_iter().take(take) {
             let start = lines.len();
             lines.push(LayoutLine {
@@ -1108,7 +1109,9 @@ fn diff_body(
             });
             painted_rows += 1;
         }
-        if take > 0 {
+        // A source line counts as painted only when every wrapped row
+        // of it was taken; a partly shown line is still hidden in part.
+        if take == painted_len && take > 0 {
             painted_source += 1;
         }
     }
@@ -1593,6 +1596,84 @@ mod tests {
                     .collect::<String>()
             })
             .collect()
+    }
+
+    #[test]
+    fn diff_hidden_count_includes_partly_painted_lines() {
+        use projection::DiffLine;
+        use projection::DiffLineKind;
+        use std::collections::HashMap;
+        let child = call("c1", "edit");
+        let long = "x".repeat(200);
+        let mut diff_lines: Vec<DiffLine> = vec![
+            DiffLine {
+                kind: DiffLineKind::Header,
+                text: "--- a/f".to_owned(),
+                old_line: None,
+                new_line: None,
+            },
+            DiffLine {
+                kind: DiffLineKind::Header,
+                text: "+++ b/f".to_owned(),
+                old_line: None,
+                new_line: None,
+            },
+            DiffLine {
+                kind: DiffLineKind::Header,
+                text: "@@ -0,0 +1,4 @@".to_owned(),
+                old_line: None,
+                new_line: None,
+            },
+        ];
+        for index in 0..4 {
+            diff_lines.push(DiffLine {
+                kind: DiffLineKind::Add,
+                text: format!("+{long}"),
+                old_line: None,
+                new_line: Some(index + 1),
+            });
+        }
+        let diff = projection::DiffPreview {
+            path: Some("f".to_owned()),
+            lines: diff_lines,
+            additions: 4,
+            deletions: 0,
+            hidden: 0,
+            numbered: false,
+        };
+        let groups: std::collections::BTreeSet<TranscriptItemId> =
+            std::collections::BTreeSet::new();
+        let tools: std::collections::BTreeSet<TranscriptItemId> = std::collections::BTreeSet::new();
+        let child_pages: std::collections::BTreeMap<TranscriptItemId, usize> =
+            std::collections::BTreeMap::new();
+        let running_seen: HashMap<TranscriptItemId, std::time::Instant> = HashMap::new();
+        let context = super::Context {
+            width: 20,
+            mode: Mode::Compact,
+            groups: &groups,
+            tools: &tools,
+            child_pages: &child_pages,
+            background_hint: false,
+            reduced_motion: true,
+            running_seen: &running_seen,
+            shell_size: None,
+        };
+        let mut lines = Vec::new();
+        super::diff_body(&mut lines, &child, &diff, &context);
+        let text: String = lines
+            .iter()
+            .map(|line| {
+                line.spans
+                    .iter()
+                    .map(|s| s.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            text.contains("… 3 more lines"),
+            "partly painted line counts as hidden: {text}"
+        );
     }
 
     #[test]

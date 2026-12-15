@@ -104,10 +104,57 @@ fn find_range_ci(haystack: &str, query_lower: &str, skip: usize) -> Option<std::
     if query_lower.is_empty() {
         return None;
     }
-    let lower = haystack.to_lowercase();
-    lower
-        .find(query_lower)
-        .map(|start| (start + skip)..(start + skip + query_lower.len()))
+    // Lowercasing can change byte lengths (İ folds to i plus a combining
+    // dot), so a byte range found in the folded string is not a range in
+    // the original. Build the folded string with a per-character map back
+    // to original byte offsets and translate the match through it.
+    let mut lower = String::with_capacity(haystack.len());
+    // (folded_start, original_start, original_end) per original char.
+    let mut segments: Vec<(usize, usize, usize)> = Vec::new();
+    for (original_start, character) in haystack.char_indices() {
+        let folded_start = lower.len();
+        for folded in character.to_lowercase() {
+            lower.push(folded);
+        }
+        segments.push((
+            folded_start,
+            original_start,
+            original_start + character.len_utf8(),
+        ));
+    }
+    let match_start = lower.find(query_lower)?;
+    let match_end = match_start + query_lower.len();
+    let start = map_folded(&segments, lower.len(), match_start, false);
+    let end = map_folded(&segments, lower.len(), match_end, true);
+    Some((start + skip)..(end + skip))
+}
+
+/// Translates a byte offset in the folded string back to the original:
+/// the start of the character holding the offset, or its end at a match end.
+fn map_folded(
+    segments: &[(usize, usize, usize)],
+    lower_len: usize,
+    folded: usize,
+    is_end: bool,
+) -> usize {
+    if segments.is_empty() {
+        return 0;
+    }
+    if folded >= lower_len {
+        return segments.last().expect("non-empty").2;
+    }
+    let needle = if is_end {
+        folded.saturating_sub(1)
+    } else {
+        folded
+    };
+    for (index, segment) in segments.iter().enumerate() {
+        let segment_end = segments.get(index + 1).map_or(lower_len, |next| next.0);
+        if segment.0 <= needle && needle < segment_end {
+            return if is_end { segment.2 } else { segment.1 };
+        }
+    }
+    segments.last().expect("non-empty").2
 }
 
 /// `@` completion as Sandcat desktop offers it: while an `@reference` is
@@ -222,6 +269,27 @@ mod tests {
         // case-insensitive
         assert!(!items("/SK", &server).is_empty());
         assert_eq!(VISIBLE, 5);
+    }
+
+    #[test]
+    fn case_insensitive_ranges_map_back_to_original_bytes() {
+        // İ folds to two chars, shifting folded byte offsets; the range
+        // must still slice the original label correctly.
+        let server = [command("İgoal", Some("keep going"))];
+        let found = items("/goal", &server);
+        assert_eq!(found.len(), 1, "{found:?}");
+        let range = found[0].label_match.clone().expect("match range");
+        assert_eq!(
+            &found[0].label[range.clone()],
+            "goal",
+            "{range:?} into {:?}",
+            found[0].label
+        );
+        assert_eq!(find_range_ci("İgoal", "goal", 0), Some(2..6));
+        assert_eq!(
+            &"İgoal"[find_range_ci("İgoal", "goal", 0).expect("range")],
+            "goal"
+        );
     }
 
     #[test]
