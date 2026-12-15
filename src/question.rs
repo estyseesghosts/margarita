@@ -304,7 +304,12 @@ impl QuestionView {
                 "string" => {
                     answer.insert(key.clone(), AnswerValue::Text(value.to_owned()));
                 }
-                "number" if !value.is_empty() => {
+                "number" | "integer" if value.is_empty() => {
+                    // Clearing an optional numeric field submits nothing,
+                    // not the server default seeded into the editor.
+                    answer.remove(key);
+                }
+                "number" => {
                     let number = value
                         .parse::<f64>()
                         .ok()
@@ -317,7 +322,7 @@ impl QuestionView {
                     };
                     answer.insert(key.clone(), AnswerValue::Number(number));
                 }
-                "integer" if !value.is_empty() => {
+                "integer" => {
                     let integer =
                         value
                             .parse::<i64>()
@@ -935,6 +940,53 @@ mod tests {
         assert_eq!(
             answer.get("ratio"),
             Some(&harness_api::AnswerValue::Number(2.5))
+        );
+    }
+
+    #[test]
+    fn clearing_an_optional_numeric_field_submits_nothing_not_its_default() {
+        let mut question = question_with(vec![
+            field(
+                "count",
+                "integer",
+                false,
+                Some(harness_api::AnswerValue::Integer(3)),
+                Vec::new(),
+            ),
+            field(
+                "ratio",
+                "number",
+                false,
+                Some(harness_api::AnswerValue::Number(2.5)),
+                Vec::new(),
+            ),
+        ]);
+        for _ in 0..3 {
+            question.handle_key(crossterm::event::KeyEvent::new(
+                crossterm::event::KeyCode::Backspace,
+                crossterm::event::KeyModifiers::NONE,
+            ));
+        }
+        question.handle_key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Tab,
+            crossterm::event::KeyModifiers::NONE,
+        ));
+        for _ in 0..3 {
+            question.handle_key(crossterm::event::KeyEvent::new(
+                crossterm::event::KeyCode::Backspace,
+                crossterm::event::KeyModifiers::NONE,
+            ));
+        }
+        let answer = question
+            .validated_answer()
+            .expect("cleared optional numeric fields validate by omission");
+        assert!(
+            !answer.contains_key("count"),
+            "cleared integer default is not resubmitted"
+        );
+        assert!(
+            !answer.contains_key("ratio"),
+            "cleared number default is not resubmitted"
         );
     }
 
