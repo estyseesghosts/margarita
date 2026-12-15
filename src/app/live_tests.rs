@@ -300,12 +300,12 @@ async fn streamed_text_tool_tail_and_tasks_paint_then_clear_at_turn_end() {
     );
     assert_eq!(
         cell_fg_after(&mut app, "hello"),
-        Some(crate::theme::TEXT),
+        Some(margarita_ui::theme::TEXT),
         "answer paints in body text"
     );
     assert_eq!(
         cell_fg_after(&mut app, "thi"),
-        Some(crate::theme::DIM),
+        Some(margarita_ui::theme::DIM),
         "reasoning paints dim, unlike the answer"
     );
 

@@ -153,12 +153,15 @@ impl HistoryView {
         let query = crate::app::draw::safe_text(self.query.text());
         if query.is_empty() {
             lines.push(Line::from(vec![
-                Span::styled("❯ ", Style::default().fg(crate::theme::ACCENT)),
-                Span::styled("type to filter", Style::default().fg(crate::theme::DIM)),
+                Span::styled("❯ ", Style::default().fg(margarita_ui::theme::ACCENT)),
+                Span::styled(
+                    "type to filter",
+                    Style::default().fg(margarita_ui::theme::DIM),
+                ),
             ]));
         } else {
             lines.push(Line::from(vec![
-                Span::styled("❯ ", Style::default().fg(crate::theme::ACCENT)),
+                Span::styled("❯ ", Style::default().fg(margarita_ui::theme::ACCENT)),
                 Span::raw(query),
             ]));
         }

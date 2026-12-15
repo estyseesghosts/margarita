@@ -61,7 +61,7 @@ pub(crate) fn paint_overlay(frame: &mut Frame<'_>, o: Rect, content: &LinesConte
     frame.render_widget(Clear, o);
     // Rule row: full-width ▔ in PERMISSION.
     frame.render_widget(
-        ui::rule(o.width, '▔', crate::theme::PERMISSION),
+        ui::rule(o.width, '▔', margarita_ui::theme::PERMISSION),
         Rect::new(o.x, o.y, o.width, 1),
     );
     if o.height < 2 {
@@ -73,7 +73,7 @@ pub(crate) fn paint_overlay(frame: &mut Frame<'_>, o: Rect, content: &LinesConte
         Span::styled(
             content.title.clone(),
             ratatui::style::Style::default()
-                .fg(crate::theme::PERMISSION)
+                .fg(margarita_ui::theme::PERMISSION)
                 .add_modifier(Modifier::BOLD),
         ),
     ];
@@ -81,7 +81,7 @@ pub(crate) fn paint_overlay(frame: &mut Frame<'_>, o: Rect, content: &LinesConte
         spans.push(Span::raw("  "));
         spans.push(Span::styled(
             subtitle.clone(),
-            ratatui::style::Style::default().fg(crate::theme::DIM),
+            ratatui::style::Style::default().fg(margarita_ui::theme::DIM),
         ));
     }
     frame.render_widget(Line::from(spans), Rect::new(o.x, o.y + 1, o.width, 1));
@@ -194,7 +194,7 @@ mod tests {
         assert_eq!(row_text(&buffer, 0).trim_end(), "▔".repeat(80));
         assert_eq!(
             buffer.cell((0, 0)).expect("rule cell").fg,
-            crate::theme::PERMISSION
+            margarita_ui::theme::PERMISSION
         );
         assert!(
             row_text(&buffer, 1).contains("Help"),

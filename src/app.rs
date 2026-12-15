@@ -719,7 +719,7 @@ struct App {
     /// `(server_now_ms, local Instant)` captured on every refresh, for busy_ms elapsed.
     server_clock: Option<(i64, Instant)>,
     /// Done-line facts kept after the turn ends until the next prompt/session.
-    done_line: Option<crate::throbber::Facts>,
+    done_line: Option<margarita_ui::throbber::Facts>,
     reduced_motion: bool,
     drafts: BTreeMap<SessionKey, Draft>,
     /// Model or variant choices that apply with the session's next message,
@@ -1328,7 +1328,7 @@ const ERROR_NOTICE_LIFETIME: Duration = Duration::from_secs(8);
 /// The activity the throbber is currently naming.
 #[derive(Clone, Copy, Debug)]
 struct HeldActivity {
-    activity: Option<crate::throbber::Activity>,
+    activity: Option<margarita_ui::throbber::Activity>,
     since: Instant,
 }
 
@@ -1372,14 +1372,15 @@ where
             // C1-02: downsample once per frame on the buffer (256-colour
             // terminals and tmux without Tc/RGB, or NO_COLOR). Symbols are
             // untouched, so the last_frame read-back for copy still works.
-            if crate::theme::color_mode() != crate::theme::ColorMode::Rgb {
+            if margarita_ui::theme::color_mode() != margarita_ui::theme::ColorMode::Rgb {
                 let area = frame.buffer_mut().area;
                 for y in area.top()..area.bottom() {
                     for x in area.left()..area.right() {
                         if let Some(cell) = frame.buffer_mut().cell_mut((x, y)) {
-                            cell.fg = crate::theme::downsample(cell.fg);
-                            cell.bg = crate::theme::downsample(cell.bg);
-                            cell.underline_color = crate::theme::downsample(cell.underline_color);
+                            cell.fg = margarita_ui::theme::downsample(cell.fg);
+                            cell.bg = margarita_ui::theme::downsample(cell.bg);
+                            cell.underline_color =
+                                margarita_ui::theme::downsample(cell.underline_color);
                         }
                     }
                 }
@@ -1798,8 +1799,8 @@ impl App {
     /// but whatever is shown stays for at least [`ACTIVITY_HOLD`].
     fn steady_activity(
         &mut self,
-        observed: Option<crate::throbber::Activity>,
-    ) -> Option<crate::throbber::Activity> {
+        observed: Option<margarita_ui::throbber::Activity>,
+    ) -> Option<margarita_ui::throbber::Activity> {
         let now = Instant::now();
         let held = self.held_activity.get_or_insert(HeldActivity {
             activity: observed,
@@ -2766,25 +2767,25 @@ impl App {
     }
 
     /// Done-line facts for the just-finished turn (C2-07); None without a start.
-    fn make_done_line(&self) -> Option<crate::throbber::Facts> {
+    fn make_done_line(&self) -> Option<margarita_ui::throbber::Facts> {
         let instant = self.activity_started?;
         let started = self.turn_started_ms(instant);
-        let elapsed = crate::throbber::now_ms().saturating_sub(started);
+        let elapsed = margarita_ui::throbber::now_ms().saturating_sub(started);
         let last = self
             .session_summary()
             .and_then(|summary| summary.last_execution);
         let (phase, _label_phase) = match last {
             Some(runtime::ExecutionResult::Interrupted) => {
-                (crate::throbber::Phase::Interrupted, ())
+                (margarita_ui::throbber::Phase::Interrupted, ())
             }
-            Some(runtime::ExecutionResult::Failed) => (crate::throbber::Phase::Failed, ()),
-            _ => (crate::throbber::Phase::Completed, ()),
+            Some(runtime::ExecutionResult::Failed) => (margarita_ui::throbber::Phase::Failed, ()),
+            _ => (margarita_ui::throbber::Phase::Completed, ()),
         };
         let now = time::OffsetDateTime::now_local().ok();
-        Some(crate::throbber::Facts {
+        Some(margarita_ui::throbber::Facts {
             phase,
             started_at_ms: started,
-            completed_label: Some(crate::throbber::done_label(phase, elapsed, now)),
+            completed_label: Some(margarita_ui::throbber::done_label(phase, elapsed, now)),
             output_tokens: None,
             activity: None,
             seed: started as u64,
@@ -2805,11 +2806,11 @@ impl App {
         if let (Some(busy), Some((server_now, at))) = (busy_ms, self.server_clock) {
             let server_estimate = server_now as f64 + at.elapsed().as_millis() as f64;
             let started_server = server_estimate - busy;
-            let local_now = crate::throbber::now_ms() as f64;
+            let local_now = margarita_ui::throbber::now_ms() as f64;
             let elapsed_since_start = (server_estimate - started_server).max(0.0);
             return (local_now - elapsed_since_start).max(0.0) as u128;
         }
-        crate::throbber::now_ms().saturating_sub(instant.elapsed().as_millis())
+        margarita_ui::throbber::now_ms().saturating_sub(instant.elapsed().as_millis())
     }
 
     /// Current stall target and smoothed painted value (C2-07). The
@@ -2817,7 +2818,7 @@ impl App {
     /// so a stalled frame rate cannot stall the fade itself.
     fn stall_now(&mut self) -> u64 {
         let target = self.last_progress.map_or(0, |since| {
-            crate::throbber::stall_weight(since.elapsed().as_millis(), self.reduced_motion)
+            margarita_ui::throbber::stall_weight(since.elapsed().as_millis(), self.reduced_motion)
         });
         let now = Instant::now();
         let elapsed_ms = self
@@ -2827,7 +2828,7 @@ impl App {
             });
         self.last_stall_paint = Some(now);
         self.painted_stall =
-            crate::throbber::smooth_stall_elapsed(self.painted_stall, target, elapsed_ms);
+            margarita_ui::throbber::smooth_stall_elapsed(self.painted_stall, target, elapsed_ms);
         self.painted_stall
     }
 
@@ -9389,7 +9390,7 @@ mod tests {
         assert_eq!(row_text(buffer, 2).trim_end(), "▔".repeat(80));
         assert_eq!(
             buffer.cell((0, 2)).expect("rule cell").fg,
-            crate::theme::PERMISSION
+            margarita_ui::theme::PERMISSION
         );
         assert!(
             row_text(buffer, 3).contains("Help"),
@@ -9547,7 +9548,7 @@ mod tests {
                     .collect();
                 let color = buffer[(1, row)].fg;
                 if line.contains(&app.notice.text)
-                    && (color == crate::theme::ERROR || color == crate::theme::DIM)
+                    && (color == margarita_ui::theme::ERROR || color == margarita_ui::theme::DIM)
                 {
                     return color;
                 }
@@ -9558,7 +9559,7 @@ mod tests {
         app.notice_info("No errors found");
         assert_eq!(
             notice_fg(&mut terminal, &mut app),
-            crate::theme::DIM,
+            margarita_ui::theme::DIM,
             "info notice containing 'errors' must not be red"
         );
         assert_eq!(app.notice.tone, super::Tone::Info);
@@ -9566,7 +9567,7 @@ mod tests {
         app.notice_error("An operation failed unexpectedly");
         assert_eq!(
             notice_fg(&mut terminal, &mut app),
-            crate::theme::ERROR,
+            margarita_ui::theme::ERROR,
             "error notice must be red"
         );
         assert_eq!(app.notice.tone, super::Tone::Error);
@@ -10218,7 +10219,7 @@ mod tests {
         let done = app
             .activity_facts()
             .expect("done line replaces the live row");
-        assert_eq!(done.phase, crate::throbber::Phase::Completed);
+        assert_eq!(done.phase, margarita_ui::throbber::Phase::Completed);
         assert!(done
             .completed_label
             .is_some_and(|label| label.starts_with("Done in")));
@@ -13472,7 +13473,7 @@ mod tests {
 
     #[test]
     fn the_throbber_holds_a_named_activity_through_short_gaps() {
-        use crate::throbber::Activity;
+        use margarita_ui::throbber::Activity;
 
         let mut app = super::App::new(None, None);
         assert_eq!(app.steady_activity(None), None);

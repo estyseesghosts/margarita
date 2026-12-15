@@ -422,7 +422,8 @@ impl SessionOverviewView {
         }
         if items.len() == 4 {
             items.push(ListItem::new(
-                Line::from(" No sessions available").style(Style::default().fg(crate::theme::DIM)),
+                Line::from(" No sessions available")
+                    .style(Style::default().fg(margarita_ui::theme::DIM)),
             ));
         }
         let item_count = items.len();
@@ -463,9 +464,9 @@ impl SessionOverviewView {
             spans.push(Span::styled(
                 text,
                 Style::default().fg(if self.filter == filter {
-                    crate::theme::PERMISSION
+                    margarita_ui::theme::PERMISSION
                 } else {
-                    crate::theme::DIM
+                    margarita_ui::theme::DIM
                 }),
             ));
             spans.push(Span::raw(if width < 60 { " " } else { "  " }));
@@ -584,8 +585,8 @@ impl SessionOverviewView {
         }
         let marker = if selected { "  ❯ " } else { "    " };
         items.push(ListItem::new(Line::from(vec![
-            Span::styled(marker, Style::default().fg(crate::theme::PERMISSION)),
-            Span::styled(text, Style::default().fg(crate::theme::DIM)),
+            Span::styled(marker, Style::default().fg(margarita_ui::theme::PERMISSION)),
+            Span::styled(text, Style::default().fg(margarita_ui::theme::DIM)),
         ])));
     }
 }
@@ -646,8 +647,8 @@ fn matches_filter(row: &SessionRow, filter: Filter) -> bool {
 
 fn project_item(group: &ProjectGroup, width: u16) -> ListItem<'static> {
     let badge = Style::default()
-        .fg(crate::theme::TEXT_STRONG)
-        .bg(crate::theme::GOAL)
+        .fg(margarita_ui::theme::TEXT_STRONG)
+        .bg(margarita_ui::theme::GOAL)
         .add_modifier(Modifier::BOLD);
     let name = truncate_cells(&group.name, usize::from(width.saturating_sub(4)));
     let used = UnicodeWidthStr::width(name.as_str()) + 4;
@@ -655,13 +656,13 @@ fn project_item(group: &ProjectGroup, width: u16) -> ListItem<'static> {
     if group.locality == ServerLocality::Remote {
         spans.push(Span::styled(
             "  remote",
-            Style::default().fg(crate::theme::PERMISSION),
+            Style::default().fg(margarita_ui::theme::PERMISSION),
         ));
     }
     if group.freshness != OverviewFreshness::Live {
         spans.push(Span::styled(
             "  offline",
-            Style::default().fg(crate::theme::DIM),
+            Style::default().fg(margarita_ui::theme::DIM),
         ));
     }
     if usize::from(width) > used + 4 {
@@ -670,7 +671,7 @@ fn project_item(group: &ProjectGroup, width: u16) -> ListItem<'static> {
                 "  {}",
                 truncate_cells(&group.location, usize::from(width).saturating_sub(used + 2))
             ),
-            Style::default().fg(crate::theme::DIM),
+            Style::default().fg(margarita_ui::theme::DIM),
         ));
     }
     ListItem::new(Line::from(spans))
@@ -683,18 +684,18 @@ fn session_item(
     server_now_ms: Option<i64>,
 ) -> ListItem<'static> {
     let (state, dot_color) = if row.needs_input {
-        ("needs input", crate::theme::WARNING)
+        ("needs input", margarita_ui::theme::WARNING)
     } else if row.has_pending_input {
-        ("input pending", crate::theme::DIM)
+        ("input pending", margarita_ui::theme::DIM)
     } else if row.working {
-        ("working", crate::theme::BACKGROUND_WORK)
+        ("working", margarita_ui::theme::BACKGROUND_WORK)
     } else if row.freshness != OverviewFreshness::Live {
-        ("offline", crate::theme::DIM)
+        ("offline", margarita_ui::theme::DIM)
     } else {
         match row.last_execution {
-            Some(ExecutionResult::Failed) => ("failed", crate::theme::ERROR),
-            Some(ExecutionResult::Interrupted) => ("interrupted", crate::theme::DIM),
-            _ => ("idle", crate::theme::DIM),
+            Some(ExecutionResult::Failed) => ("failed", margarita_ui::theme::ERROR),
+            Some(ExecutionResult::Interrupted) => ("interrupted", margarita_ui::theme::DIM),
+            _ => ("idle", margarita_ui::theme::DIM),
         }
     };
     let marker = if selected { "  ❯ " } else { "    " };
@@ -712,7 +713,7 @@ fn session_item(
     let title = truncate_cells(&row.title, title_width);
     let padding = title_width.saturating_sub(UnicodeWidthStr::width(title.as_str()));
     let mut spans = vec![
-        Span::styled(marker, Style::default().fg(crate::theme::PERMISSION)),
+        Span::styled(marker, Style::default().fg(margarita_ui::theme::PERMISSION)),
         Span::styled("● ", Style::default().fg(dot_color)),
         Span::raw(title),
     ];
@@ -722,9 +723,9 @@ fn session_item(
         spans.push(Span::styled(
             truncate_cells(&value, status_width),
             Style::default().fg(if row.needs_input {
-                crate::theme::WARNING
+                margarita_ui::theme::WARNING
             } else {
-                crate::theme::DIM
+                margarita_ui::theme::DIM
             }),
         ));
     }

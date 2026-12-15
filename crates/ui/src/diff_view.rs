@@ -13,7 +13,7 @@ use unicode_width::UnicodeWidthStr;
 /// receives raw server text, so it needs the same classification the projected
 /// `DiffLine` already carries for inline transcript previews.
 #[must_use]
-pub(crate) fn kind_for_patch_line(line: &str) -> DiffLineKind {
+pub fn kind_for_patch_line(line: &str) -> DiffLineKind {
     if line.starts_with("---") || line.starts_with("+++") || line.starts_with("@@") {
         return DiffLineKind::Header;
     }
@@ -250,7 +250,7 @@ use std::ops::Range;
 
 /// One diff line to paint, without its leading `+`/`-`/space marker.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct DiffRow<'a> {
+pub struct DiffRow<'a> {
     pub kind: DiffLineKind,
     pub text: &'a str,
     pub old_line: Option<u32>,
@@ -451,7 +451,7 @@ fn fit_spans(spans: Vec<Span<'static>>, width: usize) -> Vec<Span<'static>> {
 /// grapheme cluster; tabs expand to the next multiple-of-four column
 /// counted from the painted line start.
 #[must_use]
-pub(crate) fn paint(
+pub fn paint(
     row: &DiffRow<'_>,
     gutter_digits: usize,
     width: usize,

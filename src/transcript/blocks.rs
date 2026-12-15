@@ -24,7 +24,7 @@ use unicode_segmentation::UnicodeSegmentation;
 
 use super::Hit;
 use super::LayoutLine;
-use crate::theme;
+use margarita_ui::theme;
 
 /// Preview row budgets from `previewBudgets` in the reference domain.
 const COMPACT_OUTPUT_ROWS: usize = 3;
@@ -86,7 +86,7 @@ pub(super) fn format_size(bytes: u64) -> String {
 
 /// Elapsed label for a running shell tail, from its first-seen instant.
 fn elapsed_label(seen: Option<std::time::Instant>) -> String {
-    crate::throbber::format_elapsed(seen.map_or(0, |at| at.elapsed().as_millis()))
+    margarita_ui::throbber::format_elapsed(seen.map_or(0, |at| at.elapsed().as_millis()))
 }
 
 /// Live tail rows for a running tool-call shell seen for at least 2 s:
@@ -187,7 +187,7 @@ fn dot_color(status: ItemStatus, reduced_motion: bool) -> ratatui::style::Color 
         ItemStatus::Completed => theme::SUCCESS,
         ItemStatus::Failed => theme::ERROR,
         ItemStatus::Running | ItemStatus::None | ItemStatus::Marker => {
-            if reduced_motion || (crate::throbber::now_ms() / 600).is_multiple_of(2) {
+            if reduced_motion || (margarita_ui::throbber::now_ms() / 600).is_multiple_of(2) {
                 theme::DIM
             } else {
                 theme::TEXT
@@ -1084,14 +1084,14 @@ fn diff_body(
         } else {
             Vec::new()
         };
-        let row = crate::diff_view::DiffRow {
+        let row = margarita_ui::diff_view::DiffRow {
             kind: line.kind,
             text: &text_owned,
             old_line: line.old_line,
             new_line: line.new_line,
             word_ranges: &ranges,
         };
-        let painted = crate::diff_view::paint(&row, gutter_digits, width);
+        let painted = margarita_ui::diff_view::paint(&row, gutter_digits, width);
         let painted_len = painted.len();
         let take = painted_len.min(budget - painted_rows);
         for pl in painted.into_iter().take(take) {
@@ -1459,7 +1459,7 @@ mod tests {
 
     use ratatui::style::Modifier;
 
-    use crate::theme;
+    use margarita_ui::theme;
 
     use super::fold;
     use super::pair_word_ranges;

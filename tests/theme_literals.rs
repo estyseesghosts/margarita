@@ -1,8 +1,8 @@
-//! C1-01 guard: every colour comes from `src/theme.rs` roles.
+//! C1-01 guard: every colour comes from `crates/ui/src/theme.rs` roles.
 //!
 //! Reads every `src/**/*.rs` file and fails if it finds `Color::Rgb`,
 //! `Color::Indexed` or any named `Color::` variant other than
-//! `Color::Reset` outside `src/theme.rs`. The scan runs over the
+//! `Color::Reset` outside `crates/ui/src/theme.rs`. The scan runs over the
 //! stripped code text (string literals and comments blanked out), so
 //! colour names inside strings or comments never count, and spacing
 //! around `::` or before `(` does not hide a literal. Aliases for
@@ -638,9 +638,11 @@ fn violations_in(source: &str, display: &str) -> Vec<String> {
 
 #[test]
 fn no_colour_literals_outside_theme_rs() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut files = Vec::new();
-    source_files(&root, &mut files);
+    for root in ["src", "crates/ui/src"] {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join(root);
+        source_files(&root, &mut files);
+    }
     files.sort();
     let mut violations = Vec::new();
     for path in &files {
@@ -652,7 +654,7 @@ fn no_colour_literals_outside_theme_rs() {
     }
     assert!(
         violations.is_empty(),
-        "colour literals outside src/theme.rs:\n{}",
+        "colour literals outside crates/ui/src/theme.rs:\n{}",
         violations.join("\n")
     );
 }

@@ -192,7 +192,7 @@ impl ReviewPicker {
             } else {
                 format!("{}: {}", selected.argument_label(), self.argument.text())
             };
-            lines.push(Line::from(text).fg(crate::theme::DIM));
+            lines.push(Line::from(text).fg(margarita_ui::theme::DIM));
         }
         crate::app::overlay::LinesContent {
             title: "Review changes".to_owned(),

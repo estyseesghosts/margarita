@@ -30,7 +30,7 @@ pub(crate) fn elapsed_label(busy_ms: Option<f64>, server_now_ms: i64) -> Option<
         return None;
     }
     let elapsed = ((server_now_ms as f64) - busy).max(0.0);
-    Some(crate::throbber::format_elapsed(elapsed as u128))
+    Some(margarita_ui::throbber::format_elapsed(elapsed as u128))
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -340,11 +340,14 @@ impl JobsView {
 pub(crate) fn status_glyph_and_style(status: &str) -> (&'static str, ratatui::style::Style) {
     use ratatui::style::Style;
     match status {
-        "running" => ("▶", Style::default().fg(crate::theme::BACKGROUND_WORK)),
-        "completed" => ("✓", Style::default().fg(crate::theme::SUCCESS)),
-        "error" => ("✗", Style::default().fg(crate::theme::ERROR)),
-        "cancelled" => ("✗", Style::default().fg(crate::theme::WARNING)),
-        _ => ("•", Style::default().fg(crate::theme::DIM)),
+        "running" => (
+            "▶",
+            Style::default().fg(margarita_ui::theme::BACKGROUND_WORK),
+        ),
+        "completed" => ("✓", Style::default().fg(margarita_ui::theme::SUCCESS)),
+        "error" => ("✗", Style::default().fg(margarita_ui::theme::ERROR)),
+        "cancelled" => ("✗", Style::default().fg(margarita_ui::theme::WARNING)),
+        _ => ("•", Style::default().fg(margarita_ui::theme::DIM)),
     }
 }
 
@@ -730,23 +733,26 @@ mod tests {
         use ratatui::style::Style;
         assert_eq!(
             super::status_glyph_and_style("running"),
-            ("▶", Style::default().fg(crate::theme::BACKGROUND_WORK))
+            (
+                "▶",
+                Style::default().fg(margarita_ui::theme::BACKGROUND_WORK)
+            )
         );
         assert_eq!(
             super::status_glyph_and_style("completed"),
-            ("✓", Style::default().fg(crate::theme::SUCCESS))
+            ("✓", Style::default().fg(margarita_ui::theme::SUCCESS))
         );
         assert_eq!(
             super::status_glyph_and_style("error"),
-            ("✗", Style::default().fg(crate::theme::ERROR))
+            ("✗", Style::default().fg(margarita_ui::theme::ERROR))
         );
         assert_eq!(
             super::status_glyph_and_style("cancelled"),
-            ("✗", Style::default().fg(crate::theme::WARNING))
+            ("✗", Style::default().fg(margarita_ui::theme::WARNING))
         );
         assert_eq!(
             super::status_glyph_and_style("weird"),
-            ("•", Style::default().fg(crate::theme::DIM))
+            ("•", Style::default().fg(margarita_ui::theme::DIM))
         );
     }
 

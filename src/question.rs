@@ -453,10 +453,10 @@ impl QuestionView {
             let selected = self.selected_field == Some(index);
             let heading_style = if selected {
                 Style::default()
-                    .fg(crate::theme::SELECTION)
+                    .fg(margarita_ui::theme::SELECTION)
                     .add_modifier(Modifier::BOLD)
             } else {
-                Style::default().fg(crate::theme::PERMISSION)
+                Style::default().fg(margarita_ui::theme::PERMISSION)
             };
             let marker = if selected { "> " } else { "  " };
             let label = field.title.as_deref().unwrap_or(&field.key);
@@ -468,7 +468,7 @@ impl QuestionView {
             if let Some(description) = field.description.as_deref() {
                 lines.push(Line::from(Span::styled(
                     format!("    {description}"),
-                    Style::default().fg(crate::theme::DIM),
+                    Style::default().fg(margarita_ui::theme::DIM),
                 )));
             }
             self.render_field_value(field, selected, &mut lines);
@@ -588,9 +588,9 @@ impl QuestionView {
         lines: &mut Vec<Line<'static>>,
     ) {
         let value_style = if selected {
-            Style::default().fg(crate::theme::TEXT_STRONG)
+            Style::default().fg(margarita_ui::theme::TEXT_STRONG)
         } else {
-            Style::default().fg(crate::theme::DIM)
+            Style::default().fg(margarita_ui::theme::DIM)
         };
         match field.kind.as_str() {
             "string" if field.options.is_empty() => {
@@ -601,7 +601,7 @@ impl QuestionView {
                         spans.push(Span::styled(input.text()[..cursor].to_owned(), value_style));
                         spans.push(Span::styled(
                             "|",
-                            Style::default().fg(crate::theme::WARNING),
+                            Style::default().fg(margarita_ui::theme::WARNING),
                         ));
                         spans.push(Span::styled(input.text()[cursor..].to_owned(), value_style));
                     } else {
@@ -618,7 +618,7 @@ impl QuestionView {
                         spans.push(Span::styled(input.text()[..cursor].to_owned(), value_style));
                         spans.push(Span::styled(
                             "|",
-                            Style::default().fg(crate::theme::WARNING),
+                            Style::default().fg(margarita_ui::theme::WARNING),
                         ));
                         spans.push(Span::styled(input.text()[cursor..].to_owned(), value_style));
                     } else {
@@ -640,7 +640,7 @@ impl QuestionView {
                 if field.options.is_empty() {
                     lines.push(Line::from(Span::styled(
                         "    No options were supplied",
-                        Style::default().fg(crate::theme::DIM),
+                        Style::default().fg(margarita_ui::theme::DIM),
                     )));
                 }
                 for (index, option) in field.options.iter().enumerate() {
@@ -672,14 +672,14 @@ impl QuestionView {
                     if let Some(description) = option.description.as_deref() {
                         lines.push(Line::from(Span::styled(
                             format!("        {description}"),
-                            Style::default().fg(crate::theme::DIM),
+                            Style::default().fg(margarita_ui::theme::DIM),
                         )));
                     }
                 }
             }
             _ => lines.push(Line::from(Span::styled(
                 format!("    Unsupported field type: {}", field.kind),
-                Style::default().fg(crate::theme::ERROR),
+                Style::default().fg(margarita_ui::theme::ERROR),
             ))),
         }
     }

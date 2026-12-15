@@ -416,7 +416,7 @@ impl RewindView {
         if self.mode == RewindMode::RemoveTurns {
             lines.push(
                 Line::from("History only — files on disk are not changed")
-                    .fg(crate::theme::WARNING),
+                    .fg(margarita_ui::theme::WARNING),
             );
         }
         let boundaries = self.review.boundaries();
@@ -460,7 +460,7 @@ impl RewindView {
         if self.mode == RewindMode::Staged && self.conversation_only() {
             lines.push(
                 Line::from("Conversation only \u{2014} files on disk are not changed")
-                    .fg(crate::theme::DIM),
+                    .fg(margarita_ui::theme::DIM),
             );
         }
         let preview = match self.review.preview() {
@@ -488,7 +488,7 @@ impl RewindView {
         } else {
             preview
         };
-        lines.push(Line::from(preview).fg(crate::theme::DIM));
+        lines.push(Line::from(preview).fg(margarita_ui::theme::DIM));
         let (status, hints) = if self.conflict.is_some() {
             (
                 self.status.clone(),
@@ -544,7 +544,7 @@ impl RewindView {
                 ),
             }
         };
-        lines.push(Line::from(crate::app::draw::safe_text(&status)).fg(crate::theme::DIM));
+        lines.push(Line::from(crate::app::draw::safe_text(&status)).fg(margarita_ui::theme::DIM));
         let warn = usize::from(self.mode == RewindMode::RemoveTurns);
         crate::app::overlay::LinesContent {
             title: match self.mode {

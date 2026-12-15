@@ -94,9 +94,9 @@ const BACKGROUND_HINT_AFTER: Duration = Duration::from_secs(2);
 /// Reference compact budget caps a nested-child page at ten calls.
 const CHILD_PAGE_SIZE: usize = 10;
 /// Reference accent pair used by the throbber's per-grapheme shimmer.
-const ACCENT: Color = crate::theme::ACCENT;
+const ACCENT: Color = margarita_ui::theme::ACCENT;
 /// `accentLight` in the reference theme: the shine's peak.
-const ACCENT_LIGHT: Color = crate::theme::ACCENT_LIGHT;
+const ACCENT_LIGHT: Color = margarita_ui::theme::ACCENT_LIGHT;
 
 fn blend(from: Color, to: Color, weight: u64) -> Color {
     fn channel(from: u8, to: u8, weight: u64) -> u8 {
@@ -104,8 +104,11 @@ fn blend(from: Color, to: Color, weight: u64) -> Color {
         let value = (i32::from(from) * 1000 + (i32::from(to) - i32::from(from)) * bounded) / 1000;
         value.clamp(0, 255) as u8
     }
-    match (crate::theme::components(from), crate::theme::components(to)) {
-        (Some((fr, fg, fb)), Some((tr, tg, tb))) => crate::theme::from_components(
+    match (
+        margarita_ui::theme::components(from),
+        margarita_ui::theme::components(to),
+    ) {
+        (Some((fr, fg, fb)), Some((tr, tg, tb))) => margarita_ui::theme::from_components(
             channel(fr, tr, weight),
             channel(fg, tg, weight),
             channel(fb, tb, weight),
@@ -288,7 +291,7 @@ pub struct TranscriptView {
     child_pages: BTreeMap<TranscriptItemId, usize>,
     /// Running-turn label owned by the live turn and painted as a transcript
     /// row. It is never a notice and never reserves composer space.
-    activity: Option<crate::throbber::Facts>,
+    activity: Option<margarita_ui::throbber::Facts>,
     /// Ephemeral live state of the in-flight turn, painted after the
     /// canonical tail. Never transcript rows: cleared when the turn ends.
     live: Option<Arc<LiveState>>,
@@ -995,7 +998,7 @@ impl TranscriptView {
 
     /// Sets the running-turn marker painted after the live tail. Passing
     /// `None` removes it without touching the canonical transcript or anchor.
-    pub fn set_activity(&mut self, facts: Option<crate::throbber::Facts>) {
+    pub fn set_activity(&mut self, facts: Option<margarita_ui::throbber::Facts>) {
         self.activity = facts;
     }
 
@@ -1153,8 +1156,8 @@ impl TranscriptView {
         frame.render_widget(
             Line::from(text).style(
                 Style::default()
-                    .fg(crate::theme::PILL_FG)
-                    .bg(crate::theme::PILL_BG),
+                    .fg(margarita_ui::theme::PILL_FG)
+                    .bg(margarita_ui::theme::PILL_BG),
             ),
             pill,
         );
@@ -1245,19 +1248,20 @@ impl TranscriptView {
             // indicator from the turn's last output.
             y = y.saturating_add(1);
             if y < bottom {
-                let now_ms = crate::throbber::now_ms();
-                let resolved = crate::throbber::describe(facts, now_ms, usize::from(area.width));
+                let now_ms = margarita_ui::throbber::now_ms();
+                let resolved =
+                    margarita_ui::throbber::describe(facts, now_ms, usize::from(area.width));
                 let mut spans = Vec::new();
                 // The reference paints a static row dim and an animated row
                 // with the accent shimmer. Both keep the same glyph and text.
                 let glyph_color = if resolved.animated {
                     blend(
                         blend_accent(resolved.shimmer.first().copied().unwrap_or(0)),
-                        crate::theme::ERROR,
+                        margarita_ui::theme::ERROR,
                         facts.stall,
                     )
                 } else {
-                    crate::theme::DIM
+                    margarita_ui::theme::DIM
                 };
                 spans.push(Span::styled(
                     resolved.glyph.to_owned(),
@@ -1269,11 +1273,11 @@ impl TranscriptView {
                         let color = if resolved.animated {
                             blend(
                                 blend_accent(resolved.shimmer.get(index).copied().unwrap_or(0)),
-                                crate::theme::ERROR,
+                                margarita_ui::theme::ERROR,
                                 facts.stall,
                             )
                         } else {
-                            crate::theme::DIM
+                            margarita_ui::theme::DIM
                         };
                         spans.push(Span::styled(
                             grapheme.to_owned(),
@@ -1287,7 +1291,7 @@ impl TranscriptView {
                     }
                     spans.push(Span::styled(
                         resolved.meta,
-                        Style::default().fg(crate::theme::DIM),
+                        Style::default().fg(margarita_ui::theme::DIM),
                     ));
                 }
                 frame.render_widget(Line::from(spans), Rect::new(area.x, y, area.width, 1));
@@ -1439,7 +1443,7 @@ impl TranscriptView {
         let width_limit = usize::from(area.width);
         let rect = Rect::new(area.x, y, area.width, 1);
         if focused {
-            let accent = Style::default().fg(crate::theme::ACCENT);
+            let accent = Style::default().fg(margarita_ui::theme::ACCENT);
             let mut spans: Vec<Span<'static>> = line
                 .spans
                 .iter()
@@ -1948,11 +1952,11 @@ impl TranscriptView {
             }
             (Some(item), Some(notice)) => {
                 let bullet_color = if notice.failed {
-                    crate::theme::ERROR
+                    margarita_ui::theme::ERROR
                 } else if notice.finished {
-                    crate::theme::SUCCESS
+                    margarita_ui::theme::SUCCESS
                 } else {
-                    crate::theme::DIM
+                    margarita_ui::theme::DIM
                 };
                 let verb = if notice.finished {
                     "finished"
@@ -1966,7 +1970,7 @@ impl TranscriptView {
                 lines.push(LayoutLine {
                     spans: vec![
                         Span::styled("● ", Style::default().fg(bullet_color)),
-                        Span::styled(title, Style::default().fg(crate::theme::TEXT)),
+                        Span::styled(title, Style::default().fg(margarita_ui::theme::TEXT)),
                     ],
                     start: 0,
                     hit: None,
@@ -1975,9 +1979,9 @@ impl TranscriptView {
                 // Error prose stays white under the red bullet; a
                 // successful notice's prose keeps the DIM tone.
                 let prose_color = if notice.failed {
-                    crate::theme::TEXT
+                    margarita_ui::theme::TEXT
                 } else {
-                    crate::theme::DIM
+                    margarita_ui::theme::DIM
                 };
                 lines.extend(wrap_text(
                     &text,
@@ -1991,7 +1995,7 @@ impl TranscriptView {
                 // `strings.transcript.reasoning`: the heading, then the
                 // supplied text within the mode's reasoning budget.
                 let style = Style::default()
-                    .fg(crate::theme::DIM)
+                    .fg(margarita_ui::theme::DIM)
                     .add_modifier(Modifier::ITALIC);
                 let heading = "∴ Reasoning (model-provided)";
                 lines.extend(wrap_text(
@@ -2038,9 +2042,9 @@ impl TranscriptView {
                     }
                 });
                 let tone = if row.status == ItemStatus::Failed {
-                    crate::theme::ERROR
+                    margarita_ui::theme::ERROR
                 } else {
-                    crate::theme::DIM
+                    margarita_ui::theme::DIM
                 };
                 let is_marker = item.is_some_and(|item| item.kind == ItemKind::Marker);
                 let text = if is_marker {
@@ -2083,29 +2087,29 @@ impl TranscriptView {
             if let Some(item) = self.source_item(row) {
                 if item.kind == ItemKind::UserText {
                     return Style::default()
-                        .fg(crate::theme::USER_FG)
-                        .bg(crate::theme::USER_BG);
+                        .fg(margarita_ui::theme::USER_FG)
+                        .bg(margarita_ui::theme::USER_BG);
                 }
             }
-            return Style::default().fg(crate::theme::TEXT);
+            return Style::default().fg(margarita_ui::theme::TEXT);
         }
 
         match row.kind {
-            PresentationKind::Content => Style::default().fg(crate::theme::TEXT),
-            PresentationKind::Routine => Style::default().fg(crate::theme::DIM),
+            PresentationKind::Content => Style::default().fg(margarita_ui::theme::TEXT),
+            PresentationKind::Routine => Style::default().fg(margarita_ui::theme::DIM),
             PresentationKind::Activity => match row.status {
-                projection::ItemStatus::Failed => Style::default().fg(crate::theme::ERROR),
+                projection::ItemStatus::Failed => Style::default().fg(margarita_ui::theme::ERROR),
                 projection::ItemStatus::Running => Style::default()
-                    .fg(crate::theme::BACKGROUND_WORK)
+                    .fg(margarita_ui::theme::BACKGROUND_WORK)
                     .add_modifier(Modifier::BOLD),
-                _ => Style::default().fg(crate::theme::WARNING),
+                _ => Style::default().fg(margarita_ui::theme::WARNING),
             },
             PresentationKind::Shell => match row.status {
                 ItemStatus::Running => Style::default()
-                    .fg(crate::theme::BACKGROUND_WORK)
+                    .fg(margarita_ui::theme::BACKGROUND_WORK)
                     .add_modifier(Modifier::BOLD),
-                ItemStatus::Failed => Style::default().fg(crate::theme::ERROR),
-                _ => Style::default().fg(crate::theme::SELECTION),
+                ItemStatus::Failed => Style::default().fg(margarita_ui::theme::ERROR),
+                _ => Style::default().fg(margarita_ui::theme::SELECTION),
             },
         }
     }
@@ -2244,7 +2248,10 @@ fn cut_long_prompt(source: &str) -> (String, Vec<(std::ops::Range<usize>, Style)
     text.push_str(tail);
     (
         text,
-        vec![(note_start..note_end, Style::default().fg(crate::theme::DIM))],
+        vec![(
+            note_start..note_end,
+            Style::default().fg(margarita_ui::theme::DIM),
+        )],
     )
 }
 
@@ -2643,12 +2650,12 @@ fn live_block_lines(block: &runtime::LiveBlock, width: usize, wanted: usize) -> 
     }
     match block.kind {
         LiveBlockKind::Text(harness_api::TextKind::Answer) => {
-            let style = Style::default().fg(crate::theme::TEXT);
+            let style = Style::default().fg(margarita_ui::theme::TEXT);
             live_text_lines(&block.text, style, width, "", wanted)
         }
         LiveBlockKind::Text(harness_api::TextKind::Reasoning) => {
             let style = Style::default()
-                .fg(crate::theme::DIM)
+                .fg(margarita_ui::theme::DIM)
                 .add_modifier(Modifier::ITALIC);
             let heading = "∴ Reasoning (model-provided)";
             let mut out = live_text_lines(heading, style, width, "", wanted);
@@ -2668,11 +2675,11 @@ fn live_block_lines(block: &runtime::LiveBlock, width: usize, wanted: usize) -> 
                 out.push(Line::from(Span::styled(
                     format!("  {}", sanitize(tool)),
                     Style::default()
-                        .fg(crate::theme::DIM)
+                        .fg(margarita_ui::theme::DIM)
                         .add_modifier(Modifier::BOLD),
                 )));
             }
-            let style = Style::default().fg(crate::theme::CODE);
+            let style = Style::default().fg(margarita_ui::theme::CODE);
             out.extend(live_text_lines(
                 &block.text,
                 style,
@@ -2704,13 +2711,13 @@ fn live_command_lines(
     spans.push(Span::styled(
         title,
         Style::default()
-            .fg(crate::theme::PERMISSION)
+            .fg(margarita_ui::theme::PERMISSION)
             .add_modifier(Modifier::BOLD),
     ));
     if let harness_api::CommandOutputKind::Other(kind) = &output.kind {
         spans.push(Span::styled(
             format!("  {}", sanitize(kind)),
-            Style::default().fg(crate::theme::DIM),
+            Style::default().fg(margarita_ui::theme::DIM),
         ));
     }
     let mut out = vec![Line::from(spans)];
@@ -2728,7 +2735,7 @@ fn live_command_lines(
                 .iter()
                 .skip(body_lines.len().saturating_sub(body_wanted))
             {
-                let kind = crate::diff_view::kind_for_patch_line(line);
+                let kind = margarita_ui::diff_view::kind_for_patch_line(line);
                 let text = match kind {
                     projection::DiffLineKind::Add | projection::DiffLineKind::Remove => {
                         line.get(1..).unwrap_or("").to_owned()
@@ -2738,18 +2745,18 @@ fn live_command_lines(
                         .map_or_else(|| (*line).to_owned(), str::to_owned),
                     projection::DiffLineKind::Header => (*line).to_owned(),
                 };
-                let row = crate::diff_view::DiffRow {
+                let row = margarita_ui::diff_view::DiffRow {
                     kind,
                     text: &text,
                     old_line: None,
                     new_line: None,
                     word_ranges: &[],
                 };
-                out.extend(crate::diff_view::paint(&row, 0, width));
+                out.extend(margarita_ui::diff_view::paint(&row, 0, width));
             }
         }
     } else {
-        let style = Style::default().fg(crate::theme::TEXT);
+        let style = Style::default().fg(margarita_ui::theme::TEXT);
         out.extend(live_text_lines(
             &output.body,
             style,
@@ -2805,7 +2812,10 @@ fn live_lines(live: &LiveState, width: usize, wanted: usize) -> Vec<Line<'static
         if let Some(activity) = live.activity.as_deref().filter(|text| !text.is_empty()) {
             let lines = vec![Line::from(vec![
                 Span::raw("  "),
-                Span::styled(sanitize(activity), Style::default().fg(crate::theme::DIM)),
+                Span::styled(
+                    sanitize(activity),
+                    Style::default().fg(margarita_ui::theme::DIM),
+                ),
             ])];
             live_take_group(&mut groups, &mut remaining, lines);
         }
@@ -2818,10 +2828,13 @@ fn live_lines(live: &LiveState, width: usize, wanted: usize) -> Vec<Line<'static
             Span::raw("  "),
             Span::styled(
                 sanitize(&task.task),
-                Style::default().fg(crate::theme::BACKGROUND_WORK),
+                Style::default().fg(margarita_ui::theme::BACKGROUND_WORK),
             ),
-            Span::styled(" · ", Style::default().fg(crate::theme::DIM)),
-            Span::styled(sanitize(&task.text), Style::default().fg(crate::theme::DIM)),
+            Span::styled(" · ", Style::default().fg(margarita_ui::theme::DIM)),
+            Span::styled(
+                sanitize(&task.text),
+                Style::default().fg(margarita_ui::theme::DIM),
+            ),
         ])];
         live_take_group(&mut groups, &mut remaining, lines);
     }
@@ -2832,7 +2845,7 @@ fn live_lines(live: &LiveState, width: usize, wanted: usize) -> Vec<Line<'static
         if !live_has_text(&tail.tail) {
             continue;
         }
-        let style = Style::default().fg(crate::theme::DIM);
+        let style = Style::default().fg(margarita_ui::theme::DIM);
         let lines = live_text_lines(&tail.tail, style, width, "  ", remaining);
         live_take_group(&mut groups, &mut remaining, lines);
     }
@@ -3424,8 +3437,8 @@ line two"
             .find(|row| row.item.as_ref().is_some_and(|id| id.as_str() == "last"))
             .expect("user row");
         let style = view.row_style(row);
-        assert_eq!(style.fg, Some(crate::theme::USER_FG));
-        assert_eq!(style.bg, Some(crate::theme::USER_BG));
+        assert_eq!(style.fg, Some(margarita_ui::theme::USER_FG));
+        assert_eq!(style.bg, Some(margarita_ui::theme::USER_BG));
     }
 
     #[test]
@@ -3517,12 +3530,12 @@ line two"
             .expect("reasoning span");
         assert_eq!(
             answer_fg,
-            Some(Some(crate::theme::TEXT)),
+            Some(Some(margarita_ui::theme::TEXT)),
             "answer paints in body text"
         );
         assert_eq!(
             reasoning_span.style.fg,
-            Some(crate::theme::DIM),
+            Some(margarita_ui::theme::DIM),
             "reasoning paints dim"
         );
         assert!(
@@ -3612,7 +3625,7 @@ line two"
             .expect("title span");
         assert_eq!(
             title.style.fg,
-            Some(crate::theme::PERMISSION),
+            Some(margarita_ui::theme::PERMISSION),
             "command title uses the overlay title colour"
         );
         assert!(
@@ -3748,13 +3761,13 @@ line two"
         let mut view = TranscriptView::new();
         let full = conversation_items(key, vec![item("a1", "latest output")]);
         view.apply(Some(&full), false, &[]);
-        let start = crate::throbber::now_ms().saturating_sub(3_000);
-        view.set_activity(Some(crate::throbber::Facts {
-            phase: crate::throbber::Phase::Running,
+        let start = margarita_ui::throbber::now_ms().saturating_sub(3_000);
+        view.set_activity(Some(margarita_ui::throbber::Facts {
+            phase: margarita_ui::throbber::Phase::Running,
             started_at_ms: start,
             completed_label: None,
             output_tokens: None,
-            activity: Some(crate::throbber::Activity::Shell),
+            activity: Some(margarita_ui::throbber::Activity::Shell),
             seed: 1,
             reduced_motion: true,
             ascii: false,
@@ -3792,13 +3805,13 @@ line two"
         ];
         let full = conversation_items(key, rows);
         view.apply(Some(&full), false, &[]);
-        let start = crate::throbber::now_ms().saturating_sub(13 * 60_000 + 3_000);
-        view.set_activity(Some(crate::throbber::Facts {
-            phase: crate::throbber::Phase::Running,
+        let start = margarita_ui::throbber::now_ms().saturating_sub(13 * 60_000 + 3_000);
+        view.set_activity(Some(margarita_ui::throbber::Facts {
+            phase: margarita_ui::throbber::Phase::Running,
             started_at_ms: start,
             completed_label: None,
             output_tokens: None,
-            activity: Some(crate::throbber::Activity::Shell),
+            activity: Some(margarita_ui::throbber::Activity::Shell),
             seed: 3,
             reduced_motion: true,
             ascii: false,
@@ -4777,13 +4790,13 @@ line two"
             let prompt_cell = buffer.cell((column, 1)).expect("cell");
             assert_eq!(
                 prompt_cell.bg,
-                crate::theme::USER_BG,
+                margarita_ui::theme::USER_BG,
                 "prompt cell {column} keeps the strip background"
             );
             let blank_cell = buffer.cell((column, 0)).expect("cell");
             assert_ne!(
                 blank_cell.bg,
-                crate::theme::USER_BG,
+                margarita_ui::theme::USER_BG,
                 "blank separator cell {column} stays unstyled"
             );
         }
@@ -4851,7 +4864,7 @@ line two"
                 let bg: String = (0..width)
                     .filter_map(|column| buffer.cell((column, row)))
                     .map(|cell| match cell.bg {
-                        crate::theme::USER_BG => 'U',
+                        margarita_ui::theme::USER_BG => 'U',
                         _ => '.',
                     })
                     .collect();
@@ -4989,12 +5002,12 @@ line two"
         for (label, facts) in [
             (
                 "live",
-                crate::throbber::Facts {
-                    phase: crate::throbber::Phase::Running,
-                    started_at_ms: crate::throbber::now_ms().saturating_sub(42_000),
+                margarita_ui::throbber::Facts {
+                    phase: margarita_ui::throbber::Phase::Running,
+                    started_at_ms: margarita_ui::throbber::now_ms().saturating_sub(42_000),
                     completed_label: None,
                     output_tokens: Some(63_600),
-                    activity: Some(crate::throbber::Activity::Shell),
+                    activity: Some(margarita_ui::throbber::Activity::Shell),
                     seed: 3,
                     reduced_motion: true,
                     ascii: false,
@@ -5004,12 +5017,12 @@ line two"
             ),
             (
                 "stalled",
-                crate::throbber::Facts {
-                    phase: crate::throbber::Phase::Running,
-                    started_at_ms: crate::throbber::now_ms().saturating_sub(42_000),
+                margarita_ui::throbber::Facts {
+                    phase: margarita_ui::throbber::Phase::Running,
+                    started_at_ms: margarita_ui::throbber::now_ms().saturating_sub(42_000),
                     completed_label: None,
                     output_tokens: Some(63_600),
-                    activity: Some(crate::throbber::Activity::Shell),
+                    activity: Some(margarita_ui::throbber::Activity::Shell),
                     seed: 3,
                     reduced_motion: true,
                     ascii: false,
@@ -5019,9 +5032,9 @@ line two"
             ),
             (
                 "done",
-                crate::throbber::Facts {
-                    phase: crate::throbber::Phase::Completed,
-                    started_at_ms: crate::throbber::now_ms().saturating_sub(42_000),
+                margarita_ui::throbber::Facts {
+                    phase: margarita_ui::throbber::Phase::Completed,
+                    started_at_ms: margarita_ui::throbber::now_ms().saturating_sub(42_000),
                     completed_label: Some("Done in 42s · 2:40 PM".to_owned()),
                     output_tokens: None,
                     activity: None,
@@ -5352,9 +5365,9 @@ line two"
         let lines = view.row_lines(0, 80);
         let title = &lines[1];
         assert_eq!(title.spans[0].content, "!");
-        assert_eq!(title.spans[0].style.fg, Some(crate::theme::SHELL));
-        assert_eq!(title.spans[2].style.fg, Some(crate::theme::TEXT));
-        assert_eq!(title.spans[2].style.bg, Some(crate::theme::SHELL_BG));
+        assert_eq!(title.spans[0].style.fg, Some(margarita_ui::theme::SHELL));
+        assert_eq!(title.spans[2].style.fg, Some(margarita_ui::theme::TEXT));
+        assert_eq!(title.spans[2].style.bg, Some(margarita_ui::theme::SHELL_BG));
     }
 
     fn delegate(id: &str, label: &str, status: ItemStatus) -> ToolChild {
@@ -5451,10 +5464,14 @@ line two"
             .expect("failed agent row");
         assert_eq!(
             failed.spans[0].style.fg,
-            Some(crate::theme::ERROR),
+            Some(margarita_ui::theme::ERROR),
             "{text}"
         );
-        assert_eq!(failed.spans[1].style.fg, Some(crate::theme::TEXT), "{text}");
+        assert_eq!(
+            failed.spans[1].style.fg,
+            Some(margarita_ui::theme::TEXT),
+            "{text}"
+        );
     }
 
     #[test]
@@ -5507,13 +5524,13 @@ line two"
             .find(|line| line_text(line).contains("Agent finished"))
             .expect("bullet line");
         assert_eq!(bullet.spans[0].content, "● ");
-        assert_eq!(bullet.spans[0].style.fg, Some(crate::theme::SUCCESS));
-        assert_eq!(bullet.spans[1].style.fg, Some(crate::theme::TEXT));
+        assert_eq!(bullet.spans[0].style.fg, Some(margarita_ui::theme::SUCCESS));
+        assert_eq!(bullet.spans[1].style.fg, Some(margarita_ui::theme::TEXT));
         let prose = lines
             .iter()
             .find(|line| line_text(line).contains("<background-result"))
             .expect("prose line");
-        assert_eq!(prose.spans[0].style.fg, Some(crate::theme::DIM));
+        assert_eq!(prose.spans[0].style.fg, Some(margarita_ui::theme::DIM));
     }
 
     #[test]
@@ -5527,7 +5544,7 @@ line two"
             .iter()
             .find(|line| line_text(line).contains("Agent Explore finished"))
             .expect("bullet line");
-        assert_eq!(bullet.spans[0].style.fg, Some(crate::theme::SUCCESS));
+        assert_eq!(bullet.spans[0].style.fg, Some(margarita_ui::theme::SUCCESS));
     }
 
     #[test]
@@ -5539,10 +5556,10 @@ line two"
             .iter()
             .find(|line| line_text(line).contains("Agent Explore finished"))
             .expect("bullet line");
-        assert_eq!(bullet.spans[0].style.fg, Some(crate::theme::ERROR));
+        assert_eq!(bullet.spans[0].style.fg, Some(margarita_ui::theme::ERROR));
         assert_eq!(
             bullet.spans[1].style.fg,
-            Some(crate::theme::TEXT),
+            Some(margarita_ui::theme::TEXT),
             "title text never takes the error color: {text}"
         );
         assert!(text.contains("error: boom"), "{text}");
@@ -5552,7 +5569,7 @@ line two"
             .expect("prose line");
         assert_eq!(
             prose.spans[0].style.fg,
-            Some(crate::theme::TEXT),
+            Some(margarita_ui::theme::TEXT),
             "failed prose stays white, never DIM: {text}"
         );
     }
@@ -5568,13 +5585,13 @@ line two"
             .iter()
             .find(|line| line_text(line).contains("Agent Explore finished"))
             .expect("bullet line");
-        assert_eq!(bullet.spans[0].style.fg, Some(crate::theme::SUCCESS));
-        assert_eq!(bullet.spans[1].style.fg, Some(crate::theme::TEXT));
+        assert_eq!(bullet.spans[0].style.fg, Some(margarita_ui::theme::SUCCESS));
+        assert_eq!(bullet.spans[1].style.fg, Some(margarita_ui::theme::TEXT));
         let prose = lines
             .iter()
             .find(|line| line_text(line).contains("Background agent Explore"))
             .expect("prose line");
-        assert_eq!(prose.spans[0].style.fg, Some(crate::theme::DIM));
+        assert_eq!(prose.spans[0].style.fg, Some(margarita_ui::theme::DIM));
     }
 
     #[test]
@@ -5589,14 +5606,14 @@ line two"
             .expect("bullet line");
         assert_eq!(
             bullet.spans[0].style.fg,
-            Some(crate::theme::SUCCESS),
+            Some(margarita_ui::theme::SUCCESS),
             "prose keywords never redden a successful notice: {text}"
         );
         let prose = lines
             .iter()
             .find(|line| line_text(line).contains("parser error"))
             .expect("prose line");
-        assert_eq!(prose.spans[0].style.fg, Some(crate::theme::DIM));
+        assert_eq!(prose.spans[0].style.fg, Some(margarita_ui::theme::DIM));
     }
 
     #[test]
@@ -5609,12 +5626,12 @@ line two"
             .iter()
             .find(|line| line_text(line).contains("Agent Explore finished"))
             .expect("bullet line");
-        assert_eq!(bullet.spans[0].style.fg, Some(crate::theme::ERROR));
+        assert_eq!(bullet.spans[0].style.fg, Some(margarita_ui::theme::ERROR));
         let prose = lines
             .iter()
             .find(|line| line_text(line).contains("stopped responding"))
             .expect("prose line");
-        assert_eq!(prose.spans[0].style.fg, Some(crate::theme::TEXT));
+        assert_eq!(prose.spans[0].style.fg, Some(margarita_ui::theme::TEXT));
     }
 
     #[test]
@@ -5626,8 +5643,8 @@ line two"
             .iter()
             .find(|line| line_text(line).contains("Agent Explore finished"))
             .expect("bullet line");
-        assert_eq!(bullet.spans[0].style.fg, Some(crate::theme::ERROR));
-        assert_eq!(bullet.spans[1].style.fg, Some(crate::theme::TEXT));
+        assert_eq!(bullet.spans[0].style.fg, Some(margarita_ui::theme::ERROR));
+        assert_eq!(bullet.spans[1].style.fg, Some(margarita_ui::theme::TEXT));
     }
 
     #[test]
@@ -5641,7 +5658,7 @@ line two"
             .expect("bullet line");
         assert_eq!(
             bullet.spans[0].style.fg,
-            Some(crate::theme::ERROR),
+            Some(margarita_ui::theme::ERROR),
             "{text}"
         );
 
@@ -5653,7 +5670,7 @@ line two"
             .expect("bullet line");
         assert_eq!(
             bullet.spans[0].style.fg,
-            Some(crate::theme::SUCCESS),
+            Some(margarita_ui::theme::SUCCESS),
             "{text}"
         );
     }
@@ -5668,7 +5685,11 @@ line two"
             .iter()
             .find(|line| line_text(line).contains("Agent Explore running"))
             .expect("bullet line");
-        assert_eq!(bullet.spans[0].style.fg, Some(crate::theme::DIM), "{text}");
+        assert_eq!(
+            bullet.spans[0].style.fg,
+            Some(margarita_ui::theme::DIM),
+            "{text}"
+        );
     }
 
     #[test]
@@ -6227,40 +6248,40 @@ line two"
 
     #[test]
     fn inline_diff_uses_full_width_add_remove_backgrounds() {
-        let add = crate::diff_view::DiffRow {
+        let add = margarita_ui::diff_view::DiffRow {
             kind: DiffLineKind::Add,
             text: "added",
             old_line: None,
             new_line: Some(1),
             word_ranges: &[],
         };
-        let lines = crate::diff_view::paint(&add, 1, 20);
+        let lines = margarita_ui::diff_view::paint(&add, 1, 20);
         assert!(lines[0].spans.iter().all(|span| span.style.bg
-            == Some(crate::theme::DIFF_ADDED_BG)
+            == Some(margarita_ui::theme::DIFF_ADDED_BG)
             || span
                 .content
                 .chars()
-                .all(|c| c == ' ' && span.style.bg == Some(crate::theme::DIFF_ADDED_BG))));
-        let remove = crate::diff_view::DiffRow {
+                .all(|c| c == ' ' && span.style.bg == Some(margarita_ui::theme::DIFF_ADDED_BG))));
+        let remove = margarita_ui::diff_view::DiffRow {
             kind: DiffLineKind::Remove,
             text: "gone",
             old_line: Some(1),
             new_line: None,
             word_ranges: &[],
         };
-        let lines = crate::diff_view::paint(&remove, 1, 20);
+        let lines = margarita_ui::diff_view::paint(&remove, 1, 20);
         assert_eq!(
             lines[0].spans.first().expect("mark span").style.bg,
-            Some(crate::theme::DIFF_REMOVED_BG)
+            Some(margarita_ui::theme::DIFF_REMOVED_BG)
         );
-        let context = crate::diff_view::DiffRow {
+        let context = margarita_ui::diff_view::DiffRow {
             kind: DiffLineKind::Context,
             text: "same",
             old_line: Some(1),
             new_line: Some(1),
             word_ranges: &[],
         };
-        let lines = crate::diff_view::paint(&context, 1, 20);
+        let lines = margarita_ui::diff_view::paint(&context, 1, 20);
         assert!(lines[0]
             .spans
             .iter()

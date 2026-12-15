@@ -76,7 +76,7 @@ fn inline_style(tag: &Tag<'_>) -> Option<Style> {
         }
         Tag::Strong | Tag::TableHead => Style::new().add_modifier(Modifier::BOLD),
         Tag::Emphasis | Tag::BlockQuote(_) => Style::new().add_modifier(Modifier::ITALIC),
-        Tag::Link { .. } => Style::new().fg(crate::theme::SELECTION),
+        Tag::Link { .. } => Style::new().fg(margarita_ui::theme::SELECTION),
         Tag::CodeBlock(_) => code_style(),
         _ => return None,
     };
@@ -84,7 +84,7 @@ fn inline_style(tag: &Tag<'_>) -> Option<Style> {
 }
 
 fn code_style() -> Style {
-    Style::new().fg(crate::theme::CODE)
+    Style::new().fg(margarita_ui::theme::CODE)
 }
 
 #[cfg(test)]
@@ -132,7 +132,7 @@ pub(super) fn render(source: &str, width: usize) -> Markdown {
                     Tag::BlockQuote(_) => {
                         quote_depth += 1;
                         output.break_with(2);
-                        output.append("│ ", Style::new().fg(crate::theme::DIM));
+                        output.append("│ ", Style::new().fg(margarita_ui::theme::DIM));
                     }
                     Tag::Paragraph => {
                         // Paragraphs inside a quote top the current line up
@@ -152,7 +152,7 @@ pub(super) fn render(source: &str, width: usize) -> Markdown {
                             if missing > 0 && rest.is_empty() {
                                 output.append(
                                     &"│ ".repeat(missing),
-                                    Style::new().fg(crate::theme::DIM),
+                                    Style::new().fg(margarita_ui::theme::DIM),
                                 );
                             }
                         }
@@ -232,14 +232,14 @@ pub(super) fn render(source: &str, width: usize) -> Markdown {
                     if let Some(cell) = rows.last_mut().and_then(|row| row.last_mut()) {
                         cell.append(
                             &text,
-                            style.patch(Style::new().fg(crate::theme::PERMISSION)),
+                            style.patch(Style::new().fg(margarita_ui::theme::PERMISSION)),
                         );
                     }
                 }
             }
             Event::Code(text) => output.append(
                 &text,
-                style.patch(Style::new().fg(crate::theme::PERMISSION)),
+                style.patch(Style::new().fg(margarita_ui::theme::PERMISSION)),
             ),
             Event::SoftBreak => {
                 if table.is_none() {
@@ -251,13 +251,13 @@ pub(super) fn render(source: &str, width: usize) -> Markdown {
                 if quote_depth > 0 && table.is_none() {
                     output.append(
                         &"│ ".repeat(quote_depth),
-                        Style::new().fg(crate::theme::DIM),
+                        Style::new().fg(margarita_ui::theme::DIM),
                     );
                 }
             }
             Event::Rule => {
                 output.break_with(2);
-                output.append("───", Style::new().fg(crate::theme::DIM));
+                output.append("───", Style::new().fg(margarita_ui::theme::DIM));
                 output.break_with(2);
             }
             _ => {}
@@ -539,7 +539,7 @@ mod tests {
         let rendered = render("[docs](https://example.invalid)", 80);
         assert_eq!(
             style_of(&rendered, "docs"),
-            Some(Style::new().fg(crate::theme::SELECTION))
+            Some(Style::new().fg(margarita_ui::theme::SELECTION))
         );
         let style = style_of(&rendered, "docs").expect("link style");
         assert!(!style.add_modifier.contains(Modifier::UNDERLINED));
@@ -550,11 +550,11 @@ mod tests {
         let rendered = render("run `make it`\n\n```\nblock\n```", 80);
         assert_eq!(
             style_of(&rendered, "make it"),
-            Some(Style::new().fg(crate::theme::PERMISSION))
+            Some(Style::new().fg(margarita_ui::theme::PERMISSION))
         );
         assert_eq!(
             style_of(&rendered, "block"),
-            Some(Style::new().fg(crate::theme::CODE))
+            Some(Style::new().fg(margarita_ui::theme::CODE))
         );
     }
 
@@ -581,7 +581,7 @@ mod tests {
         );
         assert_eq!(
             style_of(&rendered, "│ "),
-            Some(Style::new().fg(crate::theme::DIM))
+            Some(Style::new().fg(margarita_ui::theme::DIM))
         );
         let text = style_of(&rendered, "quoted").expect("quote text style");
         assert!(text.add_modifier.contains(Modifier::ITALIC));
@@ -593,7 +593,7 @@ mod tests {
         assert!(rendered.text.contains("───"), "{}", rendered.text);
         assert_eq!(
             style_of(&rendered, "───"),
-            Some(Style::new().fg(crate::theme::DIM))
+            Some(Style::new().fg(margarita_ui::theme::DIM))
         );
     }
     #[test]

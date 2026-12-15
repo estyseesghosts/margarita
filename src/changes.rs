@@ -160,7 +160,7 @@ impl ChangesPanel {
 
         if let Some(message) = self.status_text() {
             frame.render_widget(
-                Paragraph::new(message).style(Style::default().fg(crate::theme::DIM)),
+                Paragraph::new(message).style(Style::default().fg(margarita_ui::theme::DIM)),
                 inner,
             );
             return;
@@ -235,7 +235,7 @@ impl ChangesPanel {
         let Some(file) = self.files.get(self.review.selected()) else {
             frame.render_widget(
                 Paragraph::new("Select a changed file.")
-                    .style(Style::default().fg(crate::theme::DIM)),
+                    .style(Style::default().fg(margarita_ui::theme::DIM)),
                 area,
             );
             return;
@@ -245,13 +245,13 @@ impl ChangesPanel {
         if file.more && area.height > 0 {
             visible.push(Line::from(Span::styled(
                 "Additional patch content omitted by server",
-                Style::default().fg(crate::theme::WARNING),
+                Style::default().fg(margarita_ui::theme::WARNING),
             )));
         }
         if file.patch.is_empty() {
             visible.push(Line::from(Span::styled(
                 "No patch text reported.",
-                Style::default().fg(crate::theme::DIM),
+                Style::default().fg(margarita_ui::theme::DIM),
             )));
         }
         visible.extend(patch_lines(
@@ -288,10 +288,10 @@ impl ChangesPanel {
 
 fn file_list_item(file: &FileDiff) -> ListItem<'static> {
     let status = match file.status {
-        FileStatus::Added => ("+", crate::theme::DIFF_ADDED_MARK),
-        FileStatus::Deleted => ("−", crate::theme::DIFF_REMOVED_MARK),
-        FileStatus::Modified => ("~", crate::theme::WARNING),
-        FileStatus::Unknown => ("?", crate::theme::DIM),
+        FileStatus::Added => ("+", margarita_ui::theme::DIFF_ADDED_MARK),
+        FileStatus::Deleted => ("−", margarita_ui::theme::DIFF_REMOVED_MARK),
+        FileStatus::Modified => ("~", margarita_ui::theme::WARNING),
+        FileStatus::Unknown => ("?", margarita_ui::theme::DIM),
     };
     let path = sanitize(&file.file);
     let counts = format!("+{} −{}", file.additions, file.deletions);
@@ -301,7 +301,7 @@ fn file_list_item(file: &FileDiff) -> ListItem<'static> {
         Span::raw(path),
         Span::styled(
             format!("  {counts}"),
-            Style::default().fg(crate::theme::DIM),
+            Style::default().fg(margarita_ui::theme::DIM),
         ),
     ]))
 }
@@ -331,7 +331,7 @@ fn patch_lines(patch: &str, skip: usize, take: usize, width: usize) -> Vec<Line<
                 }
                 out.push(Line::from(Span::styled(
                     "   ...",
-                    Style::default().fg(crate::theme::DIM),
+                    Style::default().fg(margarita_ui::theme::DIM),
                 )));
                 budget -= 1;
             }
@@ -341,7 +341,7 @@ fn patch_lines(patch: &str, skip: usize, take: usize, width: usize) -> Vec<Line<
         if safe.starts_with("---") || safe.starts_with("+++") {
             continue;
         }
-        let kind = crate::diff_view::kind_for_patch_line(&safe);
+        let kind = margarita_ui::diff_view::kind_for_patch_line(&safe);
         let text = safe.strip_prefix(['+', '-', ' ']).unwrap_or(safe.as_str());
         let (old_line, new_line) = match kind {
             projection::DiffLineKind::Add => {
@@ -374,14 +374,14 @@ fn patch_lines(patch: &str, skip: usize, take: usize, width: usize) -> Vec<Line<
         } else {
             0
         };
-        let row = crate::diff_view::DiffRow {
+        let row = margarita_ui::diff_view::DiffRow {
             kind,
             text,
             old_line,
             new_line,
             word_ranges: &[],
         };
-        for line in crate::diff_view::paint(&row, digits, width) {
+        for line in margarita_ui::diff_view::paint(&row, digits, width) {
             if budget == 0 {
                 break;
             }

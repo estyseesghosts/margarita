@@ -237,19 +237,19 @@ impl App {
             });
         let directory = directory_name(location);
         let overview_marker = if self.overview_editor.text().starts_with('!') {
-            Span::styled("!", Style::default().fg(crate::theme::SHELL))
+            Span::styled("!", Style::default().fg(margarita_ui::theme::SHELL))
         } else if self.overview_focused {
             Span::styled(
                 "❯",
                 Style::default()
-                    .fg(crate::theme::TEXT)
+                    .fg(margarita_ui::theme::TEXT)
                     .add_modifier(ratatui::style::Modifier::BOLD),
             )
         } else {
             Span::styled(
                 "❯",
                 Style::default()
-                    .fg(crate::theme::DIM)
+                    .fg(margarita_ui::theme::DIM)
                     .add_modifier(ratatui::style::Modifier::BOLD),
             )
         };
@@ -271,7 +271,7 @@ impl App {
                 } else {
                     format!("New session in {directory}")
                 })
-                .fg(crate::theme::DIM),
+                .fg(margarita_ui::theme::DIM),
                 input,
             );
         } else {
@@ -326,7 +326,7 @@ impl App {
             paint(
                 frame,
                 area.y + row_index as u16,
-                Line::from(format!("  ↑ {} more", start)).fg(crate::theme::DIM),
+                Line::from(format!("  ↑ {} more", start)).fg(margarita_ui::theme::DIM),
             );
             row_index += 1;
         }
@@ -342,7 +342,8 @@ impl App {
                 paint(
                     frame,
                     area.y + row_index as u16,
-                    Line::from(format!("  ↓ {} more", items.len() - end)).fg(crate::theme::DIM),
+                    Line::from(format!("  ↓ {} more", items.len() - end))
+                        .fg(margarita_ui::theme::DIM),
                 );
             }
         }
@@ -530,9 +531,9 @@ impl App {
             let focused = self.agent_focus == Some(index);
             let prefix = if focused { "❯" } else { " " };
             let prefix_style = if focused {
-                Style::default().fg(crate::theme::SELECTION)
+                Style::default().fg(margarita_ui::theme::SELECTION)
             } else {
-                Style::default().fg(crate::theme::TEXT)
+                Style::default().fg(margarita_ui::theme::TEXT)
             };
             match row {
                 AgentRowData::Main => {
@@ -540,11 +541,11 @@ impl App {
                         (
                             "●",
                             Style::default()
-                                .fg(crate::theme::TEXT_STRONG)
+                                .fg(margarita_ui::theme::TEXT_STRONG)
                                 .add_modifier(ratatui::style::Modifier::BOLD),
                         )
                     } else {
-                        ("○", Style::default().fg(crate::theme::DIM))
+                        ("○", Style::default().fg(margarita_ui::theme::DIM))
                     };
                     let line = Line::from(vec![
                         Span::styled(prefix.to_owned(), prefix_style),
@@ -553,10 +554,10 @@ impl App {
                             " main".to_owned(),
                             if viewing_root {
                                 Style::default()
-                                    .fg(crate::theme::TEXT_STRONG)
+                                    .fg(margarita_ui::theme::TEXT_STRONG)
                                     .add_modifier(ratatui::style::Modifier::BOLD)
                             } else {
-                                Style::default().fg(crate::theme::DIM)
+                                Style::default().fg(margarita_ui::theme::DIM)
                             },
                         ),
                     ]);
@@ -565,7 +566,8 @@ impl App {
                 }
                 AgentRowData::Overflow(extra) => {
                     frame.render_widget(
-                        Line::from(format!("{prefix}  … {extra} more")).fg(crate::theme::DIM),
+                        Line::from(format!("{prefix}  … {extra} more"))
+                            .fg(margarita_ui::theme::DIM),
                         rect,
                     );
                 }
@@ -581,10 +583,10 @@ impl App {
                     let glyph = if is_viewed { "●" } else { "○" };
                     let glyph_style = if is_viewed {
                         Style::default()
-                            .fg(crate::theme::TEXT)
+                            .fg(margarita_ui::theme::TEXT)
                             .add_modifier(ratatui::style::Modifier::BOLD)
                     } else {
-                        Style::default().fg(crate::theme::DIM)
+                        Style::default().fg(margarita_ui::theme::DIM)
                     };
                     let mut right_parts: Vec<String> = Vec::new();
                     if let Some(elapsed) = elapsed {
@@ -593,7 +595,7 @@ impl App {
                     if *tokens_output > 0.0 && width >= 45 {
                         right_parts.push(format!(
                             "↓ {} tokens",
-                            crate::throbber::compact_tokens(*tokens_output as u64)
+                            margarita_ui::throbber::compact_tokens(*tokens_output as u64)
                         ));
                     }
                     let right = right_parts.join(" · ");
@@ -617,14 +619,14 @@ impl App {
                         Span::raw(" "),
                         Span::styled(
                             title_padded.clone(),
-                            Style::default().fg(crate::theme::TEXT),
+                            Style::default().fg(margarita_ui::theme::TEXT),
                         ),
                         Span::raw("  "),
                     ];
                     if !activity.is_empty() {
                         spans.push(Span::styled(
                             activity,
-                            Style::default().fg(crate::theme::DIM),
+                            Style::default().fg(margarita_ui::theme::DIM),
                         ));
                     }
                     let used: usize = spans
@@ -635,7 +637,10 @@ impl App {
                     if !right.is_empty() && used + right_width < width {
                         let pad = width - used - right_width;
                         spans.push(Span::raw(" ".repeat(pad)));
-                        spans.push(Span::styled(right, Style::default().fg(crate::theme::DIM)));
+                        spans.push(Span::styled(
+                            right,
+                            Style::default().fg(margarita_ui::theme::DIM),
+                        ));
                     }
                     frame.render_widget(Line::from(spans), rect);
                     self.agent_hits.push((
@@ -740,18 +745,20 @@ impl App {
         self.footer_hits.clear();
         for (index, segment) in segments.iter().enumerate() {
             if index > 0 {
-                parts.push(Span::raw(" · ").fg(crate::theme::DIM));
+                parts.push(Span::raw(" · ").fg(margarita_ui::theme::DIM));
                 column += 3;
             }
             let width = u16::try_from(segment.text.width()).unwrap_or(u16::MAX);
             let style = match segment.role {
-                crate::footer::SegmentRole::Agent => Style::default().fg(crate::theme::AGENT),
+                crate::footer::SegmentRole::Agent => {
+                    Style::default().fg(margarita_ui::theme::AGENT)
+                }
                 crate::footer::SegmentRole::Queue | crate::footer::SegmentRole::State
                     if state == ExecutionState::NeedsInput =>
                 {
-                    Style::default().fg(crate::theme::WARNING)
+                    Style::default().fg(margarita_ui::theme::WARNING)
                 }
-                _ => Style::default().fg(crate::theme::DIM),
+                _ => Style::default().fg(margarita_ui::theme::DIM),
             };
             if let Some(action) = segment.action {
                 self.footer_hits
@@ -781,15 +788,15 @@ impl App {
                 )];
                 for (i, seg) in right.iter().enumerate() {
                     if i > 0 {
-                        rparts.push(Span::raw(" · ").fg(crate::theme::DIM));
+                        rparts.push(Span::raw(" · ").fg(margarita_ui::theme::DIM));
                         rx += 3;
                     }
                     let w = u16::try_from(seg.text.width()).unwrap_or(u16::MAX);
                     let style = match seg.role {
                         crate::footer::SegmentRole::Background => {
-                            Style::default().fg(crate::theme::BACKGROUND_WORK)
+                            Style::default().fg(margarita_ui::theme::BACKGROUND_WORK)
                         }
-                        _ => Style::default().fg(crate::theme::DIM),
+                        _ => Style::default().fg(margarita_ui::theme::DIM),
                     };
                     if let Some(action) = seg.action {
                         self.footer_hits.push((Rect::new(rx, area.y, w, 1), action));
@@ -1090,7 +1097,7 @@ impl App {
         } else {
             self.notice.text.as_str()
         };
-        lines.push(Line::from(safe_text(message)).fg(crate::theme::DIM));
+        lines.push(Line::from(safe_text(message)).fg(margarita_ui::theme::DIM));
         let hints = if self.queue_confirm.is_some() {
             vec![
                 "y to confirm removal".to_owned(),
@@ -1214,7 +1221,7 @@ impl App {
                 layout
                     .lines
                     .into_iter()
-                    .map(|l| Line::from(l).fg(crate::theme::TEXT)),
+                    .map(|l| Line::from(l).fg(margarita_ui::theme::TEXT)),
             );
         }
         let diff_lines =
@@ -1249,10 +1256,10 @@ impl App {
             let label = format!("{marker} {}. {}", index + 1, safe_text(&choice.label));
             let style = if selected {
                 Style::default()
-                    .fg(crate::theme::SELECTION)
+                    .fg(margarita_ui::theme::SELECTION)
                     .add_modifier(ratatui::style::Modifier::BOLD)
             } else {
-                Style::default().fg(crate::theme::TEXT)
+                Style::default().fg(margarita_ui::theme::TEXT)
             };
             lines.push(Line::from(Span::styled(label, style)));
         }
@@ -1322,14 +1329,14 @@ impl App {
                 // the transcript painter does, so ---/+++ headers keep
                 // their path instead of losing a character to "-- a/f".
                 let text = permission_diff_text(line.kind, &line.text);
-                let row = crate::diff_view::DiffRow {
+                let row = margarita_ui::diff_view::DiffRow {
                     kind: line.kind,
                     text,
                     old_line: line.old_line,
                     new_line: line.new_line,
                     word_ranges: &[],
                 };
-                out.extend(crate::diff_view::paint(&row, gutter, width.max(1)));
+                out.extend(margarita_ui::diff_view::paint(&row, gutter, width.max(1)));
             }
             if !out.is_empty() {
                 return Some(out);
@@ -1356,7 +1363,7 @@ impl App {
                 let title = safe_text(&self.jobs.title_of(job));
                 lines.push(Line::from(vec![
                     Span::styled(format!("{glyph} "), style),
-                    Span::styled(title, Style::default().fg(crate::theme::TEXT_STRONG)),
+                    Span::styled(title, Style::default().fg(margarita_ui::theme::TEXT_STRONG)),
                 ]));
                 let detail_text = if job.kind == "shell" {
                     match &job.command {
@@ -1370,7 +1377,7 @@ impl App {
                             .unwrap_or(&crate::jobs::job_title(job)),
                     )
                 };
-                lines.push(Line::from(detail_text).fg(crate::theme::DIM));
+                lines.push(Line::from(detail_text).fg(margarita_ui::theme::DIM));
                 lines.push(Line::from(""));
                 if job.kind == "shell" {
                     // Exactly 12 rows: last 10 lines padded with blanks, offset by output_offset.
@@ -1413,7 +1420,7 @@ impl App {
                                 if summary.tokens.output > 0.0 {
                                     parts.push(format!(
                                         "↓ {} tokens",
-                                        crate::throbber::compact_tokens(
+                                        margarita_ui::throbber::compact_tokens(
                                             summary.tokens.output as u64
                                         )
                                     ));
@@ -1421,7 +1428,7 @@ impl App {
                             }
                         }
                     }
-                    lines.push(Line::from(parts.join(" · ")).fg(crate::theme::DIM));
+                    lines.push(Line::from(parts.join(" · ")).fg(margarita_ui::theme::DIM));
                 }
                 return LinesContent {
                     title: "Background work".to_owned(),
@@ -1614,7 +1621,7 @@ impl App {
         lines.push(Line::from(""));
         lines.push(
             Line::from("MCP servers")
-                .fg(crate::theme::TEXT_STRONG)
+                .fg(margarita_ui::theme::TEXT_STRONG)
                 .add_modifier(ratatui::style::Modifier::BOLD),
         );
         lines.extend(self.status_mcp_lines(snapshot, &summary.key));
@@ -1622,7 +1629,7 @@ impl App {
             lines.push(Line::from(""));
             lines.push(
                 Line::from("Diagnostics")
-                    .fg(crate::theme::TEXT_STRONG)
+                    .fg(margarita_ui::theme::TEXT_STRONG)
                     .add_modifier(ratatui::style::Modifier::BOLD),
             );
             for diag in snapshot.diagnostics.iter() {
@@ -1837,7 +1844,7 @@ impl App {
                     usize::from(transcript.width),
                 );
                 frame.render_widget(
-                    Line::from(text).fg(crate::theme::WARNING),
+                    Line::from(text).fg(margarita_ui::theme::WARNING),
                     Rect::new(transcript.x, transcript.y, transcript.width, 1),
                 );
                 Rect::new(
@@ -1888,19 +1895,19 @@ impl App {
             Some(SessionActivity::Busy | SessionActivity::Retry { .. })
         );
         let indicator = if bash_mode {
-            Span::styled("!", Style::default().fg(crate::theme::SHELL))
+            Span::styled("!", Style::default().fg(margarita_ui::theme::SHELL))
         } else if turn_running {
             Span::styled(
                 "❯",
                 Style::default()
-                    .fg(crate::theme::DIM)
+                    .fg(margarita_ui::theme::DIM)
                     .add_modifier(ratatui::style::Modifier::BOLD),
             )
         } else {
             Span::styled(
                 "❯",
                 Style::default()
-                    .fg(crate::theme::TEXT)
+                    .fg(margarita_ui::theme::TEXT)
                     .add_modifier(ratatui::style::Modifier::BOLD),
             )
         };
@@ -1919,7 +1926,7 @@ impl App {
         if draft_text.is_empty() {
             if queued_count > 0 {
                 frame.render_widget(
-                    Line::from("press ↑ to edit queued messages").fg(crate::theme::DIM),
+                    Line::from("press ↑ to edit queued messages").fg(margarita_ui::theme::DIM),
                     input,
                 );
             }
@@ -1946,7 +1953,7 @@ impl App {
                 if let Some(at) = cursor_pos(input, cursor_col, cursor_row.saturating_sub(offset)) {
                     let remaining = input.x.saturating_add(input.width).saturating_sub(at.x);
                     frame.render_widget(
-                        Line::from(hint).fg(crate::theme::DIM),
+                        Line::from(hint).fg(margarita_ui::theme::DIM),
                         Rect::new(at.x, at.y, remaining, 1),
                     );
                 }
@@ -1974,12 +1981,15 @@ impl App {
 
     /// Facts for the waiting slot when root is idle but children run (C3-04).
     #[cfg(test)]
-    pub(super) fn waiting_children_facts(&self) -> Option<crate::throbber::Facts> {
+    pub(super) fn waiting_children_facts(&self) -> Option<margarita_ui::throbber::Facts> {
         let rows = self.agent_rows();
         self.waiting_children_facts_with(&rows)
     }
 
-    fn waiting_children_facts_with(&self, rows: &[AgentRowData]) -> Option<crate::throbber::Facts> {
+    fn waiting_children_facts_with(
+        &self,
+        rows: &[AgentRowData],
+    ) -> Option<margarita_ui::throbber::Facts> {
         let child_count = rows
             .iter()
             .filter(|r| matches!(r, AgentRowData::Child { .. }))
@@ -2002,9 +2012,9 @@ impl App {
                 let ms = busy.max(0.0) as u128;
                 Some(acc.map_or(ms, |a: u128| a.min(ms)))
             })
-            .unwrap_or_else(crate::throbber::now_ms);
-        Some(crate::throbber::Facts {
-            phase: crate::throbber::Phase::Running,
+            .unwrap_or_else(margarita_ui::throbber::now_ms);
+        Some(margarita_ui::throbber::Facts {
+            phase: margarita_ui::throbber::Phase::Running,
             started_at_ms: started,
             completed_label: None,
             output_tokens: None,
@@ -2022,7 +2032,7 @@ impl App {
     }
 
     #[cfg(test)]
-    pub(super) fn activity_facts(&mut self) -> Option<crate::throbber::Facts> {
+    pub(super) fn activity_facts(&mut self) -> Option<margarita_ui::throbber::Facts> {
         let rows = self.agent_rows();
         self.activity_facts_with(&rows)
     }
@@ -2030,7 +2040,7 @@ impl App {
     fn activity_facts_with(
         &mut self,
         agent_rows: &[AgentRowData],
-    ) -> Option<crate::throbber::Facts> {
+    ) -> Option<margarita_ui::throbber::Facts> {
         if self.requests.needs_input(self.session.as_ref()) {
             return None;
         }
@@ -2088,8 +2098,8 @@ impl App {
             .and_then(|active| active.usage.current_turn)
             .map(|turn| turn.output_tokens.round().max(0.0) as u64);
         let stall = self.stall_now();
-        Some(crate::throbber::Facts {
-            phase: crate::throbber::Phase::Running,
+        Some(margarita_ui::throbber::Facts {
+            phase: margarita_ui::throbber::Phase::Running,
             started_at_ms: started,
             completed_label: None,
             output_tokens,
@@ -2226,9 +2236,9 @@ impl App {
                 ""
             };
         let tone = if self.notice.tone == super::Tone::Error {
-            crate::theme::ERROR
+            margarita_ui::theme::ERROR
         } else {
-            crate::theme::DIM
+            margarita_ui::theme::DIM
         };
         let inset = Rect::new(
             area.x.saturating_add(1),
@@ -2252,9 +2262,9 @@ impl App {
         frame.render_widget(Line::from(notice_text).fg(tone), inset);
         if let Some((badge_text, active)) = badge {
             let colour = if active {
-                crate::theme::GOAL
+                margarita_ui::theme::GOAL
             } else {
-                crate::theme::DIM
+                margarita_ui::theme::DIM
             };
             frame.render_widget(Line::from(badge_text).fg(colour).right_aligned(), inset);
         }
@@ -2264,7 +2274,9 @@ impl App {
 /// The newest genuinely running tool of the active turn, classified by the
 /// real upstream name. A finished child never drives the live indicator.
 #[must_use]
-fn running_activity(items: &projection::TranscriptRows) -> Option<crate::throbber::Activity> {
+fn running_activity(
+    items: &projection::TranscriptRows,
+) -> Option<margarita_ui::throbber::Activity> {
     use projection::ItemStatus;
     use projection::ToolCategory;
 
@@ -2274,14 +2286,14 @@ fn running_activity(items: &projection::TranscriptRows) -> Option<crate::throbbe
                 continue;
             }
             return Some(match projection::classify(&child.name) {
-                ToolCategory::Read => crate::throbber::Activity::Read,
-                ToolCategory::Search => crate::throbber::Activity::Search,
-                ToolCategory::Edit => crate::throbber::Activity::Edit,
-                ToolCategory::Shell => crate::throbber::Activity::Shell,
-                ToolCategory::Code => crate::throbber::Activity::Code,
-                ToolCategory::Web => crate::throbber::Activity::Web,
-                ToolCategory::Delegate => crate::throbber::Activity::Delegate,
-                ToolCategory::Other => crate::throbber::Activity::Other,
+                ToolCategory::Read => margarita_ui::throbber::Activity::Read,
+                ToolCategory::Search => margarita_ui::throbber::Activity::Search,
+                ToolCategory::Edit => margarita_ui::throbber::Activity::Edit,
+                ToolCategory::Shell => margarita_ui::throbber::Activity::Shell,
+                ToolCategory::Code => margarita_ui::throbber::Activity::Code,
+                ToolCategory::Web => margarita_ui::throbber::Activity::Web,
+                ToolCategory::Delegate => margarita_ui::throbber::Activity::Delegate,
+                ToolCategory::Other => margarita_ui::throbber::Activity::Other,
             });
         }
     }
@@ -2315,18 +2327,18 @@ fn queued_lines(queue: &Option<QueueProjection>) -> Vec<Line<'static>> {
         let text = safe_text(&entry.text.replace(['\n', '\r'], " "));
         let (marker, fg) =
             if entry.state.starts_with("failed") || entry.state.starts_with("unknown") {
-                (" ! ", crate::theme::DIM)
+                (" ! ", margarita_ui::theme::DIM)
             } else if entry.state == "steering" {
-                (" ⤷ ", crate::theme::DIM)
+                (" ⤷ ", margarita_ui::theme::DIM)
             } else {
-                (" ❯ ", crate::theme::USER_FG)
+                (" ❯ ", margarita_ui::theme::USER_FG)
             };
         lines.push(
             Line::from(vec![
-                Span::from(marker).fg(crate::theme::DIM),
+                Span::from(marker).fg(margarita_ui::theme::DIM),
                 Span::from(text).fg(fg),
             ])
-            .bg(crate::theme::PILL_BG),
+            .bg(margarita_ui::theme::PILL_BG),
         );
         if hinted == Some(index) {
             let hint = if queue.paused.is_some() {
@@ -2334,7 +2346,7 @@ fn queued_lines(queue: &Option<QueueProjection>) -> Vec<Line<'static>> {
             } else {
                 "  └ Queued · F6 to steer now"
             };
-            lines.push(Line::from(hint).fg(crate::theme::DIM));
+            lines.push(Line::from(hint).fg(margarita_ui::theme::DIM));
         }
     }
     let overflow = entries.len() - shown;
@@ -2349,7 +2361,8 @@ fn queued_lines(queue: &Option<QueueProjection>) -> Vec<Line<'static>> {
             ""
         };
         lines.push(
-            Line::from(format!("  └ … and {overflow} more queued{next}")).fg(crate::theme::DIM),
+            Line::from(format!("  └ … and {overflow} more queued{next}"))
+                .fg(margarita_ui::theme::DIM),
         );
     }
     lines
@@ -2364,10 +2377,10 @@ fn completion_row(
 ) -> Line<'static> {
     let label_style_base = if selected {
         Style::default()
-            .fg(crate::theme::SELECTION)
+            .fg(margarita_ui::theme::SELECTION)
             .add_modifier(ratatui::style::Modifier::BOLD)
     } else {
-        Style::default().fg(crate::theme::TEXT)
+        Style::default().fg(margarita_ui::theme::TEXT)
     };
     let label_spans = styled_with_match(&item.label, item.label_match.clone(), label_style_base);
     let label_cells = label_spans
@@ -2394,7 +2407,7 @@ fn completion_row(
         spans.extend(styled_with_match(
             &item.detail,
             item.detail_match.clone(),
-            Style::default().fg(crate::theme::DIM),
+            Style::default().fg(margarita_ui::theme::DIM),
         ));
     }
     Line::from(clip_completion_spans(spans, width))
@@ -2492,9 +2505,9 @@ fn help_lines(rows: &[(String, String)], frame_width: u16) -> Vec<Line<'static>>
                 Line::from(vec![
                     Span::styled(
                         format!("{label:<label_width$}   "),
-                        Style::default().fg(crate::theme::TEXT),
+                        Style::default().fg(margarita_ui::theme::TEXT),
                     ),
-                    Span::styled(desc.clone(), Style::default().fg(crate::theme::DIM)),
+                    Span::styled(desc.clone(), Style::default().fg(margarita_ui::theme::DIM)),
                 ])
             })
             .collect();
@@ -2515,7 +2528,7 @@ fn help_lines(rows: &[(String, String)], frame_width: u16) -> Vec<Line<'static>>
             let pad = w.saturating_sub(unicode_width::UnicodeWidthStr::width(clipped.as_str()));
             spans.push(Span::styled(
                 clipped,
-                Style::default().fg(crate::theme::TEXT),
+                Style::default().fg(margarita_ui::theme::TEXT),
             ));
             if c + 1 < cols {
                 spans.push(Span::raw(" ".repeat(pad)));
@@ -2552,9 +2565,9 @@ fn prompt_box(frame: &mut Frame<'_>, area: Rect, title: Option<&str>, bash: Opti
         return Rect::default();
     }
     let rule_color = if bash == Some(true) {
-        crate::theme::SHELL
+        margarita_ui::theme::SHELL
     } else {
-        crate::theme::SUBTLE
+        margarita_ui::theme::SUBTLE
     };
     // Top rule, with the session title cut into its right end (C3-01).
     frame.render_widget(
@@ -2571,7 +2584,10 @@ fn prompt_box(frame: &mut Frame<'_>, area: Rect, title: Option<&str>, bash: Opti
             let x = area.x + area.width.saturating_sub(2).saturating_sub(title_cells);
             let rect = Rect::new(x, area.y, title_cells, 1);
             frame.render_widget(
-                Line::from(Span::styled(text, Style::default().fg(crate::theme::DIM))),
+                Line::from(Span::styled(
+                    text,
+                    Style::default().fg(margarita_ui::theme::DIM),
+                )),
                 rect,
             );
         }
@@ -2642,14 +2658,14 @@ fn highlighted_line(row: &str, row_start: usize, ranges: &[(usize, usize)]) -> L
             if let Some(slice) = row.get(cursor - row_start..start - row_start) {
                 spans.push(Span::styled(
                     slice.to_owned(),
-                    Style::default().fg(crate::theme::TEXT),
+                    Style::default().fg(margarita_ui::theme::TEXT),
                 ));
             }
         }
         if let Some(slice) = row.get(start - row_start..end - row_start) {
             spans.push(Span::styled(
                 slice.to_owned(),
-                Style::default().fg(crate::theme::SELECTION),
+                Style::default().fg(margarita_ui::theme::SELECTION),
             ));
         }
         cursor = end;
@@ -2658,13 +2674,13 @@ fn highlighted_line(row: &str, row_start: usize, ranges: &[(usize, usize)]) -> L
         if let Some(slice) = row.get(cursor - row_start..) {
             spans.push(Span::styled(
                 slice.to_owned(),
-                Style::default().fg(crate::theme::TEXT),
+                Style::default().fg(margarita_ui::theme::TEXT),
             ));
         }
     } else if spans.is_empty() {
         spans.push(Span::styled(
             row.to_owned(),
-            Style::default().fg(crate::theme::TEXT),
+            Style::default().fg(margarita_ui::theme::TEXT),
         ));
     }
     Line::from(spans)
@@ -2747,8 +2763,8 @@ mod tests {
     use crate::app::Route;
     use crate::editor::Editor;
     use crate::queues::QueueProjection;
-    use crate::throbber::Activity;
     use harness_api::InboxUser;
+    use margarita_ui::throbber::Activity;
     use ratatui::text::Line;
     use runtime::SessionActivity;
     use runtime::SessionSummary;
@@ -3294,7 +3310,7 @@ mod tests {
         let cell = b.cell((0, top_rule + 1)).expect("indicator");
         assert_eq!(cell.symbol(), "❯");
         assert!(cell.modifier.contains(ratatui::style::Modifier::BOLD));
-        assert_eq!(cell.fg, crate::theme::TEXT);
+        assert_eq!(cell.fg, margarita_ui::theme::TEXT);
         assert!(super::composer_highlight_ranges("/model x", &["model".to_owned()]) == [(0, 6)]);
         assert!(super::composer_highlight_ranges("/nope x", &["model".to_owned()]).is_empty());
         assert_eq!(
@@ -3324,11 +3340,14 @@ mod tests {
         let top_rule = (0..24)
             .find(|y| screen_row(b, *y).trim_start().starts_with('─'))
             .expect("top rule row");
-        assert_eq!(b.cell((0, top_rule)).expect("rule").fg, crate::theme::SHELL);
+        assert_eq!(
+            b.cell((0, top_rule)).expect("rule").fg,
+            margarita_ui::theme::SHELL
+        );
         assert_eq!(b.cell((0, top_rule + 1)).expect("indicator").symbol(), "!");
         assert_eq!(
             b.cell((0, top_rule + 1)).expect("indicator").fg,
-            crate::theme::SHELL
+            margarita_ui::theme::SHELL
         );
     }
 
@@ -3371,7 +3390,7 @@ mod tests {
             .expect("top rule row");
         assert_eq!(
             b.cell((2, top_rule + 1)).expect("slash").fg,
-            crate::theme::SELECTION
+            margarita_ui::theme::SELECTION
         );
     }
 
@@ -3451,7 +3470,11 @@ mod tests {
         let cell = b
             .cell((badge_x as u16, badge_y as u16))
             .expect("badge cell");
-        assert_eq!(cell.fg, crate::theme::GOAL, "active badge in GOAL: {row}");
+        assert_eq!(
+            cell.fg,
+            margarita_ui::theme::GOAL,
+            "active badge in GOAL: {row}"
+        );
         assert!(!crate::goal::badge_active(
             &runtime::NativeGoalState::Unknown
         ));
@@ -3884,7 +3907,7 @@ mod tests {
         // Status keys DIM via ui::key_value (checked in ui tests + usage popup paint).
         assert_eq!(
             crate::ui::key_value("Session", "x", 9).spans[0].style.fg,
-            Some(crate::theme::DIM)
+            Some(margarita_ui::theme::DIM)
         );
     }
 

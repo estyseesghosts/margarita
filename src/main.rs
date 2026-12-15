@@ -4,7 +4,6 @@ mod changes;
 mod cli;
 mod clipboard;
 mod completion;
-mod diff_view;
 mod draft_store;
 mod editor;
 mod export;
@@ -29,8 +28,6 @@ mod session_overview;
 mod startup;
 #[cfg(test)]
 mod test_support;
-mod theme;
-mod throbber;
 mod transcript;
 mod ui;
 mod usage;

@@ -66,7 +66,7 @@ pub fn lines(state: &PlanState) -> Vec<Line<'static>> {
             let mut lines = Vec::new();
             lines.push(Line::from("Criteria"));
             if plan.criteria.is_empty() {
-                lines.push(Line::from("  none yet").fg(crate::theme::DIM));
+                lines.push(Line::from("  none yet").fg(margarita_ui::theme::DIM));
             } else {
                 for (index, criterion) in plan.criteria.iter().enumerate() {
                     lines.push(Line::from(format!("  {}. {criterion}", index + 1)));
@@ -74,7 +74,7 @@ pub fn lines(state: &PlanState) -> Vec<Line<'static>> {
             }
             lines.push(Line::from("Plan"));
             if plan.tasks.is_empty() {
-                lines.push(Line::from("  none yet").fg(crate::theme::DIM));
+                lines.push(Line::from("  none yet").fg(margarita_ui::theme::DIM));
             } else {
                 for task in &plan.tasks {
                     let mark = match task.status {
