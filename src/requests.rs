@@ -113,7 +113,7 @@ pub(crate) struct RequestInbox {
     parents: BTreeMap<SessionKey, SessionKey>,
     open: Option<RequestKey>,
     editors: BTreeMap<RequestKey, QuestionView>,
-    selected: usize,
+    selected_key: Option<RequestKey>,
 }
 
 impl RequestInbox {
@@ -123,6 +123,22 @@ impl RequestInbox {
     /// caller closes that editor in response; a request that merely moved
     /// position stays open.
     pub(crate) fn sync(&mut self, source: InboxSource<'_>, selected: Option<&SessionKey>) -> bool {
+        // Remember where the selection sat in the displayed tree list, so
+        // the rebuilt list can land on the same row by identity rather
+        // than reusing a global index against a filtered list.
+        let previous_key = self.selected_key.clone();
+        let previous_global_index = previous_key.as_ref().map(|key| {
+            self.pending
+                .iter()
+                .position(|request| &request.key == key)
+                .unwrap_or(0)
+        });
+        let previous_tree_index = previous_key.as_ref().map(|key| {
+            self.pending_for_tree(selected)
+                .iter()
+                .position(|request| &request.key == key)
+                .unwrap_or_else(|| previous_global_index.unwrap_or(0))
+        });
         self.pending.clear();
         self.permissions.clear();
         self.forms.clear();
@@ -201,7 +217,13 @@ impl RequestInbox {
         let live: BTreeSet<&RequestKey> = self.pending.iter().map(|request| &request.key).collect();
         self.dismissed.retain(|key| live.contains(key));
         self.editors.retain(|key, _| live.contains(key));
-        self.selected = self.selected.min(self.pending.len().saturating_sub(1));
+        let tree_rows = self.pending_for_tree(selected);
+        self.selected_key = if tree_rows.is_empty() {
+            None
+        } else {
+            let index = previous_tree_index.unwrap_or(0).min(tree_rows.len() - 1);
+            Some(tree_rows[index].key.clone())
+        };
 
         if self.open.as_ref().is_some_and(|key| !live.contains(key)) {
             self.open = None;
@@ -307,38 +329,66 @@ impl RequestInbox {
         }
     }
 
-    /// The selected row in the picker, bounded by the pending list.
+    /// The selected row in the picker, as a position in the global
+    /// pending list. Kept for callers that paint the unfiltered list.
     #[must_use]
     pub(crate) fn selected(&self) -> usize {
-        self.selected
+        self.selected_key
+            .as_ref()
+            .and_then(|key| self.pending.iter().position(|request| &request.key == key))
+            .unwrap_or(0)
     }
 
-    /// Moves the picker selection one row within `session`'s tree list,
+    /// The selected row index within the displayed tree list, which is
+    /// the list the picker actually paints. `None` means unfiltered.
+    #[must_use]
+    pub(crate) fn selected_index_for(&self, session: Option<&SessionKey>) -> usize {
+        let rows = self.pending_for_tree(session);
+        if rows.is_empty() {
+            return 0;
+        }
+        self.selected_key
+            .as_ref()
+            .and_then(|key| rows.iter().position(|request| &request.key == key))
+            .unwrap_or(0)
+            .min(rows.len() - 1)
+    }
+
+    /// Moves the picker selection one row within the displayed tree list,
     /// wrapping at both ends. `None` selects over every pending request.
     pub(crate) fn move_selection(&mut self, session: Option<&SessionKey>, delta: isize) {
-        let count = self.pending_for_tree(session).len();
-        if count == 0 {
-            self.selected = 0;
+        let rows = self.pending_for_tree(session);
+        if rows.is_empty() {
+            self.selected_key = None;
             return;
         }
-        let current = isize::try_from(self.selected.min(count - 1)).unwrap_or(isize::MAX);
+        let count = rows.len();
+        let current = self
+            .selected_key
+            .as_ref()
+            .and_then(|key| rows.iter().position(|request| &request.key == key))
+            .unwrap_or(0)
+            .min(count - 1);
+        let current = isize::try_from(current).unwrap_or(isize::MAX);
         let length = isize::try_from(count).unwrap_or(isize::MAX);
         let next = (current + delta).rem_euclid(length);
-        self.selected = usize::try_from(next).unwrap_or(0);
+        let next = usize::try_from(next).unwrap_or(0);
+        self.selected_key = Some(rows[next].key.clone());
     }
 
-    /// Selects one exact row, clamped to the list.
+    /// Selects one exact row of the global list, clamped to the list.
     #[cfg(test)]
     pub(crate) fn select(&mut self, index: usize) {
-        self.selected = index.min(self.pending.len().saturating_sub(1));
+        let clamped = index.min(self.pending.len().saturating_sub(1));
+        self.selected_key = self.pending.get(clamped).map(|request| request.key.clone());
     }
 
-    /// The row currently selected in the picker, within `session`'s tree
-    /// list. `None` selects over every pending request.
+    /// The row currently selected in the picker, within the displayed
+    /// tree list. `None` selects over every pending request.
     #[must_use]
     pub(crate) fn selected_request(&self, session: Option<&SessionKey>) -> Option<&PendingRequest> {
         let rows = self.pending_for_tree(session);
-        let index = self.selected.min(rows.len().saturating_sub(1));
+        let index = self.selected_index_for(session);
         rows.get(index).copied()
     }
 
@@ -371,8 +421,8 @@ impl RequestInbox {
     pub(crate) fn open_key(&mut self, key: &RequestKey) {
         self.dismissed.remove(key);
         self.open = Some(key.clone());
-        if let Some(index) = self.pending.iter().position(|request| &request.key == key) {
-            self.selected = index;
+        if self.pending.iter().any(|request| &request.key == key) {
+            self.selected_key = Some(key.clone());
         }
     }
 
@@ -737,6 +787,46 @@ mod tests {
         assert_ne!(selected.session, unrelated);
     }
 
+    #[test]
+    fn selection_follows_the_opened_request_by_identity_not_global_index() {
+        let server = ServerId::new();
+        let root = session(server, "ses_b");
+        let viewer = session(server, "ses_d");
+        let sibling = session(server, "ses_e");
+        let foreign = session(server, "ses_a");
+        let sessions = [
+            summary(&root, None),
+            summary(&viewer, Some(root.session().clone())),
+            summary(&sibling, Some(root.session().clone())),
+            summary(&foreign, None),
+        ];
+        let root_form = form(server, "ses_b", "form_root", "Root");
+        let forms = [
+            form(server, "ses_d", "form_viewer", "Viewer"),
+            form(server, "ses_a", "form_foreign", "Foreign"),
+            root_form.clone(),
+            form(server, "ses_e", "form_sibling", "Sibling"),
+        ];
+        let mut inbox = RequestInbox::default();
+        inbox.sync(source(&sessions, &forms, &[], &[]), Some(&viewer));
+        // The foreign request sits before the root request in the global
+        // list, so a global index for the root row is not its tree index.
+        inbox.open_key(&form_key(&root_form));
+        assert_eq!(inbox.selected_index_for(Some(&viewer)), 1);
+        let selected = inbox
+            .selected_request(Some(&viewer))
+            .expect("a tree row is selected");
+        assert_eq!(selected.key, form_key(&root_form));
+        // A resync keeps the same identity selected.
+        inbox.sync(source(&sessions, &forms, &[], &[]), Some(&viewer));
+        assert_eq!(
+            inbox
+                .selected_request(Some(&viewer))
+                .expect("a tree row is selected")
+                .key,
+            form_key(&root_form)
+        );
+    }
     #[test]
     fn unseen_session_request_is_retained_until_its_tree_is_known() {
         let server = ServerId::new();
