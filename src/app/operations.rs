@@ -293,6 +293,7 @@ impl App {
                 self.request_compaction(service, effects, &session, revision)?;
             }
             ComposerIntent::LocalCommand(command) => {
+                let mut defer_local_clear = false;
                 match command {
                     LocalInvocation::Transcript => {
                         self.detailed = !self.detailed;
@@ -368,12 +369,21 @@ impl App {
                             .coordinator_mut()
                             .prepare_switch_agent(&session, id)?;
                         let target = session.clone();
-                        effects.spawn(async move {
-                            Completion::Notice {
-                                session: Some(target),
-                                text: switch_notice(prepared.dispatch().await),
+                        // The draft is cleared by the completion arm on
+                        // success, kept on failure. Clearing it here
+                        // would lose the typed command to a failed switch.
+                        defer_local_clear = true;
+                        let task = effects.spawn(async move {
+                            let outcome = prepared.dispatch().await;
+                            let succeeded = matches!(outcome.result, Ok(Ok(())));
+                            Completion::AgentSwitch {
+                                session: target,
+                                revision,
+                                text: switch_notice(outcome),
+                                succeeded,
                             }
                         });
+                        self.track_settling(task.id(), &session, false);
                     }
                     LocalInvocation::Model(Some(choice)) => {
                         let snapshot = service
@@ -408,8 +418,10 @@ impl App {
                         anyhow::bail!("compaction is dispatched before local command handling")
                     }
                 }
-                self.finish_command_draft(service, &session, revision, true)
-                    .await?;
+                if !defer_local_clear {
+                    self.finish_command_draft(service, &session, revision, true)
+                        .await?;
+                }
             }
         }
         Ok(())
@@ -1145,14 +1157,25 @@ impl App {
         let Some(child_id) = job.child_session_id.as_deref() else {
             return Ok(());
         };
-        let Some(parent) = self.session.clone() else {
+        let Some(parent) = self.root_session_key() else {
             return Ok(());
         };
-        let child = SessionKey::new(
-            parent.server(),
-            SessionId::try_new(child_id).context("invalid child session id")?,
+        let child_id = SessionId::try_new(child_id).context("invalid child session id")?;
+        let child = SessionKey::new(parent.server(), child_id.clone());
+        // A bare child id proves nothing on its own: the same id on the
+        // parent's server could name an unrelated session. Only stop a
+        // child the snapshot lists as this root's own child.
+        let proven = self.snapshot.as_ref().is_some_and(|snapshot| {
+            snapshot.sessions.iter().any(|summary| {
+                summary.key == child && summary.parent.as_ref() == Some(parent.session())
+            })
+        });
+        anyhow::ensure!(
+            proven,
+            "cannot prove this child belongs to this session; not stopping it"
         );
-        Self::spawn_child_interrupt(service, effects, child, parent)
+        let notice_session = self.session.clone().unwrap_or_else(|| parent.clone());
+        Self::spawn_child_interrupt(service, effects, child, notice_session)
     }
 
     /// Stops the child session on view while it works, through the same
@@ -1175,7 +1198,7 @@ impl App {
         let access = service.coordinator().session_access(&child)?;
         effects.spawn(async move {
             let text = match access.interrupt_child().await {
-                Ok(Ok(())) => Notice::info("Child session interrupted".to_owned()),
+                Ok(Ok(())) => child_interrupt_success_notice(),
                 Ok(Err(reason)) => Notice::error(reason),
                 Err(error) => Notice::error(error.to_string()),
             };
@@ -1261,14 +1284,7 @@ impl App {
             .active
             .as_ref()
             .filter(|active| Some(&active.key) == self.session.as_ref())?;
-        let message = active
-            .items
-            .iter()
-            .rev()
-            .find(|item| item.kind == projection::ItemKind::UserText)?
-            .message
-            .as_ref()?;
-        identity::MessageId::try_new(message.native()).ok()
+        newest_user_message_from(&active.items)
     }
 
     /// A bare `/effort` opens the existing model picker on the current
@@ -1587,11 +1603,70 @@ impl App {
             .and_then(|summary| summary.model.as_ref());
         if current == Some(&model) {
             self.pending_models.remove(&session);
+            self.pending_model_saves.insert(session);
             self.notice_info("Model unchanged");
         } else {
+            self.pending_model_saves.insert(session.clone());
             self.pending_models.insert(session, model);
             self.notice_info("Applies to your next message");
         }
+    }
+
+    /// Flushes pending-model changes to local storage, one write per
+    /// dirty session. A deferred choice must survive a quit or crash
+    /// before the next message, not live only in this map.
+    pub(super) fn flush_pending_models(&mut self, effects: &mut JoinSet<Completion>) {
+        let Some(storage) = self.storage.clone() else {
+            return;
+        };
+        let dirty: Vec<SessionKey> = std::mem::take(&mut self.pending_model_saves)
+            .into_iter()
+            .collect();
+        for session in dirty {
+            let model = self.pending_models.get(&session).cloned();
+            let key = pending_model_key(&session);
+            let storage = storage.clone();
+            effects.spawn(async move {
+                let result = match model {
+                    Some(model) => match encode_pending_model(&model) {
+                        Some(value) => storage.write_preference(key, value).await,
+                        None => storage.update_preference(key, |_| None).await.map(|_| ()),
+                    },
+                    None => storage.update_preference(key, |_| None).await.map(|_| ()),
+                };
+                Completion::PendingModelSaved {
+                    session,
+                    result: result.map_err(|error| error.to_string()),
+                }
+            });
+        }
+    }
+
+    /// Schedules the one persisted pending-model load for a session
+    /// being opened, so a choice deferred before a restart is pending
+    /// again when the session returns.
+    pub(super) fn schedule_pending_model_load(
+        &mut self,
+        effects: &mut JoinSet<Completion>,
+        session: &SessionKey,
+    ) {
+        if !self.pending_model_loads.insert(session.clone()) {
+            return;
+        }
+        let Some(storage) = self.storage.clone() else {
+            return;
+        };
+        let key = pending_model_key(session);
+        let session = session.clone();
+        effects.spawn(async move {
+            let model = storage
+                .read_preference(key)
+                .await
+                .ok()
+                .flatten()
+                .and_then(|value| decode_pending_model(&value));
+            Completion::PendingModelLoaded { session, model }
+        });
     }
 
     /// The location and server a blank new session will be created at.
@@ -1952,6 +2027,7 @@ impl App {
         match prepared.dispatch().await.result {
             Ok(Ok(())) => {
                 self.pending_models.remove(session);
+                self.pending_model_saves.insert(session.clone());
                 self.remember_model(session.server(), model).await;
                 Ok(())
             }
@@ -2792,6 +2868,7 @@ impl App {
                     let session = view.review().session().clone();
                     if let Route::Rewind(view) = &mut self.route {
                         view.set_status("Staging the selected revert…".to_owned(), None);
+                        view.begin_stage();
                     }
                     effects.spawn(async move {
                         Completion::Revert {
@@ -2813,7 +2890,7 @@ impl App {
                     let Route::Rewind(view) = &self.route else {
                         return Ok(());
                     };
-                    match view.files_choice() {
+                    match view.staged_choice().unwrap_or_else(|| view.files_choice()) {
                         FilesChoice::Restore => harness_api::RewindOptions::restoring(true),
                         FilesChoice::ConversationOnly => harness_api::RewindOptions {
                             force: true,
@@ -2888,17 +2965,31 @@ impl App {
                 };
                 if staged.is_some() {
                     let session = self.session.clone().context("open a session first")?;
-                    if let Ok(prepared) = service
+                    let prepared = service
                         .coordinator_mut()
-                        .prepare_revert_clear_reported(&session)
-                    {
-                        effects.spawn(async move {
-                            Completion::Revert {
-                                session,
-                                step: super::RevertStep::Clear,
-                                result: prepared.dispatch().await,
+                        .prepare_revert_clear_reported(&session);
+                    let close_after = esc_clear_should_close(true, prepared.is_ok());
+                    match prepared {
+                        Ok(prepared) => {
+                            effects.spawn(async move {
+                                Completion::Revert {
+                                    session,
+                                    step: super::RevertStep::Clear,
+                                    result: prepared.dispatch().await,
+                                }
+                            });
+                        }
+                        Err(error) if !close_after => {
+                            // Preparation failed: keep the picker (and the
+                            // staged revert) open and say why, instead of
+                            // closing over a live stage with no notice.
+                            if let Route::Rewind(view) = &mut self.route {
+                                let staged = staged.clone();
+                                view.set_status(error.to_string(), staged);
                             }
-                        });
+                            return Ok(());
+                        }
+                        Err(_) => {}
                     }
                 }
                 self.close_overlay();
@@ -2908,30 +2999,42 @@ impl App {
         Ok(())
     }
 
-    /// Opens a just-forked session, refreshing until the server
-    /// snapshot lists it. A fork outcome settles before the refreshed
-    /// catalog publishes, so one immediate open can lose that race
-    /// and strand the reader in the source session.
-    async fn open_forked(
-        &mut self,
-        service: &mut ClientService,
-        session: SessionKey,
-    ) -> Result<()> {
-        let server = session.server();
-        for _ in 0..50 {
-            self.refresh(service, server).await;
-            let known = service.snapshot(server).is_some_and(|snapshot| {
-                snapshot
-                    .sessions
-                    .iter()
-                    .any(|summary| summary.key == session)
-            });
-            if known {
-                return self.open(service, session).await;
+    /// Parks a just-forked session to open once the listing names it.
+    /// A fork outcome settles before the refreshed catalog publishes,
+    /// so one immediate open can lose that race. Parking instead of
+    /// polling keeps completion handling off the event loop: refresh
+    /// lands the fork on a later tick.
+    fn park_forked(&mut self, session: SessionKey) {
+        self.pending_fork = Some(super::PendingForkLanding { session, checks: 0 });
+    }
+
+    /// Lands a parked fork from the refresh path, once the server
+    /// snapshot lists it, or gives up after the bounded wait and
+    /// tries the open anyway, as the old inline poll did.
+    pub(super) async fn land_pending_fork(&mut self, service: &mut ClientService) {
+        let Some(mut pending) = self.pending_fork.take() else {
+            return;
+        };
+        let server = pending.session.server();
+        let known = service.snapshot(server).is_some_and(|snapshot| {
+            snapshot
+                .sessions
+                .iter()
+                .any(|summary| summary.key == pending.session)
+        });
+        match fork_landing_step(known, pending.checks) {
+            ForkLanding::Wait => {
+                pending.checks = pending.checks.saturating_add(1);
+                self.pending_fork = Some(pending);
             }
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            ForkLanding::Land | ForkLanding::GiveUp => {
+                if let Err(error) = self.open(service, pending.session).await {
+                    self.notice_error(error.to_string());
+                } else {
+                    self.notice_info("Forked into a new session");
+                }
+            }
         }
-        self.open(service, session).await
     }
 
     /// `/criteria [criterion; criterion]`
@@ -3111,17 +3214,27 @@ Reply with the numbered steps only; do not start working yet.";
             return;
         };
         let session = session.clone();
+        // The project belongs to the target session, looked up by its
+        // own key. Anything less certain than a non-empty project from
+        // that summary leaves the stored project alone.
         let project = self
-            .session_summary()
+            .snapshot
+            .as_ref()
+            .and_then(|snapshot| {
+                snapshot
+                    .sessions
+                    .iter()
+                    .find(|summary| summary.key == session)
+            })
             .map(|summary| summary.project_id.as_str().to_owned())
-            .unwrap_or_default();
+            .filter(|project| !project.is_empty());
         effects.spawn(async move {
             let (state, notice) =
-                match save_plan_document(&storage, &session, &project, &edit).await {
-                    Ok((plan, merged)) => (
+                match save_plan_document(&storage, &session, project.as_deref(), &edit).await {
+                    Ok((plan, retried)) => (
                         PlanState::Loaded(plan),
-                        if merged {
-                            Notice::info(format!("{done} Merged with a newer change."))
+                        if retried {
+                            Notice::info(format!("{done} Saved on top of a newer change."))
                         } else {
                             Notice::info(done)
                         },
@@ -3505,11 +3618,7 @@ Reply with the numbered steps only; do not start working yet.";
                             .navigation_eligible(intent, session.server())
                     });
                     if current {
-                        if let Err(error) = self.open_forked(service, session).await {
-                            self.notice_error(error.to_string());
-                        } else {
-                            self.notice_info("Forked into a new session");
-                        }
+                        self.park_forked(session);
                     }
                 }
                 Ok(runtime::SessionMutationOutcome::Succeeded) => {}
@@ -3569,57 +3678,62 @@ Reply with the numbered steps only; do not start working yet.";
                     Err(error) => error.to_string(),
                 };
                 let commit_failed = matches!(step, super::RevertStep::Commit(_));
-                if let Route::Rewind(view) = &mut self.route {
-                    if commit_failed {
-                        view.finish_commit();
-                    }
-                    match step {
-                        RevertStep::Stage(boundary) if succeeded => {
-                            view.confirm_staged(boundary.clone());
-                            view.set_status(
-                                "Files staged reversibly. C commit · X clear.".to_owned(),
-                                Some(boundary),
-                            );
+                // A completion answers the session it was dispatched for.
+                // Mutating another session's open picker would stage a
+                // foreign boundary there, or clear its in-flight commit.
+                let view_matches = matches!(&self.route, Route::Rewind(view) if view.review().session() == &session);
+                if view_matches {
+                    if let Route::Rewind(view) = &mut self.route {
+                        if commit_failed {
+                            view.finish_commit();
                         }
-                        RevertStep::Commit(_) if succeeded => {
-                            view.set_status("Revert committed.".to_owned(), None);
+                        if matches!(step, RevertStep::Stage(_)) && !succeeded {
+                            view.finish_stage();
                         }
-                        RevertStep::Clear if succeeded => {
-                            view.set_status("Staged revert cancelled.".to_owned(), None);
-                        }
-                        _ => {
-                            if commit_failed {
-                                // Typed conflicts from the runtime outcome win;
-                                // the message parse is only a display fallback
-                                // for outcomes that carry no typed files.
-                                if let Some(files) = typed_conflicts
-                                    .clone()
-                                    .or_else(|| rewind_conflict_files(&reason))
-                                {
-                                    view.record_conflict(files);
+                        match step {
+                            RevertStep::Stage(boundary) if succeeded => {
+                                view.confirm_staged(boundary.clone());
+                                view.set_status(
+                                    "Files staged reversibly. C commit · X clear.".to_owned(),
+                                    Some(boundary),
+                                );
+                            }
+                            RevertStep::Commit(_) if succeeded => {
+                                view.set_status("Revert committed.".to_owned(), None);
+                            }
+                            RevertStep::Clear if succeeded => {
+                                view.set_status("Staged revert cancelled.".to_owned(), None);
+                            }
+                            _ => {
+                                if commit_failed {
+                                    // Typed conflicts from the runtime outcome win;
+                                    // the message parse is only a display fallback
+                                    // for outcomes that carry no typed files.
+                                    if let Some(files) = typed_conflicts
+                                        .clone()
+                                        .or_else(|| rewind_conflict_files(&reason))
+                                    {
+                                        view.record_conflict(files);
+                                    } else {
+                                        let staged = view.staged().cloned();
+                                        view.set_status(reason.clone(), staged);
+                                    }
                                 } else {
                                     let staged = view.staged().cloned();
                                     view.set_status(reason.clone(), staged);
                                 }
-                            } else {
-                                let staged = view.staged().cloned();
-                                view.set_status(reason.clone(), staged);
                             }
                         }
                     }
                 }
-                if !reason.is_empty() {
+                if !reason.is_empty() && self.session.as_ref() == Some(&session) {
                     self.notice_error(reason);
                 }
                 // A committed fork-checkpoint rewind left the source live;
                 // land in the fork the way a fork mutation does.
                 if let Some(fork) = forked {
                     if self.session.as_ref() == Some(&session) {
-                        if let Err(error) = self.open_forked(service, fork).await {
-                            self.notice_error(error.to_string());
-                        } else {
-                            self.notice_info("Forked into a new session");
-                        }
+                        self.park_forked(fork);
                     }
                 }
             }
@@ -3711,7 +3825,7 @@ Reply with the numbered steps only; do not start working yet.";
                                 .into_iter()
                                 .flatten()
                                 .filter_map(|preference| preference.model)
-                                .find(|model| harness_api::check_model(model, models).is_ok());
+                                .find(|model| pin_applies(model, models));
                             if let Some(choice) = choice.filter(|choice| {
                                 matches!(
                                     choice.model_source,
@@ -3809,7 +3923,7 @@ Reply with the numbered steps only; do not start working yet.";
                     match result.result {
                         Ok(InteractionReplyOutcome::Settled) => {
                             if matches!(self.route, Route::Question(_)) {
-                                self.route = Route::Conversation;
+                                self.close_overlay();
                             }
                             self.notice_info("Reply recorded");
                         }
@@ -3851,6 +3965,19 @@ Reply with the numbered steps only; do not start working yet.";
             }
             Completion::Notice { session, text } => {
                 if session == self.session {
+                    self.notice = text;
+                }
+            }
+            Completion::AgentSwitch {
+                session,
+                revision,
+                text,
+                succeeded,
+            } => {
+                let _ = self
+                    .finish_command_draft(service, &session, revision, succeeded)
+                    .await;
+                if self.session.as_ref() == Some(&session) {
                     self.notice = text;
                 }
             }
@@ -3903,10 +4030,28 @@ Reply with the numbered steps only; do not start working yet.";
             Completion::Opened { .. } => {
                 self.complete_opened(service, completion).await;
             }
-            Completion::DraftSaved { result, session } => {
-                let _ = &session;
+            Completion::PendingModelSaved { session, result } => {
                 if let Err(error) = result {
-                    self.notice_error(format!("Draft could not be saved · {error}"));
+                    self.pending_model_saves.insert(session.clone());
+                    if self.session.as_ref() == Some(&session) {
+                        self.notice_error(format!(
+                            "Pending model could not be saved \u{b7} {error}"
+                        ));
+                    }
+                }
+            }
+            Completion::PendingModelLoaded { session, model } => {
+                // A choice deferred after the load was scheduled wins:
+                // never overwrite a live pending entry with the loaded one.
+                if let Some(model) = model {
+                    self.pending_models.entry(session).or_insert(model);
+                }
+            }
+            Completion::DraftSaved { result, session } => {
+                if self.session.as_ref() == Some(&session) {
+                    if let Err(error) = result {
+                        self.notice_error(format!("Draft could not be saved · {error}"));
+                    }
                 }
             }
         }
@@ -3914,13 +4059,18 @@ Reply with the numbered steps only; do not start working yet.";
 }
 
 /// Applies one edit to whatever plan document is newest on disk. The flag
-/// says another writer got there first and the edit was merged on top.
+/// says a CAS conflict forced a retry on top of a newer change. A plain
+/// retry is not a merge: wholesale edits replace, they do not combine.
 async fn save_plan_document(
     storage: &storage_redb::StorageHandle,
     owner: &SessionKey,
-    project: &str,
+    project: Option<&str>,
     edit: &client_core::PlanEdit,
 ) -> Result<(client_core::GoalPlan, bool), String> {
+    // Tasks an Accept produced on its first attempt. If a CAS retry
+    // then finds no proposal but exactly those tasks, another writer
+    // already accepted it: that is success, not NoProposal.
+    let mut accepted_tasks: Option<Vec<client_core::PlanTask>> = None;
     for attempt in 0..5 {
         let stored = storage
             .read_plan(owner.server(), owner.session().clone())
@@ -3932,10 +4082,19 @@ async fn save_plan_document(
                 client_core::GoalPlan::decode(owner, &record.body)
                     .map_err(|error| error.to_string())?,
             ),
-            None => (0, client_core::GoalPlan::new(owner, project)),
+            None => (
+                0,
+                client_core::GoalPlan::new(owner, project.unwrap_or_default()),
+            ),
         };
-        plan.project = project.to_owned();
+        if accept_already_applied(edit, accepted_tasks.as_deref(), &plan) {
+            return Ok((plan, true));
+        }
+        plan.project = effective_project(project, &plan.project).to_owned();
         plan.apply(edit).map_err(|error| error.to_string())?;
+        if matches!(edit, client_core::PlanEdit::Accept) {
+            accepted_tasks = Some(plan.tasks.clone());
+        }
         let body = plan.encode().map_err(|error| error.to_string())?;
         match storage
             .write_plan(owner.server(), owner.session().clone(), revision, body)
@@ -3949,6 +4108,27 @@ async fn save_plan_document(
     Err("The plan kept changing elsewhere. Try again.".to_owned())
 }
 
+/// The project a save writes: a captured non-empty project wins,
+/// otherwise the stored document keeps its own.
+fn effective_project<'a>(captured: Option<&'a str>, stored: &'a str) -> &'a str {
+    match captured {
+        Some(project) if !project.is_empty() => project,
+        _ => stored,
+    }
+}
+
+/// Whether a CAS retry of an Accept finds the goal state already
+/// reached by another writer.
+fn accept_already_applied(
+    edit: &client_core::PlanEdit,
+    accepted_tasks: Option<&[client_core::PlanTask]>,
+    plan: &client_core::GoalPlan,
+) -> bool {
+    matches!(edit, client_core::PlanEdit::Accept)
+        && plan.proposal.is_none()
+        && accepted_tasks.is_some_and(|tasks| plan.tasks == tasks)
+}
+
 /// Wall-clock milliseconds for the shared recent-model ordering.
 fn unix_millis() -> u64 {
     std::time::SystemTime::now()
@@ -3958,10 +4138,233 @@ fn unix_millis() -> u64 {
         })
 }
 
+/// Whether Esc may close the rewind picker after a cancel. A staged
+/// revert whose clear could not be prepared keeps the picker open.
+fn esc_clear_should_close(staged: bool, prepared_ok: bool) -> bool {
+    !staged || prepared_ok
+}
+
+/// What a parked fork landing should do on one refresh check.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ForkLanding {
+    Wait,
+    Land,
+    GiveUp,
+}
+
+fn fork_landing_step(known: bool, checks: u8) -> ForkLanding {
+    if known {
+        ForkLanding::Land
+    } else if checks >= 50 {
+        ForkLanding::GiveUp
+    } else {
+        ForkLanding::Wait
+    }
+}
+
+/// The storage key of one session's persisted pending model.
+fn pending_model_key(session: &SessionKey) -> String {
+    format!(
+        "pending-model:{}:{}",
+        session.server(),
+        session.session().as_str()
+    )
+}
+
+/// Encodes a pending model for storage.
+fn encode_pending_model(model: &harness_api::ModelRef) -> Option<String> {
+    serde_json::to_string(model).ok()
+}
+
+/// Decodes a persisted pending model. A corrupt record reads as none.
+fn decode_pending_model(value: &str) -> Option<harness_api::ModelRef> {
+    serde_json::from_str(value).ok()
+}
+
+/// Whether a pinned model may be applied. An unloaded catalog cannot
+/// prove a pin invalid, so it never drops one; creation re-checks the
+/// model against the loaded catalog before dispatch.
+fn pin_applies(model: &harness_api::ModelRef, models: Option<&[harness_api::ModelInfo]>) -> bool {
+    models.is_none_or(|catalog| harness_api::check_model(model, Some(catalog)).is_ok())
+}
+
+/// The newest usable user-message boundary in loaded items. A newest
+/// user row that is a fragment, or whose id does not parse, does not
+/// hide an earlier valid boundary.
+fn newest_user_message_from(items: &projection::TranscriptRows) -> Option<identity::MessageId> {
+    items.iter().rev().find_map(|item| {
+        if item.kind != projection::ItemKind::UserText {
+            return None;
+        }
+        let message = item.message.as_ref()?;
+        identity::MessageId::try_new(message.native()).ok()
+    })
+}
+
+/// The notice for an acknowledged child interrupt. Acknowledgement is
+/// not confirmation that the child stopped, so the wording says only
+/// that the interrupt was requested.
+fn child_interrupt_success_notice() -> Notice {
+    Notice::info("Child interrupt requested".to_owned())
+}
+
 fn switch_notice(result: OperationOutcome<Result<(), String>>) -> Notice {
     match result.result {
         Ok(Ok(())) => Notice::info("Selection applied".to_owned()),
         Ok(Err(reason)) => Notice::error(reason),
         Err(error) => Notice::error(error.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use identity::ServerId;
+    use identity::SessionId;
+    use identity::SessionKey;
+
+    use super::accept_already_applied;
+    use super::child_interrupt_success_notice;
+    use super::decode_pending_model;
+    use super::effective_project;
+    use super::encode_pending_model;
+    use super::esc_clear_should_close;
+    use super::fork_landing_step;
+    use super::newest_user_message_from;
+    use super::pending_model_key;
+    use super::pin_applies;
+    use super::ForkLanding;
+
+    fn session() -> SessionKey {
+        SessionKey::new(
+            ServerId::new(),
+            SessionId::try_new("ses_ops").expect("session id"),
+        )
+    }
+
+    fn user_item(name: &str, message: Option<&str>) -> Arc<projection::TranscriptItem> {
+        let session = session();
+        let message = message.map(|name| {
+            harness_api::MessageId::try_new(session.clone(), name).expect("message id")
+        });
+        Arc::new(projection::TranscriptItem {
+            id: projection::TranscriptItemId::from_encoded(name),
+            item: harness_api::ItemId::try_new(session.clone(), None, name).expect("item id"),
+            session,
+            message,
+            kind: projection::ItemKind::UserText,
+            content_rev: 1,
+            heading: String::new(),
+            body: name.to_owned(),
+            status: projection::ItemStatus::None,
+            has_full_content: false,
+            truncated: false,
+            shell_id: None,
+            model: None,
+            children: Vec::new(),
+            diff: None,
+            created_ms: None,
+            duration_ms: None,
+            exit_code: None,
+            shell_end: None,
+            marker: None,
+        })
+    }
+
+    #[test]
+    fn newest_user_message_skips_a_fragment_newest_row() {
+        let rows = projection::TranscriptRows::from_items(&[
+            user_item("a", Some("msg_old")),
+            user_item("b", None),
+        ]);
+        let found = newest_user_message_from(&rows).expect("earlier boundary");
+        assert_eq!(found.as_str(), "msg_old");
+    }
+
+    #[test]
+    fn esc_clear_stays_open_when_clear_preparation_failed() {
+        assert!(!esc_clear_should_close(true, false));
+        assert!(esc_clear_should_close(true, true));
+        assert!(esc_clear_should_close(false, false));
+    }
+
+    #[test]
+    fn fork_landing_waits_then_lands_then_gives_up() {
+        assert_eq!(fork_landing_step(false, 0), ForkLanding::Wait);
+        assert_eq!(fork_landing_step(false, 49), ForkLanding::Wait);
+        assert_eq!(fork_landing_step(false, 50), ForkLanding::GiveUp);
+        assert_eq!(fork_landing_step(true, 0), ForkLanding::Land);
+        assert_eq!(fork_landing_step(true, 50), ForkLanding::Land);
+    }
+
+    #[test]
+    fn an_unloaded_catalog_never_drops_a_pin() {
+        let model = harness_api::ModelRef {
+            id: "m1".to_owned(),
+            provider_id: "p1".to_owned(),
+            variant: None,
+        };
+        assert!(pin_applies(&model, None));
+        assert!(!pin_applies(&model, Some(&[])));
+    }
+
+    #[test]
+    fn a_missing_project_never_blanks_the_stored_one() {
+        assert_eq!(effective_project(None, "prj_stored"), "prj_stored");
+        assert_eq!(effective_project(Some(""), "prj_stored"), "prj_stored");
+        assert_eq!(effective_project(Some("prj_new"), "prj_stored"), "prj_new");
+    }
+
+    #[test]
+    fn accept_retry_recognizes_the_goal_state() {
+        let owner = session();
+        let mut plan = client_core::GoalPlan::new(&owner, "prj_x");
+        let tasks = vec![client_core::PlanTask {
+            id: "t1".to_owned(),
+            title: "Step one".to_owned(),
+            status: client_core::TaskStatus::Todo,
+            depends_on: Vec::new(),
+            evidence: Vec::new(),
+        }];
+        plan.tasks = tasks.clone();
+        assert!(accept_already_applied(
+            &client_core::PlanEdit::Accept,
+            Some(&tasks),
+            &plan
+        ));
+        plan.proposal = Some(tasks.clone());
+        assert!(!accept_already_applied(
+            &client_core::PlanEdit::Accept,
+            Some(&tasks),
+            &plan
+        ));
+        assert!(!accept_already_applied(
+            &client_core::PlanEdit::Reject,
+            Some(&tasks),
+            &plan
+        ));
+    }
+
+    #[test]
+    fn child_interrupt_acknowledgement_is_not_claimed_as_stopped() {
+        let notice = child_interrupt_success_notice();
+        assert_eq!(notice.text, "Child interrupt requested");
+    }
+
+    #[test]
+    fn pending_model_round_trips_and_names_its_session() {
+        let owner = session();
+        let model = harness_api::ModelRef {
+            id: "m1".to_owned(),
+            provider_id: "p1".to_owned(),
+            variant: Some("high".to_owned()),
+        };
+        let encoded = encode_pending_model(&model).expect("encode");
+        assert_eq!(decode_pending_model(&encoded), Some(model));
+        assert_eq!(decode_pending_model("not json"), None);
+        let key = pending_model_key(&owner);
+        assert!(key.contains("ses_ops"), "key names the session: {key}");
+        assert!(key.starts_with("pending-model:"), "key: {key}");
     }
 }

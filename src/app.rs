@@ -156,6 +156,14 @@ enum Completion {
         session: Option<SessionKey>,
         text: Notice,
     },
+    /// An agent-switch command finished. The typed command stays in the
+    /// composer until this says whether the switch succeeded.
+    AgentSwitch {
+        session: SessionKey,
+        revision: u64,
+        text: Notice,
+        succeeded: bool,
+    },
     /// A `/goal` change finished. A change that did not succeed puts the typed
     /// command back in the composer that was cleared when it was sent.
     GoalChange {
@@ -179,6 +187,16 @@ enum Completion {
     MentionFiles {
         query: String,
         result: Result<Vec<harness_api::FsEntry>, String>,
+    },
+    /// A persisted pending-model save finished.
+    PendingModelSaved {
+        session: SessionKey,
+        result: Result<(), String>,
+    },
+    /// A persisted pending-model load finished.
+    PendingModelLoaded {
+        session: SessionKey,
+        model: Option<ModelRef>,
     },
     /// A debounced draft save finished.
     DraftSaved {
@@ -416,6 +434,14 @@ struct NewDraft {
 /// An Unknown creation outcome whose reconciled session listing has
 /// not landed yet. Parked instead of guessed at: each refresh checks
 /// the listing again and lands (or gives up) when it can.
+/// A forked session waiting for the refreshed listing to name it.
+/// Parked instead of polled inline: each refresh checks the listing
+/// again and lands (or gives up) when it can.
+struct PendingForkLanding {
+    session: SessionKey,
+    checks: u8,
+}
+
 struct PendingUnknownCreate {
     baseline: BTreeSet<SessionKey>,
     intent: client_core::NavigationIntent,
@@ -572,6 +598,7 @@ struct App {
     create_baseline: Option<BTreeSet<SessionKey>>,
     /// An Unknown creation waiting for its reconciled listing to land.
     pending_unknown_create: Option<PendingUnknownCreate>,
+    pending_fork: Option<PendingForkLanding>,
     new_editors: BTreeMap<(LocationKey, ServerId), NewEditor>,
     /// Where margarita was launched: the blank new session's home.
     home: Option<(LocationKey, ServerId)>,
@@ -621,6 +648,12 @@ struct App {
     /// Model or variant choices that apply with the session's next message,
     /// so a stray keypress never changes a turn already under way.
     pending_models: BTreeMap<SessionKey, ModelRef>,
+    /// Sessions whose pending model choice changed and is not yet
+    /// persisted. Flushed from the event loop like draft saves.
+    pending_model_saves: BTreeSet<SessionKey>,
+    /// Sessions whose persisted pending model was already scheduled
+    /// for a load this process.
+    pending_model_loads: BTreeSet<SessionKey>,
     /// One stable greeting per session for the process lifetime, plus the
     /// recent picks it avoids repeating (`GreetingSelector`).
     greetings: BTreeMap<SessionKey, String>,
@@ -843,6 +876,7 @@ pub(crate) async fn run(
     }
     if let Some(model) = launch.model {
         if let Some(session) = &launch.session {
+            app.pending_model_saves.insert(session.clone());
             app.pending_models.insert(session.clone(), model);
         } else {
             app.new_choice.model = Some(model);
@@ -879,6 +913,7 @@ pub(crate) async fn run(
     let mut loop_reason = "user exit";
     loop {
         app.flush_due_drafts(&mut effects, false);
+        app.flush_pending_models(&mut effects);
         app.drive_new_location(service, &mut effects);
         if resumed_prompt
             .as_ref()
@@ -1007,6 +1042,7 @@ pub(crate) async fn run(
     // retiring unfinished operations; the registry stops its client
     // workers after the terminal is restored.
     app.flush_due_drafts(&mut effects, true);
+    app.flush_pending_models(&mut effects);
     let _ = tokio::time::timeout(Duration::from_secs(2), async {
         while effects.join_next().await.is_some() {}
     })
@@ -1193,6 +1229,7 @@ impl App {
             last_new_target: None,
             create_baseline: None,
             pending_unknown_create: None,
+            pending_fork: None,
             new_editors: BTreeMap::new(),
             home: None,
             send_new_draft: None,
@@ -1251,6 +1288,8 @@ impl App {
             composer_width: 0,
             notice_shown: None,
             pending_models: BTreeMap::new(),
+            pending_model_saves: BTreeSet::new(),
+            pending_model_loads: BTreeSet::new(),
             greetings: BTreeMap::new(),
             recent_greetings: Vec::new(),
             fresh_greeting: crate::welcome::greeting(&[]),
@@ -1465,6 +1504,7 @@ impl App {
         // A parked Unknown creation resolves against reconciled
         // listings as they land here; never at outcome time alone.
         self.land_pending_unknown_create(service).await;
+        self.land_pending_fork(service).await;
         if changed {
             self.project();
         }
@@ -2502,12 +2542,16 @@ impl App {
         if !self.drafts.contains_key(&session) {
             self.drafts.insert(session.clone(), Draft::default());
         }
+        self.schedule_pending_model_load(effects, &session);
         service.select_session(&session).await?;
         self.detail = None;
         self.close_changes();
         self.snapshot = service.snapshot(session.server());
         self.session = Some(session.clone());
         self.search.clear();
+        // Opening a session leaves any overlay behind, Jobs panel
+        // included: a stale base would keep the mouse gated forever.
+        self.overlay_base = None;
         self.route = Route::Conversation;
         self.transcript.reset();
         self.project();
@@ -4501,6 +4545,9 @@ mod tests {
             },
         )
         .await;
+        // Parking lands on the next refresh, never inline in complete.
+        assert_eq!(app.session, Some(session.clone()));
+        app.refresh(&mut service, server).await;
         assert_eq!(
             app.session,
             Some(fork),
@@ -6402,7 +6449,7 @@ mod tests {
                 panic!("the child's esc completes as the child interrupt notice");
             };
             assert_eq!(session, Some(child.clone()), "the notice names the child");
-            assert_eq!(text.text, "Child session interrupted");
+            assert_eq!(text.text, "Child interrupt requested");
             let interrupted = daemon
                 .received_of_type(amaretto_proto::client::SESSION_INTERRUPT)
                 .iter()
@@ -7083,6 +7130,210 @@ mod tests {
             Err(e) => e,
         });
         assert_eq!(app.notice, before, "cancellation sets no notice");
+        service.shutdown().await.expect("shut down fixture client");
+    }
+
+    #[tokio::test]
+    async fn a_draft_save_error_for_another_session_keeps_the_visible_notice() {
+        let fake = FakeServer::start(FakeConfig::long(1))
+            .await
+            .expect("fake OpenCode");
+        let (_state, mut service, session) = connect_fake(&fake);
+        service
+            .ready_snapshot(session.server())
+            .await
+            .expect("fake server ready");
+        let mut app = App::new(None, Some(service.storage()));
+        app.session = Some(session.clone());
+        app.notice_error("visible notice".to_owned());
+        let other = SessionKey::new(
+            session.server(),
+            SessionId::try_new("ses_other").expect("session id"),
+        );
+        app.complete(
+            &mut service,
+            Completion::DraftSaved {
+                session: other,
+                result: Err("disk full".to_owned()),
+            },
+        )
+        .await;
+        assert_eq!(app.notice.text, "visible notice");
+        app.complete(
+            &mut service,
+            Completion::DraftSaved {
+                session: session.clone(),
+                result: Err("disk full".to_owned()),
+            },
+        )
+        .await;
+        assert!(
+            app.notice.text.contains("Draft could not be saved"),
+            "{}",
+            app.notice.text
+        );
+        service.shutdown().await.expect("shut down fixture client");
+    }
+
+    #[tokio::test]
+    async fn a_failed_agent_switch_keeps_the_typed_command() {
+        let fake = FakeServer::start(FakeConfig::long(1))
+            .await
+            .expect("fake OpenCode");
+        let (_state, mut service, session) = connect_fake(&fake);
+        service
+            .ready_snapshot(session.server())
+            .await
+            .expect("fake server ready");
+        let mut app = App::new(None, Some(service.storage()));
+        app.session = Some(session.clone());
+        let mut draft = Draft::default();
+        draft.editor.set_text("/agent plan".to_owned());
+        draft.revision = 7;
+        draft.pending = true;
+        app.drafts.insert(session.clone(), draft);
+        app.complete(
+            &mut service,
+            Completion::AgentSwitch {
+                session: session.clone(),
+                revision: 7,
+                text: super::Notice::error("no such agent".to_owned()),
+                succeeded: false,
+            },
+        )
+        .await;
+        let kept = app.drafts.get(&session).expect("draft");
+        assert_eq!(kept.editor.text(), "/agent plan");
+        assert!(!kept.pending);
+        app.complete(
+            &mut service,
+            Completion::AgentSwitch {
+                session: session.clone(),
+                revision: 7,
+                text: super::Notice::info("Selection applied".to_owned()),
+                succeeded: true,
+            },
+        )
+        .await;
+        let kept = app.drafts.get(&session).expect("draft");
+        assert_eq!(
+            kept.editor.text(),
+            "",
+            "a successful switch clears the command"
+        );
+        service.shutdown().await.expect("shut down fixture client");
+    }
+
+    #[tokio::test]
+    async fn a_revert_completion_for_another_session_leaves_the_open_picker_alone() {
+        let fake = FakeServer::start(FakeConfig::long(1))
+            .await
+            .expect("fake OpenCode");
+        let (_state, mut service, session) = connect_fake(&fake);
+        let server = session.server();
+        service
+            .ready_snapshot(server)
+            .await
+            .expect("fake server ready");
+        let mut app = App::new(None, None);
+        app.open(&mut service, session.clone())
+            .await
+            .expect("open the source");
+        let boundary = identity::MessageId::try_new("msg_boundary").expect("boundary");
+        let review = client_core::RewindReview::new(
+            session.clone(),
+            vec![client_core::Boundary {
+                message: boundary.clone(),
+                text: "turn".to_owned(),
+                created_ms: 1,
+            }],
+        )
+        .expect("review");
+        let mut view = crate::rewind::RewindView::new(review, crate::rewind::RewindMode::Staged);
+        view.confirm_staged(boundary.clone());
+        view.begin_commit();
+        app.overlay_base = Some(super::OverlayBase::Conversation);
+        app.route = Route::Rewind(Box::new(view));
+        let other = SessionKey::new(server, SessionId::try_new("ses_other").expect("session id"));
+        app.complete(
+            &mut service,
+            Completion::Revert {
+                session: other.clone(),
+                step: super::RevertStep::Commit(boundary.clone()),
+                result: client_core::OperationOutcome::new(
+                    client_core::OperationId::new(3),
+                    client_core::OperationKind::Revert,
+                    Some(other),
+                    Ok(runtime::RevertOutcome::new(
+                        runtime::CommandOutcome::Rejected {
+                            reason: "foreign refund".to_owned(),
+                        },
+                    )),
+                ),
+            },
+        )
+        .await;
+        let Route::Rewind(view) = &app.route else {
+            panic!("the picker stays open");
+        };
+        assert!(
+            view.committing(),
+            "a foreign commit must not re-arm the keys"
+        );
+        assert_eq!(view.staged(), Some(&boundary));
+        service.shutdown().await.expect("shut down fixture client");
+    }
+
+    #[tokio::test]
+    async fn a_settled_question_clears_the_overlay_base() {
+        let fake = FakeServer::start(FakeConfig::acceptance(1_700_000_000_000))
+            .await
+            .expect("fake OpenCode");
+        let (_state, mut service, session) = connect_fake(&fake);
+        let server = session.server();
+        let mut updates = service.subscribe();
+        service
+            .ready_snapshot(server)
+            .await
+            .expect("fake server ready");
+        let child = SessionKey::new(
+            server,
+            SessionId::try_new("ses_child_idle").expect("child session"),
+        );
+        let mut app = App::new(None, None);
+        app.open(&mut service, child.clone())
+            .await
+            .expect("open the child conversation");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                app.refresh(&mut service, server).await;
+                if matches!(app.route, Route::Question(_)) {
+                    break;
+                }
+                updates.recv().await.expect("form update");
+            }
+        })
+        .await
+        .expect("the form presents");
+        app.overlay_base = Some(super::OverlayBase::Conversation);
+        app.complete(
+            &mut service,
+            Completion::Interaction {
+                session: child.clone(),
+                result: client_core::OperationOutcome::new(
+                    client_core::OperationId::new(4),
+                    client_core::OperationKind::FormReply,
+                    Some(child.clone()),
+                    Ok(runtime::InteractionReplyOutcome::Settled),
+                ),
+            },
+        )
+        .await;
+        assert!(
+            app.overlay_base.is_none(),
+            "settling must leave no overlay base"
+        );
+        assert!(matches!(app.route, Route::Conversation));
         service.shutdown().await.expect("shut down fixture client");
     }
 
