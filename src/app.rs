@@ -9,6 +9,7 @@ mod input;
 mod layout;
 #[cfg(test)]
 mod live_tests;
+mod notice;
 mod operations;
 pub(crate) mod overlay;
 mod overview;
@@ -76,8 +77,10 @@ use crate::service::ClientService;
 use crate::session_overview::OverviewAction;
 use conversation::ParentConversation;
 use harness_api::ModelRef;
+use notice::Notice;
 use permissions::PendingInterrupt;
 
+pub(crate) use notice::Tone;
 pub(crate) use screen::OverlayBase;
 pub(crate) use screen::Route;
 
@@ -637,9 +640,6 @@ struct App {
     creating: bool,
     queue: queue::Queue,
     notice: Notice,
-    /// The notice text being shown and when it appeared, so it can retire
-    /// on the reference schedule instead of sitting on screen forever.
-    notice_shown: Option<(String, Instant)>,
     /// The last server error already surfaced, so it is announced once.
     last_error_seen: Option<String>,
     /// Focused agent-list row index (C3-04; replaces the ↓ jobs panel focus).
@@ -1088,43 +1088,6 @@ where
 /// `strings.notices.session.exitHint('Ctrl+C')`.
 const EXIT_HINT: &str = "Press Ctrl+C again to exit · sessions keep running";
 
-/// Notice tone: errors paint red and linger; everything else is dim.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub(crate) enum Tone {
-    #[default]
-    Info,
-    Error,
-}
-
-/// A status notice: text plus explicit tone (never keyword-matched).
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub(crate) struct Notice {
-    pub(crate) text: String,
-    pub(crate) tone: Tone,
-}
-
-impl Notice {
-    pub(crate) fn info(text: String) -> Self {
-        Self {
-            text,
-            tone: Tone::Info,
-        }
-    }
-    pub(crate) fn error(text: String) -> Self {
-        Self {
-            text,
-            tone: Tone::Error,
-        }
-    }
-    fn is_empty(&self) -> bool {
-        self.text.is_empty()
-    }
-    fn clear(&mut self) {
-        self.text.clear();
-        self.tone = Tone::Info;
-    }
-}
-
 /// An idle gap shorter than this between agent steps is the same turn.
 const TURN_IDLE_GRACE: Duration = Duration::from_secs(3);
 /// The throbber keeps a named activity at least this long, so a burst of
@@ -1132,10 +1095,6 @@ const TURN_IDLE_GRACE: Duration = Duration::from_secs(3);
 const ACTIVITY_HOLD: Duration = Duration::from_secs(4);
 /// How long typing must pause before the draft is written to disk.
 const DRAFT_SAVE_DELAY: Duration = Duration::from_millis(300);
-
-/// `showNotice` lifetimes from the reference controller.
-const NOTICE_LIFETIME: Duration = Duration::from_millis(3500);
-const ERROR_NOTICE_LIFETIME: Duration = Duration::from_secs(8);
 
 /// The activity the throbber is currently naming.
 #[derive(Clone, Copy, Debug)]
@@ -1284,7 +1243,6 @@ impl App {
             queue: queue::Queue::new(),
             notice: Notice::default(),
             exit_armed: false,
-            notice_shown: None,
             greetings: BTreeMap::new(),
             recent_greetings: Vec::new(),
             fresh_greeting: margarita_ui::welcome::greeting(&[]),
@@ -1578,41 +1536,17 @@ impl App {
             }
             self.last_error_seen = error;
         }
-        if self.notice.is_empty() {
-            self.notice_shown = None;
-            return;
-        }
-        let fresh = self
-            .notice_shown
-            .as_ref()
-            .is_none_or(|(text, _)| text != &self.notice.text);
-        if fresh {
-            self.notice_shown = Some((self.notice.text.clone(), Instant::now()));
-            return;
-        }
-        if self.notice_remaining().is_some_and(|left| left.is_zero()) {
-            self.notice.clear();
-            self.notice_shown = None;
+        if self.notice.retire(Instant::now()) {
             // A retired exit hint also disarms, as in the reference.
             self.exit_armed = false;
         }
-    }
-
-    fn notice_remaining(&self) -> Option<Duration> {
-        let (_text, since) = self.notice_shown.as_ref()?;
-        let lifetime = if self.notice.tone == Tone::Error {
-            ERROR_NOTICE_LIFETIME
-        } else {
-            NOTICE_LIFETIME
-        };
-        Some(lifetime.saturating_sub(since.elapsed()))
     }
 
     /// The sooner of the next spinner frame and the current notice's expiry.
     /// Visual only: draft-save deadlines live in `next_draft_deadline` so
     /// storage work never forces a repaint.
     fn next_wakeup(&self) -> Option<Duration> {
-        let wakeups = [self.activity_redraw(), self.notice_remaining()];
+        let wakeups = [self.activity_redraw(), self.notice.remaining()];
         wakeups.into_iter().flatten().min()
     }
 
