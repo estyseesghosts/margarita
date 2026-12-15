@@ -456,6 +456,7 @@ impl App {
                         .await?;
                 }
             }
+            // A future intent this build does not know must not run.
             _ => anyhow::bail!("unsupported composer intent"),
         }
         Ok(())
@@ -1713,7 +1714,19 @@ impl App {
         let dirty: Vec<SessionKey> = std::mem::take(&mut self.pending_model_saves)
             .into_iter()
             .collect();
+        // One write per session at a time: a flush while a write is in
+        // flight stays dirty, so the newer choice is written only after
+        // the older one lands and cannot be overwritten by it.
+        let mut ready: Vec<SessionKey> = Vec::new();
         for session in dirty {
+            if self.pending_model_save_inflight.contains(&session) {
+                self.pending_model_saves.insert(session);
+            } else {
+                ready.push(session);
+            }
+        }
+        for session in ready {
+            self.pending_model_save_inflight.insert(session.clone());
             let model = self.pending_models.get(&session).cloned();
             let key = pending_model_key(&session);
             let storage = storage.clone();
@@ -1741,22 +1754,23 @@ impl App {
         effects: &mut JoinSet<Completion>,
         session: &SessionKey,
     ) {
-        if !self.pending_model_loads.insert(session.clone()) {
-            return;
-        }
         let Some(storage) = self.storage.clone() else {
             return;
         };
+        if !self.pending_model_loads.insert(session.clone()) {
+            return;
+        }
         let key = pending_model_key(session);
         let session = session.clone();
         effects.spawn(async move {
-            let model = storage
-                .read_preference(key)
-                .await
-                .ok()
-                .flatten()
-                .and_then(|value| decode_pending_model(&value));
-            Completion::PendingModelLoaded { session, model }
+            let result = match storage.read_preference(key).await {
+                Ok(Some(value)) => decode_pending_model(&value)
+                    .map(Some)
+                    .ok_or_else(|| "stored pending model is corrupt".to_owned()),
+                Ok(None) => Ok(None),
+                Err(error) => Err(error.to_string()),
+            };
+            Completion::PendingModelLoaded { session, result }
         });
     }
 
@@ -4051,8 +4065,13 @@ Reply with the numbered steps only; do not start working yet.";
                     self.usage_limits = Some(super::UsageLimitView { session, result });
                 }
             }
-            Completion::Compaction { result, revision } => {
-                self.finish_compaction(service, result, revision).await;
+            Completion::Compaction {
+                result,
+                revision,
+                session,
+            } => {
+                self.finish_compaction(service, result, revision, &session)
+                    .await;
             }
             Completion::NewLocationRead { scope, result } => {
                 if result.is_err() {
@@ -4162,7 +4181,6 @@ Reply with the numbered steps only; do not start working yet.";
                 self.queue_pending = false;
                 // The captured session owns the recalled text even when the
                 // reader has since switched routes or conversations.
-                let recalled_ok = true;
                 if let Some(recalled) = recalled {
                     self.edit_session(service, &session, |editor| {
                         // A draft typed while the cancel ran is kept; the
@@ -4177,7 +4195,7 @@ Reply with the numbered steps only; do not start working yet.";
                         true
                     });
                 }
-                if recalled_ok && self.session.as_ref() == Some(&session) {
+                if self.session.as_ref() == Some(&session) {
                     self.notice = text;
                 }
             }
@@ -4299,6 +4317,7 @@ Reply with the numbered steps only; do not start working yet.";
                 self.complete_opened(service, completion).await;
             }
             Completion::PendingModelSaved { session, result } => {
+                self.pending_model_save_inflight.remove(&session);
                 if let Err(error) = result {
                     self.pending_model_saves.insert(session.clone());
                     if self.session.as_ref() == Some(&session) {
@@ -4308,11 +4327,26 @@ Reply with the numbered steps only; do not start working yet.";
                     }
                 }
             }
-            Completion::PendingModelLoaded { session, model } => {
-                // A choice deferred after the load was scheduled wins:
-                // never overwrite a live pending entry with the loaded one.
-                if let Some(model) = model {
-                    self.pending_models.entry(session).or_insert(model);
+            Completion::PendingModelLoaded { session, result } => {
+                // The load is finished either way: leaving the session in
+                // the set would drop its deferred model for the process
+                // lifetime after one transient failure.
+                self.pending_model_loads.remove(&session);
+                match result {
+                    Ok(Some(model)) => {
+                        // A choice deferred after the load was scheduled
+                        // wins: never overwrite a live pending entry with
+                        // the loaded one.
+                        self.pending_models.entry(session).or_insert(model);
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        if self.session.as_ref() == Some(&session) {
+                            self.notice_error(format!(
+                                "Stored pending model could not be loaded \u{b7} {error}"
+                            ));
+                        }
+                    }
                 }
             }
             Completion::DraftSaved { result, session } => {

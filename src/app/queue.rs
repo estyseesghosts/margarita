@@ -92,13 +92,6 @@ impl App {
         QueueProjection::for_session(snapshot, &session).map(|projection| (session, projection))
     }
 
-    /// The authority behind the open session's queue, for hints only.
-    #[allow(dead_code)] // hint-table consumer deleted with C1-06; kept for queue hints
-    pub(super) fn queue_authority(&self) -> Option<QueueAuthority> {
-        self.queue_projection()
-            .and_then(|(_, projection)| projection.authority)
-    }
-
     pub(super) fn queue_key(
         &mut self,
         service: &mut ClientService,

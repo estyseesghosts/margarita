@@ -133,6 +133,9 @@ enum Completion {
     Compaction {
         result: OperationOutcome<CommandOutcome>,
         revision: u64,
+        /// The session this completion was tracked under, so a result
+        /// carrying no session still releases its request guard.
+        session: SessionKey,
     },
     NewLocationRead {
         scope: NewLocationRead,
@@ -196,10 +199,11 @@ enum Completion {
         session: SessionKey,
         result: Result<(), String>,
     },
-    /// A persisted pending-model load finished.
+    /// A persisted pending-model load finished. An Err distinguishes a
+    /// failed (or corrupt) read from a session with no stored choice.
     PendingModelLoaded {
         session: SessionKey,
-        model: Option<ModelRef>,
+        result: Result<Option<ModelRef>, String>,
     },
     /// A debounced draft save finished.
     DraftSaved {
@@ -705,6 +709,9 @@ struct App {
     /// Sessions whose pending model choice changed and is not yet
     /// persisted. Flushed from the event loop like draft saves.
     pending_model_saves: BTreeSet<SessionKey>,
+    /// Sessions with a pending-model write already in flight. A second
+    /// flush for such a session waits, so writes cannot land out of order.
+    pending_model_save_inflight: BTreeSet<SessionKey>,
     /// Sessions whose persisted pending model was already scheduled
     /// for a load this process.
     pending_model_loads: BTreeSet<SessionKey>,
@@ -1414,6 +1421,7 @@ impl App {
             notice_shown: None,
             pending_models: BTreeMap::new(),
             pending_model_saves: BTreeSet::new(),
+            pending_model_save_inflight: BTreeSet::new(),
             pending_model_loads: BTreeSet::new(),
             greetings: BTreeMap::new(),
             recent_greetings: Vec::new(),
@@ -8763,6 +8771,170 @@ mod tests {
         assert!(
             !app.greetings.contains_key(&session),
             "the background greeting is evicted with its draft"
+        );
+        service.shutdown().await.expect("shut down fixture client");
+    }
+
+    #[tokio::test]
+    async fn footer_counts_click_opens_jobs() {
+        let fake = FakeServer::start(FakeConfig::long(1))
+            .await
+            .expect("fake OpenCode");
+        let (_state, mut service, session) = connect_fake(&fake);
+        let server = session.server();
+        service
+            .ready_snapshot(server)
+            .await
+            .expect("fake server ready");
+        let mut app = App::new(None, Some(service.storage()));
+        app.open(&mut service, session.clone())
+            .await
+            .expect("open fixture conversation");
+        open_loaded_idle(&fake, &mut app, &mut service, server).await;
+        app.jobs.update(
+            &session,
+            &runtime::JobsState::Confirmed(vec![runtime::JobInfo {
+                id: "job_footer".to_owned(),
+                session_id: None,
+                kind: "shell".to_owned(),
+                status: "running".to_owned(),
+                title: None,
+                description: None,
+                shell_id: Some("shell_footer".to_owned()),
+                command: Some("cargo test".to_owned()),
+                child_session_id: None,
+            }]),
+            &[],
+        );
+        let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 24))
+            .expect("test backend");
+        terminal.draw(|frame| app.render(frame)).expect("draw");
+        let buffer = terminal.backend().buffer();
+        let rows: Vec<String> = (0..24).map(|y| row_text(buffer, y)).collect();
+        assert!(
+            rows.iter().any(|row| row.contains("1 shell")),
+            "running shell count painted: {rows:?}"
+        );
+        assert!(
+            app.footer_hits
+                .iter()
+                .any(|(_, action)| *action == crate::footer::FooterAction::Jobs),
+            "a footer hit rect routes to jobs: {:?}",
+            app.footer_hits
+        );
+        let mut effects = JoinSet::new();
+        app.footer_click(
+            &mut service,
+            &mut effects,
+            crate::footer::FooterAction::Jobs,
+        )
+        .expect("footer jobs click");
+        assert!(
+            matches!(app.route, Route::Jobs),
+            "clicking the counts segment opens jobs"
+        );
+        service.shutdown().await.expect("shut down fixture client");
+    }
+
+    #[tokio::test]
+    async fn a_failed_pending_model_load_clears_the_guard_and_can_retry() {
+        let fake = FakeServer::start(FakeConfig::long(1))
+            .await
+            .expect("fake OpenCode");
+        let (_state, mut service, session) = connect_fake(&fake);
+        let mut app = App::new(None, Some(service.storage()));
+        app.session = Some(session.clone());
+        app.pending_model_loads.insert(session.clone());
+        app.complete(
+            &mut service,
+            Completion::PendingModelLoaded {
+                session: session.clone(),
+                result: Err("storage unavailable".to_owned()),
+            },
+        )
+        .await;
+        assert!(
+            !app.pending_model_loads.contains(&session),
+            "a finished load leaves the set even on failure"
+        );
+        assert!(
+            app.notice.text.contains("could not be loaded"),
+            "the failure surfaces instead of vanishing: {}",
+            app.notice.text
+        );
+        let mut effects = JoinSet::new();
+        app.schedule_pending_model_load(&mut effects, &session);
+        assert_eq!(effects.len(), 1, "the next open may retry the load");
+        service.shutdown().await.expect("shut down fixture client");
+    }
+
+    #[tokio::test]
+    async fn a_second_pending_model_flush_waits_for_the_write_in_flight() {
+        let fake = FakeServer::start(FakeConfig::long(1))
+            .await
+            .expect("fake OpenCode");
+        let (_state, service, session) = connect_fake(&fake);
+        let mut app = App::new(None, Some(service.storage()));
+        let first = harness_api::ModelRef {
+            provider_id: "p".to_owned(),
+            id: "model-a".to_owned(),
+            variant: None,
+        };
+        let second = harness_api::ModelRef {
+            provider_id: "p".to_owned(),
+            id: "model-b".to_owned(),
+            variant: None,
+        };
+        app.pending_models.insert(session.clone(), first);
+        app.pending_model_saves.insert(session.clone());
+        let mut effects = JoinSet::new();
+        app.flush_pending_models(&mut effects);
+        assert_eq!(effects.len(), 1, "first flush spawns one write");
+        // A newer choice lands while that write is in flight.
+        app.pending_models.insert(session.clone(), second);
+        app.pending_model_saves.insert(session.clone());
+        app.flush_pending_models(&mut effects);
+        assert_eq!(effects.len(), 1, "no second write races the one in flight");
+        assert!(
+            app.pending_model_saves.contains(&session),
+            "the newer choice stays dirty until the first write lands"
+        );
+        service.shutdown().await.expect("shut down fixture client");
+    }
+
+    #[tokio::test]
+    async fn a_sessionless_compaction_completion_releases_the_tracked_guard() {
+        let fake = FakeServer::start(FakeConfig::long(1))
+            .await
+            .expect("fake OpenCode");
+        let (_state, mut service, session) = connect_fake(&fake);
+        let server = session.server();
+        service
+            .ready_snapshot(server)
+            .await
+            .expect("fake server ready");
+        let mut app = App::new(None, Some(service.storage()));
+        app.open(&mut service, session.clone())
+            .await
+            .expect("open fixture conversation");
+        app.compaction_requests.insert(session.clone());
+        app.drafts.insert(session.clone(), Draft::default());
+        app.drafts.get_mut(&session).expect("draft").pending = true;
+        let outcome = client_core::OperationOutcome::new(
+            client_core::OperationId::new(91),
+            client_core::OperationKind::Revert,
+            None,
+            Ok(runtime::CommandOutcome::Succeeded),
+        );
+        app.finish_compaction(&mut service, outcome, 0, &session)
+            .await;
+        assert!(
+            !app.compaction_requests.contains(&session),
+            "the tracked guard is released even without a session on the outcome"
+        );
+        assert!(
+            !app.drafts[&session].pending,
+            "the draft pending flag is cleared too"
         );
         service.shutdown().await.expect("shut down fixture client");
     }

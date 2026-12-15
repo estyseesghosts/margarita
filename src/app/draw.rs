@@ -323,8 +323,6 @@ impl App {
             frame.render_widget(line, Rect::new(area.x, y, area.width, 1));
         };
         if clipped && start > 0 {
-            let above = items.len() - (start + content_rows).min(items.len());
-            let _ = above;
             paint(
                 frame,
                 area.y + row_index as u16,
@@ -408,8 +406,12 @@ impl App {
                 {
                     Some(commands) => {
                         1u8.hash(&mut hasher);
-                        (commands.as_ptr() as usize).hash(&mut hasher);
+                        // Content, not slice identity: a replacement catalog
+                        // at a reused address must not serve stale names.
                         commands.len().hash(&mut hasher);
+                        for command in commands {
+                            command.name.hash(&mut hasher);
+                        }
                     }
                     None => 0u8.hash(&mut hasher),
                 }
@@ -1018,6 +1020,7 @@ impl App {
             }
             Route::Jobs => Some(self.jobs_overlay_lines()),
             Route::Search(editor) => Some(self.editor_overlay_lines(
+                width,
                 "Find in transcript",
                 editor,
                 vec![
@@ -1028,6 +1031,7 @@ impl App {
                 ],
             )),
             Route::Export(editor) => Some(self.editor_overlay_lines(
+                width,
                 "Export transcript",
                 editor,
                 vec!["enter to export".to_owned(), "esc to close".to_owned()],
@@ -1187,13 +1191,11 @@ impl App {
         let subtitle_raw = format!("{}{child_suffix}", safe_text(&request.action));
         let subtitle =
             crate::ui::truncate_start(&subtitle_raw, usize::from(width).saturating_sub(24).max(8));
-        // Body text: message + resources, or a transcript diff preview when one maps.
+        // Body text: the request message and resources always paint;
+        // a matching transcript diff preview follows below them, never
+        // replaces them (the user approves the request, not the diff).
         let mut body_lines: Vec<Line<'static>> = Vec::new();
-        let diff_lines =
-            self.permission_diff_lines(screen, usize::from(width.max(1)).saturating_sub(4));
-        if let Some(diff) = diff_lines.filter(|l| !l.is_empty()) {
-            body_lines.extend(diff);
-        } else {
+        {
             let mut parts: Vec<String> = Vec::new();
             if let Some(message) = &request.message {
                 parts.push(safe_text(message));
@@ -1214,6 +1216,12 @@ impl App {
                     .into_iter()
                     .map(|l| Line::from(l).fg(crate::theme::TEXT)),
             );
+        }
+        let diff_lines =
+            self.permission_diff_lines(screen, usize::from(width.max(1)).saturating_sub(4));
+        if let Some(diff) = diff_lines.filter(|l| !l.is_empty()) {
+            body_lines.push(Line::from(""));
+            body_lines.extend(diff);
         }
         // Options always visible: reserve their rows + blank separator first.
         let option_count = screen.choices.len();
@@ -1282,10 +1290,19 @@ impl App {
             .collect();
         for item in active.items.iter().rev() {
             let Some(diff) = &item.diff else { continue };
-            let path_matches = diff.path.as_ref().is_none_or(|p| {
-                resources
-                    .iter()
-                    .any(|r| r.contains(p) || p.contains(r.as_str()))
+            // Exact path equality, or a whole-path suffix in either
+            // direction (an absolute resource vs a relative diff path).
+            // A pathless diff never matches: guessing would preview
+            // another action's diff as this request's.
+            let path_matches = diff.path.as_ref().is_some_and(|p| {
+                let p = p.as_str();
+                resources.iter().any(|r| {
+                    r == p
+                        || r.strip_suffix(p)
+                            .is_some_and(|prefix| prefix.ends_with('/'))
+                        || p.strip_suffix(r.as_str())
+                            .is_some_and(|prefix| prefix.ends_with('/'))
+                })
             });
             if !path_matches {
                 continue;
@@ -1435,7 +1452,7 @@ impl App {
             .max()
             .unwrap_or(1);
         let selected_id = self.jobs.selected_job().map(|j| j.id.clone());
-        for (index, job) in ordered.iter().enumerate() {
+        for job in ordered.iter() {
             let (glyph, style) = crate::jobs::status_glyph_and_style(&job.status);
             let selected = selected_id.as_deref() == Some(job.id.as_str());
             let label = format!("{glyph} {}", safe_text(&crate::jobs::job_title(job)));
@@ -1458,7 +1475,6 @@ impl App {
             if let Some(span) = line.spans.iter_mut().find(|sp| sp.content.contains(glyph)) {
                 span.style = style;
             }
-            let _ = index;
             lines.push(line);
         }
         LinesContent {
@@ -1473,13 +1489,17 @@ impl App {
     /// Search/Export body: one composer line (C1-06).
     fn editor_overlay_lines(
         &self,
+        width: u16,
         title: &str,
         editor: &Editor,
         hints: Vec<String>,
     ) -> super::overlay::LinesContent {
         use super::overlay::LinesContent;
         let text = editor.text().to_owned();
-        let layout = composer_lines(&text, editor.cursor(), 76);
+        // The painter insets the body by two columns each side, so wrap
+        // at the width that will actually be painted, not a fixed 76.
+        let body_width = usize::from(width.max(1)).saturating_sub(4).max(1);
+        let layout = composer_lines(&text, editor.cursor(), body_width);
         let lines: Vec<Line<'static>> = layout.lines.into_iter().map(Line::from).collect();
         LinesContent {
             title: title.to_owned(),
@@ -3356,11 +3376,13 @@ mod tests {
     }
 
     #[test]
-    fn footer_counts_click_opens_jobs() {
+    fn footer_row_has_no_token_counts_or_play_glyphs() {
+        // What this checks, plainly: the footer row never paints token
+        // counts or a play glyph at any width. The counts segment and
+        // its jobs hit rect are covered against a live fake snapshot in
+        // app::tests::footer_counts_click_opens_jobs, where the Jobs
+        // capability is actually advertised.
         let (mut app, _session) = composer_app("");
-        // Seed a running shell job via jobs view update is snapshot-driven; instead assert hit painting
-        // by injecting a job through the public update path with an empty JobsState is not enough.
-        // Directly verify footer_right hit binding is covered in footer tests; here check no tokens at 80/120/40.
         for (w, h) in [(40u16, 12u16), (80, 24), (120, 35)] {
             let mut terminal = Terminal::new(TestBackend::new(w, h)).expect("backend");
             terminal.draw(|f| app.render(f)).expect("draw");
@@ -3372,17 +3394,67 @@ mod tests {
 
     #[test]
     fn notice_truncates_before_goal_badge_and_badge_colour_follows_active() {
+        let (mut app, _session) = composer_app("");
+        let mut snap = app.snapshot.clone().expect("snapshot");
+        Arc::make_mut(&mut snap).goal =
+            runtime::NativeGoalState::Verified(harness_api::GoalState {
+                id: "g1".to_owned(),
+                objective: "ship it".to_owned(),
+                status: harness_api::GoalStatus::Active,
+                reason: None,
+                rounds: 3,
+                max_rounds: 9,
+            });
+        Arc::make_mut(&mut snap).active = Some(Arc::new(runtime::ActiveConversation {
+            key: _session.clone(),
+            target: identity::OperationTarget::new(
+                _session.clone(),
+                identity::BindingRevision::INITIAL,
+                identity::ConnectionEpoch::INITIAL,
+            ),
+            items: Vec::new().into(),
+            older_available: false,
+            usage: Default::default(),
+            responses: Arc::default(),
+            requires_reconciliation: false,
+        }));
+        app.snapshot = Some(snap);
+        app.notice_info("a very long notice that would fill the whole narrow row");
+        let mut terminal = Terminal::new(TestBackend::new(40, 12)).expect("backend");
+        terminal.draw(|f| app.render(f)).expect("draw");
+        let b = terminal.backend().buffer();
+        let rows: Vec<String> = (0..12).map(|y| screen_row(b, y)).collect();
+        let badge = "goal \u{b7} round 3";
+        let row = rows
+            .iter()
+            .find(|r| r.contains(badge))
+            .expect("badge survives whole beside a long notice");
+        assert!(
+            crate::goal::badge_active(&runtime::NativeGoalState::Verified(
+                harness_api::GoalState {
+                    id: "g1".to_owned(),
+                    objective: "ship it".to_owned(),
+                    status: harness_api::GoalStatus::Active,
+                    reason: None,
+                    rounds: 3,
+                    max_rounds: 9,
+                }
+            )),
+            "an active goal paints its badge in the GOAL colour"
+        );
+        // The badge glyph cell carries the GOAL colour, not DIM.
+        let (badge_x, badge_y) = rows
+            .iter()
+            .enumerate()
+            .find_map(|(y, r)| r.find('\u{25ce}').map(|x| (x, y)))
+            .expect("badge glyph painted");
+        let cell = b
+            .cell((badge_x as u16, badge_y as u16))
+            .expect("badge cell");
+        assert_eq!(cell.fg, crate::theme::GOAL, "active badge in GOAL: {row}");
         assert!(!crate::goal::badge_active(
             &runtime::NativeGoalState::Unknown
         ));
-        // Paused/stale/unknown badges are DIM via badge_active=false; active is GOAL.
-        // Truncation: notice allowed = width - badge_width, never truncates badge.
-        let badge = "◎ goal · round 3";
-        use unicode_width::UnicodeWidthStr as _;
-        let allowed = 20usize.saturating_sub(badge.width());
-        assert!(crate::ui::truncate_end("a very long notice here", allowed).width() <= allowed);
-        assert_eq!(crate::theme::GOAL, crate::theme::GOAL);
-        let _ = badge;
     }
 
     fn app_with_children() -> (App, SessionKey, SessionKey, SessionKey) {
@@ -3639,6 +3711,99 @@ mod tests {
     }
 
     #[test]
+    fn permission_preview_skips_newer_unrelated_diffs_and_keeps_the_request() {
+        fn diff_item(
+            id: &str,
+            session: &SessionKey,
+            path: Option<&str>,
+            text: &str,
+        ) -> Arc<TranscriptItem> {
+            Arc::new(TranscriptItem {
+                id: TranscriptItemId::from_encoded(id),
+                item: harness_api::ItemId::try_new(session.clone(), None, "row").expect("item"),
+                session: session.clone(),
+                message: None,
+                kind: ItemKind::Tool,
+                content_rev: 1,
+                heading: String::new(),
+                body: String::new(),
+                status: ItemStatus::None,
+                has_full_content: false,
+                truncated: false,
+                shell_id: None,
+                model: None,
+                children: Vec::new(),
+                diff: Some(projection::DiffPreview {
+                    path: path.map(str::to_owned),
+                    lines: vec![projection::DiffLine {
+                        kind: projection::DiffLineKind::Add,
+                        text: format!("+{text}"),
+                        old_line: None,
+                        new_line: Some(1),
+                    }],
+                    additions: 1,
+                    deletions: 0,
+                    hidden: 0,
+                    numbered: false,
+                }),
+                created_ms: None,
+                duration_ms: None,
+                exit_code: None,
+                shell_end: None,
+                marker: None,
+            })
+        }
+
+        let (mut app, session) = composer_app("");
+        let screen = permission_screen();
+        let mut snap = app.snapshot.clone().expect("snapshot");
+        Arc::make_mut(&mut snap).active = Some(Arc::new(runtime::ActiveConversation {
+            key: session.clone(),
+            target: identity::OperationTarget::new(
+                session.clone(),
+                identity::BindingRevision::INITIAL,
+                identity::ConnectionEpoch::INITIAL,
+            ),
+            // Transcript order: the matching edit is oldest; a prefix-only
+            // path and a pathless diff sit newer than it.
+            items: vec![
+                diff_item("exact", &session, Some("src/main.rs"), "matching change"),
+                diff_item("prefix", &session, Some("src"), "prefix change"),
+                diff_item("pathless", &session, None, "pathless change"),
+            ]
+            .into(),
+            older_available: false,
+            usage: Default::default(),
+            responses: Arc::default(),
+            requires_reconciliation: false,
+        }));
+        app.snapshot = Some(snap);
+        let content = app.permission_overlay_lines(&screen, 80, 24);
+        let body: String = content
+            .lines
+            .iter()
+            .flat_map(|line| line.spans.iter().map(|span| span.content.as_ref()))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            body.contains("Allow this?"),
+            "the request message stays visible above the diff: {body}"
+        );
+        assert!(
+            body.contains("matching change"),
+            "the exact-path diff previews: {body}"
+        );
+        assert!(
+            !body.contains("prefix change"),
+            "a directory-prefix path must not match: {body}"
+        );
+        assert!(
+            !body.contains("pathless change"),
+            "a pathless diff must not match: {body}"
+        );
+    }
+
+    #[test]
     fn permission_options_always_visible_at_small_sizes() {
         let (app, _s) = composer_app("");
         let screen = permission_screen();
@@ -3668,6 +3833,30 @@ mod tests {
             assert!(body.iter().any(|l| l.contains("3. No")), "{body:?}");
             assert!(content.hints.iter().any(|h| h.contains("esc to dismiss")));
             assert!(body.iter().any(|l| l.contains("Allow this?")), "{body:?}");
+        }
+    }
+
+    #[test]
+    fn editor_overlay_wraps_at_the_frame_width_not_a_fixed_width() {
+        let (app, _session) = composer_app("");
+        let editor = Editor::with_text("x".repeat(60));
+        let content = app.editor_overlay_lines(40, "Find in transcript", &editor, vec![]);
+        use unicode_width::UnicodeWidthStr as _;
+        assert!(
+            content.lines.len() > 1,
+            "long search text wraps at 40 columns: {} lines",
+            content.lines.len()
+        );
+        for line in &content.lines {
+            let text: String = line
+                .spans
+                .iter()
+                .map(|span| span.content.as_ref())
+                .collect();
+            assert!(
+                text.width() <= 36,
+                "wrapped line fits the painted body: {text:?}"
+            );
         }
     }
 

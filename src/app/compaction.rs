@@ -31,10 +31,12 @@ impl App {
         );
         let prepared = service.coordinator_mut().prepare_compaction(session)?;
         self.compaction_requests.insert(session.clone());
+        let tracked_session = session.clone();
         let task = effects.spawn(async move {
             Completion::Compaction {
                 result: prepared.dispatch().await,
                 revision,
+                session: tracked_session,
             }
         });
         // `track_settling` clears the notice, so the progress text follows it.
@@ -79,6 +81,7 @@ impl App {
             draft,
         )?;
         self.compaction_requests.insert(session.clone());
+        let tracked_session = session.clone();
         let task = effects.spawn(async move {
             // A compaction outcome, not a plain command: only the
             // compaction arm clears `compaction_requests`. Emitting
@@ -87,6 +90,7 @@ impl App {
             Completion::Compaction {
                 result: prepared.dispatch().await,
                 revision,
+                session: tracked_session,
             }
         });
         self.track_settling(task.id(), session, true);
@@ -98,10 +102,17 @@ impl App {
         service: &mut ClientService,
         outcome: OperationOutcome<CommandOutcome>,
         revision: u64,
+        tracked_session: &SessionKey,
     ) {
-        let Some(session) = outcome.session else {
-            return;
-        };
+        // The outcome should carry its session, but the tracked session
+        // is authoritative for releasing the guard: a sessionless result
+        // must not wedge every later compaction behind it.
+        let session = outcome
+            .session
+            .clone()
+            .unwrap_or_else(|| tracked_session.clone());
+        let mut outcome = outcome;
+        outcome.session = Some(session.clone());
         self.compaction_requests.remove(&session);
         let accepted = matches!(outcome.result, Ok(CommandOutcome::Succeeded));
         let clear = self.drafts.get_mut(&session).is_some_and(|draft| {
