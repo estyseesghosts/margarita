@@ -354,7 +354,12 @@ mod tests {
         // The child's summary is not published yet, so no parent link
         // names it. The request must block instead of waiting out the
         // answer timeout.
-        assert!(ancestry_blocks(&child, &root, &[], &[root.clone()]));
+        assert!(ancestry_blocks(
+            &child,
+            &root,
+            &[],
+            std::slice::from_ref(&root)
+        ));
         // The grandchild is published under the missing child: the walk
         // reaches the unpublished child and still blocks.
         let broken = vec![(grandchild.clone(), child.clone())];
@@ -373,7 +378,12 @@ mod tests {
         ));
         // An unknown session on another server never blocks.
         let elsewhere = session(ServerId::new(), "ses_child");
-        assert!(!ancestry_blocks(&elsewhere, &root, &[], &[root.clone()]));
+        assert!(!ancestry_blocks(
+            &elsewhere,
+            &root,
+            &[],
+            std::slice::from_ref(&root)
+        ));
     }
 
     #[test]

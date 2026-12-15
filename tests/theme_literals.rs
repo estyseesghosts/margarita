@@ -753,7 +753,7 @@ mod tests {
             vec!["synthetic.rs:1: Color::*".to_owned()]
         );
 
-        let source = concat!("use ratatui::style::Color::{*};\n",);
+        let source = "use ratatui::style::Color::{*};\n";
         assert_eq!(
             violations_in(source, "synthetic.rs"),
             vec!["synthetic.rs:1: Color::*".to_owned()]
