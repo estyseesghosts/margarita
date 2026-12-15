@@ -52,6 +52,8 @@ use crossterm::event::EnableMouseCapture;
 use identity::LocationKey;
 use identity::ServerId;
 use identity::SessionKey;
+use profiles::Credential;
+use profiles::SecretString;
 use profiles::ServerEndpoint;
 use storage_redb::StorageConfig;
 use tokio::runtime::Handle;
@@ -102,6 +104,8 @@ running, it names the default socket it checked and explains how to start the
 daemon or create/pair a saved profile.
 Set MARGARITA_PASSWORD and optionally MARGARITA_USERNAME for Basic authentication.
 Set MARGARITA_STATE_DIR to override the local state directory.";
+
+const PRINT_UNSUPPORTED_MESSAGE: &str = "--print and --json are not supported for Codex and Amaretto profiles; omit --print to open the interactive terminal";
 
 /// How the primary connection was selected.
 enum Selection {
@@ -202,13 +206,14 @@ async fn main() -> Result<()> {
     };
     anyhow::ensure!(
         launch.mode == cli::Mode::Interactive || selection.supports_print(),
-        "--print and --json are OpenCode-only for now; Codex and Amaretto profiles open the interactive terminal"
+        "{PRINT_UNSUPPORTED_MESSAGE}"
     );
 
+    // Only the primary profile decides whether the target directory is a
+    // server spelling or a local path; an extra saved remote profile must
+    // not force remote semantics onto a local primary.
     let remote = match &selection {
-        Selection::Saved { primary, extras } => std::iter::once(primary)
-            .chain(extras.iter())
-            .any(|profile| profile.locality == client_core::ServerLocality::Remote),
+        Selection::Saved { primary, .. } => primary_is_remote(primary.locality),
         Selection::Explicit { .. } => launch.server.is_some(),
     };
     let location = startup::location(remote, launch.directory.as_deref())?;
@@ -245,10 +250,13 @@ async fn main() -> Result<()> {
                 primary.locality,
             )?;
             for (id, endpoint) in extras {
+                // Extras get the same env-derived Basic credential as the
+                // primary explicit endpoint, instead of always failing an
+                // auth-protected server as unauthorized.
                 service.register_server(
                     id,
                     endpoint,
-                    None,
+                    env_credential(),
                     None,
                     client_core::ServerLocality::Remote,
                 )?;
@@ -320,6 +328,28 @@ async fn main() -> Result<()> {
     .await;
     let shutdown = service.shutdown().await;
     result.and(shutdown.map(|_| ()))
+}
+
+fn primary_is_remote(locality: client_core::ServerLocality) -> bool {
+    locality == client_core::ServerLocality::Remote
+}
+
+/// The Basic credential named by the environment, for explicit endpoints.
+fn env_credential() -> Option<Credential> {
+    credential_from_password(
+        env::var("MARGARITA_PASSWORD").ok(),
+        env::var("MARGARITA_USERNAME").ok(),
+    )
+}
+
+fn credential_from_password(
+    password: Option<String>,
+    username: Option<String>,
+) -> Option<Credential> {
+    password.map(|password| Credential::Basic {
+        username: username.unwrap_or_else(|| "opencode".to_owned()),
+        password: SecretString::new(password),
+    })
 }
 
 fn endpoint_id(endpoint: &ServerEndpoint) -> ServerId {
@@ -400,5 +430,46 @@ impl Drop for TerminalGuard {
         }
         let _ = crossterm::execute!(io::stdout(), DisableMouseCapture, DisableBracketedPaste);
         let _ = ratatui::try_restore();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::credential_from_password;
+    use super::primary_is_remote;
+    use super::PRINT_UNSUPPORTED_MESSAGE;
+    use client_core::ServerLocality;
+    use profiles::Credential;
+
+    #[test]
+    fn env_credential_shape_applies_to_extras() {
+        assert_eq!(credential_from_password(None, None), None);
+        let credential = credential_from_password(Some("secret".to_owned()), None)
+            .expect("a password names a credential");
+        match credential {
+            Credential::Basic { username, password } => {
+                assert_eq!(username, "opencode");
+                assert_eq!(password.expose(), "secret");
+            }
+            other => panic!("expected basic credential, got {other:?}"),
+        }
+        let named = credential_from_password(Some("secret".to_owned()), Some("alice".to_owned()))
+            .expect("a password names a credential");
+        match named {
+            Credential::Basic { username, .. } => assert_eq!(username, "alice"),
+            other => panic!("expected basic credential, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn print_refusal_names_the_omitted_flag() {
+        assert!(PRINT_UNSUPPORTED_MESSAGE.contains("not supported"));
+        assert!(PRINT_UNSUPPORTED_MESSAGE.contains("omit --print"));
+    }
+
+    #[test]
+    fn only_a_remote_primary_forces_remote_semantics() {
+        assert!(primary_is_remote(ServerLocality::Remote));
+        assert!(!primary_is_remote(ServerLocality::Local));
     }
 }
