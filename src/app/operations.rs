@@ -2808,8 +2808,13 @@ impl App {
             .filter(|active| active.key == session)
             .map(|active| active.items.to_vec())
             .context("the conversation is not loaded yet")?;
-        let view = RewindView::from_items(&session, &items, mode)
+        let mut view = RewindView::from_items(&session, &items, mode)
             .context("No earlier prompt is loaded.")?;
+        // A staged-files harness cannot honor conversation-only, so its
+        // picker must not offer the scope toggle it would refuse at Stage.
+        view.set_conversation_only_offered(
+            target_rewind_model(service, &session) == harness_api::RewindModel::ForkCheckpoint,
+        );
         self.overlay_base = Some(super::OverlayBase::Conversation);
         self.route = Route::Rewind(Box::new(view));
         self.start_rewind_preview(service, effects)?;

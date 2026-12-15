@@ -10582,7 +10582,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn conversation_only_rewind_is_refused_on_a_staged_files_harness() {
+    async fn conversation_only_is_not_offered_on_a_staged_files_harness() {
         let fake = FakeServer::start(FakeConfig::long(2))
             .await
             .expect("fake OpenCode");
@@ -10609,22 +10609,17 @@ mod tests {
             .await
             .expect("toggle conversation-only scope");
         drain_effects(&mut app, &mut service, &mut effects).await;
-        let conversation_only = match &app.route {
-            Route::Rewind(view) => view.conversation_only(),
-            _ => false,
-        };
-        assert!(conversation_only, "the o key selects conversation-only");
-        app.key(&mut service, &mut effects, server, &location, key('s'))
-            .await
-            .expect("stage conversation-only");
-        drain_effects(&mut app, &mut service, &mut effects).await;
-        let staged = match &app.route {
-            Route::Rewind(view) => view.staged().cloned(),
-            _ => None,
+        let (conversation_only, offered) = match &app.route {
+            Route::Rewind(view) => (view.conversation_only(), view.conversation_only_offered()),
+            _ => (false, true),
         };
         assert!(
-            staged.is_none(),
-            "conversation-only staging is refused on a staged-files harness"
+            !conversation_only,
+            "the o key cannot select a scope this harness cannot honor"
+        );
+        assert!(
+            !offered,
+            "conversation-only is not offered on a staged-files harness"
         );
         {
             let state = fake.state();
