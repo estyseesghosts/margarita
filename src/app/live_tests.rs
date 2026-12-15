@@ -420,5 +420,9 @@ async fn text_command_output_appears_then_retires_at_turn_end() {
         !cleared.contains("readonly mode"),
         "command output retires at turn end: {cleared}"
     );
+    assert!(
+        !cleared.contains("Permissions"),
+        "the command title retires with its body: {cleared}"
+    );
     service.shutdown().await.expect("shut down the fake client");
 }
