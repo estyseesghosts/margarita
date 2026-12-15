@@ -35,7 +35,6 @@ use crossterm::event::MouseButton;
 use crossterm::event::MouseEventKind;
 use crossterm::terminal::BeginSynchronizedUpdate;
 use crossterm::terminal::EndSynchronizedUpdate;
-use futures_util::StreamExt;
 use harness_api::PermissionReply;
 use identity::LocationKey;
 use identity::MessageId;
@@ -1054,10 +1053,45 @@ pub(crate) async fn run(
     let mut events = EventStream::new();
     let mut updates = service.subscribe();
     let mut effects = JoinSet::new();
+    run_loop(
+        &mut app,
+        terminal,
+        service,
+        server,
+        location,
+        launch.prompt.map(|prompt| (launch.session.clone(), prompt)),
+        &mut events,
+        &mut updates,
+        &mut effects,
+    )
+    .await
+}
+
+/// The event loop behind `run`, over an injected event stream and
+/// update receiver so tests can drive a real error exit (a closed
+/// update channel) with a draft outstanding. `run` supplies the
+/// terminal's crossterm event stream and the service subscription.
+#[allow(clippy::too_many_arguments)]
+async fn run_loop<B, E>(
+    app: &mut App,
+    terminal: &mut ratatui::Terminal<B>,
+    service: &mut ClientService,
+    server: ServerId,
+    location: LocationKey,
+    launched_prompt: Option<(Option<SessionKey>, String)>,
+    events: &mut E,
+    updates: &mut tokio::sync::broadcast::Receiver<Arc<ServerSnapshot>>,
+    effects: &mut JoinSet<Completion>,
+) -> Result<()>
+where
+    B: ratatui::backend::Backend + std::io::Write,
+    B::Error: std::error::Error + Send + Sync + 'static,
+    E: futures_util::StreamExt<Item = std::io::Result<Event>> + Unpin,
+{
     app.refresh(service, server).await;
     let mut resumed_prompt = None;
-    if let Some(prompt) = launch.prompt {
-        if let Some(session) = launch.session {
+    if let Some((session, prompt)) = launched_prompt {
+        if let Some(session) = session {
             resumed_prompt = Some((session, prompt));
         } else {
             app.overview_editor.set_text(prompt);
@@ -1066,7 +1100,7 @@ pub(crate) async fn run(
             if let Err(error) = app
                 .overview_key(
                     service,
-                    &mut effects,
+                    effects,
                     server,
                     &location,
                     KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
@@ -1081,9 +1115,9 @@ pub(crate) async fn run(
     let mut loop_reason = "user exit";
     let mut exit_error: Option<anyhow::Error> = None;
     loop {
-        app.flush_due_drafts(&mut effects, false);
-        app.flush_pending_models(&mut effects);
-        app.drive_new_location(service, &mut effects);
+        app.flush_due_drafts(effects, false);
+        app.flush_pending_models(effects);
+        app.drive_new_location(service, effects);
         if resumed_prompt
             .as_ref()
             .is_some_and(|(session, _)| app.session.as_ref() == Some(session))
@@ -1099,13 +1133,13 @@ pub(crate) async fn run(
                 }
             }
         }
-        if let Err(error) = app.send_new_prompt(service, &mut effects).await {
+        if let Err(error) = app.send_new_prompt(service, effects).await {
             app.notice_error(error.to_string());
             needs_draw = true;
         }
         app.retire_notice();
         if std::mem::take(&mut needs_draw) {
-            if let Err(error) = draw(terminal, &mut app) {
+            if let Err(error) = draw(terminal, app) {
                 loop_reason = "draw failed";
                 exit_error = Some(error);
                 break;
@@ -1138,7 +1172,7 @@ pub(crate) async fn run(
                 match event {
                     Event::Key(key) if key.kind != KeyEventKind::Release => {
                         if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
-                            match app.ctrl_c(service, &mut effects).await {
+                            match app.ctrl_c(service, effects).await {
                                 Ok(CtrlC::Exit) => break,
                                 Ok(CtrlC::Handled) => {}
                                 Err(error) => app.notice_error(error.to_string()),
@@ -1146,13 +1180,13 @@ pub(crate) async fn run(
                             continue;
                         }
                         app.disarm_exit();
-                        if let Err(error) = app.key(service, &mut effects, server, &location, key).await {
+                        if let Err(error) = app.key(service, effects, server, &location, key).await {
                             app.notice_error(error.to_string());
                         }
-                        app.request_mention_files(service, &mut effects);
+                        app.request_mention_files(service, effects);
                     }
                     Event::Mouse(mouse) if mouse.kind != MouseEventKind::Moved => {
-                        app.mouse(service, &mut effects, mouse).await;
+                        app.mouse(service, effects, mouse).await;
                     }
                     Event::Paste(text) => app.paste(service, &text).await,
                     Event::FocusGained => {
@@ -1230,7 +1264,7 @@ pub(crate) async fn run(
     // blocked on sending into a full queue does not, so a timeout
     // with writes outstanding is logged instead of silent. Every exit
     // reaches this flush, including failure exits carrying an error.
-    flush_on_exit(&mut app, &mut effects).await;
+    flush_on_exit(app, effects).await;
     match exit_error {
         Some(error) => Err(error),
         None => Ok(()),
@@ -1307,7 +1341,11 @@ enum CtrlC {
 /// Paints one frame inside a synchronized update (DEC mode 2026), so the
 /// terminal presents the whole frame at once instead of showing the cells
 /// ratatui rewrites mid-frame. Terminals without the mode ignore it.
-fn draw(terminal: &mut DefaultTerminal, app: &mut App) -> Result<()> {
+fn draw<B>(terminal: &mut ratatui::Terminal<B>, app: &mut App) -> Result<()>
+where
+    B: ratatui::backend::Backend + std::io::Write,
+    B::Error: std::error::Error + Send + Sync + 'static,
+{
     // The terminal cursor stays hidden: some terminals show it travelling
     // over every rewritten cell (the throbber repaints each frame) and
     // blink it on every redraw. The prompt cursor is painted as a cell.
@@ -7600,7 +7638,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn exit_flush_stores_a_due_draft() {
+    async fn a_service_stop_exit_flushes_the_outstanding_draft() {
         let fake = FakeServer::start(FakeConfig::long(1))
             .await
             .expect("fake OpenCode");
@@ -7617,17 +7655,55 @@ mod tests {
             .await;
         assert!(
             !app.draft_saves.is_empty(),
-            "the paste schedules a draft save"
+            "the paste schedules a draft save that is not yet due"
         );
+        // Drive the real event loop with a never-yielding input stream
+        // and an update channel whose sender is already dropped: the
+        // closed channel is the service-stop error exit, taken while
+        // the draft save is still outstanding. A fixed-size viewport
+        // keeps the terminal off the real stdout and its size query.
+        let mut terminal = ratatui::Terminal::with_options(
+            ratatui::backend::CrosstermBackend::new(std::io::sink()),
+            ratatui::TerminalOptions {
+                viewport: ratatui::Viewport::Fixed(ratatui::layout::Rect::new(0, 0, 100, 24)),
+            },
+        )
+        .expect("test terminal");
+        let (sender, mut updates) =
+            tokio::sync::broadcast::channel::<Arc<runtime::ServerSnapshot>>(1);
+        drop(sender);
+        let mut events =
+            futures_util::stream::pending::<std::io::Result<crossterm::event::Event>>();
         let mut effects = JoinSet::new();
-        super::flush_on_exit(&mut app, &mut effects).await;
+        let location = LocationKey::try_new("/srv/long").expect("fixture directory");
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            super::run_loop(
+                &mut app,
+                &mut terminal,
+                &mut service,
+                session.server(),
+                location,
+                None,
+                &mut events,
+                &mut updates,
+                &mut effects,
+            ),
+        )
+        .await
+        .expect("the loop exits when the update channel closes");
+        let error = result.expect_err("a closed update channel is an error exit");
+        assert!(
+            error.to_string().contains("client service stopped"),
+            "the exit is the service-stop error, not a clean quit: {error}"
+        );
         let scope = draft_store::scope(&session);
         let stored = service
             .storage()
             .read_draft(session.server(), scope.key())
             .await
             .expect("read stored draft")
-            .expect("the exit flush stores the draft");
+            .expect("the error exit from the loop stores the outstanding draft");
         assert_eq!(stored.text, "draft kept by the exit flush");
         service.shutdown().await.expect("shut down fixture client");
     }

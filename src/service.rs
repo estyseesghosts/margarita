@@ -322,7 +322,8 @@ impl ClientService {
             let model = handle
                 .default_model(directory)
                 .await
-                .context("read the default model")?;
+                .context("read the default model")?
+                .map_err(|error| anyhow::anyhow!(error))?;
             Ok(model.map(|model| harness_api::ModelRef {
                 id: model.model_id().to_owned(),
                 provider_id: model.provider_id.clone(),
