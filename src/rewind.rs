@@ -79,6 +79,14 @@ pub struct RewindView {
     /// disarmed until its completion settles, so one press cannot
     /// dispatch the same commit twice.
     committing: bool,
+    /// A clear is in flight: the clear key stays disarmed until its
+    /// completion settles, so one press cannot dispatch it twice.
+    clearing: bool,
+    /// Whether this harness can honor a conversation-only stage. A
+    /// staged-files harness cannot, so the picker must not offer the
+    /// scope toggle there; offering it would be a dead-end control
+    /// refused at Stage time.
+    conversation_only_offered: bool,
     status: String,
 }
 
@@ -95,6 +103,8 @@ impl RewindView {
             staged: None,
             conflict: None,
             committing: false,
+            clearing: false,
+            conversation_only_offered: true,
             status: String::new(),
         }
     }
@@ -263,6 +273,46 @@ impl RewindView {
         self.committing = false;
     }
 
+    /// Whether a clear dispatch is in flight.
+    #[must_use]
+    pub const fn clearing(&self) -> bool {
+        self.clearing
+    }
+
+    /// Marks a dispatched clear in flight, until its completion
+    /// settles through finish_clear.
+    pub fn begin_clear(&mut self) {
+        self.clearing = true;
+    }
+
+    /// Marks the in-flight clear settled, success or failure.
+    pub fn finish_clear(&mut self) {
+        self.clearing = false;
+    }
+
+    /// Whether the conversation-only scope is offered on this picker.
+    #[must_use]
+    pub const fn conversation_only_offered(&self) -> bool {
+        self.conversation_only_offered
+    }
+
+    /// Sets whether this harness can honor a conversation-only stage.
+    /// Turning the offer off also drops a conversation-only choice, so
+    /// a stage dispatch can never carry a scope the harness refuses.
+    pub fn set_conversation_only_offered(&mut self, offered: bool) {
+        self.conversation_only_offered = offered;
+        if !offered {
+            self.files_choice = FilesChoice::Restore;
+        }
+    }
+
+    /// Settles an in-flight preview as unavailable, for a preview task
+    /// that died without a completion. A stale ticket is ignored by
+    /// the review, exactly as a late completion would be.
+    pub fn fail_preview(&mut self, ticket: &client_core::DiffTicket, reason: String) {
+        self.review.finish_preview(ticket, Err(reason));
+    }
+
     /// Handles one key without changing anything on the server.
     pub fn handle_key(&mut self, key: crossterm::event::KeyEvent) -> RewindAction {
         if key.modifiers.intersects(
@@ -281,7 +331,10 @@ impl RewindView {
                 RewindAction::Moved
             }
             crossterm::event::KeyCode::Char('o' | 'O')
-                if self.mode == RewindMode::Staged && self.staged.is_none() && !self.staging() =>
+                if self.mode == RewindMode::Staged
+                    && self.conversation_only_offered()
+                    && self.staged.is_none()
+                    && !self.staging() =>
             {
                 self.files_choice = match self.files_choice {
                     FilesChoice::Restore => FilesChoice::ConversationOnly,
@@ -311,7 +364,10 @@ impl RewindView {
                 RewindAction::Commit
             }
             crossterm::event::KeyCode::Char('x' | 'X')
-                if self.mode == RewindMode::Staged && self.staged.is_some() =>
+                if self.mode == RewindMode::Staged
+                    && !self.committing()
+                    && !self.clearing()
+                    && self.staged.is_some() =>
             {
                 RewindAction::Clear
             }
@@ -433,15 +489,15 @@ impl RewindView {
                             ],
                         )
                     } else {
-                        (
-                            "Stage the boundary after preview".to_owned(),
-                            vec![
-                                "↑/↓ to select turn".to_owned(),
-                                "s to stage after preview".to_owned(),
-                                "o conversation only".to_owned(),
-                                "esc to close".to_owned(),
-                            ],
-                        )
+                        let mut hints = vec![
+                            "↑/↓ to select turn".to_owned(),
+                            "s to stage after preview".to_owned(),
+                        ];
+                        if self.conversation_only_offered() {
+                            hints.push("o conversation only".to_owned());
+                        }
+                        hints.push("esc to close".to_owned());
+                        ("Stage the boundary after preview".to_owned(), hints)
                     }
                 }
                 RewindMode::RemoveTurns => (
@@ -802,5 +858,99 @@ mod tests {
             RewindAction::ForceRetry,
             "settling the commit re-arms the retry"
         );
+    }
+
+    #[test]
+    fn clear_stays_disarmed_while_a_commit_or_clear_is_in_flight() {
+        let session = SessionKey::new(
+            ServerId::new(),
+            SessionId::try_new("ses_rewind").expect("session"),
+        );
+        let mut view = RewindView::from_items(
+            &session,
+            &[item("a", "first"), item("b", "second")],
+            RewindMode::Staged,
+        )
+        .expect("boundaries");
+        let selected = view
+            .review()
+            .selected()
+            .map(|boundary| boundary.message.clone())
+            .expect("newest boundary selected");
+        view.confirm_staged(selected);
+        assert_eq!(
+            view.handle_key(KeyEvent::from(KeyCode::Char('x'))),
+            RewindAction::Clear
+        );
+        view.begin_clear();
+        assert_eq!(
+            view.handle_key(KeyEvent::from(KeyCode::Char('x'))),
+            RewindAction::Unhandled,
+            "clear does not redispatch while one is in flight"
+        );
+        view.finish_clear();
+        view.begin_commit();
+        assert_eq!(
+            view.handle_key(KeyEvent::from(KeyCode::Char('x'))),
+            RewindAction::Unhandled,
+            "clear cannot race an in-flight commit"
+        );
+        view.finish_commit();
+        assert_eq!(
+            view.handle_key(KeyEvent::from(KeyCode::Char('x'))),
+            RewindAction::Clear,
+            "settling both re-arms clear"
+        );
+    }
+
+    #[test]
+    fn conversation_only_is_not_offered_when_the_harness_cannot_honor_it() {
+        let session = SessionKey::new(
+            ServerId::new(),
+            SessionId::try_new("ses_rewind").expect("session"),
+        );
+        let mut view = RewindView::from_items(
+            &session,
+            &[item("a", "first"), item("b", "second")],
+            RewindMode::Staged,
+        )
+        .expect("boundaries");
+        view.set_conversation_only_offered(false);
+        assert!(!view.conversation_only_offered());
+        assert_eq!(
+            view.handle_key(KeyEvent::from(KeyCode::Char('o'))),
+            RewindAction::Unhandled,
+            "the scope toggle is not offered on a staged-files harness"
+        );
+        assert!(!view.conversation_only());
+        assert!(
+            !view
+                .overlay_lines()
+                .hints
+                .iter()
+                .any(|hint| hint.starts_with("o ")),
+            "the picker does not advertise the unoffered scope"
+        );
+    }
+
+    #[test]
+    fn a_failed_preview_settles_as_unavailable_not_loading() {
+        let session = SessionKey::new(
+            ServerId::new(),
+            SessionId::try_new("ses_rewind").expect("session"),
+        );
+        let mut view = RewindView::from_items(
+            &session,
+            &[item("a", "first"), item("b", "second")],
+            RewindMode::Staged,
+        )
+        .expect("boundaries");
+        let ticket = view.review_mut().begin_preview().expect("preview ticket");
+        view.fail_preview(&ticket, "preview task failed".to_owned());
+        assert!(matches!(
+            view.review().preview(),
+            client_core::RewindPreview::Unavailable(_)
+        ));
+        assert!(!view.review().preview_shown());
     }
 }

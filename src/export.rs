@@ -12,6 +12,20 @@ use runtime::ExportOutcome;
 use runtime::ServerHandle;
 use tempfile::NamedTempFile;
 
+/// How long an export may wait on the server before it is given up
+/// locally. The server-side export is not cancelled by this bound:
+/// it may still finish into the staging directory after we stop
+/// waiting, so a timeout is reported as an uncertain outcome.
+const EXPORT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// The uncertain-outcome wording for an export that outlived its bound.
+fn export_timeout_message(timeout: std::time::Duration) -> String {
+    format!(
+        "transcript export timed out after {}s; the outcome is uncertain because the server may still finish the export; check the destination before retrying",
+        timeout.as_secs()
+    )
+}
+
 /// Exports the captured session to a local path without replacing an existing
 /// destination, including when another process creates it during the export.
 pub async fn export(
@@ -48,10 +62,15 @@ pub async fn export(
 
     let staging = NamedTempFile::new_in(parent)
         .with_context(|| format!("create staging file in {}", parent.display()))?;
-    let outcome = handle
-        .export_session(target, core_destination.clone(), format, false)
-        .await
-        .context("request transcript export from the server")?;
+    let outcome = match tokio::time::timeout(
+        EXPORT_TIMEOUT,
+        handle.export_session(target, core_destination.clone(), format, false),
+    )
+    .await
+    {
+        Ok(result) => result.context("request transcript export from the server")?,
+        Err(_) => anyhow::bail!(export_timeout_message(EXPORT_TIMEOUT)),
+    };
     let messages = match outcome {
         ExportOutcome::Exported { messages, .. } => messages,
         ExportOutcome::Failed { reason } => {
@@ -91,5 +110,18 @@ fn destination_exists(path: &Path) -> Result<bool> {
         Ok(_) => Ok(true),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(error) => Err(error).with_context(|| format!("inspect {}", path.display())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::export_timeout_message;
+
+    #[test]
+    fn an_export_timeout_is_reported_as_uncertain() {
+        let message = export_timeout_message(std::time::Duration::from_secs(120));
+        assert!(message.contains("120s"), "{message}");
+        assert!(message.contains("uncertain"), "{message}");
+        assert!(message.contains("may still finish"), "{message}");
     }
 }

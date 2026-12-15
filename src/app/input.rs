@@ -514,18 +514,9 @@ impl App {
                             });
                         }
                     } else {
-                        let access = service.coordinator().session_access(&session)?;
-                        effects.spawn(async move {
-                            let text = match access.load_older().await {
-                                // The transcript itself shows what was loaded.
-                                Ok(_) => super::Notice::info(String::new()),
-                                Err(error) => super::Notice::error(error.to_string()),
-                            };
-                            Completion::Notice {
-                                session: Some(session),
-                                text,
-                            }
-                        });
+                        // The shared guarded path, not a bare load: one
+                        // page at a time, registered for failure.
+                        self.load_older_now(service, effects)?;
                     }
                 }
             }

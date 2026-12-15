@@ -851,6 +851,8 @@ impl App {
             DefaultScope::Project => {
                 self.new_location_reads
                     .retain(|read| read.server != server || read.location.as_str() != location);
+                self.new_location_failed_reads
+                    .retain(|read| read.server != server || read.location.as_str() != location);
                 let current = self
                     .new_choice_target
                     .as_ref()
@@ -866,6 +868,7 @@ impl App {
             }
             DefaultScope::User => {
                 self.new_location_reads.clear();
+                self.new_location_failed_reads.clear();
                 Self::reset_choice_for_cleared_pin(&mut self.new_choice, cleared);
                 for choice in self.new_choices.values_mut() {
                     Self::reset_choice_for_cleared_pin(choice, cleared);
@@ -1034,7 +1037,8 @@ impl App {
                     }
                 });
                 let target_session = session.clone();
-                effects.spawn(async move {
+                let settling_restore = typed.clone();
+                let task = effects.spawn(async move {
                     let outcome = handle.change_native_goal(target, action).await;
                     let restore = if matches!(outcome, Ok(CommandOutcome::Succeeded)) {
                         None
@@ -1061,6 +1065,15 @@ impl App {
                         restore,
                     }
                 });
+                self.settling.insert(
+                    task.id(),
+                    Settling {
+                        session: Some(session.clone()),
+                        kind: SettlingKind::GoalChange {
+                            restore: settling_restore,
+                        },
+                    },
+                );
                 Ok(())
             }
         }
@@ -1413,6 +1426,20 @@ impl App {
         effects: &mut JoinSet<Completion>,
     ) -> Result<()> {
         if self.loading_older || !self.transcript.at_oldest() {
+            return Ok(());
+        }
+        self.load_older_now(service, effects)
+    }
+
+    /// Loads one older history page now, for an explicit request.
+    /// Shares the in-flight guard and settling registration with the
+    /// scroll-driven path, so repeated presses cannot race page loads.
+    pub(super) fn load_older_now(
+        &mut self,
+        service: &ClientService,
+        effects: &mut JoinSet<Completion>,
+    ) -> Result<()> {
+        if self.loading_older {
             return Ok(());
         }
         let Some(session) = self.session.clone() else {
@@ -1894,6 +1921,13 @@ impl App {
             for read in &failed_reads {
                 self.new_location_reads.remove(read);
             }
+            // A failed defaults read (error or timeout) retries here
+            // too, not only when its catalog slot reports Failed.
+            self.new_location_failed_reads.retain(|read| {
+                read.server != scope.server
+                    || read.location != scope.location
+                    || read.epoch != scope.epoch
+            });
         }
         if !self.new_location_reads.insert(scope.clone()) {
             return;
@@ -1908,8 +1942,18 @@ impl App {
         let pin_location = scope.location.as_str().to_owned();
         effects.spawn(async move {
             let result = async {
-                request?.await?;
-                let server_default = default?.await?;
+                bounded_read(
+                    request?,
+                    NEW_LOCATION_READ_TIMEOUT,
+                    "the location catalog read",
+                )
+                .await?;
+                let server_default = bounded_read(
+                    default?,
+                    NEW_LOCATION_READ_TIMEOUT,
+                    "the server default model read",
+                )
+                .await?;
                 let (project_pin, application_pin) = match storage {
                     Some(storage) => {
                         let project = storage
@@ -1929,8 +1973,10 @@ impl App {
                             .await
                             .context("read the application model default")?;
                         (
-                            model_defaults::decode(project.as_deref()),
-                            model_defaults::decode(application.as_deref()),
+                            model_defaults::decode_for_new_session(project.as_deref(), "project")
+                                .map_err(anyhow::Error::msg)?,
+                            model_defaults::decode_for_new_session(application.as_deref(), "user")
+                                .map_err(anyhow::Error::msg)?,
                         )
                     }
                     None => (None, None),
@@ -2808,8 +2854,13 @@ impl App {
             .filter(|active| active.key == session)
             .map(|active| active.items.to_vec())
             .context("the conversation is not loaded yet")?;
-        let view = RewindView::from_items(&session, &items, mode)
+        let mut view = RewindView::from_items(&session, &items, mode)
             .context("No earlier prompt is loaded.")?;
+        // A staged-files harness cannot honor conversation-only, so its
+        // picker must not offer the scope toggle it would refuse at Stage.
+        view.set_conversation_only_offered(
+            target_rewind_model(service, &session) == harness_api::RewindModel::ForkCheckpoint,
+        );
         self.overlay_base = Some(super::OverlayBase::Conversation);
         self.route = Route::Rewind(Box::new(view));
         self.start_rewind_preview(service, effects)?;
@@ -2822,7 +2873,14 @@ impl App {
         service: &ClientService,
         effects: &mut JoinSet<Completion>,
     ) -> Result<()> {
-        let session = self.session.clone().context("open a session first")?;
+        // Dispatch against the picker's session, as Stage does: the open
+        // conversation is not proof the picker still reviews it.
+        let session = {
+            let Route::Rewind(view) = &self.route else {
+                return Ok(());
+            };
+            view.review().session().clone()
+        };
         let Route::Rewind(view) = &mut self.route else {
             return Ok(());
         };
@@ -2841,7 +2899,9 @@ impl App {
             .clone();
         let from = ticket.range().from.clone();
         let to = ticket.range().to.clone();
-        effects.spawn(async move {
+        let settling_session = session.clone();
+        let settling_ticket = ticket.clone();
+        let task = effects.spawn(async move {
             let result = match handle.session_diff(target, from, to, Some(3)).await {
                 Ok(DiffOutcome::Loaded { files }) => Ok(files),
                 Ok(DiffOutcome::Unavailable { reason }) => Err(reason),
@@ -2849,6 +2909,15 @@ impl App {
             };
             Completion::RewindPreview { ticket, result }
         });
+        self.settling.insert(
+            task.id(),
+            Settling {
+                session: Some(settling_session),
+                kind: SettlingKind::RewindPreview {
+                    ticket: settling_ticket,
+                },
+            },
+        );
         Ok(())
     }
 
@@ -2953,13 +3022,21 @@ impl App {
                         view.set_status("Staging the selected revert…".to_owned(), None);
                         view.begin_stage();
                     }
-                    effects.spawn(async move {
+                    let settling_session = session.clone();
+                    let task = effects.spawn(async move {
                         Completion::Revert {
                             session,
                             step: super::RevertStep::Stage(boundary),
                             result: prepared.dispatch().await,
                         }
                     });
+                    self.settling.insert(
+                        task.id(),
+                        Settling {
+                            session: Some(settling_session),
+                            kind: SettlingKind::RewindStage,
+                        },
+                    );
                 }
             }
             RewindAction::ScopeToggled => self.start_rewind_preview(service, effects)?,
@@ -2997,20 +3074,41 @@ impl App {
                 self.dispatch_rewind_commit(service, effects, Some(options))?;
             }
             RewindAction::Clear => {
-                let session = self.session.clone().context("open a session first")?;
+                let session = {
+                    let Route::Rewind(view) = &self.route else {
+                        return Ok(());
+                    };
+                    view.review().session().clone()
+                };
                 let prepared = service
                     .coordinator_mut()
                     .prepare_revert_clear_reported(&session)?;
-                effects.spawn(async move {
+                if let Route::Rewind(view) = &mut self.route {
+                    view.begin_clear();
+                }
+                let settling_session = session.clone();
+                let task = effects.spawn(async move {
                     Completion::Revert {
                         session,
                         step: super::RevertStep::Clear,
                         result: prepared.dispatch().await,
                     }
                 });
+                self.settling.insert(
+                    task.id(),
+                    Settling {
+                        session: Some(settling_session),
+                        kind: SettlingKind::RewindClear,
+                    },
+                );
             }
             RewindAction::Remove => {
-                let session = self.session.clone().context("open a session first")?;
+                let session = {
+                    let Route::Rewind(view) = &self.route else {
+                        return Ok(());
+                    };
+                    view.review().session().clone()
+                };
                 let before = {
                     let Route::Rewind(view) = &self.route else {
                         return Ok(());
@@ -3060,20 +3158,47 @@ impl App {
                     view.staged().cloned()
                 };
                 if staged.is_some() {
-                    let session = self.session.clone().context("open a session first")?;
+                    // A clear must not race an in-flight commit; keep
+                    // the picker (and its stage) open instead.
+                    let committing =
+                        matches!(&self.route, Route::Rewind(view) if view.committing());
+                    if committing {
+                        if let Route::Rewind(view) = &mut self.route {
+                            let staged = staged.clone();
+                            view.set_status("Committing the staged revert…".to_owned(), staged);
+                        }
+                        return Ok(());
+                    }
+                    let session = {
+                        let Route::Rewind(view) = &self.route else {
+                            return Ok(());
+                        };
+                        view.review().session().clone()
+                    };
                     let prepared = service
                         .coordinator_mut()
                         .prepare_revert_clear_reported(&session);
                     let close_after = esc_clear_should_close(true, prepared.is_ok());
                     match prepared {
                         Ok(prepared) => {
-                            effects.spawn(async move {
+                            if let Route::Rewind(view) = &mut self.route {
+                                view.begin_clear();
+                            }
+                            let settling_session = session.clone();
+                            let task = effects.spawn(async move {
                                 Completion::Revert {
                                     session,
                                     step: super::RevertStep::Clear,
                                     result: prepared.dispatch().await,
                                 }
                             });
+                            self.settling.insert(
+                                task.id(),
+                                Settling {
+                                    session: Some(settling_session),
+                                    kind: SettlingKind::RewindClear,
+                                },
+                            );
                         }
                         Err(error) if !close_after => {
                             // Preparation failed: keep the picker (and the
@@ -3153,7 +3278,12 @@ impl App {
         let Some(boundary) = staged else {
             return Ok(());
         };
-        let session = self.session.clone().context("open a session first")?;
+        let session = {
+            let Route::Rewind(view) = &self.route else {
+                return Ok(());
+            };
+            view.review().session().clone()
+        };
         let prepared = match options {
             Some(options) => service
                 .coordinator_mut()
@@ -3169,13 +3299,21 @@ impl App {
             );
             view.begin_commit();
         }
-        effects.spawn(async move {
+        let settling_session = session.clone();
+        let task = effects.spawn(async move {
             Completion::Revert {
                 session,
                 step: super::RevertStep::Commit(boundary),
                 result: prepared.dispatch().await,
             }
         });
+        self.settling.insert(
+            task.id(),
+            Settling {
+                session: Some(settling_session),
+                kind: SettlingKind::RewindCommit,
+            },
+        );
         Ok(())
     }
 
@@ -3721,11 +3859,21 @@ Reply with the numbered steps only; do not start working yet.";
                 Ok(
                     runtime::SessionMutationOutcome::Failed { reason }
                     | runtime::SessionMutationOutcome::Unknown { reason },
-                ) => self.notice_error(reason),
-                Ok(runtime::SessionMutationOutcome::LocalOverload { reason }) => {
-                    self.notice_error(reason);
+                ) => {
+                    if result.session == self.session {
+                        self.notice_error(reason);
+                    }
                 }
-                Err(error) => self.notice_error(error.to_string()),
+                Ok(runtime::SessionMutationOutcome::LocalOverload { reason }) => {
+                    if result.session == self.session {
+                        self.notice_error(reason);
+                    }
+                }
+                Err(error) => {
+                    if result.session == self.session {
+                        self.notice_error(error.to_string());
+                    }
+                }
             },
             Completion::Plan {
                 session,
@@ -3785,6 +3933,9 @@ Reply with the numbered steps only; do not start working yet.";
                         }
                         if matches!(step, RevertStep::Stage(_)) && !succeeded {
                             view.finish_stage();
+                        }
+                        if matches!(step, RevertStep::Clear) {
+                            view.finish_clear();
                         }
                         match step {
                             RevertStep::Stage(boundary) if succeeded => {
@@ -3895,6 +4046,14 @@ Reply with the numbered steps only; do not start working yet.";
                 self.finish_compaction(service, result, revision).await;
             }
             Completion::NewLocationRead { scope, result } => {
+                if result.is_err() {
+                    // Off the active reads, onto the retry set: the
+                    // scope must not wedge this epoch, nor hot-retry.
+                    self.new_location_reads.remove(&scope);
+                    self.new_location_failed_reads.insert(scope.clone());
+                } else {
+                    self.new_location_failed_reads.remove(&scope);
+                }
                 let current_epoch = service
                     .snapshot(scope.server)
                     .map(|snapshot| snapshot.epoch);
@@ -4241,6 +4400,26 @@ fn unix_millis() -> u64 {
         })
 }
 
+/// How long one new-location defaults read may wait on the server.
+const NEW_LOCATION_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Bounds one new-location read await. A timeout is an ordinary read
+/// failure: the completion records it and a later re-entry retries,
+/// instead of the scope staying wedged on a Loading slot forever.
+async fn bounded_read<T>(
+    future: impl std::future::Future<Output = Result<T>>,
+    timeout: std::time::Duration,
+    label: &str,
+) -> Result<T> {
+    match tokio::time::timeout(timeout, future).await {
+        Ok(inner) => inner,
+        Err(_) => Err(anyhow::anyhow!(
+            "{label} timed out after {}s; new-session defaults were not read",
+            timeout.as_secs()
+        )),
+    }
+}
+
 /// Whether Esc may close the rewind picker after a cancel. A staged
 /// revert whose clear could not be prepared keeps the picker open.
 fn esc_clear_should_close(staged: bool, prepared_ok: bool) -> bool {
@@ -4328,6 +4507,7 @@ mod tests {
     use identity::SessionKey;
 
     use super::accept_already_applied;
+    use super::bounded_read;
     use super::child_interrupt_success_notice;
     use super::decode_pending_model;
     use super::effective_project;
@@ -4469,5 +4649,27 @@ mod tests {
         let key = pending_model_key(&owner);
         assert!(key.contains("ses_ops"), "key names the session: {key}");
         assert!(key.starts_with("pending-model:"), "key: {key}");
+    }
+
+    #[tokio::test]
+    async fn a_new_location_read_times_out_instead_of_wedging_its_scope() {
+        let ready = bounded_read(
+            async { Ok::<u8, anyhow::Error>(7) },
+            std::time::Duration::from_secs(1),
+            "the location catalog read",
+        )
+        .await
+        .expect("a ready read passes through");
+        assert_eq!(ready, 7);
+        let error = bounded_read(
+            std::future::pending::<anyhow::Result<u8>>(),
+            std::time::Duration::from_millis(10),
+            "the location catalog read",
+        )
+        .await
+        .expect_err("a read that never resolves is bounded");
+        let message = error.to_string();
+        assert!(message.contains("timed out"), "{message}");
+        assert!(message.contains("location catalog"), "{message}");
     }
 }

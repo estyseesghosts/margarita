@@ -459,6 +459,19 @@ enum SettlingKind {
     Interaction,
     /// An older-history page load in flight (`loading_older`).
     LoadingOlder,
+    /// A session open in flight (the opening flag holds its session).
+    Opening,
+    /// A rewind preview load in flight; the ticket settles its review.
+    RewindPreview { ticket: client_core::DiffTicket },
+    /// A rewind stage in flight (the view staging flag).
+    RewindStage,
+    /// A rewind commit in flight (the view committing flag).
+    RewindCommit,
+    /// A rewind clear in flight (the view clearing flag).
+    RewindClear,
+    /// A goal change whose composer was cleared eagerly; the text
+    /// rides here so a dead task can put it back.
+    GoalChange { restore: Option<String> },
 }
 
 struct NewDraft {
@@ -624,6 +637,10 @@ struct App {
     new_choices: BTreeMap<(LocationKey, ServerId), NewChoice>,
     new_snapshot: Option<Arc<ServerSnapshot>>,
     new_location_reads: BTreeSet<NewLocationRead>,
+    /// Scopes whose defaults read failed (error or timeout). Kept out of
+    /// the active reads so a failure cannot hot-retry every tick, and
+    /// retried when the new-session flow is re-entered for the scope.
+    new_location_failed_reads: BTreeSet<NewLocationRead>,
     /// Whether the previous drive was inside the new-session flow, so a
     /// re-entry (not every tick) can retry a failed catalog slot.
     was_choosing_new: bool,
@@ -1302,6 +1319,7 @@ impl App {
             new_choices: BTreeMap::new(),
             new_snapshot: None,
             new_location_reads: BTreeSet::new(),
+            new_location_failed_reads: BTreeSet::new(),
             was_choosing_new: false,
             last_new_target: None,
             create_baseline: None,
@@ -1840,6 +1858,59 @@ impl App {
                     self.interaction_pending.remove(session);
                 }
                 (SettlingKind::LoadingOlder, _) => self.loading_older = false,
+                (SettlingKind::Opening, Some(session)) => {
+                    if self.opening.as_ref() == Some(session) {
+                        self.opening = None;
+                    }
+                }
+                (SettlingKind::RewindPreview { ticket }, Some(session)) => {
+                    if let Route::Rewind(view) = &mut self.route {
+                        if view.review().session() == session {
+                            view.fail_preview(&ticket, "preview task failed".to_owned());
+                        }
+                    }
+                }
+                (SettlingKind::RewindStage, Some(session)) => {
+                    if let Route::Rewind(view) = &mut self.route {
+                        if view.review().session() == session {
+                            view.finish_stage();
+                        }
+                    }
+                }
+                (SettlingKind::RewindCommit, Some(session)) => {
+                    if let Route::Rewind(view) = &mut self.route {
+                        if view.review().session() == session {
+                            view.finish_commit();
+                        }
+                    }
+                }
+                (SettlingKind::RewindClear, Some(session)) => {
+                    if let Route::Rewind(view) = &mut self.route {
+                        if view.review().session() == session {
+                            view.finish_clear();
+                        }
+                    }
+                }
+                (
+                    SettlingKind::GoalChange {
+                        restore: Some(restore),
+                    },
+                    Some(session),
+                ) => {
+                    // Put the eagerly cleared command back, exactly as
+                    // the goal completion restores it on failure.
+                    if let Some(draft) = self.drafts.get_mut(session) {
+                        let joined = if draft.editor.text().is_empty() {
+                            restore
+                        } else {
+                            format!("{}\n{restore}", draft.editor.text())
+                        };
+                        draft.editor.set_text(joined);
+                        draft.history = None;
+                        draft.revision = draft.revision.wrapping_add(1);
+                    }
+                    self.schedule_draft_save(session.clone());
+                }
                 _ => {}
             }
         }
@@ -2703,7 +2774,8 @@ impl App {
                 .handle(session.server())
                 .cloned();
             self.opening = Some(session.clone());
-            effects.spawn(async move {
+            let settling_session = session.clone();
+            let task = effects.spawn(async move {
                 let (detail, detail_error) = match &handle {
                     Some(handle) => match handle.subscribe_session(session.clone()).await {
                         Ok(detail) => (Some(detail), None),
@@ -2724,6 +2796,13 @@ impl App {
                     awaiting: Vec::new(),
                 }
             });
+            self.settling.insert(
+                task.id(),
+                Settling {
+                    session: Some(settling_session),
+                    kind: SettlingKind::Opening,
+                },
+            );
             return Ok(());
         };
         let scope = draft_store::scope(&session);
@@ -2745,7 +2824,8 @@ impl App {
             .handle(session.server())
             .cloned();
         self.opening = Some(session.clone());
-        effects.spawn(async move {
+        let settling_session = session.clone();
+        let task = effects.spawn(async move {
             let (detail, detail_error) = match &handle {
                 Some(handle) => match handle.subscribe_session(session.clone()).await {
                     Ok(detail) => (Some(detail), None),
@@ -2771,6 +2851,13 @@ impl App {
                 awaiting,
             }
         });
+        self.settling.insert(
+            task.id(),
+            Settling {
+                session: Some(settling_session),
+                kind: SettlingKind::Opening,
+            },
+        );
         Ok(())
     }
 
@@ -10582,7 +10669,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn conversation_only_rewind_is_refused_on_a_staged_files_harness() {
+    async fn conversation_only_is_not_offered_on_a_staged_files_harness() {
         let fake = FakeServer::start(FakeConfig::long(2))
             .await
             .expect("fake OpenCode");
@@ -10609,22 +10696,17 @@ mod tests {
             .await
             .expect("toggle conversation-only scope");
         drain_effects(&mut app, &mut service, &mut effects).await;
-        let conversation_only = match &app.route {
-            Route::Rewind(view) => view.conversation_only(),
-            _ => false,
-        };
-        assert!(conversation_only, "the o key selects conversation-only");
-        app.key(&mut service, &mut effects, server, &location, key('s'))
-            .await
-            .expect("stage conversation-only");
-        drain_effects(&mut app, &mut service, &mut effects).await;
-        let staged = match &app.route {
-            Route::Rewind(view) => view.staged().cloned(),
-            _ => None,
+        let (conversation_only, offered) = match &app.route {
+            Route::Rewind(view) => (view.conversation_only(), view.conversation_only_offered()),
+            _ => (false, true),
         };
         assert!(
-            staged.is_none(),
-            "conversation-only staging is refused on a staged-files harness"
+            !conversation_only,
+            "the o key cannot select a scope this harness cannot honor"
+        );
+        assert!(
+            !offered,
+            "conversation-only is not offered on a staged-files harness"
         );
         {
             let state = fake.state();
