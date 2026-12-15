@@ -127,17 +127,15 @@ impl RequestInbox {
         // the rebuilt list can land on the same row by identity rather
         // than reusing a global index against a filtered list.
         let previous_key = self.selected_key.clone();
-        let previous_global_index = previous_key.as_ref().map(|key| {
-            self.pending
-                .iter()
-                .position(|request| &request.key == key)
-                .unwrap_or(0)
-        });
+        // A previous key outside the displayed tree has no tree row to
+        // carry over: land on the first row, matching selected_index_for.
+        // Reusing its global index clamped into the tree list would paint
+        // a different row than the fallback index the picker reads.
         let previous_tree_index = previous_key.as_ref().map(|key| {
             self.pending_for_tree(selected)
                 .iter()
                 .position(|request| &request.key == key)
-                .unwrap_or_else(|| previous_global_index.unwrap_or(0))
+                .unwrap_or(0)
         });
         self.pending.clear();
         self.permissions.clear();
@@ -829,6 +827,40 @@ mod tests {
             form_key(&root_form)
         );
     }
+    #[test]
+    fn a_selection_outside_the_displayed_tree_lands_on_its_first_row() {
+        let server = ServerId::new();
+        let root = session(server, "ses_m");
+        let child = session(server, "ses_n");
+        let foreign = session(server, "ses_a");
+        let sessions = [
+            summary(&root, None),
+            summary(&child, Some(root.session().clone())),
+            summary(&foreign, None),
+        ];
+        let root_form = form(server, "ses_m", "form_root", "Root");
+        let forms = [
+            root_form.clone(),
+            form(server, "ses_n", "form_child", "Child"),
+            form(server, "ses_a", "form_f1", "Foreign one"),
+            form(server, "ses_a", "form_f2", "Foreign two"),
+        ];
+        let mut inbox = RequestInbox::default();
+        inbox.sync(source(&sessions, &forms, &[], &[]), Some(&root));
+        // Global row 2 is a foreign request, outside the displayed tree.
+        inbox.select(2);
+        inbox.sync(source(&sessions, &forms, &[], &[]), Some(&root));
+        assert_eq!(inbox.selected_index_for(Some(&root)), 0);
+        assert_eq!(
+            inbox
+                .selected_request(Some(&root))
+                .expect("a tree row is selected")
+                .key,
+            form_key(&root_form),
+            "the global index of a foreign row must not clamp into the tree"
+        );
+    }
+
     #[test]
     fn unseen_session_request_is_retained_until_its_tree_is_known() {
         let server = ServerId::new();
