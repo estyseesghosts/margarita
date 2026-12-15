@@ -1097,7 +1097,7 @@ async fn a_dead_dispatch_releases_its_draft_so_enter_sends_again() {
         !app.composer.drafts[&session].pending,
         "a dead dispatch must not hold the draft pending"
     );
-    assert!(app.settling.is_empty(), "the failed task is forgotten");
+    assert!(app.dispatches.is_empty(), "the failed task is forgotten");
     assert_eq!(
         app.notice.text, "An operation failed unexpectedly · details in margarita.log",
         "the failure surfaces through the existing notice"
@@ -4761,18 +4761,30 @@ async fn a_dead_guarded_task_releases_its_flag() {
     );
     // Each guard flag, released by a panicking task registered in
     // the settling ledger the way the dispatch sites register it.
-    let cases: [(&str, super::SettlingKind, Option<SessionKey>); 4] = [
-        ("creating", super::SettlingKind::Creating, None),
-        ("queue", super::SettlingKind::Queue, None),
+    let cases: [(
+        &str,
+        crate::app::dispatches::SettlingKind,
+        Option<SessionKey>,
+    ); 4] = [
+        (
+            "creating",
+            crate::app::dispatches::SettlingKind::Creating,
+            None,
+        ),
+        ("queue", crate::app::dispatches::SettlingKind::Queue, None),
         (
             "interaction",
-            super::SettlingKind::Interaction,
+            crate::app::dispatches::SettlingKind::Interaction,
             Some(session.clone()),
         ),
-        ("older", super::SettlingKind::LoadingOlder, None),
+        (
+            "older",
+            crate::app::dispatches::SettlingKind::LoadingOlder,
+            None,
+        ),
     ];
     for (name, kind, case_session) in cases {
-        app.creating = true;
+        app.dispatches.set_creating(true);
         app.queue.set_pending(true);
         app.conversation.loading_older = true;
         if let Some(case_session) = &case_session {
@@ -4792,9 +4804,9 @@ async fn a_dead_guarded_task_releases_its_flag() {
                 text: super::Notice::info(String::new()),
             }
         });
-        app.settling.insert(
+        app.dispatches.track(
             task.id(),
-            super::Settling {
+            crate::app::dispatches::Settling {
                 session: case_session,
                 kind,
             },
@@ -4805,7 +4817,7 @@ async fn a_dead_guarded_task_releases_its_flag() {
         app.task_failed(error);
         match name {
             "creating" => {
-                assert!(!app.creating, "creating released");
+                assert!(!app.dispatches.creating(), "creating released");
                 assert!(
                     app.queue.pending() && app.conversation.loading_older,
                     "creating failure releases no other flag"
@@ -4814,7 +4826,7 @@ async fn a_dead_guarded_task_releases_its_flag() {
             "queue" => {
                 assert!(!app.queue.pending(), "queue_pending released");
                 assert!(
-                    app.creating && app.conversation.loading_older,
+                    app.dispatches.creating() && app.conversation.loading_older,
                     "queue failure releases no other flag"
                 );
             }
@@ -4824,19 +4836,21 @@ async fn a_dead_guarded_task_releases_its_flag() {
                     "interaction_pending released"
                 );
                 assert!(
-                    app.creating && app.queue.pending() && app.conversation.loading_older,
+                    app.dispatches.creating()
+                        && app.queue.pending()
+                        && app.conversation.loading_older,
                     "interaction failure releases no other flag"
                 );
             }
             _ => {
                 assert!(!app.conversation.loading_older, "loading_older released");
                 assert!(
-                    app.creating && app.queue.pending(),
+                    app.dispatches.creating() && app.queue.pending(),
                     "older-history failure releases no other flag"
                 );
             }
         }
-        assert!(app.settling.is_empty(), "the failed task is forgotten");
+        assert!(app.dispatches.is_empty(), "the failed task is forgotten");
     }
 }
 
@@ -5036,7 +5050,7 @@ async fn a_sessionless_compaction_completion_releases_the_tracked_guard() {
     app.open(&mut service, session.clone())
         .await
         .expect("open fixture conversation");
-    app.compaction_requests.insert(session.clone());
+    app.dispatches.begin_compaction(session.clone());
     app.composer
         .drafts
         .insert(session.clone(), Draft::default());
@@ -5054,7 +5068,7 @@ async fn a_sessionless_compaction_completion_releases_the_tracked_guard() {
     app.finish_compaction(&mut service, outcome, 0, &session)
         .await;
     assert!(
-        !app.compaction_requests.contains(&session),
+        !app.dispatches.compaction_in_flight(&session),
         "the tracked guard is released even without a session on the outcome"
     );
     assert!(
@@ -6826,7 +6840,7 @@ async fn unknown_create_lands_when_the_reconciled_listing_arrives() {
     // The outcome is handled before the reconciled listing lands:
     // nothing is guessed yet, the outcome parks.
     app.complete(&mut service, created).await;
-    assert!(!app.creating);
+    assert!(!app.dispatches.creating());
     assert!(
         app.catalog.pending_unknown_create.is_some(),
         "an unreconciled Unknown parks instead of stranding or guessing"
@@ -9801,7 +9815,7 @@ async fn compact_with_arguments_dispatches_once_and_malformed_ones_do_not() {
     .await;
     drain_effects(&mut app, &mut service, &mut effects).await;
     assert!(
-        !app.compaction_requests.contains(&session),
+        !app.dispatches.compaction_in_flight(&session),
         "a settled /compact with arguments clears the session's compaction guard"
     );
     submit_text(&mut app, &mut service, &mut effects, "/compact --to").await;

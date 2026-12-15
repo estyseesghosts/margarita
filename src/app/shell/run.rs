@@ -298,7 +298,7 @@ where
             Some(result) = effects.join_next_with_id(), if !effects.is_empty() => {
                 match result {
                     Ok((task, completion)) => {
-                        app.settling.remove(&task);
+                        app.dispatches.take(task);
                         app.complete(service, completion).await;
                         needs_draw = true;
                     }

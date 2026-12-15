@@ -8,8 +8,8 @@ use crossterm::event::KeyModifiers;
 use identity::LocationKey;
 use identity::ServerId;
 
+use crate::app::dispatches::SettlingKind;
 use crate::app::screen::Route;
-use crate::app::shell::SettlingKind;
 use crate::catalog::CatalogKind;
 use crate::editor::Editor;
 use crate::service::ClientService;
@@ -19,7 +19,7 @@ use super::super::create_baseline_from;
 use super::super::App;
 use super::super::Completion;
 use super::super::NewDraft;
-use super::super::Settling;
+use crate::app::dispatches::Settling;
 
 impl App {
     pub(in crate::app::shell) async fn overview_key(
@@ -31,7 +31,7 @@ impl App {
         key: KeyEvent,
     ) -> Result<()> {
         self.sync_new_location(service);
-        if !self.creating {
+        if !self.dispatches.creating() {
             let modifiers = key.modifiers;
             match key.code {
                 KeyCode::BackTab => {
@@ -55,7 +55,7 @@ impl App {
             self.overview.focused = !self.overview.focused;
             return Ok(());
         }
-        if self.creating {
+        if self.dispatches.creating() {
             return Ok(());
         }
         let send_prompt = self.overview.focused
@@ -95,7 +95,7 @@ impl App {
                 service.snapshot(server).as_deref(),
                 location,
             )?);
-            self.creating = true;
+            self.dispatches.set_creating(true);
             let task = effects.spawn(async move {
                 Completion::Created {
                     result: prepared.dispatch().await,
@@ -103,7 +103,7 @@ impl App {
                     draft,
                 }
             });
-            self.settling.insert(
+            self.dispatches.track(
                 task.id(),
                 Settling {
                     session: None,

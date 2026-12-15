@@ -286,7 +286,7 @@ impl App {
                 .collect::<Vec<_>>();
             frame.render_widget(Paragraph::new(visible), input);
         }
-        if self.overview.focused && !self.creating {
+        if self.overview.focused && !self.dispatches.creating() {
             self.composer.soft_cursor = cursor_pos(input, column, row.saturating_sub(offset));
         }
     }
@@ -2017,7 +2017,7 @@ impl App {
 
     fn has_notice(&self) -> bool {
         !self.notice.is_empty()
-            || self.creating
+            || self.dispatches.creating()
             || self.persistence.opening.is_some()
             || self.conversation.parent.is_some()
     }
@@ -2281,7 +2281,7 @@ impl App {
                 &self.notice.text
             } else if self.persistence.opening.is_some() {
                 "Opening session…"
-            } else if self.creating {
+            } else if self.dispatches.creating() {
                 "Creating session…"
             } else if let Some(compaction) = compaction_pending {
                 compaction

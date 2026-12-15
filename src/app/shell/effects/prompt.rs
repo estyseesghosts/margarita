@@ -55,7 +55,7 @@ impl App {
                 intent,
                 draft,
             } => {
-                self.creating = false;
+                self.dispatches.set_creating(false);
                 match result.result {
                     Ok(CreateSessionOutcome::Created { session }) => {
                         self.catalog.create_baseline = None;

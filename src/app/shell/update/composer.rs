@@ -586,7 +586,7 @@ impl App {
                 }
                 self.edit(service, |editor| editor.insert(&text));
             }
-            Route::Overview if !self.creating => {
+            Route::Overview if !self.dispatches.creating() => {
                 self.overview.focused = true;
                 self.edit_overview(|editor| editor.insert(&text));
             }

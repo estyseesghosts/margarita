@@ -22,7 +22,7 @@ impl App {
             anyhow::bail!("compaction is unavailable on this harness: {reason}");
         }
         ensure!(
-            !self.compaction_requests.contains(session)
+            !self.dispatches.compaction_in_flight(session)
                 && !matches!(
                     phase(snapshot.as_deref(), session),
                     Some(CompactionPhase::Requested | CompactionPhase::Running)
@@ -30,7 +30,7 @@ impl App {
             "A compaction is already pending or running."
         );
         let prepared = service.coordinator_mut().prepare_compaction(session)?;
-        self.compaction_requests.insert(session.clone());
+        self.dispatches.begin_compaction(session.clone());
         let tracked_session = session.clone();
         let task = effects.compaction(prepared, revision, tracked_session);
         // `track_settling` clears the notice, so the progress text follows it.
@@ -57,7 +57,7 @@ impl App {
             anyhow::bail!("compaction is unavailable on this harness: {reason}");
         }
         ensure!(
-            !self.compaction_requests.contains(session)
+            !self.dispatches.compaction_in_flight(session)
                 && !matches!(
                     phase(snapshot.as_deref(), session),
                     Some(CompactionPhase::Requested | CompactionPhase::Running)
@@ -74,7 +74,7 @@ impl App {
             "compact".to_owned(),
             draft,
         )?;
-        self.compaction_requests.insert(session.clone());
+        self.dispatches.begin_compaction(session.clone());
         let tracked_session = session.clone();
         let task = effects.compaction_command(prepared, revision, tracked_session);
         self.track_settling(task.id(), session, true);
@@ -97,7 +97,7 @@ impl App {
             .unwrap_or_else(|| tracked_session.clone());
         let mut outcome = outcome;
         outcome.session = Some(session.clone());
-        self.compaction_requests.remove(&session);
+        self.dispatches.end_compaction(&session);
         let accepted = matches!(outcome.result, Ok(CommandOutcome::Succeeded));
         let clear = self.composer.drafts.get_mut(&session).is_some_and(|draft| {
             draft.pending = false;

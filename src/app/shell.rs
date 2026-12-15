@@ -17,6 +17,9 @@ use super::changes;
 use super::composer;
 use super::connection;
 use super::conversation;
+use super::dispatches;
+use super::dispatches::Settling;
+use super::dispatches::SettlingKind;
 use super::notice;
 use super::notice::Tone;
 use super::overview;
@@ -405,45 +408,6 @@ pub(crate) struct Draft {
     pub(super) history: Option<client_core::PromptHistory>,
 }
 
-/// The session a settling dispatch holds pending, and whether it is a
-/// compaction request (which also holds `compaction_requests`).
-struct Settling {
-    session: Option<SessionKey>,
-    kind: SettlingKind,
-}
-
-/// What a spawned task holds while it runs, so a task that dies without
-/// a completion releases exactly that instead of wedging the flag.
-enum SettlingKind {
-    /// A prompt/command dispatch holding its draft (and, for
-    /// compaction, the session's compaction request).
-    Draft { compaction: bool },
-    /// Session creation in flight (`creating`).
-    Creating,
-    /// A queue mutation in flight (`Queue::pending`).
-    Queue,
-    /// A permission/form reply in flight for its session
-    /// (`interaction_pending`).
-    Interaction,
-    /// An older-history page load in flight (`loading_older`).
-    LoadingOlder,
-    /// A session open in flight (the opening flag holds its session).
-    Opening,
-    /// A rewind preview load in flight; the ticket settles its review.
-    RewindPreview { ticket: client_core::DiffTicket },
-    /// A rewind stage in flight (the view staging flag).
-    RewindStage,
-    /// A rewind commit in flight (the view committing flag).
-    RewindCommit,
-    /// A rewind clear in flight (the view clearing flag).
-    RewindClear,
-    /// A turn removal in flight (the view removing flag).
-    RewindRemove,
-    /// A goal change whose composer was cleared eagerly; the text
-    /// rides here so a dead task can put it back.
-    GoalChange { restore: Option<String> },
-}
-
 struct NewDraft {
     target: (LocationKey, ServerId),
     text: String,
@@ -494,11 +458,6 @@ pub(crate) struct InitialPrompt {
     epoch: identity::ConnectionEpoch,
     revision: u64,
     literal: bool,
-}
-
-struct StoredSubmission {
-    session: SessionKey,
-    revision: u64,
 }
 
 pub(crate) struct NewEditor {
@@ -574,15 +533,8 @@ pub(crate) struct App {
     activity: activity::Activity,
     working_directory: String,
     jobs: JobsView,
-    /// Local revision to `(storage revision, operation)` for sent prompts whose
-    /// admission has not been settled yet.
-    submitted: BTreeMap<client_core::OperationId, StoredSubmission>,
-    compaction_requests: BTreeSet<SessionKey>,
-    /// Dispatches that hold a draft pending, by task. A task that fails
-    /// without a completion cannot name its session, so this is the only way
-    /// to release the draft it holds.
-    settling: BTreeMap<tokio::task::Id, Settling>,
-    creating: bool,
+    /// In-flight dispatches and what each one holds pending.
+    dispatches: dispatches::Dispatches,
     queue: queue::Queue,
     notice: Notice,
     /// The last server error already surfaced, so it is announced once.
@@ -840,10 +792,7 @@ impl App {
             connection: connection::Connection::new(),
             changes: changes::Changes::new(),
             composer: composer::Composer::new(),
-            submitted: BTreeMap::new(),
-            compaction_requests: BTreeSet::new(),
-            settling: BTreeMap::new(),
-            creating: false,
+            dispatches: dispatches::Dispatches::new(),
             queue: queue::Queue::new(),
             notice: Notice::default(),
             exit_armed: false,
@@ -1269,12 +1218,12 @@ impl App {
     fn task_failed(&mut self, error: tokio::task::JoinError) {
         // A dead dispatch never sends its completion, so release what it
         // held here; otherwise its guard flag stays set until restart.
-        if let Some(Settling { session, kind }) = self.settling.remove(&error.id()) {
+        if let Some(Settling { session, kind }) = self.dispatches.take(error.id()) {
             match (kind, &session) {
                 (SettlingKind::Draft { compaction }, Some(session)) => {
                     self.release_settling(session, compaction);
                 }
-                (SettlingKind::Creating, _) => self.creating = false,
+                (SettlingKind::Creating, _) => self.dispatches.set_creating(false),
                 (SettlingKind::Queue, _) => self.queue.set_pending(false),
                 (SettlingKind::Interaction, Some(session)) => {
                     self.permissions.interaction_pending.remove(session);
@@ -1354,7 +1303,7 @@ impl App {
     /// compaction, its request. The unsent text stays in the draft.
     fn release_settling(&mut self, session: &SessionKey, compaction: bool) {
         if compaction {
-            self.compaction_requests.remove(session);
+            self.dispatches.end_compaction(session);
         }
         if let Some(draft) = self.composer.drafts.get_mut(session) {
             draft.pending = false;
@@ -1976,7 +1925,7 @@ impl App {
             let settling_session = session.clone();
             let captured = ComposerCapture::new(session.clone(), 0, &String::new());
             let task = effects.open_session(handle, session, captured, Vec::new(), None);
-            self.settling.insert(
+            self.dispatches.track(
                 task.id(),
                 Settling {
                     session: Some(settling_session),
@@ -1992,12 +1941,7 @@ impl App {
             .get(&session)
             .map_or(String::new(), |draft| draft.editor.text().to_owned());
         let captured = ComposerCapture::new(session.clone(), generation, &before);
-        let awaiting = self
-            .submitted
-            .values()
-            .filter(|submission| submission.session == session)
-            .map(|submission| submission.revision)
-            .collect::<Vec<_>>();
+        let awaiting = self.dispatches.awaiting(&session);
         let handle = service
             .coordinator()
             .servers()
@@ -2006,7 +1950,7 @@ impl App {
         self.persistence.opening = Some(session.clone());
         let settling_session = session.clone();
         let task = effects.open_session(handle, session, captured, awaiting, Some(storage));
-        self.settling.insert(
+        self.dispatches.track(
             task.id(),
             Settling {
                 session: Some(settling_session),

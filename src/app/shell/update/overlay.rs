@@ -9,11 +9,11 @@ use crossterm::event::KeyEvent;
 use crossterm::event::KeyEventKind;
 use crossterm::event::KeyModifiers;
 
-use super::super::Settling;
+use crate::app::dispatches::Settling;
+use crate::app::dispatches::SettlingKind;
 use crate::app::notice::Notice;
 use crate::app::screen::Route;
 use crate::app::shell::RevertStep;
-use crate::app::shell::SettlingKind;
 use crate::history::HistoryAction;
 use crate::rewind::FilesChoice;
 use crate::rewind::RewindAction;
@@ -266,7 +266,7 @@ impl App {
                             result: prepared.dispatch().await,
                         }
                     });
-                    self.settling.insert(
+                    self.dispatches.track(
                         task.id(),
                         Settling {
                             session: Some(settling_session),
@@ -330,7 +330,7 @@ impl App {
                         result: prepared.dispatch().await,
                     }
                 });
-                self.settling.insert(
+                self.dispatches.track(
                     task.id(),
                     Settling {
                         session: Some(settling_session),
@@ -387,7 +387,7 @@ impl App {
                         .map_err(|error| error.to_string());
                     Completion::HistoryRevert { session, result }
                 });
-                self.settling.insert(
+                self.dispatches.track(
                     task.id(),
                     Settling {
                         session: Some(settling_session),
@@ -437,7 +437,7 @@ impl App {
                                     result: prepared.dispatch().await,
                                 }
                             });
-                            self.settling.insert(
+                            self.dispatches.track(
                                 task.id(),
                                 Settling {
                                     session: Some(settling_session),

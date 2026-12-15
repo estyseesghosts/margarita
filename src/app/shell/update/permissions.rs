@@ -8,9 +8,9 @@ use crossterm::event::KeyCode;
 use crossterm::event::KeyEvent;
 use crossterm::event::KeyEventKind;
 
+use crate::app::dispatches::SettlingKind;
 use crate::app::screen::Route;
 use crate::app::shell::PermissionScreen;
-use crate::app::shell::SettlingKind;
 use crate::catalog::CatalogChoice;
 use crate::catalog::PickerAction;
 use crate::catalog::PickerScope;
@@ -20,7 +20,7 @@ use crate::service::ClientService;
 
 use super::super::App;
 use super::super::Completion;
-use super::super::Settling;
+use crate::app::dispatches::Settling;
 use crate::app::shell::operations::switch_notice;
 use identity::SessionKey;
 
@@ -90,7 +90,7 @@ impl App {
                             result: prepared.dispatch().await,
                         }
                     });
-                    self.settling.insert(
+                    self.dispatches.track(
                         task.id(),
                         Settling {
                             session: Some(guard_session),
@@ -111,7 +111,7 @@ impl App {
                             result: prepared.dispatch().await,
                         }
                     });
-                    self.settling.insert(
+                    self.dispatches.track(
                         task.id(),
                         Settling {
                             session: Some(guard_session),
@@ -169,7 +169,7 @@ impl App {
                             result: prepared.dispatch().await,
                         }
                     });
-                    self.settling.insert(
+                    self.dispatches.track(
                         task.id(),
                         Settling {
                             session: Some(guard_session),
@@ -189,7 +189,7 @@ impl App {
                             result: prepared.dispatch().await,
                         }
                     });
-                    self.settling.insert(
+                    self.dispatches.track(
                         task.id(),
                         Settling {
                             session: Some(guard_session),
@@ -300,7 +300,7 @@ impl App {
                 result: prepared.dispatch().await,
             }
         });
-        self.settling.insert(
+        self.dispatches.track(
             task.id(),
             Settling {
                 session: Some(guard_session),

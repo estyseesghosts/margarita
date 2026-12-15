@@ -12,6 +12,7 @@ mod changes;
 mod composer;
 mod connection;
 mod conversation;
+mod dispatches;
 mod notice;
 mod overview;
 mod permissions;

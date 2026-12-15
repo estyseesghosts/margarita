@@ -29,10 +29,8 @@ use crate::catalog::PickerScope;
 use identity::LocationKey;
 use identity::ServerId;
 
-use super::{
-    NewChoice, NewEditor, NewLocationDefaults, NewLocationRead, NewModelSource, Notice,
-    StoredSubmission,
-};
+use super::{NewChoice, NewEditor, NewLocationDefaults, NewLocationRead, NewModelSource, Notice};
+
 use crate::draft_store;
 use crate::editor::Editor;
 use crate::export;
@@ -51,9 +49,9 @@ use super::App;
 
 use super::Completion;
 
+use super::super::dispatches::Settling;
+use super::super::dispatches::SettlingKind;
 use super::Route;
-use super::Settling;
-use super::SettlingKind;
 
 /// Why turn removal cannot open under one reported history-revert
 /// capability state, when it cannot. Ready and unproven both pass: the
@@ -966,13 +964,8 @@ impl App {
                 .submit_draft(session.server(), scope.key(), record)
                 .await
                 .context("save the prompt before submitting it")?;
-            self.submitted.insert(
-                operation,
-                StoredSubmission {
-                    session: session.clone(),
-                    revision: storage_revision,
-                },
-            );
+            self.dispatches
+                .submit(operation, session.clone(), storage_revision);
         }
         let dispatch = prepared.dispatch();
         let task = effects.send_prompt(dispatch, revision);
@@ -1066,7 +1059,7 @@ impl App {
                         restore,
                     }
                 });
-                self.settling.insert(
+                self.dispatches.track(
                     task.id(),
                     Settling {
                         session: Some(session.clone()),
@@ -1095,7 +1088,7 @@ impl App {
         session: &SessionKey,
         compaction: bool,
     ) {
-        self.settling.insert(
+        self.dispatches.track(
             task,
             Settling {
                 session: Some(session.clone()),
@@ -1143,7 +1136,7 @@ impl App {
             }
             unchanged
         });
-        let Some(pending) = self.submitted.remove(&outcome.operation) else {
+        let Some(pending) = self.dispatches.take_submission(&outcome.operation) else {
             return Ok(());
         };
         let Some(storage) = self.persistence.storage.clone() else {
@@ -1479,7 +1472,7 @@ impl App {
             };
             Completion::OlderLoaded { session, text }
         });
-        self.settling.insert(
+        self.dispatches.track(
             task.id(),
             Settling {
                 session: None,
@@ -2801,7 +2794,7 @@ impl App {
             };
             Completion::RewindPreview { ticket, result }
         });
-        self.settling.insert(
+        self.dispatches.track(
             task.id(),
             Settling {
                 session: Some(settling_session),
@@ -2895,7 +2888,7 @@ impl App {
                 result: prepared.dispatch().await,
             }
         });
-        self.settling.insert(
+        self.dispatches.track(
             task.id(),
             Settling {
                 session: Some(settling_session),

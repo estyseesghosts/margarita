@@ -20,10 +20,10 @@ use runtime::ConnectionStatus;
 use runtime::QueueRequest;
 use runtime::ServerSnapshot;
 
+use super::super::dispatches::Settling;
+use super::super::dispatches::SettlingKind;
 use super::App;
 use super::Route;
-use super::Settling;
-use super::SettlingKind;
 /// The queue overlay's reader state.
 ///
 /// The selection always names a row of the projection last shown, a
@@ -424,7 +424,7 @@ impl App {
             .prepare_queue_mutation(&session, mutation)?;
         self.queue.set_pending(true);
         let task = effects.queue_server_mutation(prepared, session, recalled);
-        self.settling.insert(
+        self.dispatches.track(
             task.id(),
             Settling {
                 session: None,
@@ -461,7 +461,7 @@ impl App {
             .context("the harness is not attached")?;
         self.queue.set_pending(true);
         let task = effects.queue_local_mutation(handle, target, request, session);
-        self.settling.insert(
+        self.dispatches.track(
             task.id(),
             Settling {
                 session: None,
@@ -499,7 +499,7 @@ impl App {
             .context("the harness is not attached")?;
         self.queue.set_pending(true);
         let task = effects.queue_local_recall(handle, target, id, revision, session);
-        self.settling.insert(
+        self.dispatches.track(
             task.id(),
             Settling {
                 session: None,
