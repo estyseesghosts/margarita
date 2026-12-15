@@ -77,4 +77,8 @@ change is reviewed:
 
 The normal target is deliberately avoided while the user is running Margarita:
 `target\\debug\\margarita.exe` is locked by their live process. The
-target-qualified path links a separate binary and never replaces it.
+target-qualified path links a separate binary and never replaces it. One
+qualification matters: the Amaretto fake-daemon tests bind a Unix socket
+and compile to zero tests on Windows, so a green Windows run covers the
+corpus and transcript fixtures but says nothing about the Amaretto paths
+(audit finding #77, also recorded in `docs/opencode-parity.md`).
