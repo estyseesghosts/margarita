@@ -1397,6 +1397,10 @@ impl App {
             self.counters.refreshes = self.counters.refreshes.saturating_add(1);
         }
         let overview_changed = service.coordinator_mut().refresh_overview();
+        for snapshot in service.coordinator().servers().snapshots() {
+            self.overview
+                .note_server_now(snapshot.server, snapshot.server_now_ms);
+        }
         if overview_changed {
             self.overview.sync(service.coordinator().overview());
         }

@@ -46,7 +46,7 @@ impl ChangesPanel {
     }
 
     /// Starts a fresh request for `session`, either from `from` to the latest
-    /// state or over the whole session when `from` is `None`.
+    /// state, or the server newest turn when `from` is `None`.
     pub fn begin_turn(&mut self, session: SessionKey, from: Option<MessageId>) -> DiffTicket {
         self.review.reset();
         let ticket = self.review.begin(session, from, None);
@@ -144,11 +144,7 @@ impl ChangesPanel {
             return;
         }
 
-        let title = match self.scope.as_ref().and_then(|scope| scope.from.as_ref()) {
-            Some(_) => "Changes · selected range",
-            None if self.scope.is_some() => "Changes · latest turn",
-            None => "Changes",
-        };
+        let title = self.title();
         let outer = Block::default().title(title).borders(Borders::ALL);
         let inner = outer.inner(area);
         frame.render_widget(outer, area);
@@ -182,6 +178,14 @@ impl ChangesPanel {
 
         self.render_file_list(frame, files_area);
         self.render_patch(frame, patch_area);
+    }
+
+    fn title(&self) -> &'static str {
+        if self.scope.is_some() {
+            "Changes · latest turn"
+        } else {
+            "Changes"
+        }
     }
 
     fn status_text(&self) -> Option<String> {
@@ -465,6 +469,28 @@ mod tests {
         assert!(
             status.contains("the server reconnected"),
             "the harness's own reason is shown: {status}"
+        );
+    }
+
+    #[test]
+    fn a_latest_turn_request_is_titled_as_the_latest_turn_whatever_its_boundary() {
+        use identity::MessageId;
+        let session = SessionKey::new(
+            ServerId::new(),
+            SessionId::try_new("ses_changes").expect("session"),
+        );
+        let mut panel = ChangesPanel::new();
+        assert_eq!(panel.title(), "Changes");
+        panel.begin_turn(session.clone(), None);
+        assert_eq!(panel.title(), "Changes · latest turn");
+        panel.begin_turn(
+            session,
+            Some(MessageId::try_new("msg_user").expect("message id")),
+        );
+        assert_eq!(
+            panel.title(),
+            "Changes · latest turn",
+            "a /diff turn boundary is the latest turn, not a selected range"
         );
     }
 }

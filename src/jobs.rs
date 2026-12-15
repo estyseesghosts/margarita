@@ -72,14 +72,21 @@ impl JobsView {
         jobs: &JobsState,
         shell_outputs: &[ShellOutputView],
     ) {
-        if self.session.as_ref() != Some(session) {
+        let session_changed = self.session.as_ref() != Some(session);
+        if session_changed {
             self.selected = 0;
             self.selected_id = None;
             self.output_offset = 0;
         }
         self.session = Some(session.clone());
 
-        let prior_id = self.selected_job().map(|job| job.id.clone());
+        // A held id belongs to the old session after a switch; carrying it
+        // into the new list would select a same-id job there by accident.
+        let prior_id = if session_changed {
+            None
+        } else {
+            self.selected_job().map(|job| job.id.clone())
+        };
         let prior_index = self.selected;
         self.freshness = match jobs {
             JobsState::Unavailable => Freshness::Unavailable,
@@ -300,7 +307,7 @@ impl JobsView {
             Freshness::Stale => {
                 format!(
                     "Task list stale · showing {} last confirmed{suffix}",
-                    self.total_jobs
+                    self.jobs.len()
                 )
             }
         }
@@ -599,6 +606,50 @@ mod tests {
         assert_eq!(view.freshness, Freshness::Stale);
         assert_eq!(view.selected_job_id(), Some("job-1"));
         assert!(view.freshness_label().contains("stale"));
+    }
+
+    #[test]
+    fn a_session_switch_does_not_carry_the_old_selection_id() {
+        let server = ServerId::new();
+        let first_session = session(server);
+        let second_session =
+            SessionKey::new(server, SessionId::try_new("ses_other").expect("session id"));
+        let mut view = JobsView::new();
+        view.update(
+            &first_session,
+            &JobsState::Confirmed(vec![job("first"), job("shared-id")]),
+            &[],
+        );
+        view.select("shared-id");
+        assert_eq!(view.selected_job_id(), Some("shared-id"));
+
+        view.update(
+            &second_session,
+            &JobsState::Confirmed(vec![job("other-first"), job("shared-id")]),
+            &[],
+        );
+        assert_eq!(
+            view.selected_job_id(),
+            Some("other-first"),
+            "the same id in the new session is a different job"
+        );
+        assert_eq!(view.selected_index(), 0);
+    }
+
+    #[test]
+    fn a_stale_label_reports_the_shown_count_not_the_total() {
+        let session = session(ServerId::new());
+        let records: Vec<JobInfo> = (0..super::MAX_JOBS + 5)
+            .map(|index| job(&format!("job-{index}")))
+            .collect();
+        let mut view = JobsView::new();
+        view.update(&session, &JobsState::Stale(records), &[]);
+        let label = view.freshness_label();
+        assert!(
+            label.contains(&format!("showing {} last confirmed", super::MAX_JOBS)),
+            "{label}"
+        );
+        assert!(label.contains("5 more not shown"), "{label}");
     }
 
     #[test]

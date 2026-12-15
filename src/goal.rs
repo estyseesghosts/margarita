@@ -21,7 +21,7 @@ pub enum GoalCommand {
 /// means it is one this client refuses before dispatching anything.
 #[must_use]
 pub fn parse_command(text: &str) -> Option<Result<GoalCommand, String>> {
-    let rest = text.strip_prefix("/goal")?;
+    let rest = text.trim_start().strip_prefix("/goal")?;
     if !rest.is_empty() && !rest.starts_with(char::is_whitespace) {
         return None;
     }
@@ -375,6 +375,13 @@ mod tests {
         assert_eq!(super::parse_command("/goals"), None);
         assert_eq!(super::parse_command("/compact"), None);
         assert_eq!(super::parse_command("please /goal"), None);
+        assert_eq!(
+            super::parse_command("  /goal pause"),
+            Some(Ok(super::GoalCommand::Change(
+                harness_api::NativeGoalAction::Pause
+            ))),
+            "leading whitespace does not turn a command into prose"
+        );
     }
 
     #[test]

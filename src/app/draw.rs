@@ -2258,7 +2258,15 @@ fn queued_lines(queue: &Option<QueueProjection>) -> Vec<Line<'static>> {
     let Some(queue) = queue else {
         return Vec::new();
     };
-    let entries: Vec<&QueueEntry> = queue.pending_entries().collect();
+    // A steering prompt has been dispatched, so it is not pending:
+    // it does not count and does not take the opening selection.
+    // The preview still shows it in flight, marked with the
+    // steering row, until the server settles it.
+    let entries: Vec<&QueueEntry> = queue
+        .entries
+        .iter()
+        .filter(|entry| entry.pending || entry.state == "steering")
+        .collect();
     let hinted = entries.iter().position(|entry| entry.dispatchable);
     let shown = entries.len().min(QUEUED_SHOWN);
     let mut lines = Vec::new();
