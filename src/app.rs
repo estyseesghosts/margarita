@@ -4,6 +4,7 @@ mod amaretto_defer_tests;
 mod catalog;
 mod compaction;
 mod composer;
+mod connection;
 mod conversation;
 pub(crate) mod draw;
 mod input;
@@ -570,6 +571,7 @@ struct NewLocationDefaults {
 
 struct App {
     composer: composer::Composer,
+    connection: connection::Connection,
     catalog: catalog::Catalog,
     overview: overview::Overview,
     screen: screen::Screen,
@@ -579,14 +581,6 @@ struct App {
     activity: activity::Activity,
     working_directory: String,
     jobs: JobsView,
-    /// Set by `refresh` when a painted-relevant snapshot field changed;
-    /// the update arm consumes it instead of redrawing unconditionally.
-    refresh_dirty: bool,
-    /// Whether the terminal is focused; activity redraws pause unfocused.
-    focused: bool,
-    /// Whether the last painted frame showed the changes pane covering
-    /// the conversation (recorded in `draw` from the painted geometry).
-    changes_covering: bool,
     /// Local revision to `(storage revision, operation)` for sent prompts whose
     /// admission has not been settled yet.
     submitted: BTreeMap<client_core::OperationId, StoredSubmission>,
@@ -603,25 +597,6 @@ struct App {
     notice: Notice,
     /// The last server error already surfaced, so it is announced once.
     last_error_seen: Option<String>,
-    /// Root session currently watched for child activity (A8), if any.
-    watched_root: Option<SessionKey>,
-    /// Last throttled `list_children` poll for the retained parent
-    /// while a child is displayed. The snapshot cannot name a sibling
-    /// the catalog has not listed yet, so discovering one takes an
-    /// explicit ask; this bounds how often refresh asks.
-    parent_children_listed_at: Option<Instant>,
-    /// Last throttled missing-child listing attempt, so a persistently
-    /// missing child summary does not pay a `list_children` RPC on
-    /// every refresh.
-    missing_children_listed_at: Option<Instant>,
-    /// Last failed child-watch enable (root, when), throttling its
-    /// retry to once a second instead of one refused RPC per refresh.
-    child_watch_enable_failed_at: Option<(SessionKey, Instant)>,
-    /// Consecutive `list_children` failures for the watched root,
-    /// reset on success (audit2 #109); logged on the first failure
-    /// and every 60th after that so a persistently failing listing
-    /// is visible without flooding the log.
-    child_listing_failures: u32,
     /// The first idle Ctrl+C arms exit; only a second press quits.
     exit_armed: bool,
 }
@@ -960,11 +935,11 @@ where
                     }
                     Event::Paste(text) => app.paste(service, &text).await,
                     Event::FocusGained => {
-                        app.focused = true;
+                        app.connection.focused = true;
                         needs_draw = true;
                     }
                     Event::FocusLost => {
-                        app.focused = false;
+                        app.connection.focused = false;
                     }
                     Event::Resize(..) => {
                         app.conversation.selection = None;
@@ -996,7 +971,7 @@ where
                             break;
                         }
                         app.refresh(service, server).await;
-                        if std::mem::take(&mut app.refresh_dirty) {
+                        if std::mem::take(&mut app.connection.refresh_dirty) {
                             needs_draw = true;
                         }
                     }
@@ -1123,7 +1098,8 @@ where
         crossterm::execute!(backend, EndSynchronizedUpdate)?;
     }
     let captured = drawn?;
-    app.changes_covering = app.changes_open && app.conversation.transcript_area.is_empty();
+    app.connection.changes_covering =
+        app.changes_open && app.conversation.transcript_area.is_empty();
     // Selected text is read back from exactly what was painted.
     app.conversation.last_frame = captured;
     Ok(())
@@ -1162,9 +1138,6 @@ impl App {
         Self {
             working_directory: String::new(),
             jobs: JobsView::new(),
-            refresh_dirty: false,
-            focused: true,
-            changes_covering: false,
             activity: activity::Activity::new(),
             permissions: permissions::Permissions::new(),
             persistence: persistence::Persistence::new(storage),
@@ -1172,6 +1145,7 @@ impl App {
             screen: screen::Screen::new(fresh),
             overview: overview::Overview::new(fresh),
             catalog: catalog::Catalog::new(),
+            connection: connection::Connection::new(),
             composer: composer::Composer::new(),
             submitted: BTreeMap::new(),
             compaction_requests: BTreeSet::new(),
@@ -1184,11 +1158,6 @@ impl App {
             notice: Notice::default(),
             exit_armed: false,
             last_error_seen: None,
-            watched_root: None,
-            parent_children_listed_at: None,
-            missing_children_listed_at: None,
-            child_watch_enable_failed_at: None,
-            child_listing_failures: 0,
         }
     }
 
@@ -1224,7 +1193,7 @@ impl App {
         let painted_changed =
             overview_changed || snapshot_painted_changed(&self.conversation.snapshot, &next);
         if painted_changed {
-            self.refresh_dirty = true;
+            self.connection.refresh_dirty = true;
             // Painted cells move under a live selection; drop it rather
             // than copy from a frame that no longer matches the screen.
             self.conversation.selection = None;
@@ -1253,7 +1222,7 @@ impl App {
             let previous = compaction::phase(self.conversation.snapshot.as_deref(), session);
             let current = compaction::phase(next.as_deref(), session);
             if previous != current {
-                self.refresh_dirty = true;
+                self.connection.refresh_dirty = true;
             }
             if previous != current && matches!(self.screen.route, Route::Conversation) {
                 if let Some(notice) = current.and_then(compaction::notice) {
@@ -1295,7 +1264,7 @@ impl App {
             ),
         };
         if resolved {
-            self.refresh_dirty = true;
+            self.connection.refresh_dirty = true;
         }
         if resolved && matches!(self.screen.route, Route::Question(_) | Route::Permission(_)) {
             self.screen.close_overlay();
@@ -1388,7 +1357,7 @@ impl App {
             }) {
                 let initial = self.conversation.initial.take();
                 if let Some(initial) = initial {
-                    self.refresh_dirty = true;
+                    self.connection.refresh_dirty = true;
                     if let Err(error) = self.open(service, initial).await {
                         self.notice_error(error.to_string());
                     }
@@ -2436,8 +2405,8 @@ impl App {
     /// so a stalled frame rate cannot stall the fade itself.
     fn activity_redraw(&self) -> Option<Duration> {
         if !matches!(self.screen.route, Route::Conversation)
-            || !self.focused
-            || self.changes_covering
+            || !self.connection.focused
+            || self.connection.changes_covering
             || self.permission().is_some()
             || self.form().is_some()
         {
@@ -3191,10 +3160,11 @@ impl App {
     /// regardless, so this only adds visibility.
     fn record_child_listing(&mut self, root: &SessionKey, result: Result<(), String>) {
         match result {
-            Ok(()) => self.child_listing_failures = 0,
+            Ok(()) => self.connection.child_listing_failures = 0,
             Err(error) => {
-                self.child_listing_failures = self.child_listing_failures.saturating_add(1);
-                let count = self.child_listing_failures;
+                self.connection.child_listing_failures =
+                    self.connection.child_listing_failures.saturating_add(1);
+                let count = self.connection.child_listing_failures;
                 if count == 1 || count.is_multiple_of(60) {
                     crate::log::append(&format!(
                         "list_children failed for {root:?}: {error} ({count} consecutive)"
@@ -3205,7 +3175,7 @@ impl App {
     }
 
     async fn list_missing_children(&mut self, service: &ClientService) {
-        let Some(root) = self.watched_root.clone() else {
+        let Some(root) = self.connection.watched_root.clone() else {
             return;
         };
         let Some(snapshot) = service.snapshot(root.server()) else {
@@ -3224,12 +3194,13 @@ impl App {
             return;
         }
         let due = self
+            .connection
             .missing_children_listed_at
             .is_none_or(|at| at.elapsed() >= Duration::from_secs(1));
         if !due {
             return;
         }
-        self.missing_children_listed_at = Some(Instant::now());
+        self.connection.missing_children_listed_at = Some(Instant::now());
         if let Some(handle) = service
             .coordinator()
             .servers()
@@ -3252,7 +3223,7 @@ impl App {
         } else {
             None
         };
-        if want == self.watched_root {
+        if want == self.connection.watched_root {
             self.list_missing_children(service).await;
             // While a child is displayed, a sibling spawned after the
             // child was opened is invisible to every snapshot fact
@@ -3262,11 +3233,12 @@ impl App {
             // with reality instead of freezing it at open time.
             if self.conversation.parent.is_some() {
                 let due = self
+                    .connection
                     .parent_children_listed_at
                     .is_none_or(|at| at.elapsed() >= Duration::from_secs(1));
                 if due {
-                    self.parent_children_listed_at = Some(Instant::now());
-                    if let Some(root) = self.watched_root.clone() {
+                    self.connection.parent_children_listed_at = Some(Instant::now());
+                    if let Some(root) = self.connection.watched_root.clone() {
                         if let Some(handle) = service
                             .coordinator()
                             .servers()
@@ -3292,7 +3264,7 @@ impl App {
         // Turn off old. A failed disable is logged and the old root
         // stays recorded, so the next refresh retries disabling it
         // instead of silently assuming the watch is off.
-        if let Some(old_root) = self.watched_root.clone() {
+        if let Some(old_root) = self.connection.watched_root.clone() {
             let result = match service
                 .coordinator()
                 .servers()
@@ -3306,7 +3278,7 @@ impl App {
                 // No attached handle: nothing is watching server-side.
                 None => Ok(()),
             };
-            if !settle_child_watch_disable(&mut self.watched_root, &old_root, result) {
+            if !settle_child_watch_disable(&mut self.connection.watched_root, &old_root, result) {
                 return;
             }
         }
@@ -3316,12 +3288,13 @@ impl App {
         // above does not fire and the next refresh retries instead of
         // assuming a watch that was never turned on.
         if let (Some(root), Some(server)) = (want, server) {
-            let throttled =
-                self.child_watch_enable_failed_at
-                    .as_ref()
-                    .is_some_and(|(failed_root, at)| {
-                        failed_root == &root && at.elapsed() < Duration::from_secs(1)
-                    });
+            let throttled = self
+                .connection
+                .child_watch_enable_failed_at
+                .as_ref()
+                .is_some_and(|(failed_root, at)| {
+                    failed_root == &root && at.elapsed() < Duration::from_secs(1)
+                });
             if throttled {
                 return;
             }
@@ -3334,14 +3307,14 @@ impl App {
             };
             match result {
                 Ok(()) => {
-                    self.child_watch_enable_failed_at = None;
-                    self.watched_root = Some(root);
+                    self.connection.child_watch_enable_failed_at = None;
+                    self.connection.watched_root = Some(root);
                 }
                 Err(error) => {
                     crate::log::append(&format!(
                         "enabling child watch for {root:?} failed: {error}"
                     ));
-                    self.child_watch_enable_failed_at = Some((root, Instant::now()));
+                    self.connection.child_watch_enable_failed_at = Some((root, Instant::now()));
                 }
             }
         }

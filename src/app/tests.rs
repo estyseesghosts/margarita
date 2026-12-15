@@ -3857,9 +3857,12 @@ fn child_listing_failures_are_counted_and_reset() {
     let mut app = App::new(None, None);
     app.record_child_listing(&session, Err("boom".to_owned()));
     app.record_child_listing(&session, Err("boom".to_owned()));
-    assert_eq!(app.child_listing_failures, 2);
+    assert_eq!(app.connection.child_listing_failures, 2);
     app.record_child_listing(&session, Ok(()));
-    assert_eq!(app.child_listing_failures, 0, "success resets the count");
+    assert_eq!(
+        app.connection.child_listing_failures, 0,
+        "success resets the count"
+    );
 }
 
 #[tokio::test]
@@ -5889,7 +5892,7 @@ async fn a_failed_child_watch_enable_is_retried_on_the_next_refresh() {
     );
     app.sync_child_watch(&mut service).await;
     assert_eq!(
-        app.watched_root, None,
+        app.connection.watched_root, None,
         "a failed enable must not be recorded as watching"
     );
     // The retry against the attached server records the watch.
@@ -5900,7 +5903,7 @@ async fn a_failed_child_watch_enable_is_retried_on_the_next_refresh() {
         &[],
     );
     app.sync_child_watch(&mut service).await;
-    assert_eq!(app.watched_root, Some(session));
+    assert_eq!(app.connection.watched_root, Some(session));
     service.shutdown().await.expect("shut down fixture client");
 }
 
@@ -9980,7 +9983,7 @@ fn focus_events_and_draft_deadlines_stay_out_of_the_visual_wakeup() {
     app.activity.started = Some(Instant::now());
     assert!(app.activity_redraw().is_some());
     assert!(app.next_wakeup().is_some());
-    app.focused = false;
+    app.connection.focused = false;
     assert!(
         app.activity_redraw().is_none(),
         "an unfocused window spends no frames on the spinner"
@@ -10026,11 +10029,11 @@ async fn refresh_flags_only_painted_changes_and_drops_the_selection() {
     .await
     .expect("fixture snapshot loads");
     let begin = ratatui::layout::Position::new(0, 0);
-    app.refresh_dirty = false;
+    app.connection.refresh_dirty = false;
     app.conversation.selection = Some(crate::selection::Selection::begin(begin));
     app.refresh(&mut service, server).await;
     assert!(
-        !app.refresh_dirty,
+        !app.connection.refresh_dirty,
         "an unchanged snapshot must not flag a repaint"
     );
     assert!(
@@ -10043,7 +10046,7 @@ async fn refresh_flags_only_painted_changes_and_drops_the_selection() {
     app.conversation.snapshot = Some(Arc::new(changed));
     app.refresh(&mut service, server).await;
     assert!(
-        app.refresh_dirty,
+        app.connection.refresh_dirty,
         "a painted-relevant change flags the repaint"
     );
     assert!(
