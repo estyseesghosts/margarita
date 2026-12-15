@@ -57,7 +57,8 @@ pub(super) struct Context<'a> {
     pub tools: &'a BTreeSet<TranscriptItemId>,
     /// Selected nested-child page for this row, when the user paged
     /// explicitly with `[`/`]`. `None` keeps the default page (first page
-    /// holding a failure, else a running call, else page 0).
+    /// holding a running call, else page 0; failed calls never reach a
+    /// group page — `is_foldable` excludes them and they paint standalone).
     pub child_page: Option<usize>,
     /// Whether the live shell call has run long enough to be backgrounded.
     pub background_hint: bool,
@@ -549,10 +550,12 @@ fn group_block(lines: &mut Vec<LayoutLine>, children: &[&ToolChild], context: &C
     }
     let page_size = super::CHILD_PAGE_SIZE.max(1);
     let pages = children.len().div_ceil(page_size).max(1);
-    let page = context
-        .child_page
-        .unwrap_or_else(|| default_child_page(children, page_size))
-        .min(pages - 1);
+    let page = displayed_child_page(
+        children.iter().map(|child| &child.status),
+        children.len(),
+        page_size,
+        context.child_page,
+    );
     let start = page * page_size;
     let page_children = &children[start..(start + page_size).min(children.len())];
     let mut body_rows = 0usize;
@@ -580,10 +583,10 @@ fn group_block(lines: &mut Vec<LayoutLine>, children: &[&ToolChild], context: &C
             omitted_bodies += 1;
             continue;
         }
+        // Only a body that paints nothing counts as omitted; a body
+        // truncated by the remaining budget is partially shown and is
+        // not reported as omitted.
         let taken = remaining.min(body.len());
-        if taken < body.len() {
-            omitted_bodies += 1;
-        }
         body_rows += taken;
         let base = lines.len();
         for (offset, mut line) in body.into_iter().take(taken).enumerate() {
@@ -602,31 +605,57 @@ fn group_block(lines: &mut Vec<LayoutLine>, children: &[&ToolChild], context: &C
             None,
         );
     }
-    let mut footer = format!(
-        "   showing {} of {} nested calls",
-        page_children.len(),
-        children.len()
-    );
-    if pages > 1 {
-        footer.push_str(&format!(" · page {}/{} · [/] page", page + 1, pages));
+    // A lone page needs no footer unless bodies were omitted; multipage
+    // groups always report the page so the `[`/`]` hint has context.
+    if pages > 1 || omitted_bodies > 0 {
+        let mut footer = format!(
+            "   showing {} of {} nested calls",
+            page_children.len(),
+            children.len()
+        );
+        if pages > 1 {
+            footer.push_str(&format!(" · page {}/{} · [/] page", page + 1, pages));
+        }
+        push(
+            lines,
+            super::clip(&footer, context.width),
+            Style::default().fg(theme::DIM),
+            None,
+        );
     }
-    push(
-        lines,
-        super::clip(&footer, context.width),
-        Style::default().fg(theme::DIM),
-        None,
-    );
+}
+
+/// The nested-child page actually on screen for one call list: the
+/// explicit `[`/`]` selection when present, else the default page,
+/// clamped to the page count. The painter and the `page_children` pager
+/// both route through here so a key always moves from the displayed
+/// page instead of from a stale assumed page 0.
+pub(super) fn displayed_child_page<'a>(
+    statuses: impl Iterator<Item = &'a ItemStatus> + Clone,
+    len: usize,
+    page_size: usize,
+    explicit: Option<usize>,
+) -> usize {
+    let page_size = page_size.max(1);
+    let pages = len.div_ceil(page_size).max(1);
+    explicit
+        .unwrap_or_else(|| default_child_page(statuses, page_size))
+        .min(pages - 1)
 }
 
 /// Default page when the user has not paged explicitly: the first page
-/// holding a failure, else the first holding a running call, else page 0.
-fn default_child_page(children: &[&ToolChild], page_size: usize) -> usize {
-    for wanted in [ItemStatus::Failed, ItemStatus::Running] {
-        if let Some(index) = children.iter().position(|child| child.status == wanted) {
-            return index / page_size.max(1);
-        }
-    }
-    0
+/// holding a running call, else page 0. There is no failure branch:
+/// `is_foldable` excludes `Failed` children from a fold segment and
+/// `fold` emits them as standalone tool rows, so a failure is visible
+/// on every page and never needs paging priority inside a group.
+fn default_child_page<'a>(
+    statuses: impl Iterator<Item = &'a ItemStatus>,
+    page_size: usize,
+) -> usize {
+    statuses
+        .enumerate()
+        .find(|(_, status)| **status == ItemStatus::Running)
+        .map_or(0, |(index, _)| index / page_size.max(1))
 }
 
 /// `liveToolLine`: a shell names its command; other calls use their label.
@@ -1655,7 +1684,11 @@ mod tests {
         );
     }
 
-    fn expanded_group_text(children: &[ToolChild], child_page: Option<usize>) -> String {
+    fn expanded_group_text(
+        children: &[ToolChild],
+        child_page: Option<usize>,
+        open: &[usize],
+    ) -> String {
         use std::collections::BTreeSet;
         use std::collections::HashMap;
 
@@ -1663,7 +1696,10 @@ mod tests {
             [children.first().expect("group children").id.clone()]
                 .into_iter()
                 .collect();
-        let tools: BTreeSet<TranscriptItemId> = BTreeSet::new();
+        let tools: BTreeSet<TranscriptItemId> = open
+            .iter()
+            .map(|index| children[*index].id.clone())
+            .collect();
         let running_seen: HashMap<TranscriptItemId, std::time::Instant> = HashMap::new();
         let context = super::Context {
             width: 80,
@@ -1698,43 +1734,45 @@ mod tests {
     }
 
     #[test]
-    fn nested_children_page_failures_first_and_report_true_totals() {
+    fn nested_children_page_running_first_and_report_true_totals() {
+        // No failure branch exists to cover here: `is_foldable` excludes
+        // Failed children from a fold segment and `fold` paints them as
+        // standalone rows (pinned at view level), so a group page only
+        // prioritizes the running call.
         let mut calls: Vec<ToolChild> = (0..27).map(read_at).collect();
-        calls[21].status = ItemStatus::Failed;
-        calls[21].body = "boom at 21".to_owned();
+        calls[21].status = ItemStatus::Running;
 
-        // Default page: the only failure sits on page 3, so page 3 wins
-        // over page 0 and the footer reports the true totals.
-        let text = expanded_group_text(&calls, None);
+        // Default page: the only running call sits on page 3, so page 3
+        // wins over page 0 and the footer reports the true totals.
+        let text = expanded_group_text(&calls, None, &[]);
         assert!(
             text.contains("showing 7 of 27 nested calls · page 3/3 · [/] page"),
             "{text}"
         );
         assert!(text.contains("file-21"), "{text}");
-        assert!(text.contains("boom at 21"), "{text}");
         assert!(!text.contains("file-00"), "page 0 stays off page 3: {text}");
 
-        // An explicit page overrides the failure-first default.
-        let first = expanded_group_text(&calls, Some(0));
+        // An explicit page overrides the running-first default.
+        let first = expanded_group_text(&calls, Some(0), &[]);
         assert!(
             first.contains("showing 10 of 27 nested calls · page 1/3 · [/] page"),
             "{first}"
         );
         assert!(first.contains("file-00"), "{first}");
-        assert!(!first.contains("boom at 21"), "{first}");
+        assert!(!first.contains("file-21"), "{first}");
 
-        // With no failure the default falls to the first running page.
+        // A running call on page 2 makes page 2 the default.
         calls[21].status = ItemStatus::Completed;
-        calls[21].body.clear();
         calls[12].status = ItemStatus::Running;
-        let running = expanded_group_text(&calls, None);
+        let running = expanded_group_text(&calls, None, &[]);
         assert!(running.contains("page 2/3"), "{running}");
         assert!(running.contains("file-12"), "{running}");
 
-        // A single page reports its total without a paging hint.
+        // A single page with nothing omitted suppresses the footer.
         let few: Vec<ToolChild> = (0..3).map(read_at).collect();
-        let single = expanded_group_text(&few, None);
-        assert!(single.contains("showing 3 of 3 nested calls"), "{single}");
+        let single = expanded_group_text(&few, None, &[]);
+        assert!(single.contains("file-00"), "{single}");
+        assert!(!single.contains("showing"), "{single}");
         assert!(!single.contains("[/]"), "{single}");
     }
 
@@ -1751,7 +1789,7 @@ mod tests {
                 child
             })
             .collect();
-        let text = expanded_group_text(&calls, None);
+        let text = expanded_group_text(&calls, None, &[]);
         for index in 0..10 {
             assert!(
                 text.contains(&format!("file-{index:02}")),
@@ -1765,9 +1803,58 @@ mod tests {
         );
         assert!(body_rows > 0, "early bodies still paint: {text}");
         assert!(
-            text.contains("bodies omitted (row budget)"),
-            "one omission notice: {text}"
+            text.contains("+7 bodies omitted (row budget)"),
+            "one omission notice counting only fully omitted bodies: {text}"
+        );
+        assert!(
+            text.contains("showing 10 of 10 nested calls"),
+            "single-page footer stays when bodies were omitted: {text}"
         );
         assert!(!text.contains("err-09-"), "last body omitted: {text}");
+    }
+
+    #[test]
+    fn expanded_group_budget_counts_only_fully_omitted_bodies() {
+        let mut calls: Vec<ToolChild> = (0..10)
+            .map(|index| {
+                let mut child = read_at(index);
+                child.status = ItemStatus::Failed;
+                child.body = (0..8)
+                    .map(|line| format!("err-{index:02}-{line}"))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                child
+            })
+            .collect();
+        // Child 1 is user-opened with a 30-row body: only the rows left
+        // after child 0 paint, so it is truncated, not omitted.
+        calls[1].status = ItemStatus::Completed;
+        calls[1].body = (0..30)
+            .map(|line| format!("big1-{line:02}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let text = expanded_group_text(&calls, None, &[1]);
+        assert!(text.contains("big1-00"), "partial body starts: {text}");
+        assert!(
+            text.contains("big1-07"),
+            "partial body reaches budget: {text}"
+        );
+        assert!(
+            !text.contains("big1-08"),
+            "partial body stops at budget: {text}"
+        );
+        assert!(
+            text.contains("+8 bodies omitted (row budget)"),
+            "only the fully omitted bodies count: {text}"
+        );
+        assert!(!text.contains("+9 bodies omitted"), "{text}");
+        let body_rows = text
+            .lines()
+            .filter(|line| line.contains("err-") || line.contains("big1-"))
+            .count();
+        assert!(
+            body_rows <= super::GROUP_BODY_ROWS,
+            "aggregate budget holds: {body_rows} in {text}"
+        );
     }
 }

@@ -149,7 +149,7 @@ struct LayoutCacheKey {
     revision: u64,
     width: u16,
     detailed: bool,
-    child_page: usize,
+    child_page: Option<usize>,
     shell_size: Option<u64>,
     background_hint: bool,
     reduced_motion: bool,
@@ -249,6 +249,11 @@ pub struct TranscriptView {
     shell_sizes: HashMap<String, u64>,
     /// Selected nested-child page per activity box, keyed by presentation
     /// identity so a stale selection cannot follow a group into another row.
+    /// Entries for rows that shrink or vanish are not pruned incrementally:
+    /// `blocks::displayed_child_page` clamps the selection to the current
+    /// page count both when painting and when paging, so a stale entry can
+    /// land on the last page but never out of range, and the map is cleared
+    /// whole on session change and reset.
     child_pages: BTreeMap<PresentationId, usize>,
     /// Running-turn label owned by the live turn and painted as a transcript
     /// row. It is never a notice and never reserves composer space.
@@ -691,8 +696,15 @@ impl TranscriptView {
         if pages <= 1 {
             return false;
         }
-        let current = self.child_pages.get(&row.id).copied().unwrap_or(0);
-        let current = isize::try_from(current.min(pages - 1)).unwrap_or(isize::MAX);
+        // Move from the page on screen (the running-call default when
+        // nothing was paged explicitly), not from an assumed page 0.
+        let current = blocks::displayed_child_page(
+            row.children.iter().map(|child| &child.status),
+            row.children.len(),
+            page_size,
+            self.child_pages.get(&row.id).copied(),
+        );
+        let current = isize::try_from(current).unwrap_or(isize::MAX);
         let length = isize::try_from(pages).unwrap_or(isize::MAX);
         let next = usize::try_from((current + delta).rem_euclid(length)).unwrap_or(0);
         self.child_pages.insert(row.id.clone(), next);
@@ -1308,7 +1320,7 @@ impl TranscriptView {
                 child.status == ItemStatus::Running
                     && projection::classify(&child.name) == ToolCategory::Shell
             });
-        let child_page = self.child_pages.get(&row.id).copied().unwrap_or(0);
+        let child_page = self.child_pages.get(&row.id).copied();
         // The complete cache key covers every Context input that can change
         // the layout. The lookup runs before any content work (including
         // sanitize) for cacheable rows.
@@ -4516,6 +4528,32 @@ line two"
         assert!(text.contains("● Delegate(tester)"), "{text}");
     }
 
+    fn expanded_reads_view(count: usize, running: Option<usize>) -> TranscriptView {
+        let key = session("ses_a");
+        let children: Vec<ToolChild> = (0..count)
+            .map(|index| {
+                let status = if Some(index) == running {
+                    ItemStatus::Running
+                } else {
+                    ItemStatus::Completed
+                };
+                let mut entry = child(
+                    &format!("c{index:02}"),
+                    &format!("Read file-{index:02}.rs"),
+                    status,
+                );
+                entry.name = "read".to_owned();
+                entry
+            })
+            .collect();
+        let full = conversation_items(key, vec![group_item("g", children)]);
+        let mut view = TranscriptView::new();
+        view.apply(Some(&full), false, &[]);
+        view.expanded_groups
+            .insert(TranscriptItemId::from_encoded("c00"));
+        view
+    }
+
     #[test]
     fn page_children_wraps_and_repaints_the_selected_page() {
         let key = session("ses_a");
@@ -4587,8 +4625,113 @@ line two"
             .insert(TranscriptItemId::from_encoded("c00"));
         assert!(!view.page_children(1));
         let text = rendered(&view.row_lines(0, 80));
-        assert!(text.contains("showing 3 of 3 nested calls"), "{text}");
+        // Nothing omitted on a single page: no footer at all.
+        assert!(!text.contains("showing"), "{text}");
         assert!(!text.contains("[/]"), "{text}");
+    }
+
+    #[test]
+    fn page_children_moves_from_the_displayed_running_page() {
+        // Regression: the painter defaulted to the running page (2) while
+        // the pager assumed page 0, so `]` stored 1 (no move) and `[`
+        // stored 2 (moved forward). Keys must move from what is shown.
+        let mut view = expanded_reads_view(27, Some(12));
+        let default = rendered(&view.row_lines(0, 80));
+        assert!(default.contains("page 2/3"), "{default}");
+        assert!(default.contains("file-12"), "{default}");
+        assert!(!default.contains("file-00"), "{default}");
+
+        assert!(view.page_children(1));
+        let third = rendered(&view.row_lines(0, 80));
+        assert!(third.contains("page 3/3"), "{third}");
+        assert!(third.contains("file-20"), "{third}");
+        assert!(!third.contains("file-12"), "{third}");
+
+        assert!(view.page_children(-1));
+        let back = rendered(&view.row_lines(0, 80));
+        assert!(back.contains("page 2/3"), "{back}");
+        assert!(back.contains("file-12"), "{back}");
+    }
+
+    #[test]
+    fn explicit_page_zero_is_distinct_from_the_running_default() {
+        let mut view = expanded_reads_view(27, Some(12));
+        let row_id = view.state.row(0).expect("row").id.clone();
+
+        // The layout cache key must not conflate the implicit default
+        // with an explicit page 0.
+        let default_key = super::LayoutCacheKey {
+            id: row_id.clone(),
+            revision: 1,
+            width: 80,
+            detailed: false,
+            child_page: None,
+            shell_size: None,
+            background_hint: false,
+            reduced_motion: false,
+        };
+        let explicit_zero_key = super::LayoutCacheKey {
+            child_page: Some(0),
+            ..default_key.clone()
+        };
+        assert_ne!(default_key, explicit_zero_key);
+
+        let default = rendered(&view.row_lines(0, 80));
+        assert!(default.contains("page 2/3"), "{default}");
+
+        view.child_pages.insert(row_id.clone(), 0);
+        let first = rendered(&view.row_lines(0, 80));
+        assert!(first.contains("page 1/3"), "{first}");
+        assert!(first.contains("file-00"), "{first}");
+        assert!(!first.contains("file-12"), "{first}");
+
+        view.child_pages.remove(&row_id);
+        let again = rendered(&view.row_lines(0, 80));
+        assert!(again.contains("page 2/3"), "{again}");
+    }
+
+    #[test]
+    fn failed_child_paints_standalone_on_every_group_page() {
+        // `is_foldable` keeps Failed children out of the folded group and
+        // the fold splits the read run around it (21 reads before, 5
+        // after), so the failure paints as its own row between the two
+        // segments no matter which page of the first segment is shown.
+        let key = session("ses_a");
+        let mut children: Vec<ToolChild> = (0..27)
+            .map(|index| {
+                let mut entry = child(
+                    &format!("c{index:02}"),
+                    &format!("Read file-{index:02}.rs"),
+                    ItemStatus::Completed,
+                );
+                entry.name = "read".to_owned();
+                entry
+            })
+            .collect();
+        children[21].status = ItemStatus::Failed;
+        children[21].body = "boom at 21".to_owned();
+        let full = conversation_items(key, vec![group_item("g", children)]);
+        let mut view = TranscriptView::new();
+        view.apply(Some(&full), false, &[]);
+        view.expanded_groups
+            .insert(TranscriptItemId::from_encoded("c00"));
+
+        let first = rendered(&view.row_lines(0, 80));
+        assert!(first.contains("Read 21 files"), "{first}");
+        assert!(first.contains("Read 5 files"), "{first}");
+        assert!(first.contains("boom at 21"), "{first}");
+
+        assert!(view.page_children(1));
+        assert!(view.page_children(1));
+        let last = rendered(&view.row_lines(0, 80));
+        assert!(
+            last.contains("showing 1 of 21 nested calls · page 3/3"),
+            "{last}"
+        );
+        // The trailing 5-read segment stays collapsed (its first call was
+        // never expanded), but the standalone failure still shows.
+        assert!(last.contains("Read 5 files"), "{last}");
+        assert!(last.contains("boom at 21"), "{last}");
     }
 
     #[test]
@@ -4607,6 +4750,8 @@ line two"
             text.contains("showing 10 of 100 nested calls · page 1/10 · [/] page"),
             "{text}"
         );
+        // The failed call is not part of the folded read group; it paints
+        // as a standalone row after the group on every page.
         assert!(text.contains("late failure"), "{text}");
     }
 
