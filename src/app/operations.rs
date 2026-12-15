@@ -842,7 +842,11 @@ impl App {
         text: String,
         steer: bool,
     ) -> Result<()> {
-        self.apply_pending_model(service, session).await?;
+        // A steer goes into the running turn, so the deferred model waits for
+        // the next ordinary message (amaretto_defer_tests.rs, the defer contract).
+        if !steer {
+            self.apply_pending_model(service, session).await?;
+        }
         let revision = self
             .drafts
             .get(session)

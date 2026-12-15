@@ -277,6 +277,96 @@ async fn mid_turn_model_and_effort_defer_until_the_next_message() {
     service.shutdown().await.expect("shut down the fake client");
 }
 
+/// A steer typed while a model choice is deferred does not send that model:
+/// the steer goes into the running turn, and the choice waits for the next
+/// ordinary message.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mid_turn_steer_leaves_the_deferred_model_pending() {
+    let directory = tempfile::tempdir().expect("temporary Amaretto directory");
+    let mut meta = fake_amaretto::session_meta(SESSION_ID);
+    meta.cwd = directory
+        .path()
+        .to_str()
+        .expect("temporary path is text")
+        .to_owned();
+    let scenario = Scenario::default()
+        .with_session(
+            SessionScenario::new(meta)
+                .event(fake_amaretto::turn_started_event(1, "t-1"))
+                .state(running_state()),
+        )
+        .with_model(model("test-model", &["low", "high"]))
+        .with_model(model("other-model", &["low", "high"]))
+        .with_provider(ProviderStatus {
+            name: "fake".to_owned(),
+            auth_configured: true,
+        });
+    let daemon = FakeDaemon::start(scenario).await.expect("bind fake daemon");
+    let (mut service, server, session) = amaretto_service(directory.path(), daemon.socket_path());
+    let mut updates = service.subscribe();
+    service
+        .ready_snapshot(server)
+        .await
+        .expect("the Amaretto profile becomes ready");
+
+    let mut app = App::new(None, Some(service.storage()));
+    app.open(&mut service, session.clone())
+        .await
+        .expect("open the busy Amaretto conversation");
+    tokio::time::timeout(WAIT, async {
+        loop {
+            app.refresh(&mut service, server).await;
+            if app
+                .snapshot
+                .as_ref()
+                .and_then(|snapshot| snapshot.active.as_ref())
+                .is_some_and(|active| active.key == session)
+            {
+                break;
+            }
+            updates.recv().await.expect("next Amaretto snapshot");
+        }
+    })
+    .await
+    .expect("the conversation becomes active");
+
+    let mut effects = JoinSet::new();
+    submit_text(
+        &mut app,
+        &mut service,
+        &mut effects,
+        "/model fake/other-model",
+    )
+    .await;
+    assert!(
+        app.pending_models.contains_key(&session),
+        "the mid-turn model choice is pending before the steer"
+    );
+    submit_text(&mut app, &mut service, &mut effects, "/steer change course").await;
+    while let Some(done) = tokio::time::timeout(WAIT, effects.join_next())
+        .await
+        .expect("the steer settles")
+    {
+        let done = done.expect("steer task");
+        app.complete(&mut service, done).await;
+    }
+    assert!(
+        frame_index(&daemon, SESSION_MODEL_SET).is_none(),
+        "a steer does not send the deferred model: {:?}",
+        daemon
+            .received_frames()
+            .iter()
+            .map(|frame| frame.t.clone())
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        app.pending_models.contains_key(&session),
+        "the deferred model stays pending after a steer"
+    );
+    service.shutdown().await.expect("shut down the fake client");
+}
+
 /// Builds a daemon status carrying `mode` as its permission mode.
 fn status_with_mode(mode: &str) -> amaretto_proto::client::Status {
     amaretto_proto::client::Status {
