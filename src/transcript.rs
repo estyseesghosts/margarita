@@ -2948,6 +2948,36 @@ line two"
     }
 
     #[test]
+    fn detailed_shell_reads_canonical_body_and_reports_omitted_lines() {
+        let key = session("ses_a");
+        let mut view = TranscriptView::new();
+        let body = (1..=80)
+            .map(|index| format!("line {index:02}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let shell = shell_item("shell", "cargo test", &body, ItemStatus::Completed);
+        let full = conversation_items(key, vec![shell]);
+        view.apply(Some(&full), true, &[]);
+        let text = rendered(&view.row_lines(0, 80));
+        assert!(
+            text.contains("line 01"),
+            "detailed reads the canonical body from its first line: {text}"
+        );
+        assert!(
+            text.contains("line 60"),
+            "the detailed budget shows sixty lines: {text}"
+        );
+        assert!(
+            !text.contains("line 61"),
+            "lines past the budget are omitted, not painted: {text}"
+        );
+        assert!(
+            text.contains("… 20 more rows · inspect to read the rest"),
+            "the omitted count is reported: {text}"
+        );
+    }
+
+    #[test]
     fn click_toggles_the_group_under_the_pointer() {
         let key = session("ses_a");
         let mut view = TranscriptView::new();
