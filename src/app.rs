@@ -455,7 +455,7 @@ enum SettlingKind {
     Draft { compaction: bool },
     /// Session creation in flight (`creating`).
     Creating,
-    /// A queue mutation in flight (`queue_pending`).
+    /// A queue mutation in flight (`Queue::pending`).
     Queue,
     /// A permission/form reply in flight for its session
     /// (`interaction_pending`).
@@ -789,9 +789,7 @@ struct App {
     pending_interrupts: BTreeMap<SessionKey, PendingInterrupt>,
     /// Monotonic identity of the next interrupt press.
     interrupt_press: u64,
-    queue_selection: Option<crate::queues::QueueIdentity>,
-    queue_confirm: Option<crate::queues::QueueIdentity>,
-    queue_pending: bool,
+    queue: queue::Queue,
     /// The open location's last authoritative permission policy read.
     permission_policy: Option<PolicyView>,
     /// The open session's last authoritative account usage-window read.
@@ -1501,9 +1499,7 @@ impl App {
             interaction_pending: BTreeSet::new(),
             pending_interrupts: BTreeMap::new(),
             interrupt_press: 0,
-            queue_selection: None,
-            queue_confirm: None,
-            queue_pending: false,
+            queue: queue::Queue::new(),
             permission_policy: None,
             usage_limits: None,
             loading_older: false,
@@ -1593,8 +1589,7 @@ impl App {
             self.pending_interrupts.clear();
             self.close_changes();
             self.close_overlay();
-            self.queue_selection = None;
-            self.queue_confirm = None;
+            self.queue.reset();
         }
         if let Some(session) = &self.session {
             let previous = compaction::phase(self.snapshot.as_deref(), session);
@@ -2007,7 +2002,7 @@ impl App {
                     self.release_settling(session, compaction);
                 }
                 (SettlingKind::Creating, _) => self.creating = false,
-                (SettlingKind::Queue, _) => self.queue_pending = false,
+                (SettlingKind::Queue, _) => self.queue.set_pending(false),
                 (SettlingKind::Interaction, Some(session)) => {
                     self.interaction_pending.remove(session);
                 }

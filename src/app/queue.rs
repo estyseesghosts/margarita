@@ -27,6 +27,77 @@ use super::Completion;
 use super::Route;
 use super::Settling;
 use super::SettlingKind;
+/// The queue overlay's reader state.
+///
+/// The selection always names a row of the projection last shown, a
+/// confirmation always names the exact row it was asked about, and a
+/// mutation in flight blocks a second one. Keeping the three together is
+/// what lets those statements be checked in one place.
+#[derive(Debug, Default)]
+pub(crate) struct Queue {
+    selection: Option<QueueIdentity>,
+    confirmation: Option<QueueIdentity>,
+    pending: bool,
+}
+
+impl Queue {
+    pub(crate) const fn new() -> Self {
+        Self {
+            selection: None,
+            confirmation: None,
+            pending: false,
+        }
+    }
+
+    /// The row the reader is on, if any.
+    pub(crate) fn selection(&self) -> Option<&QueueIdentity> {
+        self.selection.as_ref()
+    }
+
+    /// The row awaiting a remove confirmation, if any.
+    pub(crate) fn confirmation(&self) -> Option<&QueueIdentity> {
+        self.confirmation.as_ref()
+    }
+
+    /// Takes the pending confirmation, if any.
+    pub(crate) fn take_confirmation(&mut self) -> Option<QueueIdentity> {
+        self.confirmation.take()
+    }
+
+    /// Sets or clears the row awaiting confirmation.
+    pub(crate) fn confirm(&mut self, identity: Option<QueueIdentity>) {
+        self.confirmation = identity;
+    }
+
+    /// Sets or clears the selected row.
+    pub(crate) fn select(&mut self, identity: Option<QueueIdentity>) {
+        self.selection = identity;
+    }
+
+    /// Whether a queue mutation is in flight.
+    pub(crate) fn pending(&self) -> bool {
+        self.pending
+    }
+
+    /// Records that a queue mutation started or settled.
+    pub(crate) fn set_pending(&mut self, pending: bool) {
+        self.pending = pending;
+    }
+
+    /// Opens the overlay on `projection`: selects its initial row and
+    /// drops any stale confirmation.
+    pub(crate) fn begin(&mut self, projection: &QueueProjection) {
+        self.selection = projection.initial_selection();
+        self.confirmation = None;
+    }
+
+    /// Forgets the selection and confirmation, e.g. on a session or
+    /// server switch where the old rows no longer exist.
+    pub(crate) fn reset(&mut self) {
+        self.selection = None;
+        self.confirmation = None;
+    }
+}
 use crate::queues::QueueAuthority;
 use crate::queues::QueueIdentity;
 use crate::queues::QueueProjection;
@@ -76,10 +147,10 @@ impl App {
             self.notice_error(format!("Queue is not available on this harness · {reason}"));
             return;
         }
-        self.queue_selection = self
-            .queue_projection()
-            .and_then(|(_, projection)| projection.initial_selection());
-        self.queue_confirm = None;
+        match self.queue_projection() {
+            Some((_, projection)) => self.queue.begin(&projection),
+            None => self.queue.reset(),
+        }
         self.notice.clear();
         self.base_for_overlay();
         self.route = Route::Queue;
@@ -99,7 +170,7 @@ impl App {
         key: KeyEvent,
     ) -> Result<()> {
         if key.code == KeyCode::Esc {
-            if self.queue_confirm.take().is_none() {
+            if self.queue.take_confirmation().is_none() {
                 self.close_overlay();
             }
             return Ok(());
@@ -120,10 +191,10 @@ impl App {
             );
             return Ok(());
         }
-        if self.queue_confirm.is_none() && matches!(key.code, KeyCode::Up | KeyCode::Down) {
+        if self.queue.confirmation().is_none() && matches!(key.code, KeyCode::Up | KeyCode::Down) {
             let current = self
-                .queue_selection
-                .as_ref()
+                .queue
+                .selection()
                 .and_then(|identity| projection.index_of(identity));
             let index = match (key.code, current) {
                 (KeyCode::Up, Some(index)) => index.saturating_sub(1),
@@ -132,20 +203,22 @@ impl App {
                 }
                 _ => 0,
             };
-            self.queue_selection = projection
-                .entries
-                .get(index)
-                .map(|entry| entry.identity.clone());
+            self.queue.select(
+                projection
+                    .entries
+                    .get(index)
+                    .map(|entry| entry.identity.clone()),
+            );
             return Ok(());
         }
-        if self.queue_pending || key.kind != KeyEventKind::Press {
+        if self.queue.pending() || key.kind != KeyEventKind::Press {
             return Ok(());
         }
-        if let Some(identity) = self.queue_confirm.clone() {
+        if let Some(identity) = self.queue.confirmation().cloned() {
             if key.code != KeyCode::Char('y') {
                 return Ok(());
             }
-            self.queue_confirm = None;
+            self.queue.confirm(None);
             return self.dispatch_remove(
                 service,
                 effects,
@@ -155,7 +228,7 @@ impl App {
                 &identity,
             );
         }
-        let Some(identity) = self.queue_selection.clone() else {
+        let Some(identity) = self.queue.selection().cloned() else {
             return Ok(());
         };
         let Some(entry) = projection.get(&identity) else {
@@ -163,7 +236,7 @@ impl App {
         };
         match key.code {
             KeyCode::Char('x') if entry.actions.remove => {
-                self.queue_confirm = Some(identity);
+                self.queue.confirm(Some(identity));
                 Ok(())
             }
             KeyCode::Char('s') if entry.actions.steer => {
@@ -206,7 +279,7 @@ impl App {
         let Some(next) = projection.next() else {
             return Ok(false);
         };
-        if self.queue_pending {
+        if self.queue.pending() {
             return Ok(true);
         }
         match &next.identity {
@@ -257,7 +330,7 @@ impl App {
         else {
             return Ok(false);
         };
-        if self.queue_pending {
+        if self.queue.pending() {
             return Ok(true);
         }
         match &entry.identity {
@@ -350,7 +423,7 @@ impl App {
         let prepared = service
             .coordinator_mut()
             .prepare_queue_mutation(&session, mutation)?;
-        self.queue_pending = true;
+        self.queue.set_pending(true);
         let task = effects.spawn(async move {
             let (text, recalled) = match prepared.dispatch().await.result {
                 Ok(InboxMutationOutcome::Succeeded) if recalled.is_some() => {
@@ -410,7 +483,7 @@ impl App {
             .handle(session.server())
             .cloned()
             .context("the harness is not attached")?;
-        self.queue_pending = true;
+        self.queue.set_pending(true);
         let task = effects.spawn(async move {
             let text = match handle.queue(target, request).await {
                 Ok(Ok(_queue)) => super::Notice::info("Queue updated".to_owned()),
@@ -460,7 +533,7 @@ impl App {
             .cloned()
             .context("the harness is not attached")?;
         let scope = crate::draft_store::scope(&session);
-        self.queue_pending = true;
+        self.queue.set_pending(true);
         let task = effects.spawn(async move {
             match scope
                 .recall_local_queue_entry(&handle, target, id, revision)

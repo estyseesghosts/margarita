@@ -958,7 +958,7 @@ async fn queue_mutation_refuses_a_row_that_is_no_longer_pending() {
     let stale = crate::queues::QueueIdentity::Server(
         identity::MessageId::try_new("msg_gone").expect("stale id"),
     );
-    app.queue_selection = Some(stale.clone());
+    app.queue.select(Some(stale.clone()));
     let mut effects = JoinSet::new();
     let steal = app.queue_key(
         &mut service,
@@ -967,8 +967,8 @@ async fn queue_mutation_refuses_a_row_that_is_no_longer_pending() {
     );
     assert!(steal.is_err(), "a vanished row cannot be steered");
     assert!(effects.is_empty(), "nothing was dispatched");
-    assert!(!app.queue_pending);
-    app.queue_confirm = Some(stale);
+    assert!(!app.queue.pending());
+    app.queue.confirm(Some(stale));
     let cancel = app.queue_key(
         &mut service,
         &mut effects,
@@ -976,7 +976,7 @@ async fn queue_mutation_refuses_a_row_that_is_no_longer_pending() {
     );
     assert!(cancel.is_err(), "a vanished row cannot be cancelled");
     assert!(effects.is_empty(), "nothing was dispatched");
-    assert!(!app.queue_pending);
+    assert!(!app.queue.pending());
     {
         let state = fake.state();
         let state = state.lock().await;
@@ -1823,7 +1823,7 @@ async fn queue_overlay_cancels_the_exact_second_entry() {
     .await
     .expect("select the second entry");
     assert_eq!(
-        app.queue_selection,
+        app.queue.selection().cloned(),
         Some(crate::queues::QueueIdentity::Server(
             identity::MessageId::try_new("msg_queue_2").expect("second id")
         )),
@@ -1840,7 +1840,7 @@ async fn queue_overlay_cancels_the_exact_second_entry() {
     )
     .await
     .expect("ask to cancel");
-    assert!(app.queue_confirm.is_some());
+    assert!(app.queue.confirmation().is_some());
     app.key(
         &mut service,
         &mut effects,
@@ -1872,8 +1872,8 @@ async fn queue_overlay_cancels_the_exact_second_entry() {
         ["msg_queue_1"],
         "only the selected second entry was cancelled"
     );
-    assert!(app.queue_confirm.is_none());
-    assert!(!app.queue_pending);
+    assert!(app.queue.confirmation().is_none());
+    assert!(!app.queue.pending());
     service.shutdown().await.expect("shut down fixture client");
 }
 
@@ -4635,7 +4635,7 @@ async fn a_dead_guarded_task_releases_its_flag() {
     ];
     for (name, kind, case_session) in cases {
         app.creating = true;
-        app.queue_pending = true;
+        app.queue.set_pending(true);
         app.loading_older = true;
         if let Some(case_session) = &case_session {
             app.interaction_pending.insert(case_session.clone());
@@ -4667,12 +4667,12 @@ async fn a_dead_guarded_task_releases_its_flag() {
             "creating" => {
                 assert!(!app.creating, "creating released");
                 assert!(
-                    app.queue_pending && app.loading_older,
+                    app.queue.pending() && app.loading_older,
                     "creating failure releases no other flag"
                 );
             }
             "queue" => {
-                assert!(!app.queue_pending, "queue_pending released");
+                assert!(!app.queue.pending(), "queue_pending released");
                 assert!(
                     app.creating && app.loading_older,
                     "queue failure releases no other flag"
@@ -4684,14 +4684,14 @@ async fn a_dead_guarded_task_releases_its_flag() {
                     "interaction_pending released"
                 );
                 assert!(
-                    app.creating && app.queue_pending && app.loading_older,
+                    app.creating && app.queue.pending() && app.loading_older,
                     "interaction failure releases no other flag"
                 );
             }
             _ => {
                 assert!(!app.loading_older, "loading_older released");
                 assert!(
-                    app.creating && app.queue_pending,
+                    app.creating && app.queue.pending(),
                     "older-history failure releases no other flag"
                 );
             }

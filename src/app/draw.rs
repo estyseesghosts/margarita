@@ -1064,8 +1064,8 @@ impl App {
             }
             Some(p) => {
                 let selected = self
-                    .queue_selection
-                    .as_ref()
+                    .queue
+                    .selection()
                     .and_then(|identity| p.index_of(identity));
                 let label_width = p
                     .entries
@@ -1088,9 +1088,9 @@ impl App {
                 }
             }
         }
-        let message = if self.queue_confirm.is_some() {
+        let message = if self.queue.confirmation().is_some() {
             "Cancel the selected queued prompt?"
-        } else if self.queue_pending {
+        } else if self.queue.pending() {
             "Waiting for the harness…"
         } else if let Some(label) = projection.as_ref().and_then(QueueProjection::paused_label) {
             label
@@ -1098,7 +1098,7 @@ impl App {
             self.notice.text.as_str()
         };
         lines.push(Line::from(safe_text(message)).fg(margarita_ui::theme::DIM));
-        let hints = if self.queue_confirm.is_some() {
+        let hints = if self.queue.confirmation().is_some() {
             vec![
                 "y to confirm removal".to_owned(),
                 "esc to keep prompt".to_owned(),
@@ -1112,8 +1112,8 @@ impl App {
             ]
         };
         let scroll = self
-            .queue_selection
-            .as_ref()
+            .queue
+            .selection()
             .and_then(|identity| projection.as_ref().and_then(|p| p.index_of(identity)))
             .unwrap_or(0);
         LinesContent {

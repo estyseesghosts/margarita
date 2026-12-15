@@ -4194,7 +4194,7 @@ Reply with the numbered steps only; do not start working yet.";
                 text,
                 recalled,
             } => {
-                self.queue_pending = false;
+                self.queue.set_pending(false);
                 // The captured session owns the recalled text even when the
                 // reader has since switched routes or conversations.
                 if let Some(recalled) = recalled {
