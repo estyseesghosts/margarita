@@ -124,6 +124,11 @@ struct StreamPrefix {
     detailed: bool,
     prefix_len: usize,
     prefix_hash: u64,
+    /// Byte length of the rendered prefix text the cached lines'
+    /// `start` offsets index into. The tail is rebased by this, not by
+    /// the source-byte split, so starts stay monotonic when Markdown
+    /// rendering expands or shrinks the prefix (table borders, quotes).
+    rendered_len: usize,
     lines: Arc<[LayoutLine]>,
 }
 
@@ -1655,7 +1660,7 @@ impl TranscriptView {
                 if item.kind == ItemKind::AssistantText {
                     if let Some(split) = Self::stream_split(&source, 2048) {
                         let prefix_hash = Self::stream_hash(&source.as_bytes()[..split]);
-                        let cached_lines: Option<Arc<[LayoutLine]>> = {
+                        let cached: Option<(Arc<[LayoutLine]>, usize)> = {
                             let cache = self.stream_prefix.borrow();
                             cache
                                 .as_ref()
@@ -1666,12 +1671,14 @@ impl TranscriptView {
                                         && entry.prefix_len == split
                                         && entry.prefix_hash == prefix_hash
                                 })
-                                .map(|entry| Arc::clone(&entry.lines))
+                                .map(|entry| (Arc::clone(&entry.lines), entry.rendered_len))
                         };
-                        let prefix_lines: Arc<[LayoutLine]> = match cached_lines {
-                            Some(lines) => lines,
+                        let (prefix_lines, rendered_len): (Arc<[LayoutLine]>, usize) = match cached
+                        {
+                            Some(pair) => pair,
                             None => {
                                 let prefix = markdown::render(&source[..split], width_cells);
+                                let rendered_len = prefix.text.len();
                                 let wrapped = wrap_text(
                                     &prefix.text,
                                     &prefix.styles,
@@ -1685,20 +1692,26 @@ impl TranscriptView {
                                     detailed: self.detailed,
                                     prefix_len: split,
                                     prefix_hash,
+                                    rendered_len,
                                     lines: Arc::clone(&wrapped),
                                 });
-                                wrapped
+                                (wrapped, rendered_len)
                             }
                         };
                         lines.extend(prefix_lines.iter().cloned());
                         let tail = markdown::render(&source[split..], width_cells);
                         let mut tail_lines =
                             wrap_text(&tail.text, &tail.styles, width_cells, Some("  "));
+                        // Tail starts index into the rendered tail text;
+                        // rebase by the rendered prefix length, never by
+                        // the source split, or the starts go non-monotonic
+                        // wherever rendering changed the prefix length.
                         for line in &mut tail_lines {
-                            line.start += split;
+                            line.start += rendered_len;
                         }
+                        let rendered_total = rendered_len + tail.text.len();
                         lines.extend(tail_lines);
-                        source.len()
+                        rendered_total
                     } else {
                         let prose = markdown::render(&source, width_cells);
                         lines.extend(wrap_text(
@@ -2259,7 +2272,10 @@ fn live_tail_slice(text: &str, max_lines: usize) -> &str {
     text
 }
 
-/// The last `max_bytes` of `text`, snapped forward to a char boundary.
+/// The last `max_bytes` of `text`, snapped forward past any partial
+/// escape sequence and to a grapheme boundary, so the fragment never
+/// begins with escape parameters, an orphaned combining mark, or the
+/// tail of a grapheme cluster.
 fn live_tail_bytes(text: &str, max_bytes: usize) -> &str {
     if text.len() <= max_bytes {
         return text;
@@ -2268,7 +2284,82 @@ fn live_tail_bytes(text: &str, max_bytes: usize) -> &str {
     while start < text.len() && !text.is_char_boundary(start) {
         start += 1;
     }
+    start = skip_partial_escape(text, start);
+    start = next_grapheme_boundary(text, start);
     &text[start..]
+}
+
+/// The byte offset just past the escape sequence holding `start`, when
+/// `start` falls inside one in the original text; otherwise `start`.
+fn skip_partial_escape(text: &str, start: usize) -> usize {
+    let Some(escape) = text[..start].rfind('\u{1b}') else {
+        return start;
+    };
+    let mut chars = text[escape..].char_indices();
+    let _ = chars.next();
+    let Some((_, next)) = chars.next() else {
+        return text.len();
+    };
+    let end = match next {
+        '[' => chars
+            .find(|(_, character)| ('\u{40}'..='\u{7e}').contains(character))
+            .map_or(text.len(), |(offset, character)| {
+                escape + offset + character.len_utf8()
+            }),
+        ']' => {
+            let mut previous = '\0';
+            let mut found = text.len();
+            for (offset, character) in chars {
+                if character == '\u{7}' || (previous == '\u{1b}' && character == '\\') {
+                    found = escape + offset + character.len_utf8();
+                    break;
+                }
+                previous = character;
+            }
+            found
+        }
+        _ if ('\u{30}'..='\u{7e}').contains(&next) => escape + next.len_utf8() + 1,
+        _ if ('\u{20}'..='\u{2f}').contains(&next) => chars
+            .find(|(_, character)| ('\u{30}'..='\u{7e}').contains(character))
+            .map_or(text.len(), |(offset, character)| {
+                escape + offset + character.len_utf8()
+            }),
+        _ => escape + 1 + next.len_utf8(),
+    };
+    if end > start {
+        end
+    } else {
+        start
+    }
+}
+
+/// The first grapheme boundary at or after `start`. Segmentation is
+/// anchored at a char boundary a few dozen bytes back, never at the
+/// start of a possibly huge single line, and the anchor's own first
+/// (possibly partial) cluster is skipped, so the result is a true
+/// boundary in the original text.
+fn next_grapheme_boundary(text: &str, start: usize) -> usize {
+    if start >= text.len() {
+        return text.len();
+    }
+    let mut anchor = start.saturating_sub(48);
+    while anchor > 0 && !text.is_char_boundary(anchor) {
+        anchor -= 1;
+    }
+    let mut boundaries = text[anchor..]
+        .grapheme_indices(true)
+        .map(|(offset, _)| anchor + offset);
+    if anchor > 0 {
+        // The first boundary after a mid-text anchor ends a cluster
+        // that may have begun before the anchor; skip it.
+        let _ = boundaries.next();
+    }
+    for boundary in boundaries {
+        if boundary >= start {
+            return boundary;
+        }
+    }
+    text.len()
 }
 
 /// Bytes of sanitized source worth formatting for `wanted` visual lines:
@@ -4021,12 +4112,90 @@ line two"
     fn detailed_view_filters_protocol_scaffolding_only() {
         assert!(is_noisy_detailed_row(ItemKind::System));
         assert!(is_noisy_detailed_row(ItemKind::Skill));
-        assert!(
-            !is_noisy_detailed_row(ItemKind::Marker),
-            "interruption and compaction markers must survive Detailed"
-        );
+        assert!(!is_noisy_detailed_row(ItemKind::Marker));
         assert!(!is_noisy_detailed_row(ItemKind::AssistantText));
         assert!(!is_noisy_detailed_row(ItemKind::Tool));
+        // The predicate is not the behavior: a Marker must actually
+        // paint through row_lines in Detailed, and System must not.
+        let key = session("ses_marker");
+        let mut marker_item = item("m0", "");
+        {
+            let m = Arc::get_mut(&mut marker_item).expect("fresh item");
+            m.kind = ItemKind::Marker;
+            m.heading = "Interrupted".to_owned();
+            m.status = ItemStatus::Marker;
+            m.marker = Some(projection::MarkerKind::Interrupted);
+        }
+        let mut view = TranscriptView::new();
+        let conv = conversation_items(key.clone(), vec![marker_item]);
+        view.apply(Some(&conv), true, &[]);
+        let lines = view.row_lines(0, 80);
+        let text = rendered(&lines);
+        assert!(
+            text.contains("⎿"),
+            "marker gutter paints in Detailed: {text:?}"
+        );
+        assert!(
+            text.contains("Interrupted"),
+            "marker heading paints in Detailed: {text:?}"
+        );
+        let mut system_item = item("s0", "protocol scaffolding");
+        {
+            let m = Arc::get_mut(&mut system_item).expect("fresh item");
+            m.kind = ItemKind::System;
+        }
+        let mut view = TranscriptView::new();
+        let conv = conversation_items(key, vec![system_item]);
+        view.apply(Some(&conv), true, &[]);
+        assert!(
+            view.row_lines(0, 80).is_empty(),
+            "system rows stay filtered in Detailed"
+        );
+    }
+
+    #[test]
+    fn stream_split_tail_starts_follow_rendered_prefix_offsets() {
+        // The blockquote prefix renders wider than its source, so a
+        // source-byte split would rebase the tail before the last
+        // prefix lines and the anchor search would go non-monotonic.
+        let mut body = "> quoted words here\n".repeat(140);
+        body.push_str("\ntailmarker words follow here");
+        let key = session("ses_stream");
+        let conv = conversation_items(key, vec![item("a0", &body)]);
+        let mut view = TranscriptView::new();
+        view.apply(Some(&conv), false, &[]);
+        for _ in 0..2 {
+            // Twice: the second pass takes the cached-prefix path.
+            let lines = view.row_lines(0, 80);
+            let starts: Vec<usize> = lines.iter().map(|line| line.start).collect();
+            assert!(
+                starts.windows(2).all(|pair| pair[0] <= pair[1]),
+                "monotonic starts: {starts:?}"
+            );
+            let tail_index = lines
+                .iter()
+                .position(|line| line_text(line).contains("tailmarker"))
+                .expect("tail paints");
+            assert!(
+                lines[..tail_index]
+                    .iter()
+                    .all(|line| line.start <= lines[tail_index].start),
+                "tail rebased after prefix"
+            );
+            let _ = super::line_index_at(&lines, lines[tail_index].start);
+        }
+    }
+
+    #[test]
+    fn live_tail_bytes_never_starts_mid_escape_or_mid_grapheme() {
+        let esc_text = format!("abcd\u{1b}[38;5;196m{}", "x".repeat(20));
+        let tail = super::live_tail_bytes(&esc_text, 24);
+        assert_eq!(tail, "x".repeat(20), "partial CSI dropped whole: {tail:?}");
+        let combining = format!("aaaae\u{301}{}", "b".repeat(10));
+        assert_eq!(super::live_tail_bytes(&combining, 12), "b".repeat(10));
+        let family = "👨\u{200d}👩\u{200d}👧\u{200d}👦";
+        let zwj = format!("aa{family}{}", "b".repeat(4));
+        assert_eq!(super::live_tail_bytes(&zwj, zwj.len() - 9), "bbbb");
     }
 
     #[test]
