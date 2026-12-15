@@ -914,7 +914,6 @@ mod tests {
     }
 
     #[test]
-    #[test]
     fn skipped_kind_logging_dedupes_until_the_set_changes() {
         let mut last: Option<String> = None;
         assert!(super::should_log_skipped(&mut last, "embedding"));
@@ -928,6 +927,7 @@ mod tests {
             "embedding\u{1f}rerank"
         ));
     }
+    #[test]
     fn model_kinds_match_case_insensitively_and_non_chat_kinds_are_excluded() {
         let wire: Vec<protocol_v2::ModelInfo> = serde_json::from_str(
             r#"[{"modelID": "a", "providerID": "p", "name": "Alpha", "type": "Chat", "enabled": true}, {"modelID": "b", "providerID": "p", "name": "Beta", "type": "CHAT", "enabled": true}, {"modelID": "c", "providerID": "p", "name": "Gamma", "type": "chat", "enabled": true}, {"modelID": "d", "providerID": "p", "name": "Delta", "type": "embedding"}, {"modelID": "e", "providerID": "p", "name": "Echo", "enabled": true}]"#,
