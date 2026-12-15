@@ -204,14 +204,16 @@ exact reasons.
 The terminal only shows what the connected harness advertises. The queue
 panel and its steer, recall and remove actions appear under the server
 inbox feature, or from the client-side durable local queue when that is
-what is published. Amaretto advertises no server inbox, but the durable
-local queue is generic to every harness without one: on Amaretto, as on
-Codex, a prompt sent while the session is busy can land in that local
-queue, and the panel then appears for what is actually there. Until a
-prompt has queued that way, `/queue` explains itself in one line and no
-queue preview or footer count is painted. `/rewind` appears only
-under staged rewind and `/revert` only under history-only turn removal, so
-neither opens on Amaretto. The jobs panel behind F12 and the footer counts
+what is published. Amaretto advertises the server inbox, so its queue
+uses that authority; the durable local queue is generic to every
+harness without one, so on such a harness a prompt sent while the
+session is busy can land in that local queue, and the panel then
+appears for what is actually there. Until a prompt has queued that
+way, `/queue` explains itself in one line and no queue preview or
+footer count is painted. `/rewind` appears only under the rewind
+feature (a fork-checkpoint rewind on Amaretto) and `/revert` only
+under history-only turn removal, which Amaretto does not advertise,
+so turn removal stays hidden there. The jobs panel behind F12 and the footer counts
 appears only under the jobs feature. The effort keys and a bare `/effort`
 open the variant picker only when the current model actually has variants;
 a model without any says so instead of showing a one-row picker. `/status`

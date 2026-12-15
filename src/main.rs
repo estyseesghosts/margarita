@@ -379,23 +379,87 @@ async fn run_terminal(
             )
         )?;
     }
-    let guard = TerminalGuard { enhanced };
+    let guard = TerminalGuard {
+        writer: io::stdout(),
+        enhanced,
+        restore: Some(Box::new(|| {
+            let _ = ratatui::try_restore();
+        })),
+    };
     let result = app::run(&mut terminal, service, server, location, launch, storage).await;
     drop(guard);
     result
 }
 
-struct TerminalGuard {
+struct TerminalGuard<W: io::Write> {
+    writer: W,
     enhanced: bool,
+    restore: Option<Box<dyn FnOnce()>>,
 }
 
-impl Drop for TerminalGuard {
+/// The teardown sequences Margarita owns, written to `writer` on drop:
+/// pop the keyboard enhancement flags it pushed, then disable mouse
+/// capture and bracketed paste. The alternate-screen / raw-mode half
+/// is ratatui's (`try_restore`), run by the guard's restore closure.
+fn write_restore_sequences(writer: &mut impl io::Write, enhanced: bool) {
+    if enhanced {
+        let _ = crossterm::execute!(writer, crossterm::event::PopKeyboardEnhancementFlags);
+    }
+    let _ = crossterm::execute!(writer, DisableMouseCapture, DisableBracketedPaste);
+}
+
+impl<W: io::Write> Drop for TerminalGuard<W> {
     fn drop(&mut self) {
-        if self.enhanced {
-            let _ =
-                crossterm::execute!(io::stdout(), crossterm::event::PopKeyboardEnhancementFlags);
+        write_restore_sequences(&mut self.writer, self.enhanced);
+        if let Some(restore) = self.restore.take() {
+            restore();
         }
-        let _ = crossterm::execute!(io::stdout(), DisableMouseCapture, DisableBracketedPaste);
-        let _ = ratatui::try_restore();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::TerminalGuard;
+    use crossterm::event::DisableBracketedPaste;
+    use crossterm::event::DisableMouseCapture;
+    use std::cell::Cell;
+    use std::cell::RefCell;
+    use std::io;
+    use std::rc::Rc;
+
+    struct SharedWriter(Rc<RefCell<Vec<u8>>>);
+
+    impl io::Write for SharedWriter {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.borrow_mut().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn the_terminal_guard_restores_the_terminal_on_drop() {
+        let restored = Rc::new(Cell::new(false));
+        let flag = restored.clone();
+        let written = Rc::new(RefCell::new(Vec::new()));
+        let guard = TerminalGuard {
+            writer: SharedWriter(written.clone()),
+            enhanced: true,
+            restore: Some(Box::new(move || flag.set(true))),
+        };
+        drop(guard);
+        let mut expected: Vec<u8> = Vec::new();
+        crossterm::execute!(
+            expected,
+            crossterm::event::PopKeyboardEnhancementFlags,
+            DisableMouseCapture,
+            DisableBracketedPaste
+        )
+        .expect("expected sequences encode");
+        assert_eq!(*written.borrow(), expected, "teardown sequences in order");
+        assert!(restored.get(), "the restore hook ran on drop");
     }
 }
