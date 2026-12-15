@@ -285,14 +285,21 @@ impl Default for TranscriptView {
 struct BackgroundNotice {
     name: Option<String>,
     failed: bool,
+    /// False only for an interim `running` notice, which must not
+    /// paint as finished.
+    finished: bool,
 }
 
 fn background_notice(item: &TranscriptItem) -> Option<BackgroundNotice> {
     if item.marker != Some(projection::MarkerKind::BackgroundResult) {
         return None;
     }
-    let (name, failed) = notice_header(&item.body);
-    Some(BackgroundNotice { name, failed })
+    let (name, failed, finished) = notice_header(&item.body);
+    Some(BackgroundNotice {
+        name,
+        failed,
+        finished,
+    })
 }
 
 /// The display facts carried by a notice's structured header only: the
@@ -302,32 +309,40 @@ fn background_notice(item: &TranscriptItem) -> Option<BackgroundNotice> {
 /// signal. A header with no recognizable outcome defaults to success.
 ///
 /// OpenCode: the `<background-result ...>` opening tag, whose
-/// `agent="..."` attribute names the agent and whose `status`,
-/// `outcome` or `result` attribute may carry the outcome.
+/// `description="..."` attribute names the agent and whose
+/// `state="error|cancelled|completed|running"` attribute carries the
+/// outcome: error and cancelled failed, running is not finished.
 /// Amaretto: "Background agent <name> (<sid>) <outcome> ...", where the
 /// outcome word right after the name pattern decides.
-fn notice_header(body: &str) -> (Option<String>, bool) {
+fn notice_header(body: &str) -> (Option<String>, bool, bool) {
     let trimmed = body.trim_start();
     if trimmed.starts_with("<background-result") {
         let tag_end = trimmed.find('>').unwrap_or(trimmed.len());
         let tag = &trimmed[..tag_end];
-        let name = tag_attr(tag, "agent");
-        let failed = ["status", "outcome", "result"]
-            .iter()
-            .any(|attr| tag_attr(tag, attr).is_some_and(|value| outcome_failed(&value)));
-        return (name, failed);
+        let name = tag_attr(tag, "description");
+        let (failed, finished) = match tag_attr(tag, "state")
+            .map(|value| value.to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("error" | "cancelled" | "canceled") => (true, true),
+            Some("running") => (false, false),
+            // Completed, absent, or unrecognized states keep the
+            // finished-success default this notice has always had.
+            _ => (false, true),
+        };
+        return (name, failed, finished);
     }
     let Some(rest) = trimmed.strip_prefix("Background agent ") else {
-        return (None, false);
+        return (None, false, true);
     };
     let Some((name, after)) = rest.split_once(" (") else {
-        return (None, false);
+        return (None, false, true);
     };
     let Some((_, tail)) = after.split_once(") ") else {
-        return (None, false);
+        return (None, false, true);
     };
     if name.is_empty() || name.contains('\n') {
-        return (None, false);
+        return (None, false, true);
     }
     let mut words = tail.split_whitespace();
     let first = words
@@ -343,9 +358,9 @@ fn notice_header(body: &str) -> (Option<String>, bool) {
         {
             true
         }
-        _ => return (None, false),
+        _ => return (None, false, true),
     };
-    (Some(name.to_owned()), failed)
+    (Some(name.to_owned()), failed, true)
 }
 
 /// One quoted attribute value from an opening tag, when present.
@@ -355,16 +370,6 @@ fn tag_attr(tag: &str, attr: &str) -> Option<String> {
         .and_then(|rest| rest.split('"').next())
         .filter(|value| !value.is_empty())
         .map(str::to_owned)
-}
-
-/// Whether one bounded outcome value (a header word or attribute)
-/// denotes failure rather than completion.
-fn outcome_failed(value: &str) -> bool {
-    let value = value.to_ascii_lowercase();
-    value.contains("fail")
-        || value.contains("error")
-        || value.contains("timed")
-        || value.contains("cancel")
 }
 
 impl TranscriptView {
@@ -1766,12 +1771,19 @@ impl TranscriptView {
                 let notice = background_notice(item).expect("guard parsed the notice");
                 let bullet_color = if notice.failed {
                     crate::theme::ERROR
-                } else {
+                } else if notice.finished {
                     crate::theme::SUCCESS
+                } else {
+                    crate::theme::DIM
+                };
+                let verb = if notice.finished {
+                    "finished"
+                } else {
+                    "running"
                 };
                 let title = match &notice.name {
-                    Some(name) => format!("Agent {name} finished"),
-                    None => "Agent finished".to_owned(),
+                    Some(name) => format!("Agent {name} {verb}"),
+                    None => format!("Agent {verb}"),
                 };
                 lines.push(LayoutLine {
                     spans: vec![
@@ -5192,7 +5204,7 @@ line two"
 
     #[test]
     fn opencode_outcome_attribute_turns_the_bullet_red() {
-        let body = "<background-result kind=\"subagent\" agent=\"Explore\" status=\"failed\">some answer</background-result>";
+        let body = "<background-result kind=\"subagent\" sessionID=\"ses_child\" state=\"error\" description=\"Explore\">some answer</background-result>";
         let (lines, text) = rendered_system(body, 120, true);
         assert!(text.contains("● Agent Explore finished"), "{text}");
         let bullet = lines
@@ -5201,6 +5213,47 @@ line two"
             .expect("bullet line");
         assert_eq!(bullet.spans[0].style.fg, Some(crate::theme::ERROR));
         assert_eq!(bullet.spans[1].style.fg, Some(crate::theme::TEXT));
+    }
+
+    #[test]
+    fn opencode_cancelled_state_turns_the_bullet_red_and_completed_stays_green() {
+        let cancelled = "<background-result kind=\"subagent\" sessionID=\"ses_c\" state=\"cancelled\" description=\"Explore\">answer</background-result>";
+        let (lines, text) = rendered_system(cancelled, 120, true);
+        assert!(text.contains("Agent Explore finished"), "{text}");
+        let bullet = lines
+            .iter()
+            .find(|line| line_text(line).contains("Agent Explore finished"))
+            .expect("bullet line");
+        assert_eq!(
+            bullet.spans[0].style.fg,
+            Some(crate::theme::ERROR),
+            "{text}"
+        );
+
+        let completed = "<background-result kind=\"subagent\" sessionID=\"ses_c\" state=\"completed\" description=\"Explore\">answer</background-result>";
+        let (lines, text) = rendered_system(completed, 120, true);
+        let bullet = lines
+            .iter()
+            .find(|line| line_text(line).contains("Agent Explore finished"))
+            .expect("bullet line");
+        assert_eq!(
+            bullet.spans[0].style.fg,
+            Some(crate::theme::SUCCESS),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn opencode_running_state_is_not_finished_and_not_a_success() {
+        let body = "<background-result kind=\"subagent\" sessionID=\"ses_r\" state=\"running\" description=\"Explore\">partial answer</background-result>";
+        let (lines, text) = rendered_system(body, 120, true);
+        assert!(text.contains("Agent Explore running"), "{text}");
+        assert!(!text.contains("Agent Explore finished"), "{text}");
+        let bullet = lines
+            .iter()
+            .find(|line| line_text(line).contains("Agent Explore running"))
+            .expect("bullet line");
+        assert_eq!(bullet.spans[0].style.fg, Some(crate::theme::DIM), "{text}");
     }
 
     #[test]
