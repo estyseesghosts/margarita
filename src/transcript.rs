@@ -699,8 +699,7 @@ impl TranscriptView {
         // Move from the page on screen (the running-call default when
         // nothing was paged explicitly), not from an assumed page 0.
         let current = blocks::displayed_child_page(
-            row.children.iter().map(|child| &child.status),
-            row.children.len(),
+            row.children.iter(),
             page_size,
             self.child_pages.get(&row.id).copied(),
         );

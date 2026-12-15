@@ -550,16 +550,14 @@ fn group_block(lines: &mut Vec<LayoutLine>, children: &[&ToolChild], context: &C
     }
     let page_size = super::CHILD_PAGE_SIZE.max(1);
     let pages = children.len().div_ceil(page_size).max(1);
-    let page = displayed_child_page(
-        children.iter().map(|child| &child.status),
-        children.len(),
-        page_size,
-        context.child_page,
-    );
+    let page = displayed_child_page(children.iter().copied(), page_size, context.child_page);
     let start = page * page_size;
     let page_children = &children[start..(start + page_size).min(children.len())];
     let mut body_rows = 0usize;
     let mut omitted_bodies = 0usize;
+    // (rows shown, rows available) of the one body the budget cut
+    // mid-way; silent truncation must never pass for a complete body.
+    let mut truncated: Option<(usize, usize)> = None;
     for child in page_children {
         let open = context.tools.contains(&child.id) || child.status == ItemStatus::Failed;
         push_spans(
@@ -585,8 +583,11 @@ fn group_block(lines: &mut Vec<LayoutLine>, children: &[&ToolChild], context: &C
         }
         // Only a body that paints nothing counts as omitted; a body
         // truncated by the remaining budget is partially shown and is
-        // not reported as omitted.
+        // signalled separately below instead of counted as omitted.
         let taken = remaining.min(body.len());
+        if taken < body.len() {
+            truncated = Some((taken, body.len()));
+        }
         body_rows += taken;
         let base = lines.len();
         for (offset, mut line) in body.into_iter().take(taken).enumerate() {
@@ -594,13 +595,21 @@ fn group_block(lines: &mut Vec<LayoutLine>, children: &[&ToolChild], context: &C
             lines.push(line);
         }
     }
-    if omitted_bodies > 0 {
+    if omitted_bodies > 0 || truncated.is_some() {
+        let mut notice = String::from("   …");
+        if let Some((shown, total)) = truncated {
+            notice.push_str(&format!(" body truncated: {shown} of {total} rows shown"));
+        }
+        if omitted_bodies > 0 {
+            if truncated.is_some() {
+                notice.push(';');
+            }
+            notice.push_str(&format!(" +{omitted_bodies} bodies omitted"));
+        }
+        notice.push_str(" (row budget)");
         push(
             lines,
-            super::clip(
-                &format!("   … +{omitted_bodies} bodies omitted (row budget)"),
-                context.width,
-            ),
+            super::clip(&notice, context.width),
             Style::default().fg(theme::DIM),
             None,
         );
@@ -631,15 +640,14 @@ fn group_block(lines: &mut Vec<LayoutLine>, children: &[&ToolChild], context: &C
 /// both route through here so a key always moves from the displayed
 /// page instead of from a stale assumed page 0.
 pub(super) fn displayed_child_page<'a>(
-    statuses: impl Iterator<Item = &'a ItemStatus> + Clone,
-    len: usize,
+    children: impl Iterator<Item = &'a ToolChild> + Clone,
     page_size: usize,
     explicit: Option<usize>,
 ) -> usize {
     let page_size = page_size.max(1);
-    let pages = len.div_ceil(page_size).max(1);
+    let pages = children.clone().count().div_ceil(page_size).max(1);
     explicit
-        .unwrap_or_else(|| default_child_page(statuses, page_size))
+        .unwrap_or_else(|| default_child_page(children, page_size))
         .min(pages - 1)
 }
 
@@ -649,12 +657,12 @@ pub(super) fn displayed_child_page<'a>(
 /// `fold` emits them as standalone tool rows, so a failure is visible
 /// on every page and never needs paging priority inside a group.
 fn default_child_page<'a>(
-    statuses: impl Iterator<Item = &'a ItemStatus>,
+    children: impl Iterator<Item = &'a ToolChild>,
     page_size: usize,
 ) -> usize {
-    statuses
+    children
         .enumerate()
-        .find(|(_, status)| **status == ItemStatus::Running)
+        .find(|(_, child)| child.status == ItemStatus::Running)
         .map_or(0, |(index, _)| index / page_size.max(1))
 }
 
@@ -1856,5 +1864,33 @@ mod tests {
             body_rows <= super::GROUP_BODY_ROWS,
             "aggregate budget holds: {body_rows} in {text}"
         );
+    }
+
+    #[test]
+    fn expanded_group_signals_a_body_truncated_by_the_budget() {
+        // One opened 30-row body in a single-child group: the budget
+        // paints the first 12 rows and the cut must be visible even
+        // though nothing was fully omitted and no footer prints.
+        let mut child = read_at(0);
+        child.body = (0..30)
+            .map(|line| format!("big-{line:02}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let text = expanded_group_text(&[child], None, &[0]);
+        let painted = text.lines().filter(|line| line.contains("big-")).count();
+        assert_eq!(
+            painted,
+            super::GROUP_BODY_ROWS,
+            "body stops at the budget: {text}"
+        );
+        assert!(text.contains("big-00"), "{text}");
+        assert!(text.contains("big-11"), "{text}");
+        assert!(!text.contains("big-12"), "{text}");
+        assert!(
+            text.contains("body truncated: 12 of 30 rows shown (row budget)"),
+            "truncation is signalled: {text}"
+        );
+        assert!(!text.contains("bodies omitted"), "{text}");
+        assert!(!text.contains("showing"), "no footer on one page: {text}");
     }
 }
