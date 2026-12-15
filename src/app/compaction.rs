@@ -80,7 +80,11 @@ impl App {
         )?;
         self.compaction_requests.insert(session.clone());
         let task = effects.spawn(async move {
-            Completion::Command {
+            // A compaction outcome, not a plain command: only the
+            // compaction arm clears `compaction_requests`. Emitting
+            // `Command` here wedged every later `/compact` for the
+            // session behind the guard.
+            Completion::Compaction {
                 result: prepared.dispatch().await,
                 revision,
             }

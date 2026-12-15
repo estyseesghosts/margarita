@@ -702,6 +702,7 @@ impl App {
                 .as_ref()
                 .filter(|_| !choosing)
                 .and_then(|session| self.pending_models.get(session))
+                .or_else(|| summary.and_then(|item| item.pending_model.as_ref()))
                 .or_else(|| summary.and_then(|item| item.model.as_ref()))
                 .or_else(|| choosing.then_some(self.new_choice.model.as_ref()).flatten()),
             state,
@@ -827,6 +828,7 @@ impl App {
             .session
             .as_ref()
             .and_then(|session| self.pending_models.get(session))
+            .or_else(|| summary.and_then(|item| item.pending_model.as_ref()))
             .or_else(|| summary.and_then(|item| item.model.as_ref()))
             .or_else(|| {
                 (summary.is_none() && self.fresh)
@@ -1531,7 +1533,11 @@ impl App {
             }
             rows.push(("Children".to_owned(), parts.join(", ")));
         }
-        if let Some(pending) = self.pending_models.get(&summary.key) {
+        if let Some(pending) = self
+            .pending_models
+            .get(&summary.key)
+            .or(summary.pending_model.as_ref())
+        {
             rows.push((
                 "Next turn".to_owned(),
                 format!(
@@ -1922,7 +1928,7 @@ impl App {
     }
 
     fn has_notice(&self) -> bool {
-        !self.notice.is_empty() || self.creating || self.opening || self.parent.is_some()
+        !self.notice.is_empty() || self.creating || self.opening.is_some() || self.parent.is_some()
     }
 
     /// Facts for the waiting slot when root is idle but children run (C3-04).
@@ -2167,7 +2173,7 @@ impl App {
                 waiting
             } else if !self.notice.is_empty() {
                 &self.notice.text
-            } else if self.opening {
+            } else if self.opening.is_some() {
                 "Opening session…"
             } else if self.creating {
                 "Creating session…"

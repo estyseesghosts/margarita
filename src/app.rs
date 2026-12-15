@@ -175,8 +175,11 @@ enum Completion {
         press: u64,
         result: Result<(), String>,
     },
-    /// Server files for an `@reference` query.
+    /// Server files for an `@reference` query. The session names the
+    /// request's owner: results resolved against another session's
+    /// server or directory are dropped, never accepted here.
     MentionFiles {
+        session: SessionKey,
         query: String,
         result: Result<Vec<harness_api::FsEntry>, String>,
     },
@@ -189,6 +192,10 @@ enum Completion {
     Opened {
         session: SessionKey,
         detail: Option<tokio::sync::watch::Receiver<Arc<runtime::SessionViewSnapshot>>>,
+        /// Why the detail subscription failed, when it did. Carried
+        /// instead of swallowed so a session never opens silently
+        /// with a dead detail stream.
+        detail_error: Option<String>,
         stored: Result<StoredComposer, String>,
         captured: ComposerCapture,
         awaiting: Vec<u64>,
@@ -362,10 +369,23 @@ fn expand_pastes(text: &str, pastes: &BTreeMap<u32, String>) -> String {
         let after = &rest[start + "[Pasted text #".len()..];
         let number_end = after.find(|ch: char| !ch.is_ascii_digit());
         let Some(number_end) = number_end.filter(|end| *end > 0) else {
-            break;
+            // A malformed fragment (no digits) is literal text: emit it
+            // and keep scanning, so a later real paste still expands.
+            let fragment_end = start + "[Pasted text #".len();
+            expanded.push_str(&rest[..fragment_end]);
+            rest = &rest[fragment_end..];
+            continue;
         };
-        let Some(close) = after[number_end..].find(']') else {
-            break;
+        let tail = &after[number_end..];
+        let close = tail.find(']');
+        let reopened = tail.find("[Pasted text #");
+        let Some(close) = close.filter(|close| reopened.is_none_or(|next| *close < next)) else {
+            // Digits but no closing bracket of its own: literal text
+            // through the digits, then keep scanning for a real paste.
+            let fragment_end = start + "[Pasted text #".len() + number_end;
+            expanded.push_str(&rest[..fragment_end]);
+            rest = &rest[fragment_end..];
+            continue;
         };
         let placeholder_end = start + "[Pasted text #".len() + number_end + close + 1;
         let number: u32 = after[..number_end].parse().unwrap_or(0);
@@ -402,8 +422,25 @@ struct Draft {
 /// The session a settling dispatch holds pending, and whether it is a
 /// compaction request (which also holds `compaction_requests`).
 struct Settling {
-    session: SessionKey,
-    compaction: bool,
+    session: Option<SessionKey>,
+    kind: SettlingKind,
+}
+
+/// What a spawned task holds while it runs, so a task that dies without
+/// a completion releases exactly that instead of wedging the flag.
+enum SettlingKind {
+    /// A prompt/command dispatch holding its draft (and, for
+    /// compaction, the session's compaction request).
+    Draft { compaction: bool },
+    /// Session creation in flight (`creating`).
+    Creating,
+    /// A queue mutation in flight (`queue_pending`).
+    Queue,
+    /// A permission/form reply in flight for its session
+    /// (`interaction_pending`).
+    Interaction,
+    /// An older-history page load in flight (`loading_older`).
+    LoadingOlder,
 }
 
 struct NewDraft {
@@ -719,8 +756,10 @@ struct App {
     mention_error: Option<(String, String)>,
     /// Drafts edited since their last save, and when each save is due.
     draft_saves: BTreeMap<SessionKey, Instant>,
-    /// A session open is in flight in the background.
-    opening: bool,
+    /// The session whose open is in flight in the background, if any.
+    /// Keyed by session so a stale open completion for another
+    /// session cannot hide this one's indicator.
+    opening: Option<SessionKey>,
     /// Where the prompt cursor is painted this frame.
     soft_cursor: Option<ratatui::layout::Position>,
     /// The first idle Ctrl+C arms exit; only a second press quits.
@@ -819,6 +858,44 @@ fn service_stopped_error() -> anyhow::Error {
     anyhow::anyhow!("the client service stopped unexpectedly")
 }
 
+/// Selects the launch server for navigation-intent capture. A failure
+/// (the server is not attached) is logged and shown instead of being
+/// swallowed: a silently unselected launch degrades later create and
+/// fork landings to misleading draft-kept notices.
+/// Applies a child-watch disable outcome: success clears the recorded
+/// root and lets the caller proceed; failure keeps the old root recorded
+/// (and logs), so the next refresh retries the disable. Returns whether
+/// the caller may proceed.
+fn settle_child_watch_disable(
+    watched_root: &mut Option<SessionKey>,
+    old_root: &SessionKey,
+    result: Result<(), String>,
+) -> bool {
+    match result {
+        Ok(()) => {
+            if watched_root.as_ref() == Some(old_root) {
+                *watched_root = None;
+            }
+            true
+        }
+        Err(error) => {
+            crate::log::append(&format!(
+                "disabling child watch for {old_root:?} failed: {error}"
+            ));
+            false
+        }
+    }
+}
+
+fn select_launch_server(app: &mut App, service: &mut ClientService, server: ServerId) {
+    if let Err(error) = service.coordinator_mut().select_server(server) {
+        crate::log::append(&format!("launch server selection failed: {error}"));
+        app.notice_error(format!(
+            "Could not select the launch server · {error} (details in margarita.log)"
+        ));
+    }
+}
+
 pub(crate) async fn run(
     terminal: &mut DefaultTerminal,
     service: &mut ClientService,
@@ -833,7 +910,6 @@ pub(crate) async fn run(
     app.new_choice_target = app.home.clone();
     // A blank launch still owns the selected server: overview creation and
     // restart recovery capture their navigation intent against it.
-    let _ = service.coordinator_mut().select_server(server);
     if launch.overview {
         app.route = Route::Overview;
         app.fresh = false;
@@ -841,6 +917,7 @@ pub(crate) async fn run(
     if let Some(notice) = launch.notice {
         app.notice_info(notice);
     }
+    select_launch_server(&mut app, service, server);
     if let Some(model) = launch.model {
         if let Some(session) = &launch.session {
             app.pending_models.insert(session.clone(), model);
@@ -1267,7 +1344,7 @@ impl App {
             mention_lookup: None,
             mention_error: None,
             draft_saves: BTreeMap::new(),
-            opening: false,
+            opening: None,
             agent_focus: None,
             agent_hits: Vec::new(),
             watched_root: None,
@@ -1655,7 +1732,9 @@ impl App {
         let mut lines = 5
             + usize::from(summary.archived)
             + usize::from(!snapshot.children_of(&summary.key).is_empty())
-            + usize::from(self.pending_models.contains_key(&summary.key))
+            + usize::from(
+                self.pending_models.contains_key(&summary.key) || summary.pending_model.is_some(),
+            )
             + usize::from(
                 self.permission_policy
                     .as_ref()
@@ -1682,18 +1761,43 @@ impl App {
         self.notice = Notice::error(text.into());
     }
 
+    /// The model that applies to `session`'s next message: the local
+    /// deferred choice when there is one, else the daemon-reported
+    /// pending model (recorded by another client, or left behind
+    /// when a local entry was dropped), else nothing.
+    fn effective_pending_model(&self, session: &SessionKey) -> Option<ModelRef> {
+        self.pending_models.get(session).cloned().or_else(|| {
+            self.snapshot
+                .as_ref()
+                .and_then(|snapshot| {
+                    snapshot
+                        .sessions
+                        .iter()
+                        .find(|summary| summary.key == *session)
+                })
+                .and_then(|summary| summary.pending_model.clone())
+        })
+    }
+
     /// Handles a failed background task: cancellations are expected
     /// (aborted effects), anything else is logged and surfaced without
     /// closing the UI.
     fn task_failed(&mut self, error: tokio::task::JoinError) {
-        // A dead dispatch never sends its completion, so release the draft
-        // here; otherwise Enter stays silent until restart.
-        if let Some(Settling {
-            session,
-            compaction,
-        }) = self.settling.remove(&error.id())
-        {
-            self.release_settling(&session, compaction);
+        // A dead dispatch never sends its completion, so release what it
+        // held here; otherwise its guard flag stays set until restart.
+        if let Some(Settling { session, kind }) = self.settling.remove(&error.id()) {
+            match (kind, &session) {
+                (SettlingKind::Draft { compaction }, Some(session)) => {
+                    self.release_settling(session, compaction);
+                }
+                (SettlingKind::Creating, _) => self.creating = false,
+                (SettlingKind::Queue, _) => self.queue_pending = false,
+                (SettlingKind::Interaction, Some(session)) => {
+                    self.interaction_pending.remove(session);
+                }
+                (SettlingKind::LoadingOlder, _) => self.loading_older = false,
+                _ => {}
+            }
         }
         if error.is_cancelled() {
             return;
@@ -1710,6 +1814,23 @@ impl App {
         }
         if let Some(draft) = self.drafts.get_mut(session) {
             draft.pending = false;
+        }
+    }
+
+    /// Drops a background session's in-memory draft (and its greeting)
+    /// once storage owns the disk copy, so visited sessions with large
+    /// paste bodies do not accumulate for the process lifetime. The
+    /// current session, a session with a save still due, and a session
+    /// with a draft held pending are all kept; re-opening re-reads the
+    /// stored draft.
+    fn evict_saved_draft(&mut self, session: &SessionKey) {
+        if self.session.as_ref() == Some(session) || self.draft_saves.contains_key(session) {
+            return;
+        }
+        let evictable = self.drafts.get(session).is_some_and(|draft| !draft.pending);
+        if evictable {
+            self.drafts.remove(session);
+            self.greetings.remove(session);
         }
     }
 
@@ -2140,7 +2261,11 @@ impl App {
                 Ok(Err(error)) => Err(error),
                 Err(error) => Err(error.to_string()),
             };
-            Completion::MentionFiles { query, result }
+            Completion::MentionFiles {
+                session: session.clone(),
+                query,
+                result,
+            }
         });
         self.mention_lookup = Some(spawned);
     }
@@ -2499,6 +2624,13 @@ impl App {
             }
         }
         self.agent_focus = None;
+        // Mention results are resolved against the previous session's
+        // server and directory; a switch drops the lookup and its cache.
+        if let Some(lookup) = self.mention_lookup.take() {
+            lookup.abort();
+        }
+        self.mention_files = (String::new(), String::new(), Vec::new());
+        self.mention_error = None;
         if !self.drafts.contains_key(&session) {
             self.drafts.insert(session.clone(), Draft::default());
         }
@@ -2512,7 +2644,7 @@ impl App {
         self.transcript.reset();
         self.project();
         self.notice.clear();
-        self.opening = false;
+        self.opening = None;
 
         let Some(storage) = self.storage.clone() else {
             // Without storage there are no reads, but the detail
@@ -2522,16 +2654,20 @@ impl App {
                 .servers()
                 .handle(session.server())
                 .cloned();
-            self.opening = true;
+            self.opening = Some(session.clone());
             effects.spawn(async move {
-                let detail = match &handle {
-                    Some(handle) => handle.subscribe_session(session.clone()).await.ok(),
-                    None => None,
+                let (detail, detail_error) = match &handle {
+                    Some(handle) => match handle.subscribe_session(session.clone()).await {
+                        Ok(detail) => (Some(detail), None),
+                        Err(error) => (None, Some(error.to_string())),
+                    },
+                    None => (None, Some("the server is not attached".to_owned())),
                 };
                 let session_key = session.clone();
                 Completion::Opened {
                     session,
                     detail,
+                    detail_error,
                     stored: Ok(StoredComposer {
                         draft: None,
                         submissions: Vec::new(),
@@ -2560,11 +2696,14 @@ impl App {
             .servers()
             .handle(session.server())
             .cloned();
-        self.opening = true;
+        self.opening = Some(session.clone());
         effects.spawn(async move {
-            let detail = match &handle {
-                Some(handle) => handle.subscribe_session(session.clone()).await.ok(),
-                None => None,
+            let (detail, detail_error) = match &handle {
+                Some(handle) => match handle.subscribe_session(session.clone()).await {
+                    Ok(detail) => (Some(detail), None),
+                    Err(error) => (None, Some(error.to_string())),
+                },
+                None => (None, Some("the server is not attached".to_owned())),
             };
             let stored = async {
                 let draft = storage.read_draft(session.server(), scope.key()).await?;
@@ -2578,6 +2717,7 @@ impl App {
             Completion::Opened {
                 session,
                 detail,
+                detail_error,
                 stored,
                 captured,
                 awaiting,
@@ -2607,6 +2747,7 @@ impl App {
         let Completion::Opened {
             session,
             detail,
+            detail_error,
             stored,
             captured,
             awaiting,
@@ -2614,12 +2755,21 @@ impl App {
         else {
             return;
         };
-        self.opening = false;
+        // Only the open this completion belongs to clears the flag; a
+        // stale open for another session must not hide the current one.
+        if self.opening.as_ref() == Some(&session) {
+            self.opening = None;
+        }
         if self.session.as_ref() != Some(&session) {
             return;
         }
+        let has_detail = detail.is_some();
         if let Some(detail) = detail {
             self.detail = Some((session.clone(), detail));
+        } else if let Some(error) = &detail_error {
+            crate::log::append(&format!(
+                "detail stream subscription failed for {session:?}: {error}"
+            ));
         }
         // The subscription just completed may have loaded the active
         // conversation; re-read the snapshot so recovery and painting see it.
@@ -2697,6 +2847,11 @@ impl App {
                         self.notice_error(format!("Unsent prompt could not be restored · {error}"));
                     }
                 }
+            }
+        }
+        if !has_detail {
+            if let Some(error) = detail_error {
+                self.notice_error(format!("Session details unavailable · {error}"));
             }
         }
     }
@@ -2865,13 +3020,20 @@ impl App {
                     .unwrap_or_default(),
             );
             self.creating = true;
-            effects.spawn(async move {
+            let task = effects.spawn(async move {
                 Completion::Created {
                     result: prepared.dispatch().await,
                     intent,
                     draft,
                 }
             });
+            self.settling.insert(
+                task.id(),
+                Settling {
+                    session: None,
+                    kind: SettlingKind::Creating,
+                },
+            );
             return Ok(());
         }
         if self.overview_focused {
@@ -3172,15 +3334,25 @@ impl App {
             || self.session.as_ref().map(SessionKey::server),
             |k| Some(k.server()),
         );
-        // Turn off old.
-        if let Some(old_root) = self.watched_root.take() {
-            if let Some(handle) = service
+        // Turn off old. A failed disable is logged and the old root
+        // stays recorded, so the next refresh retries disabling it
+        // instead of silently assuming the watch is off.
+        if let Some(old_root) = self.watched_root.clone() {
+            let result = match service
                 .coordinator()
                 .servers()
                 .handle(old_root.server())
                 .cloned()
             {
-                let _ = handle.watch_children(old_root, false).await;
+                Some(handle) => handle
+                    .watch_children(old_root.clone(), false)
+                    .await
+                    .map_err(|error| error.to_string()),
+                // No attached handle: nothing is watching server-side.
+                None => Ok(()),
+            };
+            if !settle_child_watch_disable(&mut self.watched_root, &old_root, result) {
+                return;
             }
         }
         // Record the new watch only once enabling it has succeeded.
@@ -3499,12 +3671,20 @@ impl App {
                     self.interaction_pending.insert(session.clone());
                     self.close_overlay();
                     self.requests.close();
-                    effects.spawn(async move {
+                    let guard_session = session.clone();
+                    let task = effects.spawn(async move {
                         Completion::Interaction {
                             session,
                             result: prepared.dispatch().await,
                         }
                     });
+                    self.settling.insert(
+                        task.id(),
+                        Settling {
+                            session: Some(guard_session),
+                            kind: SettlingKind::Interaction,
+                        },
+                    );
                 } else if let Some(form) = &location_view {
                     let prepared = service
                         .coordinator_mut()
@@ -3512,12 +3692,20 @@ impl App {
                     self.interaction_pending.insert(session.clone());
                     self.close_overlay();
                     self.requests.close();
-                    effects.spawn(async move {
+                    let guard_session = session.clone();
+                    let task = effects.spawn(async move {
                         Completion::Interaction {
                             session,
                             result: prepared.dispatch().await,
                         }
                     });
+                    self.settling.insert(
+                        task.id(),
+                        Settling {
+                            session: Some(guard_session),
+                            kind: SettlingKind::Interaction,
+                        },
+                    );
                 }
             }
             QuestionAction::SubmitRequested
@@ -3556,24 +3744,40 @@ impl App {
                         .prepare_form_reply(&displayed, captured, answer)?;
                     self.interaction_pending.insert(session.clone());
                     self.notice_info("Submitting answer…");
-                    effects.spawn(async move {
+                    let guard_session = session.clone();
+                    let task = effects.spawn(async move {
                         Completion::Interaction {
                             session,
                             result: prepared.dispatch().await,
                         }
                     });
+                    self.settling.insert(
+                        task.id(),
+                        Settling {
+                            session: Some(guard_session),
+                            kind: SettlingKind::Interaction,
+                        },
+                    );
                 } else if let Some(form) = &location_view {
                     let prepared = service
                         .coordinator_mut()
                         .prepare_location_form_reply(form, answer)?;
                     self.interaction_pending.insert(session.clone());
                     self.notice_info("Submitting answer…");
-                    effects.spawn(async move {
+                    let guard_session = session.clone();
+                    let task = effects.spawn(async move {
                         Completion::Interaction {
                             session,
                             result: prepared.dispatch().await,
                         }
                     });
+                    self.settling.insert(
+                        task.id(),
+                        Settling {
+                            session: Some(guard_session),
+                            kind: SettlingKind::Interaction,
+                        },
+                    );
                 }
             }
             _ => {}
@@ -3725,12 +3929,20 @@ impl App {
         self.interaction_pending.insert(session.clone());
         self.close_overlay();
         self.requests.close();
-        effects.spawn(async move {
+        let guard_session = session.clone();
+        let task = effects.spawn(async move {
             Completion::Interaction {
                 session,
                 result: prepared.dispatch().await,
             }
         });
+        self.settling.insert(
+            task.id(),
+            Settling {
+                session: Some(guard_session),
+                kind: SettlingKind::Interaction,
+            },
+        );
         Ok(())
     }
 }
@@ -6927,6 +7139,22 @@ mod tests {
             "[Pasted text #99 · 11 chars]",
             "a hand-typed placeholder with an unknown number is sent literally"
         );
+        assert_eq!(
+            super::expand_pastes(
+                "[Pasted text #x later [Pasted text #1 · 11 chars] end",
+                &pastes
+            ),
+            "[Pasted text #x later stored text end",
+            "a malformed fragment is literal and scanning continues to a real paste"
+        );
+        assert_eq!(
+            super::expand_pastes(
+                "[Pasted text #7 unfinished [Pasted text #1 · 11 chars]",
+                &pastes
+            ),
+            "[Pasted text #7 unfinished stored text",
+            "digits with no closing bracket of their own do not swallow a later paste"
+        );
     }
 
     #[tokio::test]
@@ -7113,7 +7341,7 @@ mod tests {
         app.begin_open(&mut service, &mut effects, session.clone())
             .await
             .expect("begin open A");
-        assert!(app.opening, "opening A is in flight");
+        assert_eq!(app.opening, Some(session.clone()), "opening A is in flight");
         assert_eq!(app.drafts.get(&session).expect("A draft").editor.text(), "");
         // Typing is not blocked while opening.
         app.edit(&mut service, |editor| {
@@ -7132,7 +7360,10 @@ mod tests {
             }
         }
         assert_eq!(app.session.as_ref(), Some(&other));
-        assert!(!app.opening, "no open remains in flight after completions");
+        assert_eq!(
+            app.opening, None,
+            "no open remains in flight after completions"
+        );
         service.shutdown().await.expect("shut down fixture client");
     }
 
@@ -7724,6 +7955,7 @@ mod tests {
         app.complete(
             &mut service,
             Completion::MentionFiles {
+                session: session.clone(),
                 query: "zz".to_owned(),
                 result: Err("boom".to_owned()),
             },
@@ -7744,6 +7976,341 @@ mod tests {
             .iter()
             .all(|item| !item.selectable || item.label.starts_with('@')));
         service.shutdown().await.expect("shut down fixture client");
+    }
+
+    #[tokio::test]
+    async fn a_mention_completion_from_another_session_is_ignored() {
+        let fake = FakeServer::start(FakeConfig::long(1))
+            .await
+            .expect("fake OpenCode");
+        let (_state, mut service, session) = connect_fake(&fake);
+        let server = session.server();
+        service
+            .ready_snapshot(server)
+            .await
+            .expect("fake server ready");
+        let mut app = App::new(None, None);
+        app.open(&mut service, session.clone())
+            .await
+            .expect("open fixture conversation");
+        app.mention_files.1 = "zz".to_owned();
+        let foreign = SessionKey::new(server, SessionId::try_new("ses_other").expect("fixture id"));
+        app.complete(
+            &mut service,
+            Completion::MentionFiles {
+                session: foreign,
+                query: "zz".to_owned(),
+                result: Err("boom".to_owned()),
+            },
+        )
+        .await;
+        assert!(
+            app.mention_error.is_none(),
+            "another session's lookup must not surface here"
+        );
+        assert!(
+            app.mention_files.2.is_empty(),
+            "another session's entries must not be accepted here"
+        );
+        service.shutdown().await.expect("shut down fixture client");
+    }
+
+    #[tokio::test]
+    async fn a_stale_open_completion_keeps_the_newer_opening_indicator() {
+        let fake = FakeServer::start(FakeConfig::long(1))
+            .await
+            .expect("fake OpenCode");
+        let (_state, mut service, session) = connect_fake(&fake);
+        let server = session.server();
+        service
+            .ready_snapshot(server)
+            .await
+            .expect("fake server ready");
+        let other = SessionKey::new(
+            server,
+            SessionId::try_new("ses_second").expect("fixture id"),
+        );
+        let mut app = App::new(None, None);
+        app.session = Some(other.clone());
+        app.opening = Some(other.clone());
+        app.complete_opened(
+            &mut service,
+            Completion::Opened {
+                session: session.clone(),
+                detail: None,
+                detail_error: None,
+                stored: Ok(super::StoredComposer {
+                    draft: None,
+                    submissions: Vec::new(),
+                }),
+                captured: super::ComposerCapture::new(session.clone(), 0, &String::new()),
+                awaiting: Vec::new(),
+            },
+        )
+        .await;
+        assert_eq!(
+            app.opening,
+            Some(other.clone()),
+            "a stale open must not hide the newer open still in flight"
+        );
+        app.complete_opened(
+            &mut service,
+            Completion::Opened {
+                session: other.clone(),
+                detail: None,
+                detail_error: None,
+                stored: Ok(super::StoredComposer {
+                    draft: None,
+                    submissions: Vec::new(),
+                }),
+                captured: super::ComposerCapture::new(other.clone(), 0, &String::new()),
+                awaiting: Vec::new(),
+            },
+        )
+        .await;
+        assert_eq!(app.opening, None, "the matching open clears the flag");
+        service.shutdown().await.expect("shut down fixture client");
+    }
+
+    #[tokio::test]
+    async fn a_failed_detail_subscription_surfaces_a_notice() {
+        let fake = FakeServer::start(FakeConfig::long(1))
+            .await
+            .expect("fake OpenCode");
+        let (_state, mut service, session) = connect_fake(&fake);
+        let server = session.server();
+        service
+            .ready_snapshot(server)
+            .await
+            .expect("fake server ready");
+        let mut app = App::new(None, None);
+        app.session = Some(session.clone());
+        app.opening = Some(session.clone());
+        app.complete_opened(
+            &mut service,
+            Completion::Opened {
+                session: session.clone(),
+                detail: None,
+                detail_error: Some("supervisor stopped".to_owned()),
+                stored: Ok(super::StoredComposer {
+                    draft: None,
+                    submissions: Vec::new(),
+                }),
+                captured: super::ComposerCapture::new(session.clone(), 0, &String::new()),
+                awaiting: Vec::new(),
+            },
+        )
+        .await;
+        assert!(
+            app.notice.text.contains("Session details unavailable"),
+            "notice: {:?}",
+            app.notice
+        );
+        assert!(
+            app.notice.text.contains("supervisor stopped"),
+            "notice: {:?}",
+            app.notice
+        );
+        service.shutdown().await.expect("shut down fixture client");
+    }
+
+    #[tokio::test]
+    async fn a_dead_guarded_task_releases_its_flag() {
+        let mut app = App::new(None, None);
+        let session = SessionKey::new(
+            ServerId::new(),
+            SessionId::try_new("ses_guard").expect("fixture id"),
+        );
+        // Each guard flag, released by a panicking task registered in
+        // the settling ledger the way the dispatch sites register it.
+        let cases: [(&str, super::SettlingKind, Option<SessionKey>); 4] = [
+            ("creating", super::SettlingKind::Creating, None),
+            ("queue", super::SettlingKind::Queue, None),
+            (
+                "interaction",
+                super::SettlingKind::Interaction,
+                Some(session.clone()),
+            ),
+            ("older", super::SettlingKind::LoadingOlder, None),
+        ];
+        for (name, kind, case_session) in cases {
+            app.creating = true;
+            app.queue_pending = true;
+            app.loading_older = true;
+            if let Some(case_session) = &case_session {
+                app.interaction_pending.insert(case_session.clone());
+            }
+            let mut effects: JoinSet<Completion> = JoinSet::new();
+            let task = effects.spawn(async move {
+                panic!("guarded dispatch died");
+                #[allow(unreachable_code)]
+                Completion::OlderLoaded {
+                    session: SessionKey::new(
+                        ServerId::new(),
+                        SessionId::try_new("ses_guard").expect("fixture id"),
+                    ),
+                    text: super::Notice::info(String::new()),
+                }
+            });
+            app.settling.insert(
+                task.id(),
+                super::Settling {
+                    session: case_session,
+                    kind,
+                },
+            );
+            let Some(Err(error)) = effects.join_next_with_id().await else {
+                panic!("the panicking task fails its join");
+            };
+            app.task_failed(error);
+            match name {
+                "creating" => assert!(!app.creating, "creating released"),
+                "queue" => assert!(!app.queue_pending, "queue_pending released"),
+                "interaction" => {
+                    assert!(
+                        !app.interaction_pending.contains(&session),
+                        "interaction_pending released"
+                    );
+                }
+                _ => assert!(!app.loading_older, "loading_older released"),
+            }
+            assert!(app.settling.is_empty(), "the failed task is forgotten");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_saved_background_draft_is_evicted_after_a_switch() {
+        let mut config = FakeConfig::long(1);
+        let mut second = config.sessions[0].clone();
+        second["id"] = serde_json::json!("ses_second");
+        second["title"] = serde_json::json!("Second session");
+        config.sessions.push(second);
+        let fake = FakeServer::start(config).await.expect("fake OpenCode");
+        let (_state, mut service, session) = connect_fake(&fake);
+        let server = session.server();
+        service
+            .ready_snapshot(server)
+            .await
+            .expect("fake server ready");
+        let other = SessionKey::new(
+            server,
+            SessionId::try_new("ses_second").expect("fixture id"),
+        );
+        let mut app = App::new(None, Some(service.storage()));
+        app.open(&mut service, session.clone())
+            .await
+            .expect("open fixture conversation");
+        app.edit(&mut service, |editor| {
+            editor.set_text("background draft".to_owned());
+            true
+        });
+        app.greetings.insert(session.clone(), "hello".to_owned());
+        let mut effects = JoinSet::new();
+        app.begin_open(&mut service, &mut effects, other.clone())
+            .await
+            .expect("begin open second");
+        while !effects.is_empty() {
+            match tokio::time::timeout(Duration::from_secs(5), effects.join_next()).await {
+                Ok(Some(Ok(completion))) => app.complete(&mut service, completion).await,
+                Ok(Some(Err(error))) => app.task_failed(error),
+                Ok(None) => break,
+                Err(_) => panic!("open effects settle"),
+            }
+        }
+        assert_eq!(app.session.as_ref(), Some(&other));
+        assert!(
+            !app.drafts.contains_key(&session),
+            "the saved background draft is evicted once storage owns it"
+        );
+        assert!(
+            !app.greetings.contains_key(&session),
+            "the background greeting is evicted with its draft"
+        );
+        service.shutdown().await.expect("shut down fixture client");
+    }
+
+    #[test]
+    fn the_daemon_pending_model_shows_when_no_local_choice_exists() {
+        let server = ServerId::new();
+        let session = SessionKey::new(
+            server,
+            SessionId::try_new("ses_pending").expect("fixture id"),
+        );
+        let daemon_pending = harness_api::ModelRef {
+            provider_id: "daemon".to_owned(),
+            id: "daemon-model".to_owned(),
+            variant: None,
+        };
+        let mut summary = pending_summary(&session, runtime::SessionActivity::Idle, None);
+        summary.pending_model = Some(daemon_pending.clone());
+        let mut app = App::new(None, None);
+        app.session = Some(session.clone());
+        app.snapshot = Some(pending_snapshot(
+            server,
+            identity::ConnectionEpoch::INITIAL,
+            vec![summary],
+        ));
+        assert_eq!(
+            app.effective_pending_model(&session),
+            Some(daemon_pending.clone()),
+            "the daemon-reported pending model is read"
+        );
+        let local = harness_api::ModelRef {
+            provider_id: "local".to_owned(),
+            id: "local-model".to_owned(),
+            variant: None,
+        };
+        app.pending_models.insert(session.clone(), local.clone());
+        assert_eq!(
+            app.effective_pending_model(&session),
+            Some(local),
+            "a local deferred choice outranks the daemon record"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_launch_server_selection_is_surfaced() {
+        let fake = FakeServer::start(FakeConfig::long(1))
+            .await
+            .expect("fake OpenCode");
+        let (_state, mut service, _session) = connect_fake(&fake);
+        let mut app = App::new(None, None);
+        super::select_launch_server(&mut app, &mut service, ServerId::new());
+        assert!(
+            app.notice
+                .text
+                .contains("Could not select the launch server"),
+            "notice: {:?}",
+            app.notice
+        );
+        service.shutdown().await.expect("shut down fixture client");
+    }
+
+    #[test]
+    fn a_failed_child_watch_disable_keeps_the_old_root() {
+        let root = SessionKey::new(
+            ServerId::new(),
+            SessionId::try_new("ses_root").expect("fixture id"),
+        );
+        let mut watched = Some(root.clone());
+        assert!(
+            !super::settle_child_watch_disable(
+                &mut watched,
+                &root,
+                Err("supervisor stopped".to_owned()),
+            ),
+            "a failed disable stops the caller from proceeding"
+        );
+        assert_eq!(
+            watched,
+            Some(root.clone()),
+            "the old root stays recorded for the next refresh"
+        );
+        assert!(
+            super::settle_child_watch_disable(&mut watched, &root, Ok(())),
+            "a successful disable lets the caller proceed"
+        );
+        assert_eq!(watched, None, "a successful disable clears the root");
     }
 
     #[tokio::test]
@@ -12221,6 +12788,10 @@ mod tests {
         )
         .await;
         drain_effects(&mut app, &mut service, &mut effects).await;
+        assert!(
+            !app.compaction_requests.contains(&session),
+            "a settled /compact with arguments clears the session's compaction guard"
+        );
         submit_text(&mut app, &mut service, &mut effects, "/compact --to").await;
         let state = fake.state();
         let state = state.lock().await;
