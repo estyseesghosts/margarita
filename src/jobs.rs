@@ -125,8 +125,15 @@ impl JobsView {
     /// again becomes stoppable. Selection is re-clamped afterwards.
     pub(crate) fn set_child_running(&mut self, child_session_id: &str, running: bool) {
         for job in &mut self.jobs {
-            if job.child_session_id.as_deref() == Some(child_session_id) {
-                job.status = if running { "running" } else { "completed" }.to_owned();
+            if job.child_session_id.as_deref() != Some(child_session_id) {
+                continue;
+            }
+            if running {
+                job.status = "running".to_owned();
+            } else if job.status == "running" {
+                // A finished child only leaves "running"; "error" and
+                // "cancelled" are terminal states and stay as the server set them.
+                job.status = "completed".to_owned();
             }
         }
         self.selected = if self.jobs.is_empty() {
@@ -486,6 +493,43 @@ mod tests {
             status: "completed".to_owned(),
             ..child
         }));
+    }
+
+    #[test]
+    fn a_finished_child_keeps_its_error_or_cancelled_status() {
+        let session = session(ServerId::new());
+        let child = |id: &str, status: &str| JobInfo {
+            kind: "subagent".to_owned(),
+            status: status.to_owned(),
+            child_session_id: Some(format!("ses_{id}")),
+            shell_id: None,
+            command: None,
+            ..job(id)
+        };
+        let mut view = JobsView::new();
+        view.update(
+            &session,
+            &JobsState::Confirmed(vec![
+                child("failed", "error"),
+                child("stopped", "cancelled"),
+                child("working", "running"),
+            ]),
+            &[],
+        );
+
+        view.set_child_running("ses_failed", false);
+        view.set_child_running("ses_stopped", false);
+        view.set_child_running("ses_working", false);
+
+        let status_of = |id: &str| {
+            view.jobs
+                .iter()
+                .find(|job| job.id == id)
+                .map(|job| job.status.clone())
+        };
+        assert_eq!(status_of("failed").as_deref(), Some("error"));
+        assert_eq!(status_of("stopped").as_deref(), Some("cancelled"));
+        assert_eq!(status_of("working").as_deref(), Some("completed"));
     }
 
     fn session(server: ServerId) -> SessionKey {
