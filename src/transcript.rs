@@ -273,51 +273,54 @@ impl Default for TranscriptView {
     }
 }
 
-/// A background-agent completion notice parsed from a System row's body.
-///
-/// OpenClient backends tag these entries with the description
-/// "background result", but the projector drops the description when it
-/// folds Synthetic/System entries into `ItemKind::System`, so the body
-/// shape is the only signal available here: the OpenCode
-/// `<background-result ...>` message and the Amaretto wake note
-/// "Background agent <name> (<sid>) finished ...".
+/// A background-agent completion notice: the typed identity is
+/// `MarkerKind::BackgroundResult` on the source item (the projector
+/// sets it from the "background result" description). Name and failure
+/// are display details still read from the body text.
 struct BackgroundNotice {
     name: Option<String>,
     failed: bool,
 }
 
-fn background_notice(body: &str) -> Option<BackgroundNotice> {
+fn background_notice(item: &TranscriptItem) -> Option<BackgroundNotice> {
+    if item.marker != Some(projection::MarkerKind::BackgroundResult) {
+        return None;
+    }
+    let lower = item.body.to_ascii_lowercase();
+    Some(BackgroundNotice {
+        name: notice_agent_name(&item.body),
+        failed: lower.contains("failed") || lower.contains("error"),
+    })
+}
+
+/// The agent name for a notice bullet, extracted only from unambiguous
+/// body shapes: the OpenCode `<background-result ...>` opening tag's
+/// explicit `agent="..."` attribute, or the Amaretto wake note
+/// "Background agent <name> (<sid>) finished|failed|error ...".
+fn notice_agent_name(body: &str) -> Option<String> {
     let trimmed = body.trim_start();
-    let lower = body.to_ascii_lowercase();
-    let failed = lower.contains("failed") || lower.contains("error");
     if trimmed.starts_with("<background-result") {
-        // The name comes only from an explicit agent="..." attribute on
-        // the opening tag; anything less certain falls back to unnamed.
         let tag_end = trimmed.find('>').unwrap_or(trimmed.len());
         let tag = &trimmed[..tag_end];
-        let name = tag
+        return tag
             .split("agent=\"")
             .nth(1)
             .and_then(|rest| rest.split('"').next())
             .filter(|name| !name.is_empty())
             .map(str::to_owned);
-        return Some(BackgroundNotice { name, failed });
     }
     let rest = trimmed.strip_prefix("Background agent ")?;
-    // Unambiguous name: "<name> (<sid>) finished|failed|error ...".
-    let name = rest.split_once(" (").and_then(|(name, after)| {
-        let (_, tail) = after.split_once(") ")?;
-        let outcome = tail.split_whitespace().next()?;
-        if !name.is_empty()
-            && !name.contains('\n')
-            && matches!(outcome, "finished" | "failed" | "error")
-        {
-            Some(name.to_owned())
-        } else {
-            None
-        }
-    });
-    Some(BackgroundNotice { name, failed })
+    let (name, after) = rest.split_once(" (")?;
+    let (_, tail) = after.split_once(") ")?;
+    let outcome = tail.split_whitespace().next()?;
+    if !name.is_empty()
+        && !name.contains('\n')
+        && matches!(outcome, "finished" | "failed" | "error")
+    {
+        Some(name.to_owned())
+    } else {
+        None
+    }
 }
 
 impl TranscriptView {
@@ -1421,11 +1424,9 @@ impl TranscriptView {
             .flatten();
         // Detailed mode hides protocol scaffolding, but a background
         // agent notice is conversation evidence: it stays visible.
-        // (Compact presentation never emits System rows at all.)
         if self.detailed
             && item.is_some_and(|item| {
-                is_noisy_detailed_row(item.kind)
-                    && !(item.kind == ItemKind::System && background_notice(&item.body).is_some())
+                is_noisy_detailed_row(item.kind) && background_notice(item).is_none()
             })
         {
             return Arc::from([]);
@@ -1681,10 +1682,8 @@ impl TranscriptView {
                     prose.text.len()
                 }
             }
-            Some(item)
-                if item.kind == ItemKind::System && background_notice(&item.body).is_some() =>
-            {
-                let notice = background_notice(&item.body).expect("guard parsed the notice");
+            Some(item) if background_notice(item).is_some() => {
+                let notice = background_notice(item).expect("guard parsed the notice");
                 let bullet_color = if notice.failed {
                     crate::theme::ERROR
                 } else {
@@ -4671,6 +4670,7 @@ line two"
     fn system_item(id: &str, body: &str) -> std::sync::Arc<TranscriptItem> {
         let mut value = Arc::try_unwrap(item(id, body)).expect("single owner");
         value.kind = ItemKind::System;
+        value.marker = Some(projection::MarkerKind::BackgroundResult);
         Arc::new(value)
     }
 
@@ -4745,13 +4745,11 @@ line two"
         assert_eq!(finished_rows, 5, "{text}");
     }
 
-    fn rendered_system(body: &str, width: u16) -> (Vec<LayoutLine>, String) {
-        // System rows only reach the painter in Detailed mode; Compact
-        // presentation drops them upstream.
+    fn rendered_system(body: &str, width: u16, detailed: bool) -> (Vec<LayoutLine>, String) {
         let key = session("ses_a");
         let full = conversation_items(key, vec![system_item("s1", body)]);
         let mut view = TranscriptView::new();
-        view.apply(Some(&full), true, &[]);
+        view.apply(Some(&full), detailed, &[]);
         let lines: Vec<LayoutLine> = view.row_lines(0, width).iter().cloned().collect();
         let text = rendered(&lines);
         (lines, text)
@@ -4761,7 +4759,7 @@ line two"
     fn opencode_background_result_renders_bullet_and_dim_prose_intact() {
         let body =
             "<background-result kind=\"subagent\" id=\"b1\">agent answer text</background-result>";
-        let (lines, text) = rendered_system(body, 100);
+        let (lines, text) = rendered_system(body, 100, true);
         assert!(text.contains("● Agent finished"), "{text}");
         assert!(text.contains(body), "prose intact: {text}");
         let bullet = lines
@@ -4782,7 +4780,7 @@ line two"
     fn amaretto_wake_note_names_the_agent() {
         let body = "Background agent Explore (child-9) finished (done). \
                     Read its answer with agent_result id child-9.";
-        let (lines, text) = rendered_system(body, 160);
+        let (lines, text) = rendered_system(body, 160, true);
         assert!(text.contains("● Agent Explore finished"), "{text}");
         assert!(text.contains("agent_result id child-9"), "{text}");
         let bullet = lines
@@ -4795,7 +4793,7 @@ line two"
     #[test]
     fn failure_notice_paints_a_red_bullet_with_white_text() {
         let body = "Background agent Explore (child-9) finished (failed). error: boom";
-        let (lines, text) = rendered_system(body, 120);
+        let (lines, text) = rendered_system(body, 120, true);
         assert!(text.contains("● Agent Explore finished"), "{text}");
         let bullet = lines
             .iter()
@@ -4808,6 +4806,26 @@ line two"
             "title text never takes the error color: {text}"
         );
         assert!(text.contains("error: boom"), "{text}");
+    }
+
+    #[test]
+    fn background_notice_paints_in_compact_mode() {
+        let body = "Background agent Explore (child-9) finished (done). \
+                    Read its answer with agent_result id child-9.";
+        let (lines, text) = rendered_system(body, 160, false);
+        assert!(text.contains("● Agent Explore finished"), "{text}");
+        assert!(text.contains("agent_result id child-9"), "{text}");
+        let bullet = lines
+            .iter()
+            .find(|line| line_text(line).contains("Agent Explore finished"))
+            .expect("bullet line");
+        assert_eq!(bullet.spans[0].style.fg, Some(crate::theme::SUCCESS));
+        assert_eq!(bullet.spans[1].style.fg, Some(crate::theme::TEXT));
+        let prose = lines
+            .iter()
+            .find(|line| line_text(line).contains("Background agent Explore"))
+            .expect("prose line");
+        assert_eq!(prose.spans[0].style.fg, Some(crate::theme::DIM));
     }
 
     #[test]
