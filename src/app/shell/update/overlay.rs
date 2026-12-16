@@ -483,7 +483,16 @@ impl App {
             };
         }
         if matches!(self.screen.route, Route::Queue) {
-            return self.queue_key(service, effects, key);
+            return super::super::queue::queue_key(
+                &mut self.screen,
+                &self.conversation,
+                &mut self.queue,
+                &mut self.dispatches,
+                &mut self.notice,
+                service,
+                effects,
+                key,
+            );
         }
         if matches!(self.screen.route, Route::Review(_)) {
             return review_key(

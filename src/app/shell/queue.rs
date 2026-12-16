@@ -24,6 +24,10 @@ use super::super::dispatches::Settling;
 use super::super::dispatches::SettlingKind;
 use super::App;
 use super::Route;
+use crate::app::conversation::Conversation;
+use crate::app::dispatches::Dispatches;
+use crate::app::notice::Notice;
+use crate::app::screen::Screen;
 /// The queue overlay's reader state.
 ///
 /// The selection always names a row of the projection last shown, a
@@ -100,6 +104,280 @@ use crate::queues::QueueIdentity;
 use crate::queues::QueueProjection;
 use crate::service::ClientService;
 
+#[allow(clippy::too_many_arguments)]
+pub(in crate::app::shell) fn queue_key(
+    screen: &mut Screen,
+    conversation: &Conversation,
+    queue: &mut Queue,
+    dispatches: &mut Dispatches,
+    notice: &mut Notice,
+    service: &mut ClientService,
+    effects: &mut Effects,
+    key: KeyEvent,
+) -> Result<()> {
+    if key.code == KeyCode::Esc {
+        if queue.take_confirmation().is_none() {
+            screen.close_overlay();
+        }
+        return Ok(());
+    }
+    let Some(session) = conversation.session.clone() else {
+        return Ok(());
+    };
+    let Some(snapshot) = service.snapshot(session.server()) else {
+        return Ok(());
+    };
+    let Some(projection) = QueueProjection::for_session(&snapshot, &session) else {
+        return Ok(());
+    };
+    if !App::queue_visible(conversation, &snapshot, &projection) {
+        screen.close_overlay();
+        *notice = Notice::error(
+            "Queue is not available on this harness · this harness does not support the action"
+                .to_owned(),
+        );
+        return Ok(());
+    }
+    if queue.confirmation().is_none() && matches!(key.code, KeyCode::Up | KeyCode::Down) {
+        let current = queue
+            .selection()
+            .and_then(|identity| projection.index_of(identity));
+        let index = match (key.code, current) {
+            (KeyCode::Up, Some(index)) => index.saturating_sub(1),
+            (KeyCode::Down, Some(index)) => {
+                (index + 1).min(projection.entries.len().saturating_sub(1))
+            }
+            _ => 0,
+        };
+        queue.select(
+            projection
+                .entries
+                .get(index)
+                .map(|entry| entry.identity.clone()),
+        );
+        return Ok(());
+    }
+    if queue.pending() || key.kind != KeyEventKind::Press {
+        return Ok(());
+    }
+    if let Some(identity) = queue.confirmation().cloned() {
+        if key.code != KeyCode::Char('y') {
+            return Ok(());
+        }
+        queue.confirm(None);
+        return dispatch_remove(
+            queue,
+            dispatches,
+            service,
+            effects,
+            session,
+            &snapshot,
+            &projection,
+            &identity,
+        );
+    }
+    let Some(identity) = queue.selection().cloned() else {
+        return Ok(());
+    };
+    let Some(entry) = projection.get(&identity) else {
+        anyhow::bail!("the selected prompt is no longer pending");
+    };
+    match key.code {
+        KeyCode::Char('x') if entry.actions.remove => {
+            queue.confirm(Some(identity));
+            Ok(())
+        }
+        KeyCode::Char('s') if entry.actions.steer => {
+            let QueueIdentity::Server(inbox_id) = &identity else {
+                return Ok(());
+            };
+            let mutation = QueueMutation::SetDelivery {
+                inbox_id: inbox_id.clone(),
+                delivery: Delivery::Steer,
+            };
+            dispatch_server(
+                queue, dispatches, service, effects, session, &snapshot, mutation, None,
+            )
+        }
+        KeyCode::Char('s')
+            if projection.authority == Some(QueueAuthority::Local)
+                && projection.paused.is_some() =>
+        {
+            dispatch_local(
+                queue,
+                dispatches,
+                service,
+                effects,
+                session,
+                &snapshot,
+                QueueRequest::Resume,
+            )
+        }
+        _ => Ok(()),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dispatch_remove(
+    queue: &mut Queue,
+    dispatches: &mut Dispatches,
+    service: &mut ClientService,
+    effects: &mut Effects,
+    session: SessionKey,
+    snapshot: &ServerSnapshot,
+    projection: &QueueProjection,
+    identity: &QueueIdentity,
+) -> Result<()> {
+    let Some(entry) = projection.get(identity) else {
+        anyhow::bail!("the selected prompt is no longer pending");
+    };
+    anyhow::ensure!(
+        entry.actions.remove,
+        "the selected prompt can no longer be removed"
+    );
+    match identity {
+        QueueIdentity::Server(inbox_id) => {
+            let mutation = QueueMutation::Cancel {
+                inbox_id: inbox_id.clone(),
+            };
+            dispatch_server(
+                queue, dispatches, service, effects, session, snapshot, mutation, None,
+            )
+        }
+        QueueIdentity::Local { id, revision } => dispatch_local(
+            queue,
+            dispatches,
+            service,
+            effects,
+            session,
+            snapshot,
+            QueueRequest::Remove {
+                id: *id,
+                revision: *revision,
+            },
+        ),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dispatch_server(
+    queue: &mut Queue,
+    dispatches: &mut Dispatches,
+    service: &mut ClientService,
+    effects: &mut Effects,
+    session: SessionKey,
+    snapshot: &ServerSnapshot,
+    mutation: QueueMutation,
+    recalled: Option<String>,
+) -> Result<()> {
+    let inbox = &snapshot.inbox;
+    let id = match &mutation {
+        QueueMutation::SetDelivery { inbox_id, .. } | QueueMutation::Cancel { inbox_id } => {
+            inbox_id
+        }
+    };
+    anyhow::ensure!(
+        snapshot.status == ConnectionStatus::Ready,
+        "the harness is not connected"
+    );
+    let selected =
+        client_core::resolve_selected_item(Some(id.as_str()), inbox, |item| item.id.as_str())
+            .context("the selected item is no longer pending")?;
+    anyhow::ensure!(
+        &selected.session_id == session.session(),
+        "the selected prompt belongs to a different session"
+    );
+    let prepared = service
+        .coordinator_mut()
+        .prepare_queue_mutation(&session, mutation)?;
+    queue.set_pending(true);
+    let task = effects.queue_server_mutation(prepared, session, recalled);
+    dispatches.track(
+        task.id(),
+        Settling {
+            session: None,
+            kind: SettlingKind::Queue,
+        },
+    );
+    Ok(())
+}
+
+fn dispatch_local(
+    queue: &mut Queue,
+    dispatches: &mut Dispatches,
+    service: &mut ClientService,
+    effects: &mut Effects,
+    session: SessionKey,
+    snapshot: &ServerSnapshot,
+    request: QueueRequest,
+) -> Result<()> {
+    anyhow::ensure!(
+        snapshot.status == ConnectionStatus::Ready,
+        "the harness is not connected"
+    );
+    let target = snapshot
+        .active
+        .as_ref()
+        .filter(|active| active.key == session)
+        .map(|active| active.target.clone())
+        .context("the local queue belongs to a different session")?;
+    let handle = service
+        .coordinator()
+        .servers()
+        .handle(session.server())
+        .cloned()
+        .context("the harness is not attached")?;
+    queue.set_pending(true);
+    let task = effects.queue_local_mutation(handle, target, request, session);
+    dispatches.track(
+        task.id(),
+        Settling {
+            session: None,
+            kind: SettlingKind::Queue,
+        },
+    );
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dispatch_local_recall(
+    queue: &mut Queue,
+    dispatches: &mut Dispatches,
+    service: &mut ClientService,
+    effects: &mut Effects,
+    session: SessionKey,
+    snapshot: &ServerSnapshot,
+    id: u64,
+    revision: u64,
+) -> Result<()> {
+    anyhow::ensure!(
+        snapshot.status == ConnectionStatus::Ready,
+        "the harness is not connected"
+    );
+    let target = snapshot
+        .active
+        .as_ref()
+        .filter(|active| active.key == session)
+        .map(|active| active.target.clone())
+        .context("the local queue belongs to a different session")?;
+    let handle = service
+        .coordinator()
+        .servers()
+        .handle(session.server())
+        .cloned()
+        .context("the harness is not attached")?;
+    queue.set_pending(true);
+    let task = effects.queue_local_recall(handle, target, id, revision, session);
+    dispatches.track(
+        task.id(),
+        Settling {
+            session: None,
+            kind: SettlingKind::Queue,
+        },
+    );
+    Ok(())
+}
+
 impl App {
     /// Whether a queue projection may be shown for this snapshot.
     ///
@@ -123,13 +401,16 @@ impl App {
     /// snapshot and in the visible one the reader acted on. The second
     /// check keeps a hidden queue unactionable through keys or mouse
     /// even between refreshes.
-    fn queue_visible(&self, snapshot: &ServerSnapshot, projection: &QueueProjection) -> bool {
-        Self::queue_shown(snapshot, projection)
-            && self
-                .conversation
+    fn queue_visible(
+        conversation: &Conversation,
+        snapshot: &ServerSnapshot,
+        projection: &QueueProjection,
+    ) -> bool {
+        App::queue_shown(snapshot, projection)
+            && conversation
                 .snapshot
                 .as_ref()
-                .is_some_and(|visible| Self::queue_shown(visible, projection))
+                .is_some_and(|visible| App::queue_shown(visible, projection))
     }
 
     pub(super) fn open_queue(&mut self) {
@@ -163,102 +444,6 @@ impl App {
         QueueProjection::for_session(snapshot, &session).map(|projection| (session, projection))
     }
 
-    pub(super) fn queue_key(
-        &mut self,
-        service: &mut ClientService,
-        effects: &mut Effects,
-        key: KeyEvent,
-    ) -> Result<()> {
-        if key.code == KeyCode::Esc {
-            if self.queue.take_confirmation().is_none() {
-                self.screen.close_overlay();
-            }
-            return Ok(());
-        }
-        let Some(session) = self.conversation.session.clone() else {
-            return Ok(());
-        };
-        let Some(snapshot) = service.snapshot(session.server()) else {
-            return Ok(());
-        };
-        let Some(projection) = QueueProjection::for_session(&snapshot, &session) else {
-            return Ok(());
-        };
-        if !self.queue_visible(&snapshot, &projection) {
-            self.screen.close_overlay();
-            self.notice_error(
-                "Queue is not available on this harness · this harness does not support the action",
-            );
-            return Ok(());
-        }
-        if self.queue.confirmation().is_none() && matches!(key.code, KeyCode::Up | KeyCode::Down) {
-            let current = self
-                .queue
-                .selection()
-                .and_then(|identity| projection.index_of(identity));
-            let index = match (key.code, current) {
-                (KeyCode::Up, Some(index)) => index.saturating_sub(1),
-                (KeyCode::Down, Some(index)) => {
-                    (index + 1).min(projection.entries.len().saturating_sub(1))
-                }
-                _ => 0,
-            };
-            self.queue.select(
-                projection
-                    .entries
-                    .get(index)
-                    .map(|entry| entry.identity.clone()),
-            );
-            return Ok(());
-        }
-        if self.queue.pending() || key.kind != KeyEventKind::Press {
-            return Ok(());
-        }
-        if let Some(identity) = self.queue.confirmation().cloned() {
-            if key.code != KeyCode::Char('y') {
-                return Ok(());
-            }
-            self.queue.confirm(None);
-            return self.dispatch_remove(
-                service,
-                effects,
-                session,
-                &snapshot,
-                &projection,
-                &identity,
-            );
-        }
-        let Some(identity) = self.queue.selection().cloned() else {
-            return Ok(());
-        };
-        let Some(entry) = projection.get(&identity) else {
-            anyhow::bail!("the selected prompt is no longer pending");
-        };
-        match key.code {
-            KeyCode::Char('x') if entry.actions.remove => {
-                self.queue.confirm(Some(identity));
-                Ok(())
-            }
-            KeyCode::Char('s') if entry.actions.steer => {
-                let QueueIdentity::Server(inbox_id) = &identity else {
-                    return Ok(());
-                };
-                let mutation = QueueMutation::SetDelivery {
-                    inbox_id: inbox_id.clone(),
-                    delivery: Delivery::Steer,
-                };
-                self.dispatch_server(service, effects, session, &snapshot, mutation, None)
-            }
-            KeyCode::Char('s')
-                if projection.authority == Some(QueueAuthority::Local)
-                    && projection.paused.is_some() =>
-            {
-                self.dispatch_local(service, effects, session, &snapshot, QueueRequest::Resume)
-            }
-            _ => Ok(()),
-        }
-    }
-
     /// Reference `promoteNextQueued`: the steer keys on an empty composer send
     /// the oldest prompt still waiting in the queue now. Returns whether there
     /// was one, so the caller can fall back to steering the composer.
@@ -273,7 +458,7 @@ impl App {
         let Some(projection) = QueueProjection::for_session(&snapshot, &session) else {
             return Ok(false);
         };
-        if !self.queue_visible(&snapshot, &projection) {
+        if !Self::queue_visible(&self.conversation, &snapshot, &projection) {
             return Ok(false);
         }
         let Some(next) = projection.next() else {
@@ -288,7 +473,16 @@ impl App {
                     inbox_id: inbox_id.clone(),
                     delivery: Delivery::Steer,
                 };
-                self.dispatch_server(service, effects, session, &snapshot, mutation, None)?;
+                dispatch_server(
+                    &mut self.queue,
+                    &mut self.dispatches,
+                    service,
+                    effects,
+                    session,
+                    &snapshot,
+                    mutation,
+                    None,
+                )?;
             }
             QueueIdentity::Local { .. } => {
                 // Only a paused local queue has an action here. Anything else
@@ -297,7 +491,15 @@ impl App {
                 if projection.paused.is_none() {
                     return Ok(false);
                 }
-                self.dispatch_local(service, effects, session, &snapshot, QueueRequest::Resume)?;
+                dispatch_local(
+                    &mut self.queue,
+                    &mut self.dispatches,
+                    service,
+                    effects,
+                    session,
+                    &snapshot,
+                    QueueRequest::Resume,
+                )?;
             }
         }
         Ok(true)
@@ -319,7 +521,7 @@ impl App {
         let Some(projection) = QueueProjection::for_session(&snapshot, &session) else {
             return Ok(false);
         };
-        if !self.queue_visible(&snapshot, &projection) {
+        if !Self::queue_visible(&self.conversation, &snapshot, &projection) {
             return Ok(false);
         }
         let Some(entry) = projection
@@ -335,14 +537,32 @@ impl App {
         }
         match &entry.identity {
             QueueIdentity::Local { id, revision } => {
-                self.dispatch_local_recall(service, effects, session, &snapshot, *id, *revision)?;
+                dispatch_local_recall(
+                    &mut self.queue,
+                    &mut self.dispatches,
+                    service,
+                    effects,
+                    session,
+                    &snapshot,
+                    *id,
+                    *revision,
+                )?;
             }
             QueueIdentity::Server(inbox_id) => {
                 let text = entry.text.clone();
                 let mutation = QueueMutation::Cancel {
                     inbox_id: inbox_id.clone(),
                 };
-                self.dispatch_server(service, effects, session, &snapshot, mutation, Some(text))?;
+                dispatch_server(
+                    &mut self.queue,
+                    &mut self.dispatches,
+                    service,
+                    effects,
+                    session,
+                    &snapshot,
+                    mutation,
+                    Some(text),
+                )?;
             }
         }
         Ok(true)
@@ -353,160 +573,26 @@ impl App {
         let snapshot = service.snapshot(session.server())?;
         Some((session, snapshot))
     }
+}
 
-    /// Removes one entry the projection said was removable.
-    fn dispatch_remove(
+#[cfg(test)]
+impl App {
+    /// Test shim for the queue key handler, used by the app test modules.
+    pub(super) fn queue_key(
         &mut self,
         service: &mut ClientService,
         effects: &mut Effects,
-        session: SessionKey,
-        snapshot: &ServerSnapshot,
-        projection: &QueueProjection,
-        identity: &QueueIdentity,
+        key: KeyEvent,
     ) -> Result<()> {
-        let Some(entry) = projection.get(identity) else {
-            anyhow::bail!("the selected prompt is no longer pending");
-        };
-        anyhow::ensure!(
-            entry.actions.remove,
-            "the selected prompt can no longer be removed"
-        );
-        match identity {
-            QueueIdentity::Server(inbox_id) => {
-                let mutation = QueueMutation::Cancel {
-                    inbox_id: inbox_id.clone(),
-                };
-                self.dispatch_server(service, effects, session, snapshot, mutation, None)
-            }
-            QueueIdentity::Local { id, revision } => self.dispatch_local(
-                service,
-                effects,
-                session,
-                snapshot,
-                QueueRequest::Remove {
-                    id: *id,
-                    revision: *revision,
-                },
-            ),
-        }
-    }
-
-    /// Sends one server-inbox mutation. `recalled` carries the text of a
-    /// cancelled prompt that goes back into the composer when the cancel
-    /// succeeds.
-    fn dispatch_server(
-        &mut self,
-        service: &mut ClientService,
-        effects: &mut Effects,
-        session: SessionKey,
-        snapshot: &ServerSnapshot,
-        mutation: QueueMutation,
-        recalled: Option<String>,
-    ) -> Result<()> {
-        let inbox = &snapshot.inbox;
-        let id = match &mutation {
-            QueueMutation::SetDelivery { inbox_id, .. } | QueueMutation::Cancel { inbox_id } => {
-                inbox_id
-            }
-        };
-        anyhow::ensure!(
-            snapshot.status == ConnectionStatus::Ready,
-            "the harness is not connected"
-        );
-        let selected =
-            client_core::resolve_selected_item(Some(id.as_str()), inbox, |item| item.id.as_str())
-                .context("the selected item is no longer pending")?;
-        anyhow::ensure!(
-            &selected.session_id == session.session(),
-            "the selected prompt belongs to a different session"
-        );
-        let prepared = service
-            .coordinator_mut()
-            .prepare_queue_mutation(&session, mutation)?;
-        self.queue.set_pending(true);
-        let task = effects.queue_server_mutation(prepared, session, recalled);
-        self.dispatches.track(
-            task.id(),
-            Settling {
-                session: None,
-                kind: SettlingKind::Queue,
-            },
-        );
-        Ok(())
-    }
-
-    /// Sends one operation to the durable local queue.
-    fn dispatch_local(
-        &mut self,
-        service: &mut ClientService,
-        effects: &mut Effects,
-        session: SessionKey,
-        snapshot: &ServerSnapshot,
-        request: QueueRequest,
-    ) -> Result<()> {
-        anyhow::ensure!(
-            snapshot.status == ConnectionStatus::Ready,
-            "the harness is not connected"
-        );
-        let target = snapshot
-            .active
-            .as_ref()
-            .filter(|active| active.key == session)
-            .map(|active| active.target.clone())
-            .context("the local queue belongs to a different session")?;
-        let handle = service
-            .coordinator()
-            .servers()
-            .handle(session.server())
-            .cloned()
-            .context("the harness is not attached")?;
-        self.queue.set_pending(true);
-        let task = effects.queue_local_mutation(handle, target, request, session);
-        self.dispatches.track(
-            task.id(),
-            Settling {
-                session: None,
-                kind: SettlingKind::Queue,
-            },
-        );
-        Ok(())
-    }
-
-    /// Recalls one undispatched local entry into this reader's durable draft.
-    fn dispatch_local_recall(
-        &mut self,
-        service: &mut ClientService,
-        effects: &mut Effects,
-        session: SessionKey,
-        snapshot: &ServerSnapshot,
-        id: u64,
-        revision: u64,
-    ) -> Result<()> {
-        anyhow::ensure!(
-            snapshot.status == ConnectionStatus::Ready,
-            "the harness is not connected"
-        );
-        let target = snapshot
-            .active
-            .as_ref()
-            .filter(|active| active.key == session)
-            .map(|active| active.target.clone())
-            .context("the local queue belongs to a different session")?;
-        let handle = service
-            .coordinator()
-            .servers()
-            .handle(session.server())
-            .cloned()
-            .context("the harness is not attached")?;
-        self.queue.set_pending(true);
-        let task = effects.queue_local_recall(handle, target, id, revision, session);
-        self.dispatches.track(
-            task.id(),
-            Settling {
-                session: None,
-                kind: SettlingKind::Queue,
-            },
-        );
-        Ok(())
+        queue_key(
+            &mut self.screen,
+            &self.conversation,
+            &mut self.queue,
+            &mut self.dispatches,
+            &mut self.notice,
+            service,
+            effects,
+            key,
+        )
     }
 }
