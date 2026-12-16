@@ -56,18 +56,23 @@ impl App {
                 // The captured session owns the recalled text even when the
                 // reader has since switched routes or conversations.
                 if let Some(recalled) = recalled {
-                    self.edit_session(service, &session, |editor| {
-                        // A draft typed while the cancel ran is kept; the
-                        // recalled prompt follows it rather than replacing
-                        // it.
-                        let joined = if editor.text().is_empty() {
-                            recalled
-                        } else {
-                            format!("{}\n{recalled}", editor.text())
-                        };
-                        editor.set_text(joined);
-                        true
-                    });
+                    self.composer.edit_session(
+                        service,
+                        &mut self.persistence,
+                        &session,
+                        |editor| {
+                            // A draft typed while the cancel ran is kept; the
+                            // recalled prompt follows it rather than replacing
+                            // it.
+                            let joined = if editor.text().is_empty() {
+                                recalled
+                            } else {
+                                format!("{}\n{recalled}", editor.text())
+                            };
+                            editor.set_text(joined);
+                            true
+                        },
+                    );
                 }
                 if self.conversation.session.as_ref() == Some(&session) {
                     self.notice = text;

@@ -22,7 +22,6 @@ use crate::service::ClientService;
 use super::super::paste_placeholder;
 use super::super::App;
 use super::super::PASTE_COLLAPSE_CHARS;
-use identity::SessionKey;
 
 impl App {
     /// Handles a key for the conversation: the composer first, then
@@ -39,12 +38,22 @@ impl App {
         }
         match key.code {
             KeyCode::Enter if modifiers.contains(KeyModifiers::SHIFT) => {
-                self.edit(service, |editor| editor.insert("\n"));
+                self.composer.edit(
+                    self.conversation.session.as_ref(),
+                    service,
+                    &mut self.persistence,
+                    |editor| editor.insert("\n"),
+                );
             }
             // Ctrl+J is the LF key most terminals send distinctly on every
             // platform, including where Shift+Enter is indistinguishable.
             KeyCode::Char('j') if modifiers == KeyModifiers::CONTROL => {
-                self.edit(service, |editor| editor.insert("\n"));
+                self.composer.edit(
+                    self.conversation.session.as_ref(),
+                    service,
+                    &mut self.persistence,
+                    |editor| editor.insert("\n"),
+                );
             }
             // An empty prompt gives Enter to the selected item. Space is
             // never swallowed: it is the first character of a prompt.
@@ -68,10 +77,15 @@ impl App {
                         .composer
                         .draft_ends_with_backslash(self.conversation.session.as_ref()) =>
             {
-                self.edit(service, |editor| {
-                    editor.backspace();
-                    editor.insert("\n")
-                });
+                self.composer.edit(
+                    self.conversation.session.as_ref(),
+                    service,
+                    &mut self.persistence,
+                    |editor| {
+                        editor.backspace();
+                        editor.insert("\n")
+                    },
+                );
             }
             KeyCode::Enter => self.submit(service, effects, false).await?,
             KeyCode::Char('f') if modifiers.contains(KeyModifiers::CONTROL) => {
@@ -113,10 +127,15 @@ impl App {
                         .is_some_and(|at| at.elapsed() <= Duration::from_millis(800));
                     if armed {
                         self.composer.esc_armed = None;
-                        self.edit(service, |editor| {
-                            editor.set_text(String::new());
-                            true
-                        });
+                        self.composer.edit(
+                            self.conversation.session.as_ref(),
+                            service,
+                            &mut self.persistence,
+                            |editor| {
+                                editor.set_text(String::new());
+                                true
+                            },
+                        );
                     } else {
                         self.composer.esc_armed = Some(Instant::now());
                         self.notice_info("Esc again to clear the draft");
@@ -312,49 +331,103 @@ impl App {
                 self.conversation.transcript.jump_to_tail()
             }
             KeyCode::Char('a') if modifiers == KeyModifiers::CONTROL => {
-                self.move_cursor(Editor::home);
+                self.composer
+                    .move_cursor(self.conversation.session.as_ref(), Editor::home);
             }
             KeyCode::Char('e') if modifiers == KeyModifiers::CONTROL => {
-                self.move_cursor(Editor::end);
+                self.composer
+                    .move_cursor(self.conversation.session.as_ref(), Editor::end);
             }
             KeyCode::Char('k') if modifiers == KeyModifiers::CONTROL => {
-                self.edit(service, Editor::kill_to_line_end);
+                self.composer.edit(
+                    self.conversation.session.as_ref(),
+                    service,
+                    &mut self.persistence,
+                    Editor::kill_to_line_end,
+                );
             }
             KeyCode::Char('u') if modifiers == KeyModifiers::CONTROL => {
-                self.edit(service, Editor::kill_to_line_start);
+                self.composer.edit(
+                    self.conversation.session.as_ref(),
+                    service,
+                    &mut self.persistence,
+                    Editor::kill_to_line_start,
+                );
             }
             KeyCode::Char('w') if modifiers == KeyModifiers::CONTROL => {
-                self.edit(service, Editor::delete_word_before);
+                self.composer.edit(
+                    self.conversation.session.as_ref(),
+                    service,
+                    &mut self.persistence,
+                    Editor::delete_word_before,
+                );
             }
             KeyCode::Backspace
                 if modifiers.contains(KeyModifiers::ALT) || modifiers == KeyModifiers::CONTROL =>
             {
-                self.edit(service, Editor::delete_word_before);
+                self.composer.edit(
+                    self.conversation.session.as_ref(),
+                    service,
+                    &mut self.persistence,
+                    Editor::delete_word_before,
+                );
             }
             KeyCode::Char('d') if modifiers.contains(KeyModifiers::ALT) => {
-                self.edit(service, Editor::delete_word_after);
+                self.composer.edit(
+                    self.conversation.session.as_ref(),
+                    service,
+                    &mut self.persistence,
+                    Editor::delete_word_after,
+                );
             }
             KeyCode::Delete if modifiers == KeyModifiers::CONTROL => {
-                self.edit(service, Editor::delete_word_after);
+                self.composer.edit(
+                    self.conversation.session.as_ref(),
+                    service,
+                    &mut self.persistence,
+                    Editor::delete_word_after,
+                );
             }
             KeyCode::Char('b') if modifiers.contains(KeyModifiers::ALT) => {
-                self.move_cursor(Editor::move_word_left);
+                self.composer
+                    .move_cursor(self.conversation.session.as_ref(), Editor::move_word_left);
             }
             KeyCode::Char('f') if modifiers.contains(KeyModifiers::ALT) => {
-                self.move_cursor(Editor::move_word_right);
+                self.composer
+                    .move_cursor(self.conversation.session.as_ref(), Editor::move_word_right);
             }
             KeyCode::Left if modifiers.contains(KeyModifiers::CONTROL) => {
-                self.move_cursor(Editor::move_word_left);
+                self.composer
+                    .move_cursor(self.conversation.session.as_ref(), Editor::move_word_left);
             }
             KeyCode::Right if modifiers.contains(KeyModifiers::CONTROL) => {
-                self.move_cursor(Editor::move_word_right);
+                self.composer
+                    .move_cursor(self.conversation.session.as_ref(), Editor::move_word_right);
             }
-            KeyCode::Left => self.move_cursor(Editor::move_left),
-            KeyCode::Right => self.move_cursor(Editor::move_right),
-            KeyCode::Home => self.move_cursor(Editor::home),
-            KeyCode::End => self.move_cursor(Editor::end),
-            KeyCode::Backspace => self.edit(service, Editor::backspace),
-            KeyCode::Delete => self.edit(service, Editor::delete),
+            KeyCode::Left => self
+                .composer
+                .move_cursor(self.conversation.session.as_ref(), Editor::move_left),
+            KeyCode::Right => self
+                .composer
+                .move_cursor(self.conversation.session.as_ref(), Editor::move_right),
+            KeyCode::Home => self
+                .composer
+                .move_cursor(self.conversation.session.as_ref(), Editor::home),
+            KeyCode::End => self
+                .composer
+                .move_cursor(self.conversation.session.as_ref(), Editor::end),
+            KeyCode::Backspace => self.composer.edit(
+                self.conversation.session.as_ref(),
+                service,
+                &mut self.persistence,
+                Editor::backspace,
+            ),
+            KeyCode::Delete => self.composer.edit(
+                self.conversation.session.as_ref(),
+                service,
+                &mut self.persistence,
+                Editor::delete,
+            ),
             KeyCode::Char('[' | ']')
                 if modifiers.is_empty()
                     && self
@@ -377,7 +450,12 @@ impl App {
                     && !modifiers.intersects(KeyModifiers::ALT | KeyModifiers::CONTROL) =>
             {
                 self.conversation.transcript.clear_focus();
-                self.edit(service, |editor| editor.insert(ch.encode_utf8(&mut [0; 4])));
+                self.composer.edit(
+                    self.conversation.session.as_ref(),
+                    service,
+                    &mut self.persistence,
+                    |editor| editor.insert(ch.encode_utf8(&mut [0; 4])),
+                );
             }
             _ => {}
         }
@@ -450,63 +528,23 @@ impl App {
                 let insert = item.insert.clone();
                 let caret = item.cursor;
                 self.composer.completion_index = 0;
-                self.edit(service, |editor| {
-                    *editor = Editor::new();
-                    editor.insert(&insert);
-                    editor.set_cursor(caret);
-                    true
-                });
+                self.composer.edit(
+                    self.conversation.session.as_ref(),
+                    service,
+                    &mut self.persistence,
+                    |editor| {
+                        *editor = Editor::new();
+                        editor.insert(&insert);
+                        editor.set_cursor(caret);
+                        true
+                    },
+                );
             }
             _ => return false,
         }
         true
     }
-    pub(in crate::app::shell) fn edit(
-        &mut self,
-        service: &mut ClientService,
-        edit: impl FnOnce(&mut Editor) -> bool,
-    ) {
-        let Some(session) = self.conversation.session.clone() else {
-            return;
-        };
-        self.edit_session(service, &session, edit);
-    }
-    pub(in crate::app::shell) fn edit_session(
-        &mut self,
-        service: &mut ClientService,
-        session: &SessionKey,
-        edit: impl FnOnce(&mut Editor) -> bool,
-    ) {
-        let emptied = if let Some(draft) = self.composer.drafts.get_mut(session) {
-            if edit(&mut draft.editor) {
-                draft.history = None;
-                draft.revision = draft.revision.wrapping_add(1);
-                service.coordinator_mut().drafts_mut().edited(session);
-                draft.editor.text().is_empty()
-            } else {
-                return;
-            }
-        } else {
-            return;
-        };
-        if emptied {
-            if let Some(draft) = self.composer.drafts.get_mut(session) {
-                draft.pastes.clear();
-                draft.next_paste = 1;
-            }
-        }
-        self.persistence.schedule(session.clone());
-    }
-    pub(in crate::app::shell) fn move_cursor(&mut self, action: impl FnOnce(&mut Editor) -> bool) {
-        if let Some(draft) = self
-            .conversation
-            .session
-            .as_ref()
-            .and_then(|session| self.composer.drafts.get_mut(session))
-        {
-            action(&mut draft.editor);
-        }
-    }
+
     /// Asks the server for files matching the `@reference` being typed,
     /// once per query, as Sandcat desktop does.
     pub(in crate::app::shell) fn request_mention_files(
@@ -581,11 +619,21 @@ impl App {
                             draft.pastes.insert(number, text.clone());
                             paste_placeholder(number, chars)
                         };
-                        self.edit_session(service, &session, |editor| editor.insert(&placeholder));
+                        self.composer.edit_session(
+                            service,
+                            &mut self.persistence,
+                            &session,
+                            |editor| editor.insert(&placeholder),
+                        );
                         return;
                     }
                 }
-                self.edit(service, |editor| editor.insert(&text));
+                self.composer.edit(
+                    self.conversation.session.as_ref(),
+                    service,
+                    &mut self.persistence,
+                    |editor| editor.insert(&text),
+                );
             }
             Route::Overview if !self.dispatches.creating() => {
                 self.overview.focused = true;

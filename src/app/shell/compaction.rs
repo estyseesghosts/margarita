@@ -138,10 +138,11 @@ impl App {
             };
         }
         if clear {
-            self.edit_session(service, &session, |editor| {
-                editor.set_text(String::new());
-                true
-            });
+            self.composer
+                .edit_session(service, &mut self.persistence, &session, |editor| {
+                    editor.set_text(String::new());
+                    true
+                });
         }
     }
 }

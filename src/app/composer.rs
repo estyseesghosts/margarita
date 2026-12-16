@@ -14,7 +14,10 @@ use harness_api::ModelRef;
 use identity::SessionKey;
 use ratatui::layout::Position;
 
+use super::persistence::Persistence;
 use super::Draft;
+use crate::editor::Editor;
+use crate::service::ClientService;
 
 /// The draft editor and the next-message choice for every session.
 pub(crate) struct Composer {
@@ -110,6 +113,61 @@ impl Composer {
             self.pending_model_saves.insert(session.clone());
             self.pending_models.insert(session, model);
             super::notice::Notice::info("Applies to your next message".to_owned())
+        }
+    }
+    /// Edits the open session's draft, recording the edit with the service
+    /// and scheduling its save.
+    pub(super) fn edit(
+        &mut self,
+        session: Option<&SessionKey>,
+        service: &mut ClientService,
+        persistence: &mut Persistence,
+        edit: impl FnOnce(&mut Editor) -> bool,
+    ) {
+        let Some(session) = session.cloned() else {
+            return;
+        };
+        self.edit_session(service, persistence, &session, edit);
+    }
+
+    /// Edits one session's draft: bumps its revision, tells the service, and
+    /// schedules the save. A draft that became empty drops its paste bodies.
+    pub(super) fn edit_session(
+        &mut self,
+        service: &mut ClientService,
+        persistence: &mut Persistence,
+        session: &SessionKey,
+        edit: impl FnOnce(&mut Editor) -> bool,
+    ) {
+        let emptied = if let Some(draft) = self.drafts.get_mut(session) {
+            if edit(&mut draft.editor) {
+                draft.history = None;
+                draft.revision = draft.revision.wrapping_add(1);
+                service.coordinator_mut().drafts_mut().edited(session);
+                draft.editor.text().is_empty()
+            } else {
+                return;
+            }
+        } else {
+            return;
+        };
+        if emptied {
+            if let Some(draft) = self.drafts.get_mut(session) {
+                draft.pastes.clear();
+                draft.next_paste = 1;
+            }
+        }
+        persistence.schedule(session.clone());
+    }
+
+    /// Moves the cursor in the open session's draft.
+    pub(super) fn move_cursor(
+        &mut self,
+        session: Option<&SessionKey>,
+        action: impl FnOnce(&mut Editor) -> bool,
+    ) {
+        if let Some(draft) = session.and_then(|session| self.drafts.get_mut(session)) {
+            action(&mut draft.editor);
         }
     }
 }

@@ -989,10 +989,15 @@ impl App {
                 .is_some_and(|draft| !draft.editor.text().is_empty());
         if has_draft {
             self.exit.disarm();
-            self.edit(service, |editor| {
-                editor.set_text(String::new());
-                true
-            });
+            self.composer.edit(
+                self.conversation.session.as_ref(),
+                service,
+                &mut self.persistence,
+                |editor| {
+                    editor.set_text(String::new());
+                    true
+                },
+            );
             return Ok(CtrlC::Handled);
         }
         if self.exit.press() {
@@ -2007,10 +2012,11 @@ impl App {
             !current.pending && current.editor.text().is_empty(),
             "The session already has a draft · initial prompt was not sent"
         );
-        self.edit_session(service, &session, |editor| {
-            editor.set_text(text);
-            true
-        });
+        self.composer
+            .edit_session(service, &mut self.persistence, &session, |editor| {
+                editor.set_text(text);
+                true
+            });
         let revision = self
             .composer
             .drafts
@@ -2477,3 +2483,16 @@ pub(super) mod run;
 mod tests;
 mod timing;
 mod update;
+
+#[cfg(test)]
+impl App {
+    /// Test shim for the composer edit helper, used by the app test modules.
+    fn edit(&mut self, service: &mut ClientService, edit: impl FnOnce(&mut Editor) -> bool) {
+        self.composer.edit(
+            self.conversation.session.as_ref(),
+            service,
+            &mut self.persistence,
+            edit,
+        );
+    }
+}

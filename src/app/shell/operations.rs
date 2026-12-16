@@ -995,14 +995,15 @@ impl App {
                     .get(session)
                     .map(|draft| draft.editor.text().to_owned())
                     .filter(|text| !text.is_empty());
-                self.edit_session(service, session, |editor| {
-                    if editor.text().is_empty() {
-                        false
-                    } else {
-                        editor.set_text(String::new());
-                        true
-                    }
-                });
+                self.composer
+                    .edit_session(service, &mut self.persistence, session, |editor| {
+                        if editor.text().is_empty() {
+                            false
+                        } else {
+                            editor.set_text(String::new());
+                            true
+                        }
+                    });
                 let target_session = session.clone();
                 let settling_restore = typed.clone();
                 let task = effects.goal_change(handle, target, action, target_session, typed);
@@ -1057,10 +1058,11 @@ impl App {
             accepted && draft.revision == revision
         });
         if clear {
-            self.edit_session(service, session, |editor| {
-                editor.set_text(String::new());
-                true
-            });
+            self.composer
+                .edit_session(service, &mut self.persistence, session, |editor| {
+                    editor.set_text(String::new());
+                    true
+                });
         }
         Ok(())
     }

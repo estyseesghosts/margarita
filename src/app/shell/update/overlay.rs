@@ -113,10 +113,15 @@ impl App {
                     view.selected().map(str::to_owned)
                 };
                 if let (Some(text), Some(session)) = (selected, self.conversation.session.clone()) {
-                    self.edit_session(service, &session, |editor| {
-                        editor.set_text(text);
-                        true
-                    });
+                    self.composer.edit_session(
+                        service,
+                        &mut self.persistence,
+                        &session,
+                        |editor| {
+                            editor.set_text(text);
+                            true
+                        },
+                    );
                 }
                 self.screen.close_overlay();
             }

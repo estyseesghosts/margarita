@@ -83,17 +83,22 @@ impl App {
                 restore,
             } => {
                 if let Some(restore) = restore {
-                    self.edit_session(service, &session, |editor| {
-                        // Text typed while the change ran is kept; the command
-                        // follows it, as a recalled queue prompt does.
-                        let joined = if editor.text().is_empty() {
-                            restore
-                        } else {
-                            format!("{}\n{restore}", editor.text())
-                        };
-                        editor.set_text(joined);
-                        true
-                    });
+                    self.composer.edit_session(
+                        service,
+                        &mut self.persistence,
+                        &session,
+                        |editor| {
+                            // Text typed while the change ran is kept; the command
+                            // follows it, as a recalled queue prompt does.
+                            let joined = if editor.text().is_empty() {
+                                restore
+                            } else {
+                                format!("{}\n{restore}", editor.text())
+                            };
+                            editor.set_text(joined);
+                            true
+                        },
+                    );
                 }
                 if self.conversation.session.as_ref() == Some(&session) {
                     self.notice = text;
