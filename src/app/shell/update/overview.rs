@@ -17,7 +17,6 @@ use crate::session_overview::OverviewAction;
 
 use super::super::create_baseline_from;
 use super::super::App;
-use super::super::Completion;
 use super::super::NewDraft;
 use crate::app::dispatches::Settling;
 
@@ -96,13 +95,7 @@ impl App {
                 location,
             )?);
             self.dispatches.set_creating(true);
-            let task = effects.spawn(async move {
-                Completion::Created {
-                    result: prepared.dispatch().await,
-                    intent,
-                    draft,
-                }
-            });
+            let task = effects.create_session(prepared.dispatch(), intent, draft);
             self.dispatches.track(
                 task.id(),
                 Settling {

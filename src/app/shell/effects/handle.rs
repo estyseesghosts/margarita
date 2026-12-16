@@ -240,6 +240,75 @@ impl Effects {
         })
     }
 
+    /// Creates one session and carries the navigation intent and pending
+    /// draft to the completion.
+    pub(in crate::app::shell) fn create_session<F>(
+        &mut self,
+        dispatch: F,
+        intent: client_core::NavigationIntent,
+        draft: Option<super::super::NewDraft>,
+    ) -> tokio::task::AbortHandle
+    where
+        F: Future<Output = client_core::OperationOutcome<runtime::CreateSessionOutcome>>
+            + Send
+            + 'static,
+    {
+        self.spawn(async move {
+            Completion::Created {
+                result: dispatch.await,
+                intent,
+                draft,
+            }
+        })
+    }
+
+    /// Starts one confirmed native review and reports it.
+    pub(in crate::app::shell) fn start_review(
+        &mut self,
+        handle: runtime::ServerHandle,
+        captured: identity::OperationTarget,
+        target: harness_api::NativeReviewTarget,
+        session: SessionKey,
+    ) -> tokio::task::AbortHandle {
+        self.spawn(async move {
+            let text = match handle.start_confirmed_review(captured, target).await {
+                Ok(runtime::CommandOutcome::Succeeded) => Notice::info("Review started".to_owned()),
+                Ok(
+                    runtime::CommandOutcome::Rejected { reason }
+                    | runtime::CommandOutcome::NotAdmitted { reason }
+                    | runtime::CommandOutcome::LocalOverload { reason }
+                    | runtime::CommandOutcome::Stale { reason },
+                ) => Notice::error(format!("Review not started · {reason}")),
+                Ok(runtime::CommandOutcome::Unknown { reason }) => {
+                    Notice::error(format!("Review start unknown · {reason}"))
+                }
+                Ok(_) => Notice::error("Review start not confirmed".to_owned()),
+                Err(error) => Notice::error(format!("Review failed · {error}")),
+            };
+            Completion::Notice {
+                session: Some(session),
+                text,
+            }
+        })
+    }
+
+    /// Removes conversation history before one boundary and reports it.
+    pub(in crate::app::shell) fn history_revert(
+        &mut self,
+        handle: runtime::ServerHandle,
+        target: identity::OperationTarget,
+        before: identity::MessageId,
+        session: SessionKey,
+    ) -> tokio::task::AbortHandle {
+        self.spawn(async move {
+            let result = handle
+                .revert_history(target, before)
+                .await
+                .map_err(|error| error.to_string());
+            Completion::HistoryRevert { session, result }
+        })
+    }
+
     /// Reads the catalog, default model and pins for one new-session target
     /// and reports them for its scope.
     pub(in crate::app::shell) fn new_location_read<C, D>(

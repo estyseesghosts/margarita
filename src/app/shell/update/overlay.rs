@@ -11,17 +11,14 @@ use crossterm::event::KeyModifiers;
 
 use crate::app::dispatches::Settling;
 use crate::app::dispatches::SettlingKind;
-use crate::app::notice::Notice;
 use crate::app::screen::Route;
 use crate::app::shell::RevertStep;
 use crate::history::HistoryAction;
 use crate::rewind::FilesChoice;
 use crate::rewind::RewindAction;
 use crate::service::ClientService;
-use runtime::CommandOutcome;
 
 use super::super::App;
-use super::super::Completion;
 use crate::app::shell::operations::esc_clear_should_close;
 use crate::app::shell::operations::target_rewind_model;
 
@@ -86,26 +83,7 @@ impl App {
                 self.screen.close_overlay();
                 self.notice_info("Starting native review…");
                 let target_session = session.clone();
-                effects.spawn(async move {
-                    let text = match handle.start_confirmed_review(captured, target).await {
-                        Ok(CommandOutcome::Succeeded) => Notice::info("Review started".to_owned()),
-                        Ok(
-                            CommandOutcome::Rejected { reason }
-                            | CommandOutcome::NotAdmitted { reason }
-                            | CommandOutcome::LocalOverload { reason }
-                            | CommandOutcome::Stale { reason },
-                        ) => Notice::error(format!("Review not started · {reason}")),
-                        Ok(CommandOutcome::Unknown { reason }) => {
-                            Notice::error(format!("Review start unknown · {reason}"))
-                        }
-                        Ok(_) => Notice::error("Review start not confirmed".to_owned()),
-                        Err(error) => Notice::error(format!("Review failed · {error}")),
-                    };
-                    Completion::Notice {
-                        session: Some(target_session),
-                        text,
-                    }
-                });
+                effects.start_review(handle, captured, target, target_session);
             }
         }
         Ok(())
@@ -259,13 +237,8 @@ impl App {
                         view.begin_stage();
                     }
                     let settling_session = session.clone();
-                    let task = effects.spawn(async move {
-                        Completion::Revert {
-                            session,
-                            step: RevertStep::Stage(boundary),
-                            result: prepared.dispatch().await,
-                        }
-                    });
+                    let task =
+                        effects.revert(prepared.dispatch(), session, RevertStep::Stage(boundary));
                     self.dispatches.track(
                         task.id(),
                         Settling {
@@ -323,13 +296,7 @@ impl App {
                     view.begin_clear();
                 }
                 let settling_session = session.clone();
-                let task = effects.spawn(async move {
-                    Completion::Revert {
-                        session,
-                        step: RevertStep::Clear,
-                        result: prepared.dispatch().await,
-                    }
-                });
+                let task = effects.revert(prepared.dispatch(), session, RevertStep::Clear);
                 self.dispatches.track(
                     task.id(),
                     Settling {
@@ -380,13 +347,7 @@ impl App {
                     view.begin_remove();
                 }
                 let settling_session = session.clone();
-                let task = effects.spawn(async move {
-                    let result = handle
-                        .revert_history(target, before)
-                        .await
-                        .map_err(|error| error.to_string());
-                    Completion::HistoryRevert { session, result }
-                });
+                let task = effects.history_revert(handle, target, before, session);
                 self.dispatches.track(
                     task.id(),
                     Settling {
@@ -430,13 +391,8 @@ impl App {
                                 view.begin_clear();
                             }
                             let settling_session = session.clone();
-                            let task = effects.spawn(async move {
-                                Completion::Revert {
-                                    session,
-                                    step: RevertStep::Clear,
-                                    result: prepared.dispatch().await,
-                                }
-                            });
+                            let task =
+                                effects.revert(prepared.dispatch(), session, RevertStep::Clear);
                             self.dispatches.track(
                                 task.id(),
                                 Settling {
