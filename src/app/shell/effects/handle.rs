@@ -74,6 +74,13 @@ impl Effects {
 }
 
 impl Effects {
+    /// The notice for an acknowledged child interrupt. Acknowledgement is
+    /// not confirmation that the child stopped, so the wording says only
+    /// that the interrupt was requested.
+    fn child_interrupt_notice() -> Notice {
+        Notice::info("Child interrupt requested".to_owned())
+    }
+
     /// Persists one draft, expanded or removed, and reports the outcome.
     pub(in crate::app::shell) fn save_draft(
         &mut self,
@@ -225,6 +232,155 @@ impl Effects {
             Completion::Notice {
                 session: Some(session),
                 text: switch_notice(prepared.dispatch().await),
+            }
+        })
+    }
+
+    /// Interrupts one child session and reports it for the session whose
+    /// notice shows the result.
+    pub(in crate::app::shell) fn interrupt_child(
+        &mut self,
+        access: client_core::SessionAccess,
+        session: SessionKey,
+    ) -> tokio::task::AbortHandle {
+        self.spawn(async move {
+            let text = match access.interrupt_child().await {
+                Ok(Ok(())) => Self::child_interrupt_notice(),
+                Ok(Err(reason)) => Notice::error(reason),
+                Err(error) => Notice::error(error.to_string()),
+            };
+            Completion::Notice {
+                session: Some(session),
+                text,
+            }
+        })
+    }
+
+    /// Kills one running background shell and reports it.
+    pub(in crate::app::shell) fn kill_shell(
+        &mut self,
+        handle: runtime::ServerHandle,
+        target: identity::OperationTarget,
+        shell_id: String,
+        session: SessionKey,
+    ) -> tokio::task::AbortHandle {
+        self.spawn(async move {
+            let text = match handle.remove_shell(target, shell_id).await {
+                Ok(Ok(())) => Notice::info("Shell killed".to_owned()),
+                Ok(Err(reason)) => Notice::error(reason),
+                Err(error) => Notice::error(error.to_string()),
+            };
+            Completion::Notice {
+                session: Some(session),
+                text,
+            }
+        })
+    }
+
+    /// Exports one session transcript and reports where it landed.
+    pub(in crate::app::shell) fn export(
+        &mut self,
+        handle: runtime::ServerHandle,
+        target: identity::OperationTarget,
+        destination: std::path::PathBuf,
+        session: SessionKey,
+    ) -> tokio::task::AbortHandle {
+        self.spawn(async move {
+            let text = match crate::export::export(handle, target, destination).await {
+                Ok(messages) => Notice::info(format!("Exported {messages} messages")),
+                Err(error) => Notice::error(format!("Export failed · {error:#}")),
+            };
+            Completion::Notice {
+                session: Some(session),
+                text,
+            }
+        })
+    }
+
+    /// Dispatches one prepared session mutation and carries its navigation
+    /// intent to the completion.
+    pub(in crate::app::shell) fn mutation(
+        &mut self,
+        prepared: client_core::PreparedSessionMutation,
+        intent: Option<client_core::NavigationIntent>,
+    ) -> tokio::task::AbortHandle {
+        self.spawn(async move {
+            Completion::Mutation {
+                result: prepared.dispatch().await,
+                intent,
+            }
+        })
+    }
+
+    /// Reads one location's permission policy and reports it for its session.
+    pub(in crate::app::shell) fn permission_policy(
+        &mut self,
+        handle: runtime::ServerHandle,
+        location: String,
+        session: SessionKey,
+    ) -> tokio::task::AbortHandle {
+        self.spawn(async move {
+            let result = match handle.permission_policy(location.clone()).await {
+                Ok(result) => result,
+                Err(error) => Err(error.to_string()),
+            };
+            Completion::PermissionPolicy {
+                session,
+                location,
+                result,
+            }
+        })
+    }
+
+    /// Reads the attached server's usage limits and reports them.
+    pub(in crate::app::shell) fn usage_limits(
+        &mut self,
+        handle: runtime::ServerHandle,
+        session: SessionKey,
+    ) -> tokio::task::AbortHandle {
+        self.spawn(async move {
+            let result = match handle.usage_limits().await {
+                Ok(result) => result,
+                Err(error) => Err(error.to_string()),
+            };
+            Completion::UsageLimits { session, result }
+        })
+    }
+
+    /// Reads the diff a rewind preview ticket names and reports it back.
+    pub(in crate::app::shell) fn rewind_preview(
+        &mut self,
+        handle: runtime::ServerHandle,
+        target: identity::OperationTarget,
+        ticket: client_core::DiffTicket,
+    ) -> tokio::task::AbortHandle {
+        self.spawn(async move {
+            let from = ticket.range().from.clone();
+            let to = ticket.range().to.clone();
+            let result = match handle.session_diff(target, from, to, Some(3)).await {
+                Ok(runtime::DiffOutcome::Loaded { files }) => Ok(files),
+                Ok(runtime::DiffOutcome::Unavailable { reason }) => Err(reason),
+                Err(error) => Err(error.to_string()),
+            };
+            Completion::RewindPreview { ticket, result }
+        })
+    }
+
+    /// Dispatches one prepared revert step and reports it for its session.
+    pub(in crate::app::shell) fn revert<F>(
+        &mut self,
+        dispatch: F,
+        session: SessionKey,
+        step: super::super::RevertStep,
+    ) -> tokio::task::AbortHandle
+    where
+        F: Future<Output = client_core::OperationOutcome<runtime::RevertOutcome>> + Send + 'static,
+    {
+        self.spawn(async move {
+            Completion::Revert {
+                session,
+                step,
+                result: dispatch.await,
             }
         })
     }
@@ -555,4 +711,15 @@ pub(in crate::app::shell) fn encode_pending_model(model: &harness_api::ModelRef)
 /// Decodes a persisted pending model. A corrupt record reads as none.
 pub(in crate::app::shell) fn decode_pending_model(value: &str) -> Option<harness_api::ModelRef> {
     serde_json::from_str(value).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Effects;
+
+    #[test]
+    fn child_interrupt_acknowledgement_is_not_claimed_as_stopped() {
+        let notice = Effects::child_interrupt_notice();
+        assert_eq!(notice.text, "Child interrupt requested");
+    }
 }

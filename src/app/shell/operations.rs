@@ -16,7 +16,6 @@ use harness_api::PromptDraft;
 use identity::SessionId;
 use identity::SessionKey;
 use runtime::CommandOutcome;
-use runtime::DiffOutcome;
 use runtime::SubmissionOutcome;
 
 use crate::catalog::CatalogChoice;
@@ -34,7 +33,6 @@ use crate::app::catalog::NewChoice;
 
 use crate::draft_store;
 use crate::editor::Editor;
-use crate::export;
 use crate::history::HistoryView;
 use crate::local_extension::LocalExtension;
 use crate::model_defaults;
@@ -1222,17 +1220,7 @@ impl App {
         notice_session: SessionKey,
     ) -> Result<()> {
         let access = service.coordinator().session_access(&child)?;
-        effects.spawn(async move {
-            let text = match access.interrupt_child().await {
-                Ok(Ok(())) => child_interrupt_success_notice(),
-                Ok(Err(reason)) => Notice::error(reason),
-                Err(error) => Notice::error(error.to_string()),
-            };
-            Completion::Notice {
-                session: Some(notice_session),
-                text,
-            }
-        });
+        effects.interrupt_child(access, notice_session);
         Ok(())
     }
 
@@ -1256,17 +1244,7 @@ impl App {
             .handle(session.server())
             .context("the session’s server is detached")?
             .clone();
-        effects.spawn(async move {
-            let text = match handle.remove_shell(target, shell_id).await {
-                Ok(Ok(())) => Notice::info("Shell killed".to_owned()),
-                Ok(Err(reason)) => Notice::error(reason),
-                Err(error) => Notice::error(error.to_string()),
-            };
-            Completion::Notice {
-                session: Some(session),
-                text,
-            }
-        });
+        effects.kill_shell(handle, target, shell_id, session);
         Ok(())
     }
 
@@ -1373,16 +1351,7 @@ impl App {
         let destination = PathBuf::from(path);
         self.screen.close_overlay();
         self.notice_info("Exporting transcript…");
-        effects.spawn(async move {
-            let text = match export::export(handle, target, destination).await {
-                Ok(messages) => Notice::info(format!("Exported {messages} messages")),
-                Err(error) => Notice::error(format!("Export failed · {error:#}")),
-            };
-            Completion::Notice {
-                session: Some(session),
-                text,
-            }
-        });
+        effects.export(handle, target, destination, session);
         Ok(())
     }
 
@@ -1460,12 +1429,7 @@ impl App {
         let prepared = service
             .coordinator_mut()
             .prepare_switch_agent(&session, id)?;
-        effects.spawn(async move {
-            Completion::Notice {
-                session: Some(session),
-                text: switch_notice(prepared.dispatch().await),
-            }
-        });
+        effects.switch_agent(prepared, session);
         Ok(())
     }
 
@@ -1638,12 +1602,7 @@ impl App {
             .coordinator_mut()
             .prepare_session_mutation(session, mutation)?;
         let intent = prepared.navigation_intent().cloned();
-        effects.spawn(async move {
-            Completion::Mutation {
-                result: prepared.dispatch().await,
-                intent,
-            }
-        });
+        effects.mutation(prepared, intent);
         Ok(())
     }
 
@@ -2512,17 +2471,7 @@ impl App {
         else {
             return Ok(());
         };
-        effects.spawn(async move {
-            let result = match handle.permission_policy(location.clone()).await {
-                Ok(result) => result,
-                Err(error) => Err(error.to_string()),
-            };
-            Completion::PermissionPolicy {
-                session,
-                location,
-                result,
-            }
-        });
+        effects.permission_policy(handle, location, session);
         Ok(())
     }
 
@@ -2591,13 +2540,7 @@ impl App {
             });
             return Ok(());
         };
-        effects.spawn(async move {
-            let result = match handle.usage_limits().await {
-                Ok(result) => result,
-                Err(error) => Err(error.to_string()),
-            };
-            Completion::UsageLimits { session, result }
-        });
+        effects.usage_limits(handle, session);
         Ok(())
     }
 
@@ -2727,18 +2670,9 @@ impl App {
             .handle(session.server())
             .context("the session’s server is detached")?
             .clone();
-        let from = ticket.range().from.clone();
-        let to = ticket.range().to.clone();
         let settling_session = session.clone();
         let settling_ticket = ticket.clone();
-        let task = effects.spawn(async move {
-            let result = match handle.session_diff(target, from, to, Some(3)).await {
-                Ok(DiffOutcome::Loaded { files }) => Ok(files),
-                Ok(DiffOutcome::Unavailable { reason }) => Err(reason),
-                Err(error) => Err(error.to_string()),
-            };
-            Completion::RewindPreview { ticket, result }
-        });
+        let task = effects.rewind_preview(handle, target, ticket);
         self.dispatches.track(
             task.id(),
             Settling {
@@ -2826,13 +2760,11 @@ impl App {
             view.begin_commit();
         }
         let settling_session = session.clone();
-        let task = effects.spawn(async move {
-            Completion::Revert {
-                session,
-                step: super::RevertStep::Commit(boundary),
-                result: prepared.dispatch().await,
-            }
-        });
+        let task = effects.revert(
+            prepared.dispatch(),
+            session,
+            super::RevertStep::Commit(boundary),
+        );
         self.dispatches.track(
             task.id(),
             Settling {
@@ -3335,13 +3267,6 @@ fn newest_user_message_from(items: &projection::TranscriptRows) -> Option<identi
     })
 }
 
-/// The notice for an acknowledged child interrupt. Acknowledgement is
-/// not confirmation that the child stopped, so the wording says only
-/// that the interrupt was requested.
-fn child_interrupt_success_notice() -> Notice {
-    Notice::info("Child interrupt requested".to_owned())
-}
-
 pub(super) fn switch_notice(result: OperationOutcome<Result<(), String>>) -> Notice {
     match result.result {
         Ok(Ok(())) => Notice::info("Selection applied".to_owned()),
@@ -3363,7 +3288,6 @@ mod tests {
     use super::super::effects::handle::pending_model_key;
     use super::accept_already_applied;
     use super::bounded_read;
-    use super::child_interrupt_success_notice;
     use super::effective_project;
     use super::esc_clear_should_close;
     use super::fork_landing_step;
@@ -3479,12 +3403,6 @@ mod tests {
             Some(&tasks),
             &plan
         ));
-    }
-
-    #[test]
-    fn child_interrupt_acknowledgement_is_not_claimed_as_stopped() {
-        let notice = child_interrupt_success_notice();
-        assert_eq!(notice.text, "Child interrupt requested");
     }
 
     #[test]
