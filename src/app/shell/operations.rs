@@ -341,7 +341,8 @@ impl App {
                         // A blank new session in this conversation's directory,
                         // created on the server with its first prompt.
                         self.overview.project = self
-                            .session_summary()
+                            .conversation
+                            .summary()
                             .and_then(|summary| {
                                 identity::LocationKey::try_new(summary.location.clone()).ok()
                             })
@@ -666,7 +667,7 @@ impl App {
     /// `/info`: the session's basic facts from the snapshot, on the
     /// notice line. The status overlay carries the fuller reading.
     fn info_command(&mut self) {
-        let Some(summary) = self.session_summary().cloned() else {
+        let Some(summary) = self.conversation.summary().cloned() else {
             self.notice_info("No session is open yet.");
             return;
         };
@@ -691,7 +692,8 @@ impl App {
             return Ok(());
         };
         let location = self
-            .session_summary()
+            .conversation
+            .summary()
             .map(|summary| summary.location.clone())
             .unwrap_or_default();
         if location.is_empty()
@@ -718,7 +720,8 @@ impl App {
                     .await
                     .context("read the project model default")?;
                 let current = self
-                    .session_summary()
+                    .conversation
+                    .summary()
                     .and_then(|summary| summary.model.as_ref())
                     .or_else(|| self.composer.pending_models.get(session));
                 let current = current.map_or_else(
@@ -755,7 +758,8 @@ impl App {
                     return Ok(());
                 }
                 let Some(model) = self
-                    .session_summary()
+                    .conversation
+                    .summary()
                     .and_then(|summary| summary.model.clone())
                 else {
                     self.notice_info("This session reports no model to pin.");
@@ -1233,7 +1237,7 @@ impl App {
             .session
             .clone()
             .context("open a session to read its changes")?;
-        if let Some(reason) = self.feature_reason(harness_api::Feature::Diff) {
+        if let Some(reason) = self.conversation.feature_reason(harness_api::Feature::Diff) {
             anyhow::bail!("changes are unavailable on this harness: {reason}");
         }
         let coordinator = service.coordinator();
@@ -1276,7 +1280,10 @@ impl App {
             .snapshot
             .as_ref()
             .context("waiting for the server snapshot")?;
-        if let Some(reason) = self.feature_reason(harness_api::Feature::ModelSelection) {
+        if let Some(reason) = self
+            .conversation
+            .feature_reason(harness_api::Feature::ModelSelection)
+        {
             self.notice_info(format!(
                 "Model selection is not available on this harness · {reason}"
             ));
@@ -1383,7 +1390,10 @@ impl App {
             .session
             .clone()
             .context("select a session first")?;
-        if let Some(reason) = self.feature_reason(harness_api::Feature::AgentSelection) {
+        if let Some(reason) = self
+            .conversation
+            .feature_reason(harness_api::Feature::AgentSelection)
+        {
             anyhow::bail!("the selected harness does not offer agent selection: {reason}");
         }
         let snapshot = service
@@ -1466,7 +1476,10 @@ impl App {
             .session
             .clone()
             .context("select a session first")?;
-        if let Some(reason) = self.feature_reason(harness_api::Feature::ModelSelection) {
+        if let Some(reason) = self
+            .conversation
+            .feature_reason(harness_api::Feature::ModelSelection)
+        {
             self.notice_info(format!(
                 "Model selection is not available on this harness · {reason}"
             ));
@@ -1545,7 +1558,7 @@ impl App {
             | SessionMutation::Archive { .. }
             | SessionMutation::Delete => (harness_api::Feature::SessionEditing, "session editing"),
         };
-        if let Some(reason) = self.feature_reason(feature) {
+        if let Some(reason) = self.conversation.feature_reason(feature) {
             anyhow::bail!("{action} is unavailable on this harness: {reason}");
         }
         let prepared = service
@@ -1747,15 +1760,6 @@ impl App {
         Ok(())
     }
 
-    /// Why a feature cannot be used on the visible snapshot, when it
-    /// cannot.
-    pub(super) fn feature_reason(&self, feature: harness_api::Feature) -> Option<&'static str> {
-        self.conversation
-            .snapshot
-            .as_ref()
-            .and_then(|snapshot| snapshot.capabilities.state(feature).reason())
-    }
-
     /// The prompt policy reported by the harness the visible
     /// snapshot belongs to.
     ///
@@ -1826,7 +1830,10 @@ impl App {
     pub(super) fn help_unavailable(&self) -> (Vec<&'static str>, Vec<&'static str>) {
         let mut commands: Vec<&'static str> = Vec::new();
         let mut keys: Vec<&'static str> = Vec::new();
-        if self.feature_reason(harness_api::Feature::Inbox).is_some()
+        if self
+            .conversation
+            .feature_reason(harness_api::Feature::Inbox)
+            .is_some()
             && self
                 .conversation
                 .snapshot
@@ -1835,13 +1842,17 @@ impl App {
         {
             commands.push("queue");
         }
-        if self.feature_reason(harness_api::Feature::Rewind).is_some()
+        if self
+            .conversation
+            .feature_reason(harness_api::Feature::Rewind)
+            .is_some()
             || !client_core::RewindRoute::from_model(self.visible_rewind_model())
                 .uses_backend_stage()
         {
             commands.push("rewind");
         }
         if self
+            .conversation
             .feature_reason(harness_api::Feature::HistoryRevert)
             .is_some()
             || self.visible_rewind_model() != harness_api::RewindModel::HistoryRevert
@@ -1849,25 +1860,36 @@ impl App {
             commands.push("revert");
         }
         if self
+            .conversation
             .feature_reason(harness_api::Feature::Compaction)
             .is_some()
         {
             commands.push("compact");
         }
-        if self.feature_reason(harness_api::Feature::Fork).is_some() {
+        if self
+            .conversation
+            .feature_reason(harness_api::Feature::Fork)
+            .is_some()
+        {
             commands.push("fork");
         }
         if self
+            .conversation
             .feature_reason(harness_api::Feature::SessionEditing)
             .is_some()
         {
             commands.push("rename");
         }
-        if self.feature_reason(harness_api::Feature::Diff).is_some() {
+        if self
+            .conversation
+            .feature_reason(harness_api::Feature::Diff)
+            .is_some()
+        {
             commands.push("diff");
             keys.push("F9");
         }
         if self
+            .conversation
             .feature_reason(harness_api::Feature::AgentSelection)
             .is_some()
         {
@@ -1876,6 +1898,7 @@ impl App {
             keys.push("Shift+Tab");
         }
         let model_selection = self
+            .conversation
             .feature_reason(harness_api::Feature::ModelSelection)
             .is_some();
         if model_selection {
@@ -1883,25 +1906,35 @@ impl App {
             commands.push("effort");
             keys.push("Alt+P");
         }
-        if self.feature_reason(harness_api::Feature::Jobs).is_some() {
+        if self
+            .conversation
+            .feature_reason(harness_api::Feature::Jobs)
+            .is_some()
+        {
             keys.push("F12");
         }
         if model_selection || !self.current_model_has_variants() {
             keys.push("Alt+E");
         }
         if self
+            .conversation
             .feature_reason(harness_api::Feature::BackgroundTools)
             .is_some()
         {
             keys.push("Shift+F12");
         }
         if self
+            .conversation
             .feature_reason(harness_api::Feature::Interactions)
             .is_some()
         {
             keys.push("F4");
         }
-        if self.feature_reason(harness_api::Feature::Shell).is_some() {
+        if self
+            .conversation
+            .feature_reason(harness_api::Feature::Shell)
+            .is_some()
+        {
             keys.push("!<command>");
         }
         let commands_offered = self
@@ -1920,7 +1953,10 @@ impl App {
     /// Whether the jobs panel may be shown for the visible harness.
     pub(super) fn jobs_supported(&self) -> bool {
         self.conversation.snapshot.is_some()
-            && self.feature_reason(harness_api::Feature::Jobs).is_none()
+            && self
+                .conversation
+                .feature_reason(harness_api::Feature::Jobs)
+                .is_none()
     }
 
     /// Opens the jobs panel, or explains in one line why it is hidden.
@@ -1930,7 +1966,7 @@ impl App {
         if self.conversation.snapshot.is_none() {
             return;
         }
-        if let Some(reason) = self.feature_reason(harness_api::Feature::Jobs) {
+        if let Some(reason) = self.conversation.feature_reason(harness_api::Feature::Jobs) {
             self.notice_error(format!("Jobs are not available on this harness · {reason}"));
             return;
         }
@@ -1944,7 +1980,10 @@ impl App {
     /// foreground permission or question dialog is unaffected: this
     /// gates only the picker the reader opens.
     pub(super) fn open_requests(&mut self) {
-        if let Some(reason) = self.feature_reason(harness_api::Feature::Interactions) {
+        if let Some(reason) = self
+            .conversation
+            .feature_reason(harness_api::Feature::Interactions)
+        {
             self.notice_error(format!(
                 "Requests are not available on this harness · {reason}"
             ));
@@ -2143,7 +2182,10 @@ impl App {
         self.screen.overlay_base = Some(super::OverlayBase::Conversation);
         self.screen.route = Route::Usage;
         self.conversation.usage_limits = None;
-        if let Some(reason) = self.feature_reason(harness_api::Feature::UsageLimits) {
+        if let Some(reason) = self
+            .conversation
+            .feature_reason(harness_api::Feature::UsageLimits)
+        {
             self.conversation.usage_limits = Some(super::UsageLimitView {
                 session,
                 result: Err(reason.to_owned()),
@@ -2484,7 +2526,8 @@ Reply with the numbered steps only; do not start working yet.";
         self.screen.overlay_base = Some(super::OverlayBase::Conversation);
         self.screen.route = Route::Plan(Box::new(PlanView::new(
             PlanState::Loading,
-            self.session_summary()
+            self.conversation
+                .summary()
                 .map_or_else(String::new, |summary| summary.title.clone()),
         )));
         let Some(storage) = self.persistence.storage.clone() else {

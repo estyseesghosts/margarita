@@ -231,7 +231,12 @@ impl App {
                 self.refresh_jobs();
                 self.catalog.agent_focus = Some(0);
             }
-            KeyCode::Down if modifiers.is_empty() && !self.browsing_history() => {
+            KeyCode::Down
+                if modifiers.is_empty()
+                    && !self
+                        .composer
+                        .browsing_history(self.conversation.session.as_ref()) =>
+            {
                 self.refresh_jobs();
             }
             // Reference `recallQueuedUp`: Up on an empty composer edits the
@@ -287,7 +292,7 @@ impl App {
             }
             KeyCode::PageUp if modifiers.contains(KeyModifiers::CONTROL) => {
                 if let Some(session) = self.conversation.session.clone() {
-                    if self.session_history_error().is_some() {
+                    if self.conversation.session_history_error().is_some() {
                         // A failed tail load has no older-page cursor to
                         // walk: this same key retries the history tail.
                         let handle = service
@@ -467,7 +472,7 @@ impl App {
         service: &mut ClientService,
         key: KeyEvent,
     ) -> bool {
-        let items = self.completion_items();
+        let items = self.composer.completion_items(&self.conversation);
         if items.is_empty() {
             self.composer.completion_index = 0;
             return false;
@@ -563,14 +568,15 @@ impl App {
         else {
             return;
         };
-        if !self.file_search_supported() {
+        if !self.conversation.file_search_supported() {
             return;
         }
         if mention.path.is_empty() || mention.path == self.composer.mention_files.1 {
             return;
         }
         let Some(directory) = self
-            .session_summary()
+            .conversation
+            .summary()
             .map(|summary| summary.location.clone())
         else {
             return;

@@ -141,6 +141,7 @@ impl App {
         });
         if !shown {
             let reason = self
+                .conversation
                 .feature_reason(harness_api::Feature::Inbox)
                 .unwrap_or("no queue is published for this session");
             self.notice_error(format!("Queue is not available on this harness · {reason}"));

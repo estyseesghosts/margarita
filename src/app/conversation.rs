@@ -80,6 +80,30 @@ impl Conversation {
         }
     }
 
+    /// Why a harness feature is unavailable, when the snapshot says so.
+    pub(super) fn feature_reason(&self, feature: harness_api::Feature) -> Option<&'static str> {
+        self.snapshot
+            .as_ref()
+            .and_then(|snapshot| snapshot.capabilities.state(feature).reason())
+    }
+
+    /// Whether the visible harness supports searching files for mentions.
+    pub(super) fn file_search_supported(&self) -> bool {
+        self.feature_reason(harness_api::Feature::FileSearch)
+            .is_none()
+    }
+
+    /// The open session's history error, when its server reported one.
+    pub(super) fn session_history_error(&self) -> Option<String> {
+        let session = self.session.as_ref()?;
+        self.snapshot
+            .as_ref()?
+            .resources
+            .iter()
+            .find(|resource| &resource.key == session)
+            .and_then(|resource| resource.history_error.clone())
+    }
+
     /// Root session for the agent list: the opened session, or the parent
     /// when viewing a child.
     pub(super) fn root_session_key(&self) -> Option<SessionKey> {

@@ -1454,95 +1454,6 @@ impl App {
         }
     }
 
-    fn file_search_supported(&self) -> bool {
-        self.feature_reason(harness_api::Feature::FileSearch)
-            .is_none()
-    }
-
-    pub(super) fn completion_items(&self) -> Vec<crate::completion::Item> {
-        let Some(text) = self
-            .conversation
-            .session
-            .as_ref()
-            .and_then(|session| self.composer.drafts.get(session))
-            .map(|draft| draft.editor.text())
-        else {
-            return Vec::new();
-        };
-        if self.composer.completion_dismissed.as_deref() == Some(text) {
-            return Vec::new();
-        }
-        let server = self
-            .conversation
-            .snapshot
-            .as_ref()
-            .filter(|snapshot| snapshot.status == runtime::ConnectionStatus::Ready)
-            .zip(self.conversation.session.as_ref())
-            .and_then(|(snapshot, session)| snapshot.catalog_for(session))
-            .and_then(|catalog| catalog.commands.loaded())
-            .unwrap_or_default();
-        let cursor = self
-            .conversation
-            .session
-            .as_ref()
-            .and_then(|session| self.composer.drafts.get(session))
-            .map_or(text.len(), |draft| draft.editor.cursor());
-        if client_core::file_reference::active_mention(text, cursor).is_some() {
-            let agents = self
-                .conversation
-                .snapshot
-                .as_ref()
-                .zip(self.conversation.session.as_ref())
-                .and_then(|(snapshot, session)| snapshot.catalog_for(session))
-                .and_then(|catalog| catalog.agents.loaded())
-                .map_or(&[][..], |agents| agents);
-            let mention = client_core::file_reference::active_mention(text, cursor);
-            let search_supported = self.file_search_supported();
-            let files = if search_supported
-                && mention
-                    .as_ref()
-                    .is_some_and(|mention| mention.path == self.composer.mention_files.0)
-            {
-                &self.composer.mention_files.2[..]
-            } else {
-                &[]
-            };
-            let mut items = crate::completion::mention_items(text, cursor, agents, files);
-            if let Some(mention) = mention.as_ref().filter(|_| search_supported) {
-                if mention.path == self.composer.mention_files.1
-                    && mention.path != self.composer.mention_files.0
-                {
-                    match &self.composer.mention_error {
-                        Some((query, message)) if *query == mention.path => {
-                            items.push(crate::completion::Item {
-                                label_match: None,
-                                detail_match: None,
-                                label: format!("File search failed: {message}"),
-                                detail: String::new(),
-                                insert: String::new(),
-                                cursor: 0,
-                                selectable: false,
-                                is_path: false,
-                            });
-                        }
-                        _ => items.push(crate::completion::Item {
-                            label_match: None,
-                            detail_match: None,
-                            label: "Searching files…".to_owned(),
-                            detail: String::new(),
-                            insert: String::new(),
-                            cursor: 0,
-                            selectable: false,
-                            is_path: false,
-                        }),
-                    }
-                }
-            }
-            return items;
-        }
-        crate::completion::items(text, server)
-    }
-
     async fn steer(&mut self, service: &mut ClientService, effects: &mut Effects) -> Result<()> {
         if self
             .composer
@@ -1672,7 +1583,8 @@ impl App {
         let started = self.turn_started_ms(instant);
         let elapsed = margarita_ui::throbber::now_ms().saturating_sub(started);
         let last = self
-            .session_summary()
+            .conversation
+            .summary()
             .and_then(|summary| summary.last_execution);
         let (phase, _label_phase) = match last {
             Some(runtime::ExecutionResult::Interrupted) => {
@@ -1700,7 +1612,8 @@ impl App {
     /// (converted through the refresh server clock), else the local instant.
     fn turn_started_ms(&self, instant: Instant) -> u128 {
         let busy_ms = self
-            .session_summary()
+            .conversation
+            .summary()
             .and_then(|summary| summary.busy_ms)
             .filter(|value| value.is_finite() && *value >= 0.0);
         if let (Some(busy), Some((server_now, at))) = (busy_ms, self.activity.server_clock) {
@@ -2079,19 +1992,6 @@ impl App {
         Ok(())
     }
 
-    fn browsing_history(&self) -> bool {
-        self.conversation
-            .session
-            .as_ref()
-            .and_then(|session| self.composer.drafts.get(session))
-            .is_some_and(|draft| {
-                draft
-                    .history
-                    .as_ref()
-                    .is_some_and(|history| history.is_browsing(draft.editor.text()))
-            })
-    }
-
     fn record_child_listing(&mut self, root: &SessionKey, result: Result<(), String>) {
         match result {
             Ok(()) => self.connection.child_listing_failures = 0,
@@ -2433,7 +2333,10 @@ impl App {
             .session
             .clone()
             .context("select a session first")?;
-        if let Some(reason) = self.feature_reason(harness_api::Feature::BackgroundTools) {
+        if let Some(reason) = self
+            .conversation
+            .feature_reason(harness_api::Feature::BackgroundTools)
+        {
             self.notice_error(format!(
                 "Background tools are not available on this harness · {reason}"
             ));

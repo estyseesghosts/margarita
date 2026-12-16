@@ -18,7 +18,10 @@ impl App {
         revision: u64,
     ) -> Result<()> {
         let snapshot = service.snapshot(session.server());
-        if let Some(reason) = self.feature_reason(harness_api::Feature::Compaction) {
+        if let Some(reason) = self
+            .conversation
+            .feature_reason(harness_api::Feature::Compaction)
+        {
             anyhow::bail!("compaction is unavailable on this harness: {reason}");
         }
         ensure!(
@@ -53,7 +56,10 @@ impl App {
         arguments: String,
     ) -> Result<()> {
         let snapshot = service.snapshot(session.server());
-        if let Some(reason) = self.feature_reason(harness_api::Feature::Compaction) {
+        if let Some(reason) = self
+            .conversation
+            .feature_reason(harness_api::Feature::Compaction)
+        {
             anyhow::bail!("compaction is unavailable on this harness: {reason}");
         }
         ensure!(

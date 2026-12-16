@@ -4630,7 +4630,7 @@ async fn a_failed_mention_lookup_shows_a_failure_row() {
         editor.set_text("see @zz".to_owned());
         true
     });
-    let items = app.completion_items();
+    let items = app.composer.completion_items(&app.conversation);
     assert!(
         items
             .iter()
@@ -6692,7 +6692,7 @@ async fn ctrl_page_up_retries_a_failed_history_load_and_clears_the_error() {
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             app.refresh(&mut service, server).await;
-            if app.session_history_error().is_some() {
+            if app.conversation.session_history_error().is_some() {
                 break;
             }
             updates.recv().await.expect("history failure update");
@@ -6706,7 +6706,7 @@ async fn ctrl_page_up_retries_a_failed_history_load_and_clears_the_error() {
         state.config.messages_failure = None;
     }
     assert!(
-        app.session_history_error().is_some(),
+        app.conversation.session_history_error().is_some(),
         "still failing before the retry key"
     );
     let mut effects = Effects::new();
@@ -6729,7 +6729,7 @@ async fn ctrl_page_up_retries_a_failed_history_load_and_clears_the_error() {
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             app.refresh(&mut service, server).await;
-            if app.session_history_error().is_none() {
+            if app.conversation.session_history_error().is_none() {
                 break;
             }
             updates.recv().await.expect("retry update");
@@ -6777,7 +6777,7 @@ async fn history_retry_without_a_resolvable_target_says_why() {
         readiness: runtime::SessionReadiness::Ready,
     });
     snapshot.resources = std::sync::Arc::from(resources);
-    assert!(app.session_history_error().is_some());
+    assert!(app.conversation.session_history_error().is_some());
     let mut effects = Effects::new();
     app.key(
         &mut service,
@@ -8259,7 +8259,8 @@ async fn native_goal_commands_use_prepared_operations_and_never_admit_a_prompt()
         },
     );
     assert!(app
-        .completion_items()
+        .composer
+        .completion_items(&app.conversation)
         .iter()
         .any(|item| item.label == "/goal"));
     let mut effects = Effects::new();
@@ -9150,7 +9151,7 @@ async fn unsupported_requests_and_file_search_stay_hidden() {
             kind: "file".to_owned(),
         }],
     );
-    let items = hidden.completion_items();
+    let items = hidden.composer.completion_items(&hidden.conversation);
     assert!(
         !items.iter().any(|item| item.label.contains("src/main.rs")),
         "a hidden file search shows no file rows: {items:?}"
@@ -9186,7 +9187,7 @@ async fn unsupported_requests_and_file_search_stay_hidden() {
             kind: "file".to_owned(),
         }],
     );
-    let items = shown.completion_items();
+    let items = shown.composer.completion_items(&shown.conversation);
     assert!(
         items.iter().any(|item| item.label.contains("src/main.rs")),
         "the file search feature keeps file rows: {items:?}"

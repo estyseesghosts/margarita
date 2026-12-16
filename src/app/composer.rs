@@ -14,6 +14,7 @@ use harness_api::ModelRef;
 use identity::SessionKey;
 use ratatui::layout::Position;
 
+use super::conversation::Conversation;
 use super::persistence::Persistence;
 use super::Draft;
 use crate::editor::Editor;
@@ -169,5 +170,99 @@ impl Composer {
         if let Some(draft) = session.and_then(|session| self.drafts.get_mut(session)) {
             action(&mut draft.editor);
         }
+    }
+
+    /// Completion candidates for the open draft, if any.
+    pub(super) fn completion_items(
+        &self,
+        conversation: &Conversation,
+    ) -> Vec<crate::completion::Item> {
+        let Some(text) = conversation
+            .session
+            .as_ref()
+            .and_then(|session| self.drafts.get(session))
+            .map(|draft| draft.editor.text())
+        else {
+            return Vec::new();
+        };
+        if self.completion_dismissed.as_deref() == Some(text) {
+            return Vec::new();
+        }
+        let server = conversation
+            .snapshot
+            .as_ref()
+            .filter(|snapshot| snapshot.status == runtime::ConnectionStatus::Ready)
+            .zip(conversation.session.as_ref())
+            .and_then(|(snapshot, session)| snapshot.catalog_for(session))
+            .and_then(|catalog| catalog.commands.loaded())
+            .unwrap_or_default();
+        let cursor = conversation
+            .session
+            .as_ref()
+            .and_then(|session| self.drafts.get(session))
+            .map_or(text.len(), |draft| draft.editor.cursor());
+        if client_core::file_reference::active_mention(text, cursor).is_some() {
+            let agents = conversation
+                .snapshot
+                .as_ref()
+                .zip(conversation.session.as_ref())
+                .and_then(|(snapshot, session)| snapshot.catalog_for(session))
+                .and_then(|catalog| catalog.agents.loaded())
+                .map_or(&[][..], |agents| agents);
+            let mention = client_core::file_reference::active_mention(text, cursor);
+            let search_supported = conversation.file_search_supported();
+            let files = if search_supported
+                && mention
+                    .as_ref()
+                    .is_some_and(|mention| mention.path == self.mention_files.0)
+            {
+                &self.mention_files.2[..]
+            } else {
+                &[]
+            };
+            let mut items = crate::completion::mention_items(text, cursor, agents, files);
+            if let Some(mention) = mention.as_ref().filter(|_| search_supported) {
+                if mention.path == self.mention_files.1 && mention.path != self.mention_files.0 {
+                    match &self.mention_error {
+                        Some((query, message)) if *query == mention.path => {
+                            items.push(crate::completion::Item {
+                                label_match: None,
+                                detail_match: None,
+                                label: format!("File search failed: {message}"),
+                                detail: String::new(),
+                                insert: String::new(),
+                                cursor: 0,
+                                selectable: false,
+                                is_path: false,
+                            });
+                        }
+                        _ => items.push(crate::completion::Item {
+                            label_match: None,
+                            detail_match: None,
+                            label: "Searching files…".to_owned(),
+                            detail: String::new(),
+                            insert: String::new(),
+                            cursor: 0,
+                            selectable: false,
+                            is_path: false,
+                        }),
+                    }
+                }
+            }
+            return items;
+        }
+        crate::completion::items(text, server)
+    }
+
+    /// Whether the open draft is walking its prompt history.
+    pub(super) fn browsing_history(&self, session: Option<&SessionKey>) -> bool {
+        session
+            .and_then(|session| self.drafts.get(session))
+            .is_some_and(|draft| {
+                draft
+                    .history
+                    .as_ref()
+                    .is_some_and(|history| history.is_browsing(draft.editor.text()))
+            })
     }
 }

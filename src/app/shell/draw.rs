@@ -13,7 +13,6 @@ use std::sync::Arc;
 
 use runtime::ConnectionStatus;
 use runtime::SessionActivity;
-use runtime::SessionSummary;
 use unicode_width::UnicodeWidthStr;
 
 use super::conversation::Conversation;
@@ -367,25 +366,6 @@ impl App {
             .flatten()
     }
 
-    /// The open session's retained history failure, if the snapshot
-    /// carries one. Shown durably in the conversation view: the
-    /// one-time notice that first reports a failed load retires,
-    /// and an empty pane would otherwise say nothing forever.
-    pub(super) fn session_history_error(&self) -> Option<String> {
-        let session = self.conversation.session.as_ref()?;
-        self.conversation
-            .snapshot
-            .as_ref()?
-            .resources
-            .iter()
-            .find(|resource| &resource.key == session)
-            .and_then(|resource| resource.history_error.clone())
-    }
-
-    pub(super) fn session_summary(&self) -> Option<&SessionSummary> {
-        self.conversation.summary()
-    }
-
     /// Cache key for the slash-command names: snapshot epoch and
     /// revisions plus the open session identity. `0` is the
     /// empty-cache sentinel, so a computed `0` maps to `1`.
@@ -614,7 +594,8 @@ impl App {
         // On the overview the footer shows what a new session would start
         // with, not the last opened session.
         let summary = self
-            .session_summary()
+            .conversation
+            .summary()
             .filter(|_| !matches!(self.screen.route, Route::Overview));
         let choosing = matches!(self.screen.route, Route::Overview);
         let status = if choosing {
@@ -800,7 +781,7 @@ impl App {
             None => self.catalog.fresh_greeting.clone(),
         };
         let summary = if self.conversation.session.is_some() {
-            self.session_summary()
+            self.conversation.summary()
         } else {
             None
         };
@@ -974,7 +955,7 @@ impl App {
                         Line::from("Waiting for this session's loaded history and connection."),
                     ],
                 };
-                let subtitle = self.session_summary().map(|s| safe_text(&s.title));
+                let subtitle = self.conversation.summary().map(|s| safe_text(&s.title));
                 Some(make(
                     "Usage",
                     subtitle,
@@ -1770,7 +1751,11 @@ impl App {
             self.screen.frame_queued = queued.clone();
             let queued_lines = queued_lines(&queued);
             let queued_count = queued.as_ref().map_or(0, QueueProjection::pending_count);
-            (queued_lines, queued_count, self.completion_items())
+            (
+                queued_lines,
+                queued_count,
+                self.composer.completion_items(&self.conversation),
+            )
         };
         let completion_rows = completions.len().min(crate::completion::VISIBLE) as u16;
         // C1-04: one pure layout. `render_base` owns the footer row below
@@ -1821,7 +1806,7 @@ impl App {
         // A retained history failure owns the transcript's first row
         // for as long as the snapshot carries it. Ctrl+Page Up, the
         // existing older-history key, retries the tail load below.
-        let transcript = match self.session_history_error() {
+        let transcript = match self.conversation.session_history_error() {
             Some(error) if transcript.height > 2 => {
                 let text = margarita_ui::ui::truncate_end(
                     &format!(
@@ -1872,7 +1857,10 @@ impl App {
         }
 
         let bash_mode = draft_text.starts_with('!');
-        let title = self.session_summary().map(|summary| summary.title.clone());
+        let title = self
+            .conversation
+            .summary()
+            .map(|summary| summary.title.clone());
         let inner = prompt_box(frame, composer, title.as_deref(), Some(bash_mode));
         if inner.is_empty() {
             return;
@@ -2166,7 +2154,8 @@ impl App {
             .map(|_| ())
             .map(|_| {
                 let title = self
-                    .session_summary()
+                    .conversation
+                    .summary()
                     .map_or_else(|| "subagent".to_owned(), |summary| summary.title.clone());
                 let escape = "esc return";
                 format!("Viewing {title} · {escape}")
