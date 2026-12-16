@@ -54,6 +54,8 @@ pub(crate) struct Conversation {
     /// The open session's last authoritative account usage-window read.
     pub(super) usage_limits: Option<UsageLimitView>,
     pub(super) transcript_area: Rect,
+    /// The displayed session's job list.
+    pub(super) jobs: JobsView,
     /// How many times the snapshot was applied to the transcript view; the
     /// performance tests assert a path did not over-project.
     #[cfg(test)]
@@ -75,6 +77,7 @@ impl Conversation {
             last_frame: None,
             usage_limits: None,
             transcript_area: Rect::default(),
+            jobs: JobsView::new(),
             #[cfg(test)]
             projections: 0,
         }
@@ -116,20 +119,20 @@ impl Conversation {
 
     /// Jobs rooted at the parent while a child is displayed: the retained
     /// parent jobs, not the child's own snapshot jobs.
-    pub(super) fn root_jobs<'a>(&'a self, current: &'a JobsView) -> &'a JobsView {
+    pub(super) fn root_jobs(&self) -> &JobsView {
         if let Some(parent) = &self.parent {
             &parent.jobs
         } else {
-            current
+            &self.jobs
         }
     }
 
     /// Mutable counterpart of [`Self::root_jobs`], for selection.
-    pub(super) fn root_jobs_mut<'a>(&'a mut self, current: &'a mut JobsView) -> &'a mut JobsView {
+    pub(super) fn root_jobs_mut(&mut self) -> &mut JobsView {
         if let Some(parent) = &mut self.parent {
             &mut parent.jobs
         } else {
-            current
+            &mut self.jobs
         }
     }
 

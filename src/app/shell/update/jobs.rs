@@ -14,7 +14,6 @@ use crate::app::changes::Changes;
 use crate::app::conversation::Conversation;
 use crate::app::screen::Route;
 use crate::app::screen::Screen;
-use crate::jobs::JobsView;
 
 use super::super::draw::AgentRowData;
 
@@ -34,14 +33,13 @@ pub(in crate::app::shell) enum JobsAction {
 /// consumed and the shell action it asked for.
 pub(in crate::app::shell) fn agent_key(
     conversation: &mut Conversation,
-    jobs: &mut JobsView,
     catalog: &mut Catalog,
     key: KeyEvent,
 ) -> Result<(bool, Option<JobsAction>)> {
     let Some(focused) = catalog.agent_focus else {
         return Ok((false, None));
     };
-    let rows = super::super::draw::agent_rows(conversation, jobs);
+    let rows = super::super::draw::agent_rows(conversation);
     let count = rows.len();
     if count == 0 {
         catalog.agent_focus = None;
@@ -74,7 +72,7 @@ pub(in crate::app::shell) fn agent_key(
         KeyCode::Char('x' | 'X') if key.modifiers.difference(KeyModifiers::SHIFT).is_empty() => {
             if let Some(AgentRowData::Child { job_id, .. }) = rows.get(focused) {
                 let job_id = job_id.clone();
-                conversation.root_jobs_mut(jobs).select(&job_id);
+                conversation.root_jobs_mut().select(&job_id);
                 Some(JobsAction::StopChild)
             } else {
                 None
@@ -92,9 +90,10 @@ pub(in crate::app::shell) fn agent_key(
 /// for.
 pub(in crate::app::shell) fn jobs_key(
     screen: &mut Screen,
-    jobs: &mut JobsView,
+    conversation: &mut Conversation,
     key: KeyEvent,
 ) -> Option<JobsAction> {
+    let jobs = &mut conversation.jobs;
     match key.code {
         KeyCode::Esc if jobs.detail_open() => jobs.set_detail_open(false),
         KeyCode::Esc | KeyCode::F(12) => screen.close_overlay(),
@@ -137,14 +136,13 @@ pub(in crate::app::shell) fn jobs_key(
 /// whether the key was consumed and the shell action it asked for.
 pub(in crate::app::shell) fn side_panel_key(
     conversation: &mut Conversation,
-    jobs: &mut JobsView,
     screen: &mut Screen,
     changes: &mut Changes,
     catalog: &mut Catalog,
     key: KeyEvent,
 ) -> Result<(bool, Option<JobsAction>)> {
     if catalog.agent_focus.is_some() && matches!(screen.route, Route::Conversation) {
-        let (consumed, action) = agent_key(conversation, jobs, catalog, key)?;
+        let (consumed, action) = agent_key(conversation, catalog, key)?;
         if consumed {
             return Ok((true, action));
         }

@@ -80,7 +80,6 @@ use runtime::SubmissionOutcome;
 
 use crate::draft_store;
 use crate::editor::Editor;
-use crate::jobs::JobsView;
 use crate::service::ClientService;
 use conversation::ParentConversation;
 use harness_api::ModelRef;
@@ -506,7 +505,6 @@ pub(crate) struct App {
     persistence: persistence::Persistence,
     permissions: permissions::Permissions,
     activity: activity::Activity,
-    jobs: JobsView,
     /// In-flight dispatches and what each one holds pending.
     dispatches: dispatches::Dispatches,
     queue: queue::Queue,
@@ -729,7 +727,6 @@ impl App {
     fn new(initial: Option<SessionKey>, storage: Option<storage_redb::StorageHandle>) -> Self {
         let fresh = initial.is_none();
         Self {
-            jobs: JobsView::new(),
             activity: activity::Activity::new(),
             permissions: permissions::Permissions::new(),
             persistence: persistence::Persistence::new(storage),
@@ -2015,20 +2012,15 @@ impl App {
         let Some(snapshot) = service.snapshot(root.server()) else {
             return;
         };
-        let missing = self
-            .conversation
-            .root_jobs(&self.jobs)
-            .jobs()
-            .iter()
-            .any(|job| {
-                job.kind == "subagent"
-                    && job.child_session_id.as_deref().is_some_and(|child| {
-                        !snapshot
-                            .sessions
-                            .iter()
-                            .any(|summary| summary.key.session().as_str() == child)
-                    })
-            });
+        let missing = self.conversation.root_jobs().jobs().iter().any(|job| {
+            job.kind == "subagent"
+                && job.child_session_id.as_deref().is_some_and(|child| {
+                    !snapshot
+                        .sessions
+                        .iter()
+                        .any(|summary| summary.key.session().as_str() == child)
+                })
+        });
         if !missing {
             return;
         }
@@ -2057,7 +2049,7 @@ impl App {
 
     /// Toggles A8 child watching for the current root (C3-04).
     async fn sync_child_watch(&mut self, service: &mut ClientService) {
-        let want = if draw::agent_rows_preview(&self.conversation, &self.jobs).is_some() {
+        let want = if draw::agent_rows_preview(&self.conversation).is_some() {
             self.conversation.root_session_key()
         } else {
             None
@@ -2160,7 +2152,7 @@ impl App {
     }
 
     async fn open_child(&mut self, service: &mut ClientService) -> Result<()> {
-        let Some(child) = self.jobs.selected_child() else {
+        let Some(child) = self.conversation.jobs.selected_child() else {
             return Ok(());
         };
         let parent = self
@@ -2197,7 +2189,7 @@ impl App {
         let previous_transcript = std::mem::take(&mut self.conversation.transcript);
         // Retain the root parent's jobs before opening the child switches
         // the snapshot (and with it the refreshed jobs) to the child.
-        let retained_jobs = self.jobs.clone();
+        let retained_jobs = self.conversation.jobs.clone();
         // Viewing a sibling child: keep the root parent, swap transcript.
         let was_viewing_child = self.conversation.parent.is_some();
         if let Err(error) = self.open(service, child.clone()).await {
@@ -2316,10 +2308,13 @@ impl App {
             .as_ref()
             .is_some_and(|active| &active.key == session)
         {
-            self.jobs
+            self.conversation
+                .jobs
                 .update(session, &snapshot.jobs, &snapshot.shell_outputs);
         } else {
-            self.jobs.update(session, &JobsState::Unavailable, &[]);
+            self.conversation
+                .jobs
+                .update(session, &JobsState::Unavailable, &[]);
         }
         // The Down handler reaches the agent list through here while a
         // child is displayed, so refreshing only the child's own view

@@ -132,7 +132,7 @@ impl App {
         // Agent rows are computed once per frame and threaded to
         // sizing, paint, notice and activity below.
         let agent_rows = if matches!(base_kind, BaseKind::Conversation) {
-            agent_rows(&self.conversation, &self.jobs)
+            agent_rows(&self.conversation)
         } else {
             Vec::new()
         };
@@ -629,12 +629,14 @@ impl App {
             }
         };
         let running_shells = self
+            .conversation
             .jobs
             .running()
             .iter()
             .filter(|j| j.kind == "shell")
             .count();
         let running_agents = self
+            .conversation
             .jobs
             .running()
             .iter()
@@ -1311,7 +1313,7 @@ impl App {
     /// Background-work overlay body (C3-07): list or detail pane.
     fn jobs_overlay_lines(&self) -> super::overlay::LinesContent {
         use super::overlay::LinesContent;
-        let running = self.jobs.running().len();
+        let running = self.conversation.jobs.running().len();
         let subtitle = format!("{running} running");
         let hints = vec![
             "↑/↓ to select".to_owned(),
@@ -1319,11 +1321,11 @@ impl App {
             "x to stop".to_owned(),
             "esc to close".to_owned(),
         ];
-        if self.jobs.detail_open() {
-            if let Some(job) = self.jobs.selected_job() {
+        if self.conversation.jobs.detail_open() {
+            if let Some(job) = self.conversation.jobs.selected_job() {
                 let mut lines: Vec<Line<'static>> = Vec::new();
                 let (glyph, style) = crate::jobs::status_glyph_and_style(&job.status);
-                let title = safe_text(&self.jobs.title_of(job));
+                let title = safe_text(&self.conversation.jobs.title_of(job));
                 lines.push(Line::from(vec![
                     Span::styled(format!("{glyph} "), style),
                     Span::styled(title, Style::default().fg(margarita_ui::theme::TEXT_STRONG)),
@@ -1347,10 +1349,10 @@ impl App {
                     let tail = job
                         .shell_id
                         .as_deref()
-                        .and_then(|id| self.jobs.shell_tail(id))
+                        .and_then(|id| self.conversation.jobs.shell_tail(id))
                         .map_or("", |o| o.tail.as_str());
                     let all = crate::jobs::shell_tail_lines(tail, usize::MAX);
-                    let offset = self.jobs.output_offset();
+                    let offset = self.conversation.jobs.output_offset();
                     let end = all.len().saturating_sub(offset);
                     let start = end.saturating_sub(10);
                     let mut shown: Vec<String> = all
@@ -1411,10 +1413,10 @@ impl App {
             }
         }
         // List mode.
-        let ordered = crate::jobs::ordered_jobs(self.jobs.jobs());
+        let ordered = crate::jobs::ordered_jobs(self.conversation.jobs.jobs());
         let mut lines: Vec<Line<'static>> = Vec::new();
         if ordered.is_empty() {
-            lines.push(Line::from(self.jobs.freshness_label()));
+            lines.push(Line::from(self.conversation.jobs.freshness_label()));
         }
         let label_width = ordered
             .iter()
@@ -1423,7 +1425,7 @@ impl App {
             })
             .max()
             .unwrap_or(1);
-        let selected_id = self.jobs.selected_job().map(|j| j.id.clone());
+        let selected_id = self.conversation.jobs.selected_job().map(|j| j.id.clone());
         for job in ordered.iter() {
             let (glyph, style) = crate::jobs::status_glyph_and_style(&job.status);
             let selected = selected_id.as_deref() == Some(job.id.as_str());
@@ -1451,10 +1453,13 @@ impl App {
         }
         LinesContent {
             title: "Background work".to_owned(),
-            subtitle: Some(format!("{subtitle} · {}", self.jobs.freshness_label())),
+            subtitle: Some(format!(
+                "{subtitle} · {}",
+                self.conversation.jobs.freshness_label()
+            )),
             hints,
             lines,
-            scroll: self.jobs.selected_index(),
+            scroll: self.conversation.jobs.selected_index(),
         }
     }
 
@@ -1961,7 +1966,7 @@ impl App {
     /// Facts for the waiting slot when root is idle but children run (C3-04).
     #[cfg(test)]
     pub(super) fn waiting_children_facts(&self) -> Option<margarita_ui::throbber::Facts> {
-        let rows = agent_rows(&self.conversation, &self.jobs);
+        let rows = agent_rows(&self.conversation);
         self.waiting_children_facts_with(&rows)
     }
 
@@ -2013,7 +2018,7 @@ impl App {
 
     #[cfg(test)]
     pub(super) fn activity_facts(&mut self) -> Option<margarita_ui::throbber::Facts> {
-        let rows = agent_rows(&self.conversation, &self.jobs);
+        let rows = agent_rows(&self.conversation);
         self.activity_facts_with(&rows)
     }
 
@@ -2124,7 +2129,7 @@ impl App {
 
     /// Whether running child rows exist (C3-04 list; C3-03 viewing-notice rule).
     pub(super) fn agent_list_visible(&self) -> bool {
-        agent_rows_preview(&self.conversation, &self.jobs).is_some()
+        agent_rows_preview(&self.conversation).is_some()
     }
 
     /// The row above the prompt: the current notice on the left, toned like
@@ -2687,17 +2692,14 @@ pub(crate) fn safe_text(text: &str) -> String {
         .collect()
 }
 
-pub(super) fn agent_rows(
-    conversation: &Conversation,
-    jobs: &crate::jobs::JobsView,
-) -> Vec<AgentRowData> {
+pub(super) fn agent_rows(conversation: &Conversation) -> Vec<AgentRowData> {
     let Some(root) = conversation.root_session_key() else {
         return Vec::new();
     };
     let snapshot = conversation.snapshot.as_deref();
     let mut rows = vec![AgentRowData::Main];
     let mut child_jobs: Vec<&runtime::JobInfo> = conversation
-        .root_jobs(jobs)
+        .root_jobs()
         .running()
         .iter()
         .filter(|j| j.kind == "subagent" && j.child_session_id.is_some())
@@ -2742,13 +2744,10 @@ pub(super) fn agent_rows(
     }
 }
 
-pub(super) fn agent_rows_preview(
-    conversation: &Conversation,
-    jobs: &crate::jobs::JobsView,
-) -> Option<()> {
+pub(super) fn agent_rows_preview(conversation: &Conversation) -> Option<()> {
     let root = conversation.root_session_key()?;
     let has_child = conversation
-        .root_jobs(jobs)
+        .root_jobs()
         .running()
         .iter()
         .any(|job| job.kind == "subagent" && job.child_session_id.is_some());
@@ -3555,7 +3554,8 @@ mod tests {
         let mut job2 = job1.clone();
         job2.id = "job2".to_owned();
         job2.child_session_id = Some("ses_child2".to_owned());
-        app.jobs
+        app.conversation
+            .jobs
             .update(&root, &runtime::JobsState::Confirmed(vec![job1, job2]), &[]);
         (app, root, child1, child2)
     }
@@ -3563,7 +3563,7 @@ mod tests {
     #[test]
     fn agent_list_renders_main_and_children() {
         let (mut app, _root, child1, _child2) = app_with_children();
-        let rows = super::agent_rows(&app.conversation, &app.jobs);
+        let rows = super::agent_rows(&app.conversation);
         assert_eq!(rows.len(), 3, "main + 2 children: {rows:?}");
         let mut terminal = Terminal::new(TestBackend::new(120, 35)).expect("backend");
         terminal.draw(|f| app.render(f)).expect("draw");
@@ -3609,7 +3609,7 @@ mod tests {
     #[test]
     fn agent_list_hidden_without_children_and_pending_permission_waiting() {
         let (app, _session) = composer_app("");
-        assert!(super::agent_rows(&app.conversation, &app.jobs).is_empty());
+        assert!(super::agent_rows(&app.conversation).is_empty());
         assert!(app.waiting_children_facts().is_none());
         let (app2, _r, _c1, _c2) = app_with_children();
         assert!(

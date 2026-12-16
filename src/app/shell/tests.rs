@@ -652,7 +652,7 @@ async fn a_failed_shell_stop_is_reported_not_claimed_as_killed() {
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             app.refresh(&mut service, server).await;
-            if app.jobs.selected_job().is_some() {
+            if app.conversation.jobs.selected_job().is_some() {
                 break;
             }
             updates.recv().await.expect("job update");
@@ -660,7 +660,12 @@ async fn a_failed_shell_stop_is_reported_not_claimed_as_killed() {
     })
     .await
     .expect("the shell job publishes");
-    let job = app.jobs.selected_job().cloned().expect("running shell");
+    let job = app
+        .conversation
+        .jobs
+        .selected_job()
+        .cloned()
+        .expect("running shell");
     fake.shutdown();
     let mut effects = Effects::new();
     app.kill_shell(&service, &mut effects, &job)
@@ -2398,7 +2403,7 @@ async fn a_cross_host_child_is_refused_rather_than_opened_on_the_wrong_host() {
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             app.refresh(&mut service, first_server).await;
-            if app.jobs.selected_job().is_some() {
+            if app.conversation.jobs.selected_job().is_some() {
                 break;
             }
             updates.recv().await.expect("job update");
@@ -2575,13 +2580,14 @@ mod amaretto_subagents {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         loop {
             app.refresh(service, server).await;
-            if ready(app.jobs.jobs()) {
+            if ready(app.conversation.jobs.jobs()) {
                 return;
             }
             assert!(
                 tokio::time::Instant::now() < deadline,
                 "timed out waiting for the jobs panel: {:?}",
-                app.jobs
+                app.conversation
+                    .jobs
                     .jobs()
                     .iter()
                     .map(|job| (job.id.as_str(), job.status.as_str()))
@@ -2652,7 +2658,7 @@ mod amaretto_subagents {
                 && lists_status(jobs, CUT, "cancelled")
         })
         .await;
-        let listed = app.jobs.jobs();
+        let listed = app.conversation.jobs.jobs();
         let done = listed.iter().find(|job| job.id == DONE).expect("done");
         assert_eq!(done.title.as_deref(), Some("summarize the log"));
         assert_eq!(done.child_session_id.as_deref(), Some(DONE));
@@ -2664,7 +2670,7 @@ mod amaretto_subagents {
 
         // Opening the completed child moves into the child's own session,
         // whose transcript holds its final answer.
-        app.jobs.select(DONE);
+        app.conversation.jobs.select(DONE);
         app.open_child(&mut service)
             .await
             .expect("open the completed child");
@@ -2750,7 +2756,7 @@ mod amaretto_subagents {
         // Cancel: stopping the selected running child interrupts that
         // child session, and the panel shows it cancelled.
         wait_for_session(&mut app, &mut service, server, &child_key(server, CANCEL)).await;
-        app.jobs.select(CANCEL);
+        app.conversation.jobs.select(CANCEL);
         let mut effects = Effects::new();
         app.stop_selected_child(&service, &mut effects)
             .expect("stop the selected child");
@@ -2954,7 +2960,7 @@ mod amaretto_subagents {
             Some(0),
             "down focuses the agent list"
         );
-        let rows = crate::app::draw::agent_rows(&app.conversation, &app.jobs);
+        let rows = crate::app::draw::agent_rows(&app.conversation);
         assert!(
             matches!(rows.first(), Some(crate::app::draw::AgentRowData::Main)),
             "the menu renders with its Main row: {rows:?}"
@@ -3018,14 +3024,9 @@ mod amaretto_subagents {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         loop {
             app.refresh(&mut service, server).await;
-            let spawned_running = app
-                .conversation
-                .root_jobs(&app.jobs)
-                .jobs()
-                .iter()
-                .any(|job| {
-                    job.child_session_id.as_deref() == Some(SPAWNED) && job.status == "running"
-                });
+            let spawned_running = app.conversation.root_jobs().jobs().iter().any(|job| {
+                job.child_session_id.as_deref() == Some(SPAWNED) && job.status == "running"
+            });
             if spawned_running {
                 break;
             }
@@ -3033,7 +3034,7 @@ mod amaretto_subagents {
                 tokio::time::Instant::now() < deadline,
                 "the new sibling never appeared in the retained parent jobs: {:?}",
                 app.conversation
-                    .root_jobs(&app.jobs)
+                    .root_jobs()
                     .jobs()
                     .iter()
                     .map(|job| (job.id.as_str(), job.status.as_str()))
@@ -3042,7 +3043,7 @@ mod amaretto_subagents {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         assert!(
-            crate::app::draw::agent_rows(&app.conversation, &app.jobs)
+            crate::app::draw::agent_rows(&app.conversation)
                 .iter()
                 .any(|row| matches!(
                     row,
@@ -3076,7 +3077,7 @@ mod amaretto_subagents {
             app.refresh(&mut service, server).await;
             let still_running = app
                 .conversation
-                .root_jobs(&app.jobs)
+                .root_jobs()
                 .jobs()
                 .iter()
                 .filter(|job| {
@@ -3093,7 +3094,7 @@ mod amaretto_subagents {
                 tokio::time::Instant::now() < deadline,
                 "finished children still show running in the retained parent jobs: {:?}",
                 app.conversation
-                    .root_jobs(&app.jobs)
+                    .root_jobs()
                     .jobs()
                     .iter()
                     .map(|job| (job.id.as_str(), job.status.as_str()))
@@ -3102,7 +3103,7 @@ mod amaretto_subagents {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         assert!(
-            !crate::app::draw::agent_rows(&app.conversation, &app.jobs)
+            !crate::app::draw::agent_rows(&app.conversation)
                 .iter()
                 .any(|row| matches!(
                     row,
@@ -3111,10 +3112,10 @@ mod amaretto_subagents {
                             || child_key.session().as_str() == SPAWNED
                 )),
             "finished children leave the agent list: {:?}",
-            crate::app::draw::agent_rows(&app.conversation, &app.jobs)
+            crate::app::draw::agent_rows(&app.conversation)
         );
         // And the finished child's row no longer offers stop.
-        app.conversation.root_jobs_mut(&mut app.jobs).select(CANCEL);
+        app.conversation.root_jobs_mut().select(CANCEL);
         let mut effects = Effects::new();
         app.stop_selected_child(&service, &mut effects)
             .expect("stop on a finished child is a no-op");
@@ -3153,7 +3154,7 @@ mod amaretto_subagents {
         // expire at the switch, not announce the parent's next
         // turn whenever it happens to end.
         app.track_pending_interrupt(parent.clone());
-        app.jobs.select(DONE);
+        app.conversation.jobs.select(DONE);
         app.open_child(&mut service)
             .await
             .expect("open the completed child");
@@ -4953,7 +4954,7 @@ async fn footer_counts_click_opens_jobs() {
         .await
         .expect("open fixture conversation");
     open_loaded_idle(&fake, &mut app, &mut service, server).await;
-    app.jobs.update(
+    app.conversation.jobs.update(
         &session,
         &runtime::JobsState::Confirmed(vec![runtime::JobInfo {
             id: "job_footer".to_owned(),
@@ -5934,7 +5935,7 @@ async fn a_failed_child_watch_enable_is_retried_on_the_next_refresh() {
         SessionId::try_new("ses_foreign_root").expect("fixture id"),
     );
     app.conversation.session = Some(foreign_root.clone());
-    app.jobs.update(
+    app.conversation.jobs.update(
         &foreign_root,
         &runtime::JobsState::Confirmed(vec![running_child.clone()]),
         &[],
@@ -5946,7 +5947,7 @@ async fn a_failed_child_watch_enable_is_retried_on_the_next_refresh() {
     );
     // The retry against the attached server records the watch.
     app.conversation.session = Some(session.clone());
-    app.jobs.update(
+    app.conversation.jobs.update(
         &session,
         &runtime::JobsState::Confirmed(vec![running_child]),
         &[],

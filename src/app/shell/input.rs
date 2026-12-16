@@ -130,7 +130,7 @@ impl App {
         }
         if matches!(self.screen.route, Route::Jobs) {
             if let Some(action) =
-                super::update::jobs::jobs_key(&mut self.screen, &mut self.jobs, key)
+                super::update::jobs::jobs_key(&mut self.screen, &mut self.conversation, key)
             {
                 self.apply_jobs_action(service, effects, action).await?;
             }
@@ -138,7 +138,6 @@ impl App {
         }
         let (consumed, action) = super::update::jobs::side_panel_key(
             &mut self.conversation,
-            &mut self.jobs,
             &mut self.screen,
             &mut self.changes,
             &mut self.catalog,

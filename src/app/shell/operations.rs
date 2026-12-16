@@ -569,8 +569,8 @@ impl App {
             }
             count => {
                 self.refresh_jobs();
-                if !super::draw::agent_rows(&self.conversation, &self.jobs).is_empty() {
-                    let first_child = super::draw::agent_rows(&self.conversation, &self.jobs)
+                if !super::draw::agent_rows(&self.conversation).is_empty() {
+                    let first_child = super::draw::agent_rows(&self.conversation)
                         .iter()
                         .position(|row| matches!(row, crate::app::draw::AgentRowData::Child { .. }))
                         .unwrap_or(0);
@@ -1146,7 +1146,7 @@ impl App {
         service: &ClientService,
         effects: &mut Effects,
     ) -> Result<()> {
-        let Some(job) = self.conversation.root_jobs(&self.jobs).selected_job() else {
+        let Some(job) = self.conversation.root_jobs().selected_job() else {
             return Ok(());
         };
         if !crate::jobs::can_stop_child(job) {
