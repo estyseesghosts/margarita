@@ -13,7 +13,14 @@ use crossterm::event::KeyModifiers;
 use margarita_transcript::FocusStep;
 use runtime::SessionActivity;
 
+use crate::app::changes::Changes;
+use crate::app::composer::Composer;
+use crate::app::conversation::Conversation;
+use crate::app::dispatches::Dispatches;
+use crate::app::overview::Overview;
+use crate::app::persistence::Persistence;
 use crate::app::screen::Route;
+use crate::app::screen::Screen;
 use crate::catalog::CatalogKind;
 use crate::editor::Editor;
 use crate::rewind::RewindMode;
@@ -22,6 +29,197 @@ use crate::service::ClientService;
 use super::super::paste_placeholder;
 use super::super::App;
 use super::super::PASTE_COLLAPSE_CHARS;
+
+pub(in crate::app::shell) async fn completion_key(
+    composer: &mut Composer,
+    conversation: &Conversation,
+    persistence: &mut Persistence,
+    service: &mut ClientService,
+    key: KeyEvent,
+) -> bool {
+    let items = composer.completion_items(conversation);
+    if items.is_empty() {
+        composer.completion_index = 0;
+        return false;
+    }
+    let selectable: Vec<usize> = items
+        .iter()
+        .enumerate()
+        .filter(|(_, item)| item.selectable)
+        .map(|(index, _)| index)
+        .collect();
+    let count = items.len();
+    let plain = !key
+        .modifiers
+        .intersects(KeyModifiers::SHIFT | KeyModifiers::CONTROL | KeyModifiers::ALT);
+    match key.code {
+        KeyCode::Up | KeyCode::Down => {
+            if selectable.is_empty() {
+                return true;
+            }
+            let position = selectable
+                .iter()
+                .position(|index| *index >= composer.completion_index.min(count - 1))
+                .unwrap_or(0);
+            let next = if key.code == KeyCode::Up {
+                selectable[(position + selectable.len() - 1) % selectable.len()]
+            } else {
+                selectable[(position + 1) % selectable.len()]
+            };
+            // Up from index 0 wraps via the position math above; when
+            // the current row is the status row, Down lands on the
+            // first selectable row.
+            composer.completion_index = next;
+        }
+        KeyCode::Esc => {
+            composer.completion_dismissed = conversation
+                .session
+                .as_ref()
+                .and_then(|session| composer.drafts.get(session))
+                .map(|draft| draft.editor.text().to_owned());
+        }
+        KeyCode::Tab | KeyCode::Enter if plain => {
+            let Some(item) = selectable
+                .iter()
+                .find_map(|index| {
+                    items
+                        .get(*index)
+                        .filter(|_| *index >= composer.completion_index || selectable.len() == 1)
+                })
+                .or_else(|| {
+                    items
+                        .get(composer.completion_index.min(count - 1))
+                        .filter(|item| item.selectable)
+                })
+            else {
+                return true;
+            };
+            let insert = item.insert.clone();
+            let caret = item.cursor;
+            composer.completion_index = 0;
+            composer.edit(
+                conversation.session.as_ref(),
+                service,
+                persistence,
+                |editor| {
+                    *editor = Editor::new();
+                    editor.insert(&insert);
+                    editor.set_cursor(caret);
+                    true
+                },
+            );
+        }
+        _ => return false,
+    }
+    true
+}
+
+pub(in crate::app::shell) fn request_mention_files(
+    conversation: &Conversation,
+    composer: &mut Composer,
+    service: &ClientService,
+    effects: &mut Effects,
+) {
+    let Some(session) = conversation.session.clone() else {
+        return;
+    };
+    let Some(draft) = composer.drafts.get(&session) else {
+        return;
+    };
+    let Some(mention) =
+        client_core::file_reference::active_mention(draft.editor.text(), draft.editor.cursor())
+    else {
+        return;
+    };
+    if !conversation.file_search_supported() {
+        return;
+    }
+    if mention.path.is_empty() || mention.path == composer.mention_files.1 {
+        return;
+    }
+    let Some(directory) = conversation
+        .summary()
+        .map(|summary| summary.location.clone())
+    else {
+        return;
+    };
+    let Some(handle) = service
+        .coordinator()
+        .servers()
+        .handle(session.server())
+        .cloned()
+    else {
+        return;
+    };
+    composer.mention_files.1 = mention.path.clone();
+    if let Some(previous) = composer.mention_lookup.take() {
+        previous.abort();
+    }
+    composer.mention_error = None;
+    let query = mention.path;
+    let spawned = effects.mention_files(handle, directory, query, session.clone());
+    composer.mention_lookup = Some(spawned);
+}
+
+// Pasted text lands in whichever domain owns the focused surface.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::app::shell) async fn paste(
+    screen: &mut Screen,
+    changes: &mut Changes,
+    composer: &mut Composer,
+    persistence: &mut Persistence,
+    overview: &mut Overview,
+    dispatches: &Dispatches,
+    conversation: &Conversation,
+    service: &mut ClientService,
+    text: &str,
+) {
+    let text = text.replace("\r\n", "\n").replace('\r', "\n");
+    let text: String = text
+        .chars()
+        .filter(|&ch| !ch.is_control() || ch == '\n' || ch == '\t')
+        .collect();
+    match &mut screen.route {
+        Route::Search(editor) | Route::Export(editor) => {
+            editor.insert(&text.replace(['\n', '\t'], " "));
+        }
+        Route::Catalog(picker) => picker.insert_query(&text),
+        Route::History(view) => view.insert_query(&text),
+        Route::Conversation if !changes.focused => {
+            let chars = text.chars().count();
+            if chars > PASTE_COLLAPSE_CHARS {
+                let session = conversation.session.clone();
+                if let Some(session) = session {
+                    let placeholder = {
+                        let draft = composer.drafts.entry(session.clone()).or_default();
+                        let number = draft.next_paste.max(1);
+                        draft.next_paste = number.saturating_add(1);
+                        draft.pastes.insert(number, text.clone());
+                        paste_placeholder(number, chars)
+                    };
+                    composer.edit_session(service, persistence, &session, |editor| {
+                        editor.insert(&placeholder)
+                    });
+                    return;
+                }
+            }
+            composer.edit(
+                conversation.session.as_ref(),
+                service,
+                persistence,
+                |editor| editor.insert(&text),
+            );
+        }
+        Route::Overview if !dispatches.creating() => {
+            overview.focused = true;
+            overview.edit(|editor| editor.insert(&text));
+        }
+        Route::Question(question) => {
+            question.insert_text(&text);
+        }
+        _ => {}
+    }
+}
 
 impl App {
     /// Handles a key for the conversation: the composer first, then
@@ -33,7 +231,15 @@ impl App {
         key: KeyEvent,
     ) -> Result<()> {
         let modifiers = key.modifiers;
-        if self.completion_key(service, key).await {
+        if completion_key(
+            &mut self.composer,
+            &self.conversation,
+            &mut self.persistence,
+            service,
+            key,
+        )
+        .await
+        {
             return Ok(());
         }
         match key.code {
@@ -465,189 +671,32 @@ impl App {
         }
         Ok(())
     }
-    /// `routeCompletion`: Up/Down move, Tab or Enter accept, Esc dismisses.
-    pub(in crate::app::shell) async fn completion_key(
-        &mut self,
-        service: &mut ClientService,
-        key: KeyEvent,
-    ) -> bool {
-        let items = self.composer.completion_items(&self.conversation);
-        if items.is_empty() {
-            self.composer.completion_index = 0;
-            return false;
-        }
-        let selectable: Vec<usize> = items
-            .iter()
-            .enumerate()
-            .filter(|(_, item)| item.selectable)
-            .map(|(index, _)| index)
-            .collect();
-        let count = items.len();
-        let plain = !key
-            .modifiers
-            .intersects(KeyModifiers::SHIFT | KeyModifiers::CONTROL | KeyModifiers::ALT);
-        match key.code {
-            KeyCode::Up | KeyCode::Down => {
-                if selectable.is_empty() {
-                    return true;
-                }
-                let position = selectable
-                    .iter()
-                    .position(|index| *index >= self.composer.completion_index.min(count - 1))
-                    .unwrap_or(0);
-                let next = if key.code == KeyCode::Up {
-                    selectable[(position + selectable.len() - 1) % selectable.len()]
-                } else {
-                    selectable[(position + 1) % selectable.len()]
-                };
-                // Up from index 0 wraps via the position math above; when
-                // the current row is the status row, Down lands on the
-                // first selectable row.
-                self.composer.completion_index = next;
-            }
-            KeyCode::Esc => {
-                self.composer.completion_dismissed = self
-                    .conversation
-                    .session
-                    .as_ref()
-                    .and_then(|session| self.composer.drafts.get(session))
-                    .map(|draft| draft.editor.text().to_owned());
-            }
-            KeyCode::Tab | KeyCode::Enter if plain => {
-                let Some(item) = selectable
-                    .iter()
-                    .find_map(|index| {
-                        items.get(*index).filter(|_| {
-                            *index >= self.composer.completion_index || selectable.len() == 1
-                        })
-                    })
-                    .or_else(|| {
-                        items
-                            .get(self.composer.completion_index.min(count - 1))
-                            .filter(|item| item.selectable)
-                    })
-                else {
-                    return true;
-                };
-                let insert = item.insert.clone();
-                let caret = item.cursor;
-                self.composer.completion_index = 0;
-                self.composer.edit(
-                    self.conversation.session.as_ref(),
-                    service,
-                    &mut self.persistence,
-                    |editor| {
-                        *editor = Editor::new();
-                        editor.insert(&insert);
-                        editor.set_cursor(caret);
-                        true
-                    },
-                );
-            }
-            _ => return false,
-        }
-        true
+}
+
+#[cfg(test)]
+impl App {
+    /// Test shim for pasting text, used by the app test modules.
+    pub(in crate::app::shell) async fn paste(&mut self, service: &mut ClientService, text: &str) {
+        paste(
+            &mut self.screen,
+            &mut self.changes,
+            &mut self.composer,
+            &mut self.persistence,
+            &mut self.overview,
+            &self.dispatches,
+            &self.conversation,
+            service,
+            text,
+        )
+        .await
     }
 
-    /// Asks the server for files matching the `@reference` being typed,
-    /// once per query, as Sandcat desktop does.
+    /// Test shim for the mention lookup, used by the app test modules.
     pub(in crate::app::shell) fn request_mention_files(
         &mut self,
         service: &ClientService,
         effects: &mut Effects,
     ) {
-        let Some(session) = self.conversation.session.clone() else {
-            return;
-        };
-        let Some(draft) = self.composer.drafts.get(&session) else {
-            return;
-        };
-        let Some(mention) =
-            client_core::file_reference::active_mention(draft.editor.text(), draft.editor.cursor())
-        else {
-            return;
-        };
-        if !self.conversation.file_search_supported() {
-            return;
-        }
-        if mention.path.is_empty() || mention.path == self.composer.mention_files.1 {
-            return;
-        }
-        let Some(directory) = self
-            .conversation
-            .summary()
-            .map(|summary| summary.location.clone())
-        else {
-            return;
-        };
-        let Some(handle) = service
-            .coordinator()
-            .servers()
-            .handle(session.server())
-            .cloned()
-        else {
-            return;
-        };
-        self.composer.mention_files.1 = mention.path.clone();
-        if let Some(previous) = self.composer.mention_lookup.take() {
-            previous.abort();
-        }
-        self.composer.mention_error = None;
-        let query = mention.path;
-        let spawned = effects.mention_files(handle, directory, query, session.clone());
-        self.composer.mention_lookup = Some(spawned);
-    }
-
-    /// `routeCompletion`: Up/Down move, Tab or Enter accept, Esc dismisses.
-    /// Inserts pasted text into whatever is accepting text.
-    pub(in crate::app::shell) async fn paste(&mut self, service: &mut ClientService, text: &str) {
-        let text = text.replace("\r\n", "\n").replace('\r', "\n");
-        let text: String = text
-            .chars()
-            .filter(|&ch| !ch.is_control() || ch == '\n' || ch == '\t')
-            .collect();
-        match &mut self.screen.route {
-            Route::Search(editor) | Route::Export(editor) => {
-                editor.insert(&text.replace(['\n', '\t'], " "));
-            }
-            Route::Catalog(picker) => picker.insert_query(&text),
-            Route::History(view) => view.insert_query(&text),
-            Route::Conversation if !self.changes.focused => {
-                let chars = text.chars().count();
-                if chars > PASTE_COLLAPSE_CHARS {
-                    let session = self.conversation.session.clone();
-                    if let Some(session) = session {
-                        let placeholder = {
-                            let draft = self.composer.drafts.entry(session.clone()).or_default();
-                            let number = draft.next_paste.max(1);
-                            draft.next_paste = number.saturating_add(1);
-                            draft.pastes.insert(number, text.clone());
-                            paste_placeholder(number, chars)
-                        };
-                        self.composer.edit_session(
-                            service,
-                            &mut self.persistence,
-                            &session,
-                            |editor| editor.insert(&placeholder),
-                        );
-                        return;
-                    }
-                }
-                self.composer.edit(
-                    self.conversation.session.as_ref(),
-                    service,
-                    &mut self.persistence,
-                    |editor| editor.insert(&text),
-                );
-            }
-            Route::Overview if !self.dispatches.creating() => {
-                self.overview.focused = true;
-                self.overview.edit(|editor| editor.insert(&text));
-            }
-            Route::Question(question) => {
-                question.insert_text(&text);
-            }
-            _ => {}
-        }
+        request_mention_files(&self.conversation, &mut self.composer, service, effects);
     }
 }

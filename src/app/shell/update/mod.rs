@@ -4,7 +4,7 @@
 //! holds the handling for one domain and never looks up a completion's
 //! target from the current route.
 
-mod composer;
+pub(super) mod composer;
 pub(super) mod jobs;
 pub(super) mod overlay;
 pub(super) mod overview;

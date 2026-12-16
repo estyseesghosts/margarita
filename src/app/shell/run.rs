@@ -251,12 +251,30 @@ where
                         if let Err(error) = app.key(service, effects, server, &location, key).await {
                             app.notice_error(error.to_string());
                         }
-                        app.request_mention_files(service, effects);
+                        super::update::composer::request_mention_files(
+                            &app.conversation,
+                            &mut app.composer,
+                            service,
+                            effects,
+                        );
                     }
                     Event::Mouse(mouse) if mouse.kind != MouseEventKind::Moved => {
                         app.mouse(service, effects, mouse).await;
                     }
-                    Event::Paste(text) => app.paste(service, &text).await,
+                    Event::Paste(text) => {
+                        super::update::composer::paste(
+                            &mut app.screen,
+                            &mut app.changes,
+                            &mut app.composer,
+                            &mut app.persistence,
+                            &mut app.overview,
+                            &app.dispatches,
+                            &app.conversation,
+                            service,
+                            &text,
+                        )
+                        .await
+                    }
                     Event::FocusGained => {
                         app.connection.focused = true;
                         needs_draw = true;

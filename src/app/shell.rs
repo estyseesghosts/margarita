@@ -1272,7 +1272,20 @@ impl App {
                 let text = self.selected_text();
                 if text.trim().is_empty() {
                     match crate::clipboard::paste() {
-                        Some(text) => self.paste(service, &text).await,
+                        Some(text) => {
+                            update::composer::paste(
+                                &mut self.screen,
+                                &mut self.changes,
+                                &mut self.composer,
+                                &mut self.persistence,
+                                &mut self.overview,
+                                &self.dispatches,
+                                &self.conversation,
+                                service,
+                                &text,
+                            )
+                            .await
+                        }
                         None => self.notice_error("the clipboard could not be read."),
                     }
                 } else {
