@@ -9,9 +9,14 @@ use crossterm::event::KeyEvent;
 use crossterm::event::KeyEventKind;
 use crossterm::event::KeyModifiers;
 
+use crate::app::composer::Composer;
+use crate::app::conversation::Conversation;
 use crate::app::dispatches::Settling;
 use crate::app::dispatches::SettlingKind;
+use crate::app::notice::Notice;
+use crate::app::persistence::Persistence;
 use crate::app::screen::Route;
+use crate::app::screen::Screen;
 use crate::app::shell::RevertStep;
 use crate::history::HistoryAction;
 use crate::rewind::FilesChoice;
@@ -22,114 +27,111 @@ use super::super::App;
 use crate::app::shell::operations::esc_clear_should_close;
 use crate::app::shell::operations::target_rewind_model;
 
-impl App {
-    /// Keys owned by the native review target picker.
-    pub(in crate::app::shell) fn review_key(
-        &mut self,
-        service: &mut ClientService,
-        effects: &mut Effects,
-        key: KeyEvent,
-    ) -> Result<()> {
-        let action = {
-            let Route::Review(picker) = &mut self.screen.route else {
-                return Ok(());
-            };
-            picker.handle_key(key)
+/// Keys owned by the native review target picker.
+pub(in crate::app::shell) fn review_key(
+    screen: &mut Screen,
+    conversation: &Conversation,
+    notice: &mut Notice,
+    service: &mut ClientService,
+    effects: &mut Effects,
+    key: KeyEvent,
+) -> Result<()> {
+    let action = {
+        let Route::Review(picker) = &mut screen.route else {
+            return Ok(());
         };
-        match action {
-            crate::review::ReviewAction::Cancel => self.screen.close_overlay(),
-            crate::review::ReviewAction::Unhandled | crate::review::ReviewAction::Moved => {}
-            crate::review::ReviewAction::Accept => {
-                if key.kind != KeyEventKind::Press {
+        picker.handle_key(key)
+    };
+    match action {
+        crate::review::ReviewAction::Cancel => screen.close_overlay(),
+        crate::review::ReviewAction::Unhandled | crate::review::ReviewAction::Moved => {}
+        crate::review::ReviewAction::Accept => {
+            if key.kind != KeyEventKind::Press {
+                return Ok(());
+            }
+            let target = {
+                let Route::Review(picker) = &screen.route else {
+                    return Ok(());
+                };
+                picker.target()
+            };
+            let target = match target {
+                Ok(target) => target,
+                Err(reason) => {
+                    *notice = Notice::error(reason);
                     return Ok(());
                 }
-                let target = {
-                    let Route::Review(picker) = &self.screen.route else {
-                        return Ok(());
-                    };
-                    picker.target()
-                };
-                let target = match target {
-                    Ok(target) => target,
-                    Err(reason) => {
-                        self.notice_error(reason);
-                        return Ok(());
-                    }
-                };
-                let session = self
-                    .conversation
-                    .session
-                    .clone()
-                    .context("select a session first")?;
-                let snapshot = service
-                    .snapshot(session.server())
-                    .context("waiting for the server snapshot")?;
-                anyhow::ensure!(
-                    snapshot.status == runtime::ConnectionStatus::Ready,
-                    "the harness is not connected"
-                );
-                let captured = snapshot
-                    .active
-                    .as_ref()
-                    .filter(|active| active.key == session)
-                    .map(|active| active.target.clone())
-                    .context("the session is not the loaded conversation")?;
-                let handle = service
-                    .coordinator()
-                    .servers()
-                    .handle(session.server())
-                    .cloned()
-                    .context("the harness is not attached")?;
-                self.screen.close_overlay();
-                self.notice_info("Starting native review…");
-                let target_session = session.clone();
-                effects.start_review(handle, captured, target, target_session);
-            }
-        }
-        Ok(())
-    }
-
-    /// Opens the bounded usage popup over the current conversation and reads
-    /// the account's own usage windows without changing anything.
-    /// Handles one key while the history picker owns the foreground.
-    pub(in crate::app::shell) async fn history_key(
-        &mut self,
-        service: &mut ClientService,
-        key: KeyEvent,
-    ) -> Result<()> {
-        let action = {
-            let Route::History(view) = &mut self.screen.route else {
-                return Ok(());
             };
-            view.handle_key(key)
-        };
-        match action {
-            HistoryAction::Cancel => self.screen.close_overlay(),
-            HistoryAction::Accept if key.kind == KeyEventKind::Press => {
-                let selected = {
-                    let Route::History(view) = &self.screen.route else {
-                        return Ok(());
-                    };
-                    view.selected().map(str::to_owned)
-                };
-                if let (Some(text), Some(session)) = (selected, self.conversation.session.clone()) {
-                    self.composer.edit_session(
-                        service,
-                        &mut self.persistence,
-                        &session,
-                        |editor| {
-                            editor.set_text(text);
-                            true
-                        },
-                    );
-                }
-                self.screen.close_overlay();
-            }
-            _ => {}
+            let session = conversation
+                .session
+                .clone()
+                .context("select a session first")?;
+            let snapshot = service
+                .snapshot(session.server())
+                .context("waiting for the server snapshot")?;
+            anyhow::ensure!(
+                snapshot.status == runtime::ConnectionStatus::Ready,
+                "the harness is not connected"
+            );
+            let captured = snapshot
+                .active
+                .as_ref()
+                .filter(|active| active.key == session)
+                .map(|active| active.target.clone())
+                .context("the session is not the loaded conversation")?;
+            let handle = service
+                .coordinator()
+                .servers()
+                .handle(session.server())
+                .cloned()
+                .context("the harness is not attached")?;
+            screen.close_overlay();
+            *notice = Notice::info("Starting native review…".to_owned());
+            let target_session = session.clone();
+            effects.start_review(handle, captured, target, target_session);
         }
-        Ok(())
     }
+    Ok(())
+}
 
+/// Handles one key while the history picker owns the foreground.
+pub(in crate::app::shell) async fn history_key(
+    screen: &mut Screen,
+    conversation: &Conversation,
+    composer: &mut Composer,
+    persistence: &mut Persistence,
+    service: &mut ClientService,
+    key: KeyEvent,
+) -> Result<()> {
+    let action = {
+        let Route::History(view) = &mut screen.route else {
+            return Ok(());
+        };
+        view.handle_key(key)
+    };
+    match action {
+        HistoryAction::Cancel => screen.close_overlay(),
+        HistoryAction::Accept if key.kind == KeyEventKind::Press => {
+            let selected = {
+                let Route::History(view) = &screen.route else {
+                    return Ok(());
+                };
+                view.selected().map(str::to_owned)
+            };
+            if let (Some(text), Some(session)) = (selected, conversation.session.clone()) {
+                composer.edit_session(service, persistence, &session, |editor| {
+                    editor.set_text(text);
+                    true
+                });
+            }
+            screen.close_overlay();
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+impl App {
     /// Opens the staged rewind or turn-removal picker at the loaded history.
     ///
     /// The two modes are different operations with different gates.
@@ -186,19 +188,19 @@ impl App {
                         && rewind_model != harness_api::RewindModel::ForkCheckpoint
                     {
                         view.refuse_with_status(
-                            "Conversation-only rewind is available only on fork-checkpoint harnesses."
-                                .to_owned(),
-                        );
+                        "Conversation-only rewind is available only on fork-checkpoint harnesses."
+                            .to_owned(),
+                    );
                         return Ok(());
                     }
                 }
                 if !client_core::RewindRoute::from_model(rewind_model).uses_backend_stage() {
                     if let Route::Rewind(view) = &mut self.screen.route {
                         view.set_status(
-                            "rewind is unavailable on this harness: it reports no staged rewind model"
-                                .to_owned(),
-                            None,
-                        );
+                        "rewind is unavailable on this harness: it reports no staged rewind model"
+                            .to_owned(),
+                        None,
+                    );
                     }
                     return Ok(());
                 }
@@ -496,7 +498,14 @@ impl App {
             return self.queue_key(service, effects, key);
         }
         if matches!(self.screen.route, Route::Review(_)) {
-            return self.review_key(service, effects, key);
+            return review_key(
+                &mut self.screen,
+                &self.conversation,
+                &mut self.notice,
+                service,
+                effects,
+                key,
+            );
         }
         if matches!(self.screen.route, Route::Usage) {
             if key.code == KeyCode::Esc {
@@ -505,7 +514,15 @@ impl App {
             return Ok(());
         }
         if matches!(self.screen.route, Route::History(_)) {
-            return self.history_key(service, key).await;
+            return history_key(
+                &mut self.screen,
+                &self.conversation,
+                &mut self.composer,
+                &mut self.persistence,
+                service,
+                key,
+            )
+            .await;
         }
         if matches!(self.screen.route, Route::Plan(_)) {
             if key.code == KeyCode::Esc {
