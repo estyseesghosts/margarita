@@ -90,3 +90,15 @@ impl Notice {
         false
     }
 }
+
+impl Notice {
+    /// Replaces the notice with an informational one.
+    pub(super) fn set_info(&mut self, text: impl Into<String>) {
+        *self = Self::info(text.into());
+    }
+
+    /// Replaces the notice with an error one (red, longer-lived).
+    pub(super) fn set_error(&mut self, text: impl Into<String>) {
+        *self = Self::error(text.into());
+    }
+}

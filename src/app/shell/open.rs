@@ -38,16 +38,6 @@ use super::Settling;
 use super::SettlingKind;
 use super::PASTE_COLLAPSE_CHARS;
 
-/// Sets an informational notice.
-fn notice_info(notice: &mut Notice, text: impl Into<String>) {
-    *notice = Notice::info(text.into());
-}
-
-/// Sets an error notice (red, longer-lived).
-fn notice_error(notice: &mut Notice, text: impl Into<String>) {
-    *notice = Notice::error(text.into());
-}
-
 /// Synchronous part of opening a session: flush the draft being left,
 /// select the session (a local mailbox send), reset local view state,
 /// then spawn the subscription and storage reads in the background.
@@ -211,7 +201,7 @@ pub(super) async fn complete_opened(
     let stored = match stored {
         Ok(stored) => stored,
         Err(error) => {
-            notice_error(notice, format!("Draft could not be read · {error}"));
+            notice.set_error(format!("Draft could not be read · {error}"));
             return;
         }
     };
@@ -251,16 +241,13 @@ pub(super) async fn complete_opened(
                     .settle_submission(session.server(), scope.key(), sent.revision, sent.operation)
                     .await
                 {
-                    notice_error(
-                        notice,
-                        format!("Sent prompt could not be cleared · {error}"),
-                    );
+                    notice.set_error(format!("Sent prompt could not be cleared · {error}"));
                 }
             }
         }
         Recovery::RequiresReview(sent) => {
             load_recovered(composer, service, &session, sent.text.clone(), 0);
-            notice_info(notice, "A message was not confirmed as sent. Check the conversation before sending it again.");
+            notice.set_info("A message was not confirmed as sent. Check the conversation before sending it again.");
             if let Some(storage) = persistence.storage.clone() {
                 let scope = draft_store::scope(&session);
                 let record = draft_store::draft_record(&sent.text, storage.next_draft_revision());
@@ -274,17 +261,14 @@ pub(super) async fn complete_opened(
                     )
                     .await
                 {
-                    notice_error(
-                        notice,
-                        format!("Unsent prompt could not be restored · {error}"),
-                    );
+                    notice.set_error(format!("Unsent prompt could not be restored · {error}"));
                 }
             }
         }
     }
     if !has_detail {
         if let Some(error) = detail_error {
-            notice_error(notice, format!("Session details unavailable · {error}"));
+            notice.set_error(format!("Session details unavailable · {error}"));
         }
     }
 }

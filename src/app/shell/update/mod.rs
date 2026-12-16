@@ -9,4 +9,4 @@ pub(super) mod jobs;
 pub(super) mod overlay;
 pub(super) mod overview;
 pub(super) mod permissions;
-mod session;
+pub(super) mod session;

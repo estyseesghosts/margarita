@@ -11,6 +11,7 @@ use crossterm::event::KeyEvent;
 use identity::LocationKey;
 use identity::ServerId;
 
+use crate::rewind::RewindMode;
 use crate::service::ClientService;
 
 use super::App;
@@ -188,7 +189,22 @@ impl App {
         if consumed {
             return Ok(());
         }
-        self.composer_key(service, effects, key).await
+        let action = super::update::composer::composer_key(
+            &mut self.composer,
+            &mut self.conversation,
+            &mut self.screen,
+            &self.permissions,
+            &mut self.notice,
+            &mut self.persistence,
+            service,
+            effects,
+            key,
+        )
+        .await?;
+        match action {
+            None => Ok(()),
+            Some(action) => self.apply_composer_action(action, service, effects).await,
+        }
     }
 
     /// Applies the shell operation a jobs key asked for.
@@ -214,6 +230,64 @@ impl App {
             JobsAction::RequestChanges => self.request_changes(service, effects, None)?,
             JobsAction::CyclePermissions => self.cycle_permissions(service, effects)?,
             JobsAction::CycleAgent(delta) => self.cycle_agent(service, effects, delta)?,
+        }
+        Ok(())
+    }
+}
+
+impl App {
+    /// Runs the shell operation a composer key chose.
+    async fn apply_composer_action(
+        &mut self,
+        action: super::update::composer::ComposerAction,
+        service: &mut ClientService,
+        effects: &mut Effects,
+    ) -> Result<()> {
+        use super::update::composer::ComposerAction;
+        match action {
+            ComposerAction::Steer => self.steer(service, effects).await?,
+            ComposerAction::Submit => self.submit(service, effects, false).await?,
+            ComposerAction::Interrupt => {
+                if let Some(session) = self.conversation.session.clone() {
+                    if self.conversation.parent.is_some() {
+                        Self::stop_viewed_child(service, effects, session)?;
+                    } else {
+                        self.interrupt(service, effects, session)?;
+                    }
+                }
+            }
+            ComposerAction::ReturnToParent => self.return_to_parent(service).await?,
+            ComposerAction::OpenRewind => {
+                self.open_rewind(service, effects, RewindMode::Staged)?;
+            }
+            ComposerAction::OpenOverview => {
+                if let Some(session) = &self.conversation.session {
+                    self.overview.view.select_session(session);
+                }
+                self.screen.route = Route::Overview;
+            }
+            ComposerAction::OpenCatalog(kind) => self.open_catalog(kind)?,
+            ComposerAction::CycleEffort(delta) => self.cycle_effort(service, delta)?,
+            ComposerAction::RecallNewestQueued => {
+                if !self.recall_newest_queued(service, effects)? {
+                    super::update::session::history(
+                        &mut self.composer,
+                        &mut self.conversation,
+                        &mut self.persistence,
+                        true,
+                    );
+                }
+            }
+            ComposerAction::FocusAgents => {
+                self.refresh_jobs();
+                self.catalog.agent_focus = Some(0);
+            }
+            ComposerAction::RefreshJobs => self.refresh_jobs(),
+            ComposerAction::OpenJobs => self.open_jobs(),
+            ComposerAction::OpenRequests => self.open_requests(),
+            ComposerAction::BackgroundTools => self.background_tools(service, effects)?,
+            ComposerAction::LoadOlder => self.load_older_now(service, effects)?,
+            ComposerAction::MaybeLoadOlder => self.maybe_load_older(service, effects)?,
         }
         Ok(())
     }
