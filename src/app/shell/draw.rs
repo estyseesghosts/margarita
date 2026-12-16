@@ -928,7 +928,7 @@ impl App {
         };
         match &self.screen.route {
             Route::Help => {
-                let (commands, keys) = self.help_unavailable();
+                let (commands, keys) = super::overlay::help_unavailable(&self.conversation);
                 let rows = crate::help::rows(
                     &self.help_server_commands(),
                     &crate::help::Unavailable {

@@ -19,6 +19,8 @@ use ratatui::Frame;
 
 use margarita_ui::ui;
 
+use crate::app::conversation::Conversation;
+
 /// Line-list content: title/subtitle/hints plus prebuilt body lines.
 /// `scroll` is clamped in `paint_overlay` so the last row can show.
 pub(crate) struct LinesContent {
@@ -136,6 +138,146 @@ pub(super) fn paint_lines(
         let y = area.y.saturating_add(row);
         buffer.set_line(area.x, y, line, area.width);
     }
+}
+
+pub(crate) fn help_unavailable(
+    conversation: &Conversation,
+) -> (Vec<&'static str>, Vec<&'static str>) {
+    let mut commands: Vec<&'static str> = Vec::new();
+    let mut keys: Vec<&'static str> = Vec::new();
+    if conversation
+        .feature_reason(harness_api::Feature::Inbox)
+        .is_some()
+        && conversation
+            .snapshot
+            .as_ref()
+            .is_some_and(|snapshot| snapshot.queue.is_none())
+    {
+        commands.push("queue");
+    }
+    if conversation
+        .feature_reason(harness_api::Feature::Rewind)
+        .is_some()
+        || !client_core::RewindRoute::from_model(conversation.rewind_model()).uses_backend_stage()
+    {
+        commands.push("rewind");
+    }
+    if conversation
+        .feature_reason(harness_api::Feature::HistoryRevert)
+        .is_some()
+        || conversation.rewind_model() != harness_api::RewindModel::HistoryRevert
+    {
+        commands.push("revert");
+    }
+    if conversation
+        .feature_reason(harness_api::Feature::Compaction)
+        .is_some()
+    {
+        commands.push("compact");
+    }
+    if conversation
+        .feature_reason(harness_api::Feature::Fork)
+        .is_some()
+    {
+        commands.push("fork");
+    }
+    if conversation
+        .feature_reason(harness_api::Feature::SessionEditing)
+        .is_some()
+    {
+        commands.push("rename");
+    }
+    if conversation
+        .feature_reason(harness_api::Feature::Diff)
+        .is_some()
+    {
+        commands.push("diff");
+        keys.push("F9");
+    }
+    if conversation
+        .feature_reason(harness_api::Feature::AgentSelection)
+        .is_some()
+    {
+        commands.push("agent");
+        keys.push("F11");
+        keys.push("Shift+Tab");
+    }
+    let model_selection = conversation
+        .feature_reason(harness_api::Feature::ModelSelection)
+        .is_some();
+    if model_selection {
+        commands.push("model");
+        commands.push("effort");
+        keys.push("Alt+P");
+    }
+    if conversation
+        .feature_reason(harness_api::Feature::Jobs)
+        .is_some()
+    {
+        keys.push("F12");
+    }
+    if model_selection || !current_model_has_variants(conversation) {
+        keys.push("Alt+E");
+    }
+    if conversation
+        .feature_reason(harness_api::Feature::BackgroundTools)
+        .is_some()
+    {
+        keys.push("Shift+F12");
+    }
+    if conversation
+        .feature_reason(harness_api::Feature::Interactions)
+        .is_some()
+    {
+        keys.push("F4");
+    }
+    if conversation
+        .feature_reason(harness_api::Feature::Shell)
+        .is_some()
+    {
+        keys.push("!<command>");
+    }
+    let commands_offered = conversation
+        .snapshot
+        .as_ref()
+        .zip(conversation.session.as_ref())
+        .and_then(|(snapshot, session)| snapshot.catalog_for(session))
+        .and_then(|catalog| catalog.commands.loaded());
+    if !crate::help::permissions_cycle_offered(commands_offered) {
+        keys.push("Ctrl+Shift+Tab");
+    }
+    (commands, keys)
+}
+
+pub(crate) fn current_model_has_variants(conversation: &Conversation) -> bool {
+    let Some(snapshot) = conversation.snapshot.as_ref() else {
+        return true;
+    };
+    let Some(session) = conversation.session.as_ref() else {
+        return true;
+    };
+    let Some(summary) = snapshot
+        .sessions
+        .iter()
+        .find(|summary| &summary.key == session)
+    else {
+        return true;
+    };
+    let Some(model) = summary.model.as_ref() else {
+        return true;
+    };
+    let Some(catalog) = snapshot.catalog_for(session) else {
+        return true;
+    };
+    let Some(models) = catalog.models.loaded() else {
+        return true;
+    };
+    models
+        .iter()
+        .find(|candidate| {
+            candidate.model_id() == model.id && candidate.provider_id == model.provider_id
+        })
+        .is_none_or(|candidate| !candidate.variants.is_empty())
 }
 
 #[cfg(test)]

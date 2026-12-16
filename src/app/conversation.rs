@@ -90,6 +90,20 @@ impl Conversation {
             .and_then(|snapshot| snapshot.capabilities.state(feature).reason())
     }
 
+    /// The prompt policy reported by the harness the visible snapshot
+    /// belongs to. The fail-closed default when no snapshot is visible.
+    pub(super) fn prompt_policy(&self) -> harness_api::PromptPolicy {
+        self.snapshot
+            .as_ref()
+            .map(|snapshot| snapshot.prompt_policy())
+            .unwrap_or_default()
+    }
+
+    /// How the visible harness rewinds, as it reported.
+    pub(super) fn rewind_model(&self) -> harness_api::RewindModel {
+        self.prompt_policy().rewind_model
+    }
+
     /// Whether the visible harness supports searching files for mentions.
     pub(super) fn file_search_supported(&self) -> bool {
         self.feature_reason(harness_api::Feature::FileSearch)

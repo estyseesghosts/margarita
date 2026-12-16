@@ -8490,11 +8490,11 @@ async fn wire_and_picker_follow_the_target_policy_not_the_visible_default() {
     plain.prompt_policy = harness_api::PromptPolicy::default();
     app.conversation.snapshot = Some(Arc::new(plain));
     assert_eq!(
-        app.visible_rewind_model(),
+        app.conversation.rewind_model(),
         harness_api::RewindModel::None,
         "the visible snapshot reports no rewind model"
     );
-    let (commands, _) = app.help_unavailable();
+    let (commands, _) = super::overlay::help_unavailable(&app.conversation);
     assert!(
         commands.contains(&"rewind"),
         "staged rewind stays hidden without a staged model: {commands:?}"
@@ -8575,7 +8575,7 @@ async fn target_policy_resolves_the_target_server_not_the_visible_snapshot() {
     app.conversation.session = Some(session.clone());
     app.conversation.snapshot = Some(Arc::new(visible));
     assert_eq!(
-        app.visible_prompt_policy(),
+        app.conversation.prompt_policy(),
         harness_api::PromptPolicy::default(),
         "the visible snapshot reports the default policy"
     );
@@ -8813,7 +8813,7 @@ async fn help_unavailable_names_the_hidden_surface() {
         .expect("fake OpenCode");
     let (_state, service, session) = connect_fake(&fake);
     let hidden = app_without_capabilities(&service, session.clone()).await;
-    let (commands, keys) = hidden.help_unavailable();
+    let (commands, keys) = super::overlay::help_unavailable(&hidden.conversation);
     assert_eq!(
         commands,
         [
@@ -8862,7 +8862,7 @@ async fn help_unavailable_names_the_hidden_surface() {
     let mut shown = App::new(None, None);
     shown.conversation.session = Some(session);
     shown.conversation.snapshot = Some(ready);
-    let (commands, keys) = shown.help_unavailable();
+    let (commands, keys) = super::overlay::help_unavailable(&shown.conversation);
     assert_eq!(
             commands, ["revert"],
             "fake OpenCode offers rewind but not history revert, so only /revert stays hidden: {commands:?}"

@@ -1048,7 +1048,7 @@ impl App {
             .and_then(|(snapshot, session)| snapshot.catalog_for(session))
             .and_then(|catalog| catalog.commands.loaded())
             .unwrap_or_default();
-        let (hidden_commands, hidden_keys) = self.help_unavailable();
+        let (hidden_commands, hidden_keys) = overlay::help_unavailable(&self.conversation);
         let rows = crate::help::rows(
             commands,
             &crate::help::Unavailable {
