@@ -238,7 +238,16 @@ impl App {
                 }
             }
             Completion::Opened { .. } => {
-                self.complete_opened(service, completion).await;
+                super::super::open::complete_opened(
+                    &mut self.conversation,
+                    &mut self.composer,
+                    &mut self.persistence,
+                    &self.screen,
+                    &mut self.notice,
+                    service,
+                    completion,
+                )
+                .await;
             }
             Completion::PendingModelSaved { session, result } => {
                 self.composer.pending_model_save_inflight.remove(&session);

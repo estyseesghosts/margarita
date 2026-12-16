@@ -7,6 +7,7 @@ mod input;
 mod layout;
 #[cfg(test)]
 mod live_tests;
+mod open;
 mod operations;
 pub(crate) mod overlay;
 mod persist;
@@ -33,6 +34,8 @@ use super::screen::OverlayBase;
 use super::screen::Route;
 use update::permissions::open_request;
 
+use open::begin_open;
+use open::complete_opened;
 use run::exit_flush_grace;
 #[cfg(test)]
 use run::run_loop;
@@ -48,9 +51,7 @@ use anyhow::Context;
 
 use crate::app::shell::effects::Effects;
 use anyhow::Result;
-use client_core::draft_recovery;
 use client_core::draft_recovery::ComposerCapture;
-use client_core::draft_recovery::Recovery;
 use client_core::draft_recovery::StoredComposer;
 use client_core::DiffTicket;
 use client_core::OperationOutcome;
@@ -78,7 +79,6 @@ use runtime::ServerSnapshot;
 use runtime::SessionActivity;
 use runtime::SubmissionOutcome;
 
-use crate::draft_store;
 use crate::editor::Editor;
 use crate::service::ClientService;
 use conversation::ParentConversation;
@@ -1623,286 +1623,45 @@ impl App {
         margarita_ui::throbber::now_ms().saturating_sub(instant.elapsed().as_millis())
     }
 
-    /// Synchronous part of opening a session: flush the draft being left,
-    /// select the session (a local mailbox send), reset local view state,
-    /// then spawn the subscription and storage reads in the background.
-    async fn begin_open(
-        &mut self,
-        service: &mut ClientService,
-        effects: &mut Effects,
-        session: SessionKey,
-    ) -> Result<()> {
-        if let Some(leaving) = &self.conversation.session {
-            if leaving != &session {
-                let leaving = leaving.clone();
-                self.persistence.draft_saves.insert(leaving, Instant::now());
-                persist::flush_due(&mut self.persistence, &mut self.composer, effects, false);
-            }
-        }
-        if self.conversation.session.as_ref() != Some(&session) {
-            self.activity.started = None;
-            self.activity.done_line = None;
-            // A press left pending on the session being left expires
-            // with the switch: switching away and back must not let
-            // it announce an outcome for whatever turn runs then. A
-            // server switch expires every press.
-            if let Some(leaving) = &self.conversation.session {
-                if leaving.server() != session.server() {
-                    self.permissions.pending_interrupts.clear();
-                } else {
-                    self.permissions.pending_interrupts.remove(leaving);
-                }
-            }
-        }
-        self.catalog.agent_focus = None;
-        // Mention results are resolved against the previous session's
-        // server and directory; a switch drops the lookup and its cache.
-        if let Some(lookup) = self.composer.mention_lookup.take() {
-            lookup.abort();
-        }
-        self.composer.mention_files = (String::new(), String::new(), Vec::new());
-        self.composer.mention_error = None;
-        if !self.composer.drafts.contains_key(&session) {
-            self.composer
-                .drafts
-                .insert(session.clone(), Draft::default());
-        }
-        persist::schedule_pending_model_load(
-            &self.persistence,
-            &mut self.composer,
-            effects,
-            &session,
-        );
-        service.select_session(&session).await?;
-        self.conversation.detail = None;
-        self.changes.close();
-        self.conversation.snapshot = service.snapshot(session.server());
-        self.conversation.session = Some(session.clone());
-        self.screen.search.clear();
-        // Opening a session leaves any overlay behind, Jobs panel
-        // included: a stale base would keep the mouse gated forever.
-        self.screen.overlay_base = None;
-        self.screen.route = Route::Conversation;
-        self.conversation.transcript.reset();
-        self.conversation.project(self.screen.detailed);
-        self.notice.clear();
-        self.persistence.opening = None;
-
-        let Some(storage) = self.persistence.storage.clone() else {
-            // Without storage there are no reads, but the detail
-            // subscription still runs in the background.
-            let handle = service
-                .coordinator()
-                .servers()
-                .handle(session.server())
-                .cloned();
-            self.persistence.opening = Some(session.clone());
-            let settling_session = session.clone();
-            let captured = ComposerCapture::new(session.clone(), 0, &String::new());
-            let task = effects.open_session(handle, session, captured, Vec::new(), None);
-            self.dispatches.track(
-                task.id(),
-                Settling {
-                    session: Some(settling_session),
-                    kind: SettlingKind::Opening,
-                },
-            );
-            return Ok(());
-        };
-        let generation = service.coordinator().drafts().generation(&session);
-        let before = self
-            .composer
-            .drafts
-            .get(&session)
-            .map_or(String::new(), |draft| draft.editor.text().to_owned());
-        let captured = ComposerCapture::new(session.clone(), generation, &before);
-        let awaiting = self.dispatches.awaiting(&session);
-        let handle = service
-            .coordinator()
-            .servers()
-            .handle(session.server())
-            .cloned();
-        self.persistence.opening = Some(session.clone());
-        let settling_session = session.clone();
-        let task = effects.open_session(handle, session, captured, awaiting, Some(storage));
-        self.dispatches.track(
-            task.id(),
-            Settling {
-                session: Some(settling_session),
-                kind: SettlingKind::Opening,
-            },
-        );
-        Ok(())
-    }
-
     /// Thin async wrapper for tests: opens and drives the background
     /// effect to completion so callers observe the recovered draft.
     async fn open(&mut self, service: &mut ClientService, session: SessionKey) -> Result<()> {
         let mut effects = Effects::new();
-        self.begin_open(service, &mut effects, session).await?;
+        begin_open(
+            &mut self.conversation,
+            &mut self.composer,
+            &mut self.persistence,
+            &mut self.dispatches,
+            &mut self.activity,
+            &mut self.permissions,
+            &mut self.catalog,
+            &mut self.screen,
+            &mut self.notice,
+            &mut self.changes,
+            service,
+            &mut effects,
+            session,
+        )
+        .await?;
         while !effects.is_empty() {
             match effects.join_next().await {
-                Some(Ok(completion)) => self.complete_opened(service, completion).await,
+                Some(Ok(completion)) => {
+                    complete_opened(
+                        &mut self.conversation,
+                        &mut self.composer,
+                        &mut self.persistence,
+                        &self.screen,
+                        &mut self.notice,
+                        service,
+                        completion,
+                    )
+                    .await
+                }
                 Some(Err(error)) => self.task_failed(error),
                 None => break,
             }
         }
         Ok(())
-    }
-
-    /// Applies a finished open: recovery rules unchanged, with the
-    /// comparison capture rebuilt at completion time.
-    async fn complete_opened(&mut self, service: &mut ClientService, completion: Completion) {
-        let Completion::Opened {
-            session,
-            detail,
-            detail_error,
-            stored,
-            captured,
-            awaiting,
-        } = completion
-        else {
-            return;
-        };
-        // Only the open this completion belongs to clears the flag; a
-        // stale open for another session must not hide the current one.
-        if self.persistence.opening.as_ref() == Some(&session) {
-            self.persistence.opening = None;
-        }
-        if self.conversation.session.as_ref() != Some(&session) {
-            return;
-        }
-        let has_detail = detail.is_some();
-        if let Some(detail) = detail {
-            self.conversation.detail = Some((session.clone(), detail));
-        } else if let Some(error) = &detail_error {
-            crate::log::append(&format!(
-                "detail stream subscription failed for {session:?}: {error}"
-            ));
-        }
-        // The subscription just completed may have loaded the active
-        // conversation; re-read the snapshot so recovery and painting see it.
-        self.conversation.snapshot = service.snapshot(session.server());
-        self.conversation.project(self.screen.detailed);
-        let stored = match stored {
-            Ok(stored) => stored,
-            Err(error) => {
-                self.notice_error(format!("Draft could not be read · {error}"));
-                return;
-            }
-        };
-        let generation = service.coordinator().drafts().generation(&session);
-        let current = self
-            .composer
-            .drafts
-            .get(&session)
-            .map_or(String::new(), |draft| draft.editor.text().to_owned());
-        let now = ComposerCapture::new(session.clone(), generation, &current);
-        let items = self
-            .conversation
-            .snapshot
-            .as_ref()
-            .and_then(|snapshot| snapshot.active.as_ref())
-            .filter(|active| active.key == session)
-            .map(|active| active.items.to_vec());
-        let recovery = draft_recovery::decide_recovery(
-            stored,
-            &captured,
-            &now,
-            current.is_empty(),
-            &awaiting,
-            |sent| {
-                items
-                    .as_deref()
-                    .is_some_and(|items| draft_recovery::shown_in_transcript(&session, sent, items))
-            },
-        );
-        match recovery {
-            Recovery::KeepCurrent | Recovery::Nothing => {}
-            Recovery::Restore(draft) => {
-                self.load_recovered(service, &session, draft.text, draft.revision);
-            }
-            Recovery::AlreadyConfirmed(sent) => {
-                if let Some(storage) = self.persistence.storage.clone() {
-                    let scope = draft_store::scope(&session);
-                    if let Err(error) = storage
-                        .settle_submission(
-                            session.server(),
-                            scope.key(),
-                            sent.revision,
-                            sent.operation,
-                        )
-                        .await
-                    {
-                        self.notice_error(format!("Sent prompt could not be cleared · {error}"));
-                    }
-                }
-            }
-            Recovery::RequiresReview(sent) => {
-                self.load_recovered(service, &session, sent.text.clone(), 0);
-                self.notice_info("A message was not confirmed as sent. Check the conversation before sending it again.");
-                if let Some(storage) = self.persistence.storage.clone() {
-                    let scope = draft_store::scope(&session);
-                    let record =
-                        draft_store::draft_record(&sent.text, storage.next_draft_revision());
-                    if let Err(error) = storage
-                        .recover_submission(
-                            session.server(),
-                            scope.key(),
-                            sent.revision,
-                            sent.operation,
-                            record,
-                        )
-                        .await
-                    {
-                        self.notice_error(format!("Unsent prompt could not be restored · {error}"));
-                    }
-                }
-            }
-        }
-        if !has_detail {
-            if let Some(error) = detail_error {
-                self.notice_error(format!("Session details unavailable · {error}"));
-            }
-        }
-    }
-
-    /// Loads stored text without counting as an edit, so a recovered draft has
-    /// the generation it had when it was written.
-    fn load_recovered(
-        &mut self,
-        service: &mut ClientService,
-        session: &SessionKey,
-        text: String,
-        storage_revision: u64,
-    ) {
-        // The stored baseline keeps the full text so later comparisons and
-        // generation checks see what was written; the editor shows a
-        // collapsed placeholder for an over-limit draft.
-        let shown = if text.chars().count() > PASTE_COLLAPSE_CHARS {
-            self.collapse_recovered(session, text.clone())
-        } else {
-            text.clone()
-        };
-        if let Some(draft) = self.composer.drafts.get_mut(session) {
-            draft.editor.set_text(shown);
-            draft.history = None;
-            draft.storage_revision = storage_revision;
-        }
-        service
-            .coordinator_mut()
-            .drafts_mut()
-            .baseline(session, &text);
-    }
-
-    /// Stores a restored over-limit text so it shows as one placeholder.
-    fn collapse_recovered(&mut self, session: &SessionKey, text: String) -> String {
-        let chars = text.chars().count();
-        let draft = self.composer.drafts.entry(session.clone()).or_default();
-        let number = draft.next_paste.max(1);
-        draft.next_paste = number.saturating_add(1);
-        draft.pastes.insert(number, text);
-        paste_placeholder(number, chars)
     }
 
     async fn stage_initial_prompt(
