@@ -96,13 +96,37 @@ impl App {
             return self.overlay_key(service, effects, key).await;
         }
         if key.code == KeyCode::F(2) {
-            self.toggle_overview(service);
+            super::update::overview::toggle_overview(
+                &mut self.screen,
+                &mut self.conversation,
+                &mut self.overview,
+                service,
+            );
             return Ok(());
         }
         if matches!(self.screen.route, Route::Overview) {
-            return self
-                .overview_key(service, effects, server, location, key)
-                .await;
+            return match super::update::overview::overview_key(
+                &mut self.overview,
+                &mut self.conversation,
+                &mut self.screen,
+                &mut self.catalog,
+                &mut self.dispatches,
+                service,
+                effects,
+                server,
+                location,
+                key,
+            )
+            .await?
+            {
+                super::update::overview::OverviewOutcome::Handled => Ok(()),
+                super::update::overview::OverviewOutcome::Open(session) => {
+                    self.open(service, session).await?;
+                    self.conversation.parent = None;
+                    self.conversation.restoring_parent = None;
+                    Ok(())
+                }
+            };
         }
         if matches!(self.screen.route, Route::Jobs) {
             return self.jobs_key(service, effects, key).await;

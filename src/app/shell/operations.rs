@@ -1710,36 +1710,6 @@ impl App {
             })
     }
 
-    pub(super) fn new_model_for_create(&self, location: &LocationKey) -> Result<Option<ModelRef>> {
-        if self.catalog.new_choice.model_source == NewModelSource::ServerDefault {
-            return Ok(None);
-        }
-        let Some(model) = &self.catalog.new_choice.model else {
-            return Ok(None);
-        };
-        let models = self
-            .catalog
-            .new_snapshot
-            .as_ref()
-            .filter(|snapshot| snapshot.status == runtime::ConnectionStatus::Ready)
-            .and_then(|snapshot| snapshot.catalog_for_location(location))
-            .and_then(|catalog| catalog.models.loaded());
-        match harness_api::check_model(model, models) {
-            Ok(()) => Ok(Some(model.clone())),
-            Err(reason)
-                if matches!(
-                    self.catalog.new_choice.model_source,
-                    NewModelSource::Cli | NewModelSource::Picker
-                ) =>
-            {
-                anyhow::bail!(
-                    "The selected model or variant is unavailable in this directory: {reason}"
-                )
-            }
-            Err(_) => Ok(None),
-        }
-    }
-
     async fn apply_pending_model(
         &mut self,
         service: &mut ClientService,

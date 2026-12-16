@@ -6463,7 +6463,12 @@ async fn modeled_initial_prompt_creates_one_session_and_sends_once() {
         .expect("catalog effect")
         .expect("catalog task");
     app.complete(&mut service, read).await;
-    app.overview_key(
+    super::update::overview::overview_key(
+        &mut app.overview,
+        &mut app.conversation,
+        &mut app.screen,
+        &mut app.catalog,
+        &mut app.dispatches,
         &mut service,
         &mut effects,
         server,
@@ -6564,7 +6569,12 @@ async fn unknown_create_with_a_concurrent_creation_opens_none_and_keeps_the_draf
         .expect("select the launch server");
     app.overview.edit(|editor| editor.insert("my prompt here"));
     let mut effects = Effects::new();
-    app.overview_key(
+    super::update::overview::overview_key(
+        &mut app.overview,
+        &mut app.conversation,
+        &mut app.screen,
+        &mut app.catalog,
+        &mut app.dispatches,
         &mut service,
         &mut effects,
         server,
@@ -6841,7 +6851,12 @@ async fn unknown_create_lands_when_the_reconciled_listing_arrives() {
         .expect("select the launch server");
     app.overview.edit(|editor| editor.insert("my prompt here"));
     let mut effects = Effects::new();
-    app.overview_key(
+    super::update::overview::overview_key(
+        &mut app.overview,
+        &mut app.conversation,
+        &mut app.screen,
+        &mut app.catalog,
+        &mut app.dispatches,
         &mut service,
         &mut effects,
         server,

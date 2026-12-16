@@ -353,4 +353,34 @@ impl Catalog {
         picker.step_variant(delta);
         self.choose_new(&picker)
     }
+    /// The model a new session should be created with, after checking it is
+    /// available in the target directory.
+    pub(super) fn new_model_for_create(&self, location: &LocationKey) -> Result<Option<ModelRef>> {
+        if self.new_choice.model_source == NewModelSource::ServerDefault {
+            return Ok(None);
+        }
+        let Some(model) = &self.new_choice.model else {
+            return Ok(None);
+        };
+        let models = self
+            .new_snapshot
+            .as_ref()
+            .filter(|snapshot| snapshot.status == runtime::ConnectionStatus::Ready)
+            .and_then(|snapshot| snapshot.catalog_for_location(location))
+            .and_then(|catalog| catalog.models.loaded());
+        match harness_api::check_model(model, models) {
+            Ok(()) => Ok(Some(model.clone())),
+            Err(reason)
+                if matches!(
+                    self.new_choice.model_source,
+                    NewModelSource::Cli | NewModelSource::Picker
+                ) =>
+            {
+                anyhow::bail!(
+                    "The selected model or variant is unavailable in this directory: {reason}"
+                )
+            }
+            Err(_) => Ok(None),
+        }
+    }
 }

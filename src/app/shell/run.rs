@@ -150,17 +150,27 @@ where
             app.overview.editor.set_text(prompt);
             app.overview.literal = true;
             app.overview.focused = true;
-            if let Err(error) = app
-                .overview_key(
-                    service,
-                    effects,
-                    server,
-                    &location,
-                    KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
-                )
-                .await
-            {
-                app.notice_error(error.to_string());
+            let outcome = super::update::overview::overview_key(
+                &mut app.overview,
+                &mut app.conversation,
+                &mut app.screen,
+                &mut app.catalog,
+                &mut app.dispatches,
+                service,
+                effects,
+                server,
+                &location,
+                KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            )
+            .await;
+            match outcome {
+                Ok(super::update::overview::OverviewOutcome::Open(session)) => {
+                    if let Err(error) = app.open(service, session).await {
+                        app.notice_error(error.to_string());
+                    }
+                }
+                Ok(_) => {}
+                Err(error) => app.notice_error(error.to_string()),
             }
         }
     }
