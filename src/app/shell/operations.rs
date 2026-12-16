@@ -15,7 +15,6 @@ use harness_api::ModelRef;
 use harness_api::PromptDraft;
 use identity::SessionId;
 use identity::SessionKey;
-use runtime::CommandOutcome;
 use runtime::SubmissionOutcome;
 
 use crate::catalog::CatalogChoice;
@@ -28,7 +27,7 @@ use crate::catalog::PickerScope;
 use identity::LocationKey;
 use identity::ServerId;
 
-use super::{NewEditor, NewLocationDefaults, NewLocationRead, NewModelSource, Notice};
+use super::{NewEditor, NewLocationRead, NewModelSource, Notice};
 use crate::app::catalog::NewChoice;
 
 use crate::draft_store;
@@ -45,8 +44,6 @@ use crate::rewind::RewindView;
 use crate::service::ClientService;
 
 use super::App;
-
-use super::Completion;
 
 use super::super::dispatches::Settling;
 use super::super::dispatches::SettlingKind;
@@ -1007,33 +1004,7 @@ impl App {
                 });
                 let target_session = session.clone();
                 let settling_restore = typed.clone();
-                let task = effects.spawn(async move {
-                    let outcome = handle.change_native_goal(target, action).await;
-                    let restore = if matches!(outcome, Ok(CommandOutcome::Succeeded)) {
-                        None
-                    } else {
-                        typed
-                    };
-                    let text = match outcome {
-                        Ok(CommandOutcome::Succeeded) => Notice::info("Goal updated".to_owned()),
-                        Ok(
-                            CommandOutcome::Rejected { reason }
-                            | CommandOutcome::NotAdmitted { reason }
-                            | CommandOutcome::LocalOverload { reason }
-                            | CommandOutcome::Stale { reason },
-                        ) => Notice::error(format!("Goal not changed · {reason}")),
-                        Ok(CommandOutcome::Unknown { reason }) => {
-                            Notice::error(format!("Goal change unknown · {reason}"))
-                        }
-                        Ok(_) => Notice::error("Goal change not confirmed".to_owned()),
-                        Err(error) => Notice::error(format!("Goal change failed · {error}")),
-                    };
-                    Completion::GoalChange {
-                        session: target_session,
-                        text,
-                        restore,
-                    }
-                });
+                let task = effects.goal_change(handle, target, action, target_session, typed);
                 self.dispatches.track(
                     task.id(),
                     Settling {
@@ -1481,31 +1452,7 @@ impl App {
             .handle(session.server())
             .cloned()
             .context("waiting for the server snapshot")?;
-        effects.spawn(async move {
-            let dispatch = match prepared.dispatch().await.result {
-                Ok(CommandOutcome::Succeeded) => Ok(()),
-                Ok(CommandOutcome::Rejected { reason })
-                | Ok(CommandOutcome::NotAdmitted { reason })
-                | Ok(CommandOutcome::LocalOverload { reason })
-                | Ok(CommandOutcome::Unknown { reason })
-                | Ok(CommandOutcome::Stale { reason }) => Err(reason),
-                Ok(_) => Err("The permission cycle result is unknown".to_owned()),
-                Err(error) => Err(error.to_string()),
-            };
-            let policy = match &dispatch {
-                Ok(()) => match handle.permission_policy(location.clone()).await {
-                    Ok(reported) => reported,
-                    Err(error) => Err(error.to_string()),
-                },
-                Err(reason) => Err(reason.clone()),
-            };
-            Completion::PermissionCycle {
-                session,
-                location,
-                dispatch,
-                policy,
-            }
-        });
+        effects.permission_cycle(prepared, handle, location, session);
         Ok(())
     }
     /// Cycles model variants for the open session's model (or the change
@@ -1865,58 +1812,8 @@ impl App {
         let default =
             service.request_default_model(scope.server, scope.location.as_str().to_owned());
         let storage = self.persistence.storage.clone();
-        let pin_server = scope.server;
         let pin_location = scope.location.as_str().to_owned();
-        effects.spawn(async move {
-            let result = async {
-                bounded_read(
-                    request?,
-                    NEW_LOCATION_READ_TIMEOUT,
-                    "the location catalog read",
-                )
-                .await?;
-                let server_default = bounded_read(
-                    default?,
-                    NEW_LOCATION_READ_TIMEOUT,
-                    "the server default model read",
-                )
-                .await?;
-                let (project_pin, application_pin) = match storage {
-                    Some(storage) => {
-                        let project = storage
-                            .read_preference(model_defaults::key(
-                                DefaultScope::Project,
-                                pin_server,
-                                &pin_location,
-                            ))
-                            .await
-                            .context("read the project model default")?;
-                        let application = storage
-                            .read_preference(model_defaults::key(
-                                DefaultScope::User,
-                                pin_server,
-                                &pin_location,
-                            ))
-                            .await
-                            .context("read the application model default")?;
-                        (
-                            model_defaults::decode_for_new_session(project.as_deref(), "project")
-                                .map_err(anyhow::Error::msg)?,
-                            model_defaults::decode_for_new_session(application.as_deref(), "user")
-                                .map_err(anyhow::Error::msg)?,
-                        )
-                    }
-                    None => (None, None),
-                };
-                Ok(NewLocationDefaults {
-                    server_default,
-                    project_pin,
-                    application_pin,
-                })
-            }
-            .await;
-            Completion::NewLocationRead { scope, result }
-        });
+        effects.new_location_read(request, default, storage, scope, pin_location);
     }
 
     fn catalog_slot_failed(snapshot: &runtime::ServerSnapshot, location: &LocationKey) -> bool {
@@ -2871,25 +2768,7 @@ Reply with the numbered steps only; do not start working yet.";
             }
             return;
         };
-        let session = session.clone();
-        effects.spawn(async move {
-            let state = match storage
-                .read_plan(session.server(), session.session().clone())
-                .await
-            {
-                Ok(Some(record)) => match client_core::GoalPlan::decode(&session, &record.body) {
-                    Ok(plan) => PlanState::Loaded(plan),
-                    Err(error) => PlanState::Unreadable(error.to_string()),
-                },
-                Ok(None) => PlanState::Missing,
-                Err(error) => PlanState::Unreadable(error.to_string()),
-            };
-            Completion::Plan {
-                session,
-                state,
-                notice,
-            }
-        });
+        effects.plan_load(storage, session.clone(), notice);
     }
 
     fn request_plan_save(
@@ -2919,28 +2798,7 @@ Reply with the numbered steps only; do not start working yet.";
             })
             .map(|summary| summary.project_id.as_str().to_owned())
             .filter(|project| !project.is_empty());
-        effects.spawn(async move {
-            let (state, notice) =
-                match save_plan_document(&storage, &session, project.as_deref(), &edit).await {
-                    Ok((plan, retried)) => (
-                        PlanState::Loaded(plan),
-                        if retried {
-                            Notice::info(format!("{done} Saved on top of a newer change."))
-                        } else {
-                            Notice::info(done)
-                        },
-                    ),
-                    Err(reason) => (
-                        PlanState::Unreadable(reason.clone()),
-                        Notice::error(format!("Not saved: {reason}")),
-                    ),
-                };
-            Completion::Plan {
-                session,
-                state,
-                notice,
-            }
-        });
+        effects.plan_save(storage, session, project, edit, done);
     }
 
     fn steps_from_last_response(&self) -> Result<Vec<String>> {
@@ -3123,7 +2981,7 @@ Reply with the numbered steps only; do not start working yet.";
 /// Applies one edit to whatever plan document is newest on disk. The flag
 /// says a CAS conflict forced a retry on top of a newer change. A plain
 /// retry is not a merge: wholesale edits replace, they do not combine.
-async fn save_plan_document(
+pub(super) async fn save_plan_document(
     storage: &storage_redb::StorageHandle,
     owner: &SessionKey,
     project: Option<&str>,
@@ -3201,12 +3059,13 @@ fn unix_millis() -> u64 {
 }
 
 /// How long one new-location defaults read may wait on the server.
-const NEW_LOCATION_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+pub(super) const NEW_LOCATION_READ_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_secs(30);
 
 /// Bounds one new-location read await. A timeout is an ordinary read
 /// failure: the completion records it and a later re-entry retries,
 /// instead of the scope staying wedged on a Loading slot forever.
-async fn bounded_read<T>(
+pub(super) async fn bounded_read<T>(
     future: impl std::future::Future<Output = Result<T>>,
     timeout: std::time::Duration,
     label: &str,

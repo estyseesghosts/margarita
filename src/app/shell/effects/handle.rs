@@ -11,6 +11,8 @@
 
 use std::future::Future;
 
+use anyhow::Context;
+
 use tokio::task::AbortHandle;
 use tokio::task::Id;
 use tokio::task::JoinError;
@@ -21,7 +23,9 @@ use runtime::InboxMutationOutcome;
 use runtime::QueueRecallOutcome;
 
 use crate::app::notice::Notice;
+use crate::app::shell::operations::bounded_read;
 use crate::app::shell::operations::switch_notice;
+use crate::app::shell::operations::NEW_LOCATION_READ_TIMEOUT;
 
 use super::super::Completion;
 
@@ -232,6 +236,220 @@ impl Effects {
             Completion::Notice {
                 session: Some(session),
                 text: switch_notice(prepared.dispatch().await),
+            }
+        })
+    }
+
+    /// Reads the catalog, default model and pins for one new-session target
+    /// and reports them for its scope.
+    pub(in crate::app::shell) fn new_location_read<C, D>(
+        &mut self,
+        catalogs: anyhow::Result<C>,
+        default: anyhow::Result<D>,
+        storage: Option<storage_redb::StorageHandle>,
+        scope: super::super::NewLocationRead,
+        pin_location: String,
+    ) -> tokio::task::AbortHandle
+    where
+        C: Future<Output = anyhow::Result<()>> + Send + 'static,
+        D: Future<Output = anyhow::Result<Option<harness_api::ModelRef>>> + Send + 'static,
+    {
+        let pin_server = scope.server;
+        self.spawn(async move {
+            let result = async {
+                bounded_read(
+                    catalogs?,
+                    NEW_LOCATION_READ_TIMEOUT,
+                    "the location catalog read",
+                )
+                .await?;
+                let server_default = bounded_read(
+                    default?,
+                    NEW_LOCATION_READ_TIMEOUT,
+                    "the server default model read",
+                )
+                .await?;
+                let (project_pin, application_pin) = match storage {
+                    Some(storage) => {
+                        let project = storage
+                            .read_preference(crate::model_defaults::key(
+                                crate::model_defaults::DefaultScope::Project,
+                                pin_server,
+                                &pin_location,
+                            ))
+                            .await
+                            .context("read the project model default")?;
+                        let application = storage
+                            .read_preference(crate::model_defaults::key(
+                                crate::model_defaults::DefaultScope::User,
+                                pin_server,
+                                &pin_location,
+                            ))
+                            .await
+                            .context("read the application model default")?;
+                        (
+                            crate::model_defaults::decode_for_new_session(
+                                project.as_deref(),
+                                "project",
+                            )
+                            .map_err(anyhow::Error::msg)?,
+                            crate::model_defaults::decode_for_new_session(
+                                application.as_deref(),
+                                "user",
+                            )
+                            .map_err(anyhow::Error::msg)?,
+                        )
+                    }
+                    None => (None, None),
+                };
+                Ok(super::super::NewLocationDefaults {
+                    server_default,
+                    project_pin,
+                    application_pin,
+                })
+            }
+            .await;
+            Completion::NewLocationRead { scope, result }
+        })
+    }
+
+    /// Changes one session's native goal and reports it, restoring the
+    /// typed text on the failure paths.
+    pub(in crate::app::shell) fn goal_change(
+        &mut self,
+        handle: runtime::ServerHandle,
+        target: identity::OperationTarget,
+        action: harness_api::NativeGoalAction,
+        session: SessionKey,
+        typed: Option<String>,
+    ) -> tokio::task::AbortHandle {
+        self.spawn(async move {
+            let outcome = handle.change_native_goal(target, action).await;
+            let restore = if matches!(outcome, Ok(runtime::CommandOutcome::Succeeded)) {
+                None
+            } else {
+                typed
+            };
+            let text = match outcome {
+                Ok(runtime::CommandOutcome::Succeeded) => Notice::info("Goal updated".to_owned()),
+                Ok(
+                    runtime::CommandOutcome::Rejected { reason }
+                    | runtime::CommandOutcome::NotAdmitted { reason }
+                    | runtime::CommandOutcome::LocalOverload { reason }
+                    | runtime::CommandOutcome::Stale { reason },
+                ) => Notice::error(format!("Goal not changed · {reason}")),
+                Ok(runtime::CommandOutcome::Unknown { reason }) => {
+                    Notice::error(format!("Goal change unknown · {reason}"))
+                }
+                Ok(_) => Notice::error("Goal change not confirmed".to_owned()),
+                Err(error) => Notice::error(format!("Goal change failed · {error}")),
+            };
+            Completion::GoalChange {
+                session,
+                text,
+                restore,
+            }
+        })
+    }
+
+    /// Cycles one session's permission mode and re-reads the policy the
+    /// server reports afterwards.
+    pub(in crate::app::shell) fn permission_cycle(
+        &mut self,
+        prepared: client_core::PreparedNamedCommand,
+        handle: runtime::ServerHandle,
+        location: String,
+        session: SessionKey,
+    ) -> tokio::task::AbortHandle {
+        self.spawn(async move {
+            let dispatch = match prepared.dispatch().await.result {
+                Ok(runtime::CommandOutcome::Succeeded) => Ok(()),
+                Ok(runtime::CommandOutcome::Rejected { reason })
+                | Ok(runtime::CommandOutcome::NotAdmitted { reason })
+                | Ok(runtime::CommandOutcome::LocalOverload { reason })
+                | Ok(runtime::CommandOutcome::Unknown { reason })
+                | Ok(runtime::CommandOutcome::Stale { reason }) => Err(reason),
+                Ok(_) => Err("The permission cycle result is unknown".to_owned()),
+                Err(error) => Err(error.to_string()),
+            };
+            let policy = match &dispatch {
+                Ok(()) => match handle.permission_policy(location.clone()).await {
+                    Ok(reported) => reported,
+                    Err(error) => Err(error.to_string()),
+                },
+                Err(reason) => Err(reason.clone()),
+            };
+            Completion::PermissionCycle {
+                session,
+                location,
+                dispatch,
+                policy,
+            }
+        })
+    }
+
+    /// Reads one session's stored plan and reports it to the plan view.
+    pub(in crate::app::shell) fn plan_load(
+        &mut self,
+        storage: storage_redb::StorageHandle,
+        session: SessionKey,
+        notice: Notice,
+    ) -> tokio::task::AbortHandle {
+        self.spawn(async move {
+            let state = match storage
+                .read_plan(session.server(), session.session().clone())
+                .await
+            {
+                Ok(Some(record)) => match client_core::GoalPlan::decode(&session, &record.body) {
+                    Ok(plan) => crate::plan::PlanState::Loaded(plan),
+                    Err(error) => crate::plan::PlanState::Unreadable(error.to_string()),
+                },
+                Ok(None) => crate::plan::PlanState::Missing,
+                Err(error) => crate::plan::PlanState::Unreadable(error.to_string()),
+            };
+            Completion::Plan {
+                session,
+                state,
+                notice,
+            }
+        })
+    }
+
+    /// Saves one plan edit and reports the resulting state.
+    pub(in crate::app::shell) fn plan_save(
+        &mut self,
+        storage: storage_redb::StorageHandle,
+        session: SessionKey,
+        project: Option<String>,
+        edit: client_core::PlanEdit,
+        done: String,
+    ) -> tokio::task::AbortHandle {
+        self.spawn(async move {
+            let (state, notice) = match super::super::operations::save_plan_document(
+                &storage,
+                &session,
+                project.as_deref(),
+                &edit,
+            )
+            .await
+            {
+                Ok((plan, retried)) => (
+                    crate::plan::PlanState::Loaded(plan),
+                    if retried {
+                        Notice::info(format!("{done} Saved on top of a newer change."))
+                    } else {
+                        Notice::info(done)
+                    },
+                ),
+                Err(reason) => (
+                    crate::plan::PlanState::Unreadable(reason.clone()),
+                    Notice::error(format!("Not saved: {reason}")),
+                ),
+            };
+            Completion::Plan {
+                session,
+                state,
+                notice,
             }
         })
     }
