@@ -229,6 +229,106 @@ impl Effects {
         })
     }
 
+    /// Reads one session diff and reports it against its ticket.
+    pub(in crate::app::shell) fn diff(
+        &mut self,
+        handle: runtime::ServerHandle,
+        target: identity::OperationTarget,
+        from: Option<identity::MessageId>,
+        ticket: client_core::DiffTicket,
+    ) -> tokio::task::AbortHandle {
+        self.spawn(async move {
+            let outcome = handle
+                .session_diff(target, from, None, None)
+                .await
+                .unwrap_or_else(|error| runtime::DiffOutcome::Unavailable {
+                    reason: error.to_string(),
+                });
+            Completion::Diff { ticket, outcome }
+        })
+    }
+
+    /// Loads one older transcript page and reports it for its session.
+    pub(in crate::app::shell) fn load_older(
+        &mut self,
+        access: client_core::SessionAccess,
+        session: SessionKey,
+    ) -> tokio::task::AbortHandle {
+        self.spawn(async move {
+            let text = match access.load_older().await {
+                Ok(runtime::HistoryOutcome::Loaded { added, more }) => {
+                    let suffix = if more { " · more available" } else { "" };
+                    Notice::info(format!("Loaded {added} older messages{suffix}"))
+                }
+                Ok(runtime::HistoryOutcome::Exhausted) => {
+                    Notice::info("No older messages".to_owned())
+                }
+                Ok(runtime::HistoryOutcome::Unavailable { reason }) => Notice::error(reason),
+                Err(error) => Notice::error(error.to_string()),
+            };
+            Completion::OlderLoaded { session, text }
+        })
+    }
+
+    /// Dispatches one prepared agent switch and reports it with the local
+    /// revision it was admitted at.
+    pub(in crate::app::shell) fn agent_switch(
+        &mut self,
+        prepared: client_core::PreparedAgentSwitch,
+        session: SessionKey,
+        revision: u64,
+    ) -> tokio::task::AbortHandle {
+        self.spawn(async move {
+            let outcome = prepared.dispatch().await;
+            let succeeded = matches!(outcome.result, Ok(Ok(())));
+            Completion::AgentSwitch {
+                session,
+                revision,
+                text: switch_notice(outcome),
+                succeeded,
+            }
+        })
+    }
+
+    /// Dispatches one prepared interrupt and reports it with the press it
+    /// settles.
+    pub(in crate::app::shell) fn interrupt(
+        &mut self,
+        prepared: client_core::PreparedInterrupt,
+        session: SessionKey,
+        press: u64,
+    ) -> tokio::task::AbortHandle {
+        self.spawn(async move {
+            let result = prepared
+                .dispatch()
+                .await
+                .result
+                .map_err(|error| error.to_string());
+            Completion::Interrupt {
+                session,
+                press,
+                result,
+            }
+        })
+    }
+
+    /// Dispatches one prepared command and reports its outcome at `revision`.
+    pub(in crate::app::shell) fn command<F>(
+        &mut self,
+        dispatch: F,
+        revision: u64,
+    ) -> tokio::task::AbortHandle
+    where
+        F: Future<Output = client_core::OperationOutcome<runtime::CommandOutcome>> + Send + 'static,
+    {
+        self.spawn(async move {
+            Completion::Command {
+                result: dispatch.await,
+                revision,
+            }
+        })
+    }
+
     /// Dispatches one prepared interaction reply (permission or form) and
     /// reports it for its session.
     pub(in crate::app::shell) fn interaction<F>(

@@ -280,12 +280,7 @@ impl App {
             ComposerIntent::Invalid(error) => return Err(error.into()),
             ComposerIntent::ShellCommand(command) => {
                 let prepared = service.coordinator_mut().prepare_shell(&session, command)?;
-                let task = effects.spawn(async move {
-                    Completion::Command {
-                        result: prepared.dispatch().await,
-                        revision,
-                    }
-                });
+                let task = effects.command(prepared.dispatch(), revision);
                 self.track_settling(task.id(), &session, false);
             }
             ComposerIntent::ServerCommand { name, arguments } => {
@@ -300,12 +295,7 @@ impl App {
                 let prepared = service
                     .coordinator_mut()
                     .prepare_named_command(&session, name, args)?;
-                let task = effects.spawn(async move {
-                    Completion::Command {
-                        result: prepared.dispatch().await,
-                        revision,
-                    }
-                });
+                let task = effects.command(prepared.dispatch(), revision);
                 self.track_settling(task.id(), &session, false);
             }
             ComposerIntent::LocalCommand(LocalInvocation::Compact) => {
@@ -393,16 +383,7 @@ impl App {
                         // success, kept on failure. Clearing it here
                         // would lose the typed command to a failed switch.
                         defer_local_clear = true;
-                        let task = effects.spawn(async move {
-                            let outcome = prepared.dispatch().await;
-                            let succeeded = matches!(outcome.result, Ok(Ok(())));
-                            Completion::AgentSwitch {
-                                session: target,
-                                revision,
-                                text: switch_notice(outcome),
-                                succeeded,
-                            }
-                        });
+                        let task = effects.agent_switch(prepared, target, revision);
                         self.track_settling(task.id(), &session, false);
                     }
                     LocalInvocation::Model(Some(choice)) => {
@@ -480,12 +461,7 @@ impl App {
             service
                 .coordinator_mut()
                 .prepare_named_command(session, name.to_owned(), args)?;
-        let task = effects.spawn(async move {
-            Completion::Command {
-                result: prepared.dispatch().await,
-                revision,
-            }
-        });
+        let task = effects.command(prepared.dispatch(), revision);
         self.track_settling(task.id(), session, false);
         Ok(())
     }
@@ -1183,18 +1159,7 @@ impl App {
         // settles only its own press in the completion arm.
         let prepared = service.coordinator_mut().prepare_interrupt(&session)?;
         let press = self.track_pending_interrupt(session.clone());
-        effects.spawn(async move {
-            let result = prepared
-                .dispatch()
-                .await
-                .result
-                .map_err(|error| error.to_string());
-            Completion::Interrupt {
-                session,
-                press,
-                result,
-            }
-        });
+        effects.interrupt(prepared, session, press);
         Ok(())
     }
 
@@ -1329,15 +1294,7 @@ impl App {
         let ticket = self.changes.panel.begin_turn(session, from.clone());
         self.changes.open = true;
         self.changes.focused = true;
-        effects.spawn(async move {
-            let outcome = handle
-                .session_diff(target, from, None, None)
-                .await
-                .unwrap_or_else(|error| DiffOutcome::Unavailable {
-                    reason: error.to_string(),
-                });
-            Completion::Diff { ticket, outcome }
-        });
+        effects.diff(handle, target, from, ticket);
         Ok(())
     }
 
@@ -1459,20 +1416,7 @@ impl App {
         };
         let access = service.coordinator().session_access(&session)?;
         self.conversation.loading_older = true;
-        let task = effects.spawn(async move {
-            let text = match access.load_older().await {
-                Ok(runtime::HistoryOutcome::Loaded { added, more }) => {
-                    let suffix = if more { " · more available" } else { "" };
-                    Notice::info(format!("Loaded {added} older messages{suffix}"))
-                }
-                Ok(runtime::HistoryOutcome::Exhausted) => {
-                    Notice::info("No older messages".to_owned())
-                }
-                Ok(runtime::HistoryOutcome::Unavailable { reason }) => Notice::error(reason),
-                Err(error) => Notice::error(error.to_string()),
-            };
-            Completion::OlderLoaded { session, text }
-        });
+        let task = effects.load_older(access, session);
         self.dispatches.track(
             task.id(),
             Settling {
