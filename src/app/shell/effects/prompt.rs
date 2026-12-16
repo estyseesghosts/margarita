@@ -275,7 +275,13 @@ impl App {
             }
             Completion::DraftSaved { result, session } => {
                 if result.is_ok() {
-                    self.evict_saved_draft(&session);
+                    super::super::persist::evict_saved_draft(
+                        &self.persistence,
+                        &mut self.composer,
+                        &mut self.catalog,
+                        &self.conversation,
+                        &session,
+                    );
                 }
                 if self.conversation.session.as_ref() == Some(&session) {
                     if let Err(error) = result {

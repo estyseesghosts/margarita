@@ -1576,53 +1576,6 @@ impl App {
         }
     }
 
-    /// Flushes pending-model changes to local storage, one write per
-    /// dirty session. A deferred choice must survive a quit or crash
-    /// before the next message, not live only in this map.
-    pub(super) fn flush_pending_models(&mut self, effects: &mut Effects) {
-        let Some(storage) = self.persistence.storage.clone() else {
-            return;
-        };
-        let dirty: Vec<SessionKey> = std::mem::take(&mut self.composer.pending_model_saves)
-            .into_iter()
-            .collect();
-        // One write per session at a time: a flush while a write is in
-        // flight stays dirty, so the newer choice is written only after
-        // the older one lands and cannot be overwritten by it.
-        let mut ready: Vec<SessionKey> = Vec::new();
-        for session in dirty {
-            if self.composer.pending_model_save_inflight.contains(&session) {
-                self.composer.pending_model_saves.insert(session);
-            } else {
-                ready.push(session);
-            }
-        }
-        for session in ready {
-            self.composer
-                .pending_model_save_inflight
-                .insert(session.clone());
-            let model = self.composer.pending_models.get(&session).cloned();
-            effects.save_pending_model(storage.clone(), session, model);
-        }
-    }
-
-    /// Schedules the one persisted pending-model load for a session
-    /// being opened, so a choice deferred before a restart is pending
-    /// again when the session returns.
-    pub(super) fn schedule_pending_model_load(
-        &mut self,
-        effects: &mut Effects,
-        session: &SessionKey,
-    ) {
-        let Some(storage) = self.persistence.storage.clone() else {
-            return;
-        };
-        if !self.composer.pending_model_loads.insert(session.clone()) {
-            return;
-        }
-        effects.load_pending_model(storage, session.clone());
-    }
-
     pub(super) fn drive_new_location(&mut self, service: &ClientService, effects: &mut Effects) {
         // Failed catalog slots in the snapshot this drive inherited.
         // The sync below replaces that snapshot, so capture the scopes

@@ -9,6 +9,7 @@ mod layout;
 mod live_tests;
 mod operations;
 pub(crate) mod overlay;
+mod persist;
 mod queue;
 
 use super::activity;
@@ -627,29 +628,6 @@ fn select_launch_server(app: &mut App, service: &mut ClientService, server: Serv
             "Could not select the launch server · {error} (details in margarita.log)"
         ));
     }
-}
-
-/// Exit flush shared by every run-loop exit (normal, service stop,
-/// draw/input failure): flush due drafts and pending-model saves
-/// under a bounded grace before aborting remaining effects, so a
-/// failure exit loses no more than a normal exit would.
-async fn flush_on_exit(app: &mut App, effects: &mut Effects) {
-    let flushed_writes = app.persistence.draft_saves.len() + app.composer.pending_model_saves.len();
-    app.flush_due_drafts(effects, true);
-    app.flush_pending_models(effects);
-    let grace = exit_flush_grace(flushed_writes);
-    let timed_out = tokio::time::timeout(grace, async {
-        while effects.join_next().await.is_some() {}
-    })
-    .await
-    .is_err();
-    if timed_out && flushed_writes > 0 {
-        crate::log::append(&format!(
-            "exit flush timed out after {grace:?} with {flushed_writes} draft/model writes outstanding; aborting remaining effects"
-        ));
-    }
-    effects.abort_all();
-    while effects.join_next().await.is_some() {}
 }
 
 /// `strings.notices.session.exitHint('Ctrl+C')`.
@@ -1276,60 +1254,6 @@ impl App {
         }
     }
 
-    /// Drops a background session's in-memory draft (and its greeting)
-    /// once storage owns the disk copy, so visited sessions with large
-    /// paste bodies do not accumulate for the process lifetime. The
-    /// current session, a session with a save still due, and a session
-    /// with a draft held pending are all kept; re-opening re-reads the
-    /// stored draft.
-    fn evict_saved_draft(&mut self, session: &SessionKey) {
-        if self.conversation.session.as_ref() == Some(session)
-            || self.persistence.draft_saves.contains_key(session)
-        {
-            return;
-        }
-        let evictable = self
-            .composer
-            .drafts
-            .get(session)
-            .is_some_and(|draft| !draft.pending);
-        if evictable {
-            self.composer.drafts.remove(session);
-            self.catalog.greetings.remove(session);
-        }
-    }
-
-    /// Schedules a background draft save, taking the storage revision only
-    /// when the save is flushed so a late write cannot beat a newer one.
-    /// Spawns due (or, with `all`, every) pending draft saves. One pending
-    /// save per session; the revision is taken here, at flush time.
-    fn flush_due_drafts(&mut self, effects: &mut Effects, all: bool) {
-        let Some(storage) = self.persistence.storage.clone() else {
-            self.persistence.draft_saves.clear();
-            return;
-        };
-        let now = Instant::now();
-        let due: Vec<SessionKey> = self
-            .persistence
-            .draft_saves
-            .iter()
-            .filter(|(_, due)| all || **due <= now)
-            .map(|(session, _)| session.clone())
-            .collect();
-        for session in due {
-            self.persistence.draft_saves.remove(&session);
-            let Some(draft) = self.composer.drafts.get_mut(&session) else {
-                continue;
-            };
-            // The stored draft is the expanded text: a restart never
-            // loses a collapsed paste.
-            let text = expand_pastes(draft.editor.text(), &draft.pastes);
-            let revision = storage.next_draft_revision();
-            draft.storage_revision = revision;
-            effects.save_draft(storage.clone(), session, text, revision);
-        }
-    }
-
     /// Pointer gestures, as in the reference app: a press starts a
     /// selection; a drag extends it and copies on release (auto-copy); a
     /// release without a drag is a click; a right click copies the
@@ -1797,7 +1721,7 @@ impl App {
             if leaving != &session {
                 let leaving = leaving.clone();
                 self.persistence.draft_saves.insert(leaving, Instant::now());
-                self.flush_due_drafts(effects, false);
+                persist::flush_due(&mut self.persistence, &mut self.composer, effects, false);
             }
         }
         if self.conversation.session.as_ref() != Some(&session) {
@@ -1828,7 +1752,12 @@ impl App {
                 .drafts
                 .insert(session.clone(), Draft::default());
         }
-        self.schedule_pending_model_load(effects, &session);
+        persist::schedule_pending_model_load(
+            &self.persistence,
+            &mut self.composer,
+            effects,
+            &session,
+        );
         service.select_session(&session).await?;
         self.conversation.detail = None;
         self.changes.close();

@@ -46,7 +46,7 @@ use crate::service::ClientService;
 use super::draw;
 use super::effects::Effects;
 use super::event_needs_draw;
-use super::flush_on_exit;
+
 use super::select_launch_server;
 use super::App;
 use super::CtrlC;
@@ -178,8 +178,8 @@ where
     let mut loop_reason = "user exit";
     let mut exit_error: Option<anyhow::Error> = None;
     loop {
-        app.flush_due_drafts(effects, false);
-        app.flush_pending_models(effects);
+        super::persist::flush_due(&mut app.persistence, &mut app.composer, effects, false);
+        super::persist::flush_pending_models(&app.persistence, &mut app.composer, effects);
         app.drive_new_location(service, effects);
         if resumed_prompt
             .as_ref()
@@ -332,7 +332,7 @@ where
     // blocked on sending into a full queue does not, so a timeout
     // with writes outstanding is logged instead of silent. Every exit
     // reaches this flush, including failure exits carrying an error.
-    flush_on_exit(app, effects).await;
+    super::persist::flush_on_exit(&mut app.persistence, &mut app.composer, effects).await;
     match exit_error {
         Some(error) => Err(error),
         None => Ok(()),

@@ -3515,7 +3515,7 @@ async fn a_large_paste_shows_a_placeholder_and_submits_the_full_text() {
     assert_eq!(shown, "[Pasted text #1 · 50,000 chars]");
     // The stored draft holds the full text, not the placeholder.
     let mut effects = Effects::new();
-    app.flush_due_drafts(&mut effects, true);
+    super::persist::flush_due(&mut app.persistence, &mut app.composer, &mut effects, true);
     while let Some(done) = tokio::time::timeout(Duration::from_secs(5), effects.join_next())
         .await
         .expect("draft save settles")
@@ -5014,7 +5014,12 @@ async fn a_failed_pending_model_load_clears_the_guard_and_can_retry() {
         app.notice.text
     );
     let mut effects = Effects::new();
-    app.schedule_pending_model_load(&mut effects, &session);
+    super::persist::schedule_pending_model_load(
+        &app.persistence,
+        &mut app.composer,
+        &mut effects,
+        &session,
+    );
     assert_eq!(effects.len(), 1, "the next open may retry the load");
     service.shutdown().await.expect("shut down fixture client");
 }
@@ -5039,12 +5044,12 @@ async fn a_second_pending_model_flush_waits_for_the_write_in_flight() {
     app.composer.pending_models.insert(session.clone(), first);
     app.composer.pending_model_saves.insert(session.clone());
     let mut effects = Effects::new();
-    app.flush_pending_models(&mut effects);
+    super::persist::flush_pending_models(&app.persistence, &mut app.composer, &mut effects);
     assert_eq!(effects.len(), 1, "first flush spawns one write");
     // A newer choice lands while that write is in flight.
     app.composer.pending_models.insert(session.clone(), second);
     app.composer.pending_model_saves.insert(session.clone());
-    app.flush_pending_models(&mut effects);
+    super::persist::flush_pending_models(&app.persistence, &mut app.composer, &mut effects);
     assert_eq!(effects.len(), 1, "no second write races the one in flight");
     assert!(
         app.composer.pending_model_saves.contains(&session),
@@ -6142,7 +6147,7 @@ async fn typing_does_not_wait_for_storage() {
     for due in app.persistence.draft_saves.values_mut() {
         *due = Instant::now() - Duration::from_secs(1);
     }
-    app.flush_due_drafts(&mut effects, false);
+    super::persist::flush_due(&mut app.persistence, &mut app.composer, &mut effects, false);
     assert!(app.persistence.draft_saves.is_empty());
     let done = tokio::time::timeout(Duration::from_secs(5), effects.join_next())
         .await
@@ -6194,7 +6199,7 @@ async fn a_submit_is_never_resurrected_by_a_late_draft_save() {
     // the submission record, so flushing it must not resurrect the
     // prompt as an unsent draft. (The accepted clear also scheduled a
     // save of the empty text, which removes the draft.)
-    app.flush_due_drafts(&mut effects, true);
+    super::persist::flush_due(&mut app.persistence, &mut app.composer, &mut effects, true);
     while let Some(done) = tokio::time::timeout(Duration::from_secs(5), effects.join_next())
         .await
         .expect("late save settles")
@@ -6235,7 +6240,7 @@ async fn exit_flushes_pending_drafts() {
     });
     assert_eq!(app.persistence.draft_saves.len(), 1);
     let mut effects = Effects::new();
-    app.flush_due_drafts(&mut effects, true);
+    super::persist::flush_due(&mut app.persistence, &mut app.composer, &mut effects, true);
     while let Some(done) = tokio::time::timeout(Duration::from_secs(5), effects.join_next())
         .await
         .expect("exit flush settles")
