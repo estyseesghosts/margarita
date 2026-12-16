@@ -44,9 +44,11 @@ use crate::service::ClientService;
 
 use super::App;
 
+use super::super::dispatches::Dispatches;
 use super::super::dispatches::Settling;
 use super::super::dispatches::SettlingKind;
 use super::Route;
+use crate::app::screen::Screen;
 
 /// Why turn removal cannot open under one reported history-revert
 /// capability state, when it cannot. Ready and unproven both pass: the
@@ -2300,52 +2302,7 @@ impl App {
         );
         self.screen.overlay_base = Some(super::OverlayBase::Conversation);
         self.screen.route = Route::Rewind(Box::new(view));
-        self.start_rewind_preview(service, effects)?;
-        Ok(())
-    }
-
-    /// Reads the read-only diff after the selected turn; never stages.
-    pub(super) fn start_rewind_preview(
-        &mut self,
-        service: &ClientService,
-        effects: &mut Effects,
-    ) -> Result<()> {
-        // Dispatch against the picker's session, as Stage does: the open
-        // conversation is not proof the picker still reviews it.
-        let session = {
-            let Route::Rewind(view) = &self.screen.route else {
-                return Ok(());
-            };
-            view.review().session().clone()
-        };
-        let Route::Rewind(view) = &mut self.screen.route else {
-            return Ok(());
-        };
-        if view.mode() != RewindMode::Staged {
-            return Ok(());
-        }
-        let Some(ticket) = view.review_mut().begin_preview() else {
-            return Ok(());
-        };
-        let coordinator = service.coordinator();
-        let target = coordinator.action_target(&session)?;
-        let handle = coordinator
-            .servers()
-            .handle(session.server())
-            .context("the session’s server is detached")?
-            .clone();
-        let settling_session = session.clone();
-        let settling_ticket = ticket.clone();
-        let task = effects.rewind_preview(handle, target, ticket);
-        self.dispatches.track(
-            task.id(),
-            Settling {
-                session: Some(settling_session),
-                kind: SettlingKind::RewindPreview {
-                    ticket: settling_ticket,
-                },
-            },
-        );
+        start_rewind_preview(&mut self.screen, &mut self.dispatches, service, effects)?;
         Ok(())
     }
 
@@ -2383,62 +2340,6 @@ impl App {
     }
 
     /// `/criteria [criterion; criterion]`
-    /// Dispatches the commit of the staged boundary the picker shows,
-    /// plain (no options: the staged mode applies) or with explicit
-    /// options for a force retry. The commit is marked in flight so
-    /// its keys stay disarmed until the completion settles.
-    pub(super) fn dispatch_rewind_commit(
-        &mut self,
-        service: &mut ClientService,
-        effects: &mut Effects,
-        options: Option<harness_api::RewindOptions>,
-    ) -> Result<()> {
-        let staged = {
-            let Route::Rewind(view) = &self.screen.route else {
-                return Ok(());
-            };
-            view.staged().cloned()
-        };
-        let Some(boundary) = staged else {
-            return Ok(());
-        };
-        let session = {
-            let Route::Rewind(view) = &self.screen.route else {
-                return Ok(());
-            };
-            view.review().session().clone()
-        };
-        let prepared = match options {
-            Some(options) => service
-                .coordinator_mut()
-                .prepare_revert_commit_reported_with_options(&session, boundary.clone(), options)?,
-            None => service
-                .coordinator_mut()
-                .prepare_revert_commit_reported(&session, boundary.clone())?,
-        };
-        if let Route::Rewind(view) = &mut self.screen.route {
-            view.set_status(
-                "Committing the staged revert…".to_owned(),
-                Some(boundary.clone()),
-            );
-            view.begin_commit();
-        }
-        let settling_session = session.clone();
-        let task = effects.revert(
-            prepared.dispatch(),
-            session,
-            super::RevertStep::Commit(boundary),
-        );
-        self.dispatches.track(
-            task.id(),
-            Settling {
-                session: Some(settling_session),
-                kind: SettlingKind::RewindCommit,
-            },
-        );
-        Ok(())
-    }
-
     fn criteria_command(
         &mut self,
         _service: &mut ClientService,
@@ -2744,6 +2645,104 @@ Reply with the numbered steps only; do not start working yet.";
             }
         }
     }
+}
+
+pub(super) fn start_rewind_preview(
+    screen: &mut Screen,
+    dispatches: &mut Dispatches,
+    service: &ClientService,
+    effects: &mut Effects,
+) -> Result<()> {
+    // Dispatch against the picker's session, as Stage does: the open
+    // conversation is not proof the picker still reviews it.
+    let session = {
+        let Route::Rewind(view) = &screen.route else {
+            return Ok(());
+        };
+        view.review().session().clone()
+    };
+    let Route::Rewind(view) = &mut screen.route else {
+        return Ok(());
+    };
+    if view.mode() != RewindMode::Staged {
+        return Ok(());
+    }
+    let Some(ticket) = view.review_mut().begin_preview() else {
+        return Ok(());
+    };
+    let coordinator = service.coordinator();
+    let target = coordinator.action_target(&session)?;
+    let handle = coordinator
+        .servers()
+        .handle(session.server())
+        .context("the session’s server is detached")?
+        .clone();
+    let settling_session = session.clone();
+    let settling_ticket = ticket.clone();
+    let task = effects.rewind_preview(handle, target, ticket);
+    dispatches.track(
+        task.id(),
+        Settling {
+            session: Some(settling_session),
+            kind: SettlingKind::RewindPreview {
+                ticket: settling_ticket,
+            },
+        },
+    );
+    Ok(())
+}
+
+pub(super) fn dispatch_rewind_commit(
+    screen: &mut Screen,
+    dispatches: &mut Dispatches,
+    service: &mut ClientService,
+    effects: &mut Effects,
+    options: Option<harness_api::RewindOptions>,
+) -> Result<()> {
+    let staged = {
+        let Route::Rewind(view) = &screen.route else {
+            return Ok(());
+        };
+        view.staged().cloned()
+    };
+    let Some(boundary) = staged else {
+        return Ok(());
+    };
+    let session = {
+        let Route::Rewind(view) = &screen.route else {
+            return Ok(());
+        };
+        view.review().session().clone()
+    };
+    let prepared = match options {
+        Some(options) => service
+            .coordinator_mut()
+            .prepare_revert_commit_reported_with_options(&session, boundary.clone(), options)?,
+        None => service
+            .coordinator_mut()
+            .prepare_revert_commit_reported(&session, boundary.clone())?,
+    };
+    if let Route::Rewind(view) = &mut screen.route {
+        view.set_status(
+            "Committing the staged revert…".to_owned(),
+            Some(boundary.clone()),
+        );
+        view.begin_commit();
+    }
+    let settling_session = session.clone();
+    let task = effects.revert(
+        prepared.dispatch(),
+        session,
+        super::RevertStep::Commit(boundary),
+    );
+    dispatches.track(
+        task.id(),
+        Settling {
+            session: Some(settling_session),
+            kind: SettlingKind::RewindCommit,
+        },
+    );
+    Ok(())
 }
 
 /// Applies one edit to whatever plan document is newest on disk. The flag

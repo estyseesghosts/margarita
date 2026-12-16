@@ -11,6 +11,7 @@ use crossterm::event::KeyModifiers;
 
 use crate::app::composer::Composer;
 use crate::app::conversation::Conversation;
+use crate::app::dispatches::Dispatches;
 use crate::app::dispatches::Settling;
 use crate::app::dispatches::SettlingKind;
 use crate::app::notice::Notice;
@@ -24,7 +25,9 @@ use crate::rewind::RewindAction;
 use crate::service::ClientService;
 
 use super::super::App;
+use crate::app::shell::operations::dispatch_rewind_commit;
 use crate::app::shell::operations::esc_clear_should_close;
+use crate::app::shell::operations::start_rewind_preview;
 use crate::app::shell::operations::target_rewind_model;
 
 /// Keys owned by the native review target picker.
@@ -131,303 +134,288 @@ pub(in crate::app::shell) async fn history_key(
     Ok(())
 }
 
-impl App {
-    /// Opens the staged rewind or turn-removal picker at the loaded history.
-    ///
-    /// The two modes are different operations with different gates.
-    /// Staged rewind needs `Feature::Rewind` and a reported rewind
-    /// model that goes through the backend stage (staged files or
-    /// fork checkpoint); turn removal needs `Feature::HistoryRevert`
-    /// and the reported history-revert model. No harness offers turn
-    /// removal through rewind alone, and help hides `/revert` on
-    /// exactly that rule. A harness that reports no rewind model
-    /// opens neither picker, and the refusal names the missing gate.
-    /// Handles one key while the rewind/revert picker owns the foreground.
-    pub(in crate::app::shell) async fn rewind_key(
-        &mut self,
-        service: &mut ClientService,
-        effects: &mut Effects,
-        key: KeyEvent,
-    ) -> Result<()> {
-        let action = {
-            let Route::Rewind(view) = &mut self.screen.route else {
-                return Ok(());
-            };
-            view.handle_key(key)
+pub(in crate::app::shell) async fn rewind_key(
+    screen: &mut Screen,
+    dispatches: &mut Dispatches,
+    service: &mut ClientService,
+    effects: &mut Effects,
+    key: KeyEvent,
+) -> Result<()> {
+    let action = {
+        let Route::Rewind(view) = &mut screen.route else {
+            return Ok(());
         };
-        match action {
-            RewindAction::Moved => self.start_rewind_preview(service, effects)?,
-            RewindAction::Stage => {
-                let boundary = {
-                    let Route::Rewind(view) = &self.screen.route else {
-                        return Ok(());
-                    };
-                    view.stageable_boundary()
-                };
-                let Some(boundary) = boundary else {
-                    if let Route::Rewind(view) = &mut self.screen.route {
-                        view.set_status(
-                            "The file preview must be shown before staging.".to_owned(),
-                            None,
-                        );
-                    }
+        view.handle_key(key)
+    };
+    match action {
+        RewindAction::Moved => start_rewind_preview(screen, dispatches, service, effects)?,
+        RewindAction::Stage => {
+            let boundary = {
+                let Route::Rewind(view) = &screen.route else {
                     return Ok(());
                 };
-                let target_session = {
-                    let Route::Rewind(view) = &self.screen.route else {
-                        return Ok(());
-                    };
-                    view.review().session().clone()
+                view.stageable_boundary()
+            };
+            let Some(boundary) = boundary else {
+                if let Route::Rewind(view) = &mut screen.route {
+                    view.set_status(
+                        "The file preview must be shown before staging.".to_owned(),
+                        None,
+                    );
+                }
+                return Ok(());
+            };
+            let target_session = {
+                let Route::Rewind(view) = &screen.route else {
+                    return Ok(());
                 };
-                let rewind_model = target_rewind_model(service, &target_session);
+                view.review().session().clone()
+            };
+            let rewind_model = target_rewind_model(service, &target_session);
+            {
+                let Route::Rewind(view) = &mut screen.route else {
+                    return Ok(());
+                };
+                if view.files_choice() == FilesChoice::ConversationOnly
+                    && rewind_model != harness_api::RewindModel::ForkCheckpoint
                 {
-                    let Route::Rewind(view) = &mut self.screen.route else {
-                        return Ok(());
-                    };
-                    if view.files_choice() == FilesChoice::ConversationOnly
-                        && rewind_model != harness_api::RewindModel::ForkCheckpoint
-                    {
-                        view.refuse_with_status(
+                    view.refuse_with_status(
                         "Conversation-only rewind is available only on fork-checkpoint harnesses."
                             .to_owned(),
                     );
-                        return Ok(());
-                    }
+                    return Ok(());
                 }
-                if !client_core::RewindRoute::from_model(rewind_model).uses_backend_stage() {
-                    if let Route::Rewind(view) = &mut self.screen.route {
-                        view.set_status(
+            }
+            if !client_core::RewindRoute::from_model(rewind_model).uses_backend_stage() {
+                if let Route::Rewind(view) = &mut screen.route {
+                    view.set_status(
                         "rewind is unavailable on this harness: it reports no staged rewind model"
                             .to_owned(),
                         None,
                     );
-                    }
-                    return Ok(());
                 }
-                let prepared = {
-                    let Route::Rewind(view) = &mut self.screen.route else {
-                        return Ok(());
-                    };
-                    let options = match view.files_choice() {
-                        FilesChoice::Restore => harness_api::RewindOptions::default(),
-                        FilesChoice::ConversationOnly => {
-                            harness_api::RewindOptions::conversation_only()
-                        }
-                    };
-                    match service.coordinator_mut().prepare_revert_stage_with_options(
-                        view.review(),
-                        boundary.clone(),
-                        rewind_model,
-                        options,
-                    ) {
-                        Some(Ok(prepared)) => Some(prepared),
-                        Some(Err(error)) => {
-                            view.set_status(error.to_string(), None);
-                            None
-                        }
-                        None => {
-                            view.set_status(
-                                "The selection changed after its preview.".to_owned(),
-                                None,
-                            );
-                            None
-                        }
+                return Ok(());
+            }
+            let prepared = {
+                let Route::Rewind(view) = &mut screen.route else {
+                    return Ok(());
+                };
+                let options = match view.files_choice() {
+                    FilesChoice::Restore => harness_api::RewindOptions::default(),
+                    FilesChoice::ConversationOnly => {
+                        harness_api::RewindOptions::conversation_only()
                     }
                 };
-                if let Some(prepared) = prepared {
-                    let Route::Rewind(view) = &self.screen.route else {
-                        return Ok(());
-                    };
-                    let session = view.review().session().clone();
-                    if let Route::Rewind(view) = &mut self.screen.route {
-                        view.set_status("Staging the selected revert…".to_owned(), None);
-                        view.begin_stage();
+                match service.coordinator_mut().prepare_revert_stage_with_options(
+                    view.review(),
+                    boundary.clone(),
+                    rewind_model,
+                    options,
+                ) {
+                    Some(Ok(prepared)) => Some(prepared),
+                    Some(Err(error)) => {
+                        view.set_status(error.to_string(), None);
+                        None
                     }
-                    let settling_session = session.clone();
-                    let task =
-                        effects.revert(prepared.dispatch(), session, RevertStep::Stage(boundary));
-                    self.dispatches.track(
-                        task.id(),
-                        Settling {
-                            session: Some(settling_session),
-                            kind: SettlingKind::RewindStage,
-                        },
+                    None => {
+                        view.set_status(
+                            "The selection changed after its preview.".to_owned(),
+                            None,
+                        );
+                        None
+                    }
+                }
+            };
+            if let Some(prepared) = prepared {
+                let Route::Rewind(view) = &screen.route else {
+                    return Ok(());
+                };
+                let session = view.review().session().clone();
+                if let Route::Rewind(view) = &mut screen.route {
+                    view.set_status("Staging the selected revert…".to_owned(), None);
+                    view.begin_stage();
+                }
+                let settling_session = session.clone();
+                let task =
+                    effects.revert(prepared.dispatch(), session, RevertStep::Stage(boundary));
+                dispatches.track(
+                    task.id(),
+                    Settling {
+                        session: Some(settling_session),
+                        kind: SettlingKind::RewindStage,
+                    },
+                );
+            }
+        }
+        RewindAction::ScopeToggled => start_rewind_preview(screen, dispatches, service, effects)?,
+        RewindAction::Commit => {
+            dispatch_rewind_commit(screen, dispatches, service, effects, None)?;
+        }
+        RewindAction::ForceRetry => {
+            // Force, with the files mode the stage was made under:
+            // a conversation-only stage retries as conversation-only.
+            let (options, owner) = {
+                let Route::Rewind(view) = &screen.route else {
+                    return Ok(());
+                };
+                let owner = view.review().session().clone();
+                let options = match view.staged_choice().unwrap_or_else(|| view.files_choice()) {
+                    FilesChoice::Restore => harness_api::RewindOptions::restoring(true),
+                    FilesChoice::ConversationOnly => harness_api::RewindOptions {
+                        force: true,
+                        files: harness_api::RewindFiles::ConversationOnly,
+                    },
+                };
+                (options, owner)
+            };
+            if target_rewind_model(service, &owner) != harness_api::RewindModel::ForkCheckpoint {
+                if let Route::Rewind(view) = &mut screen.route {
+                    view.refuse_with_status(
+                        "Forced rewind retry is available only on fork-checkpoint harnesses."
+                            .to_owned(),
                     );
                 }
+                return Ok(());
             }
-            RewindAction::ScopeToggled => self.start_rewind_preview(service, effects)?,
-            RewindAction::Commit => {
-                self.dispatch_rewind_commit(service, effects, None)?;
-            }
-            RewindAction::ForceRetry => {
-                // Force, with the files mode the stage was made under:
-                // a conversation-only stage retries as conversation-only.
-                let (options, owner) = {
-                    let Route::Rewind(view) = &self.screen.route else {
-                        return Ok(());
-                    };
-                    let owner = view.review().session().clone();
-                    let options = match view.staged_choice().unwrap_or_else(|| view.files_choice())
-                    {
-                        FilesChoice::Restore => harness_api::RewindOptions::restoring(true),
-                        FilesChoice::ConversationOnly => harness_api::RewindOptions {
-                            force: true,
-                            files: harness_api::RewindFiles::ConversationOnly,
-                        },
-                    };
-                    (options, owner)
+            dispatch_rewind_commit(screen, dispatches, service, effects, Some(options))?;
+        }
+        RewindAction::Clear => {
+            let session = {
+                let Route::Rewind(view) = &screen.route else {
+                    return Ok(());
                 };
-                if target_rewind_model(service, &owner) != harness_api::RewindModel::ForkCheckpoint
-                {
-                    if let Route::Rewind(view) = &mut self.screen.route {
-                        view.refuse_with_status(
-                            "Forced rewind retry is available only on fork-checkpoint harnesses."
-                                .to_owned(),
-                        );
+                view.review().session().clone()
+            };
+            let prepared = service
+                .coordinator_mut()
+                .prepare_revert_clear_reported(&session)?;
+            if let Route::Rewind(view) = &mut screen.route {
+                view.begin_clear();
+            }
+            let settling_session = session.clone();
+            let task = effects.revert(prepared.dispatch(), session, RevertStep::Clear);
+            dispatches.track(
+                task.id(),
+                Settling {
+                    session: Some(settling_session),
+                    kind: SettlingKind::RewindClear,
+                },
+            );
+        }
+        RewindAction::Remove => {
+            let session = {
+                let Route::Rewind(view) = &screen.route else {
+                    return Ok(());
+                };
+                view.review().session().clone()
+            };
+            let before = {
+                let Route::Rewind(view) = &screen.route else {
+                    return Ok(());
+                };
+                view.review()
+                    .selected()
+                    .map(|boundary| boundary.message.clone())
+            };
+            let Some(before) = before else {
+                return Ok(());
+            };
+            let target = service.coordinator().action_target(&session)?;
+            let confirmed = client_core::PendingHistoryRevert::new(target.clone(), before.clone())
+                .confirm(&target);
+            let Some((target, before)) = confirmed else {
+                if let Route::Rewind(view) = &mut screen.route {
+                    view.set_status(
+                        "The conversation changed; nothing was removed.".to_owned(),
+                        None,
+                    );
+                }
+                return Ok(());
+            };
+            let handle = service
+                .coordinator()
+                .servers()
+                .handle(session.server())
+                .context("the session’s server is detached")?
+                .clone();
+            if let Route::Rewind(view) = &mut screen.route {
+                view.set_status("Removing the selected turns…".to_owned(), None);
+                view.begin_remove();
+            }
+            let settling_session = session.clone();
+            let task = effects.history_revert(handle, target, before, session);
+            dispatches.track(
+                task.id(),
+                Settling {
+                    session: Some(settling_session),
+                    kind: SettlingKind::RewindRemove,
+                },
+            );
+        }
+        RewindAction::Cancel => {
+            let staged = {
+                let Route::Rewind(view) = &screen.route else {
+                    return Ok(());
+                };
+                view.staged().cloned()
+            };
+            if staged.is_some() {
+                // A clear must not race an in-flight commit; keep
+                // the picker (and its stage) open instead.
+                let committing = matches!(&screen.route, Route::Rewind(view) if view.committing());
+                if committing {
+                    if let Route::Rewind(view) = &mut screen.route {
+                        let staged = staged.clone();
+                        view.set_status("Committing the staged revert…".to_owned(), staged);
                     }
                     return Ok(());
                 }
-                self.dispatch_rewind_commit(service, effects, Some(options))?;
-            }
-            RewindAction::Clear => {
                 let session = {
-                    let Route::Rewind(view) = &self.screen.route else {
+                    let Route::Rewind(view) = &screen.route else {
                         return Ok(());
                     };
                     view.review().session().clone()
                 };
                 let prepared = service
                     .coordinator_mut()
-                    .prepare_revert_clear_reported(&session)?;
-                if let Route::Rewind(view) = &mut self.screen.route {
-                    view.begin_clear();
-                }
-                let settling_session = session.clone();
-                let task = effects.revert(prepared.dispatch(), session, RevertStep::Clear);
-                self.dispatches.track(
-                    task.id(),
-                    Settling {
-                        session: Some(settling_session),
-                        kind: SettlingKind::RewindClear,
-                    },
-                );
-            }
-            RewindAction::Remove => {
-                let session = {
-                    let Route::Rewind(view) = &self.screen.route else {
-                        return Ok(());
-                    };
-                    view.review().session().clone()
-                };
-                let before = {
-                    let Route::Rewind(view) = &self.screen.route else {
-                        return Ok(());
-                    };
-                    view.review()
-                        .selected()
-                        .map(|boundary| boundary.message.clone())
-                };
-                let Some(before) = before else {
-                    return Ok(());
-                };
-                let target = service.coordinator().action_target(&session)?;
-                let confirmed =
-                    client_core::PendingHistoryRevert::new(target.clone(), before.clone())
-                        .confirm(&target);
-                let Some((target, before)) = confirmed else {
-                    if let Route::Rewind(view) = &mut self.screen.route {
-                        view.set_status(
-                            "The conversation changed; nothing was removed.".to_owned(),
-                            None,
+                    .prepare_revert_clear_reported(&session);
+                let close_after = esc_clear_should_close(true, prepared.is_ok());
+                match prepared {
+                    Ok(prepared) => {
+                        if let Route::Rewind(view) = &mut screen.route {
+                            view.begin_clear();
+                        }
+                        let settling_session = session.clone();
+                        let task = effects.revert(prepared.dispatch(), session, RevertStep::Clear);
+                        dispatches.track(
+                            task.id(),
+                            Settling {
+                                session: Some(settling_session),
+                                kind: SettlingKind::RewindClear,
+                            },
                         );
                     }
-                    return Ok(());
-                };
-                let handle = service
-                    .coordinator()
-                    .servers()
-                    .handle(session.server())
-                    .context("the session’s server is detached")?
-                    .clone();
-                if let Route::Rewind(view) = &mut self.screen.route {
-                    view.set_status("Removing the selected turns…".to_owned(), None);
-                    view.begin_remove();
-                }
-                let settling_session = session.clone();
-                let task = effects.history_revert(handle, target, before, session);
-                self.dispatches.track(
-                    task.id(),
-                    Settling {
-                        session: Some(settling_session),
-                        kind: SettlingKind::RewindRemove,
-                    },
-                );
-            }
-            RewindAction::Cancel => {
-                let staged = {
-                    let Route::Rewind(view) = &self.screen.route else {
-                        return Ok(());
-                    };
-                    view.staged().cloned()
-                };
-                if staged.is_some() {
-                    // A clear must not race an in-flight commit; keep
-                    // the picker (and its stage) open instead.
-                    let committing =
-                        matches!(&self.screen.route, Route::Rewind(view) if view.committing());
-                    if committing {
-                        if let Route::Rewind(view) = &mut self.screen.route {
+                    Err(error) if !close_after => {
+                        // Preparation failed: keep the picker (and the
+                        // staged revert) open and say why, instead of
+                        // closing over a live stage with no notice.
+                        if let Route::Rewind(view) = &mut screen.route {
                             let staged = staged.clone();
-                            view.set_status("Committing the staged revert…".to_owned(), staged);
+                            view.set_status(error.to_string(), staged);
                         }
                         return Ok(());
                     }
-                    let session = {
-                        let Route::Rewind(view) = &self.screen.route else {
-                            return Ok(());
-                        };
-                        view.review().session().clone()
-                    };
-                    let prepared = service
-                        .coordinator_mut()
-                        .prepare_revert_clear_reported(&session);
-                    let close_after = esc_clear_should_close(true, prepared.is_ok());
-                    match prepared {
-                        Ok(prepared) => {
-                            if let Route::Rewind(view) = &mut self.screen.route {
-                                view.begin_clear();
-                            }
-                            let settling_session = session.clone();
-                            let task =
-                                effects.revert(prepared.dispatch(), session, RevertStep::Clear);
-                            self.dispatches.track(
-                                task.id(),
-                                Settling {
-                                    session: Some(settling_session),
-                                    kind: SettlingKind::RewindClear,
-                                },
-                            );
-                        }
-                        Err(error) if !close_after => {
-                            // Preparation failed: keep the picker (and the
-                            // staged revert) open and say why, instead of
-                            // closing over a live stage with no notice.
-                            if let Route::Rewind(view) = &mut self.screen.route {
-                                let staged = staged.clone();
-                                view.set_status(error.to_string(), staged);
-                            }
-                            return Ok(());
-                        }
-                        Err(_) => {}
-                    }
+                    Err(_) => {}
                 }
-                self.screen.close_overlay();
             }
-            RewindAction::Unhandled => {}
+            screen.close_overlay();
         }
-        Ok(())
+        RewindAction::Unhandled => {}
     }
+    Ok(())
+}
 
+impl App {
     /// Handles a key for the bounded overlay routes: their editors,
     /// the popups they delegate to, and the help/status scrolls.
     pub(in crate::app::shell) async fn overlay_key(
@@ -531,7 +519,14 @@ impl App {
             return Ok(());
         }
         if matches!(self.screen.route, Route::Rewind(_)) {
-            return self.rewind_key(service, effects, key).await;
+            return rewind_key(
+                &mut self.screen,
+                &mut self.dispatches,
+                service,
+                effects,
+                key,
+            )
+            .await;
         }
         if matches!(self.screen.route, Route::Help) {
             match key.code {
