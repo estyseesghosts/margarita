@@ -16,6 +16,7 @@ use runtime::SessionActivity;
 use runtime::SessionSummary;
 use unicode_width::UnicodeWidthStr;
 
+use super::conversation::Conversation;
 use super::App;
 use super::PermissionScreen;
 use super::Route;
@@ -132,7 +133,7 @@ impl App {
         // Agent rows are computed once per frame and threaded to
         // sizing, paint, notice and activity below.
         let agent_rows = if matches!(base_kind, BaseKind::Conversation) {
-            self.agent_rows()
+            agent_rows(&self.conversation, &self.jobs)
         } else {
             Vec::new()
         };
@@ -467,59 +468,6 @@ impl App {
             self.catalog.slash_cache_key = key;
         }
         &self.catalog.slash_cache
-    }
-
-    /// Display rows for the agent list (C3-04).
-    pub(super) fn agent_rows(&self) -> Vec<AgentRowData> {
-        let Some(root) = self.root_session_key() else {
-            return Vec::new();
-        };
-        let snapshot = self.conversation.snapshot.as_deref();
-        let mut rows = vec![AgentRowData::Main];
-        let mut child_jobs: Vec<&runtime::JobInfo> = self
-            .root_jobs()
-            .running()
-            .iter()
-            .filter(|j| j.kind == "subagent" && j.child_session_id.is_some())
-            .copied()
-            .collect();
-        child_jobs.sort_by(|a, b| a.id.cmp(&b.id));
-        let total = child_jobs.len();
-        for job in child_jobs.iter().take(5) {
-            let Some(child_id_str) = &job.child_session_id else {
-                continue;
-            };
-            let Ok(child_id) = identity::SessionId::try_new(child_id_str.clone()) else {
-                continue;
-            };
-            let child_key = identity::SessionKey::new(root.server(), child_id);
-            let summary =
-                snapshot.and_then(|snap| snap.sessions.iter().find(|item| item.key == child_key));
-            let title = summary.map_or_else(|| child_id_str.clone(), |item| item.title.clone());
-            let activity_label = snapshot
-                .and_then(|snap| snap.child_activity.get(&child_key))
-                .and_then(|a| a.label.clone());
-            let busy_ms = summary.and_then(|item| item.busy_ms);
-            let elapsed =
-                snapshot.and_then(|snap| crate::jobs::elapsed_label(busy_ms, snap.server_now_ms));
-            let tokens_output = summary.map_or(0.0, |item| item.tokens.output);
-            rows.push(AgentRowData::Child {
-                child_key,
-                job_id: job.id.clone(),
-                title,
-                activity_label,
-                elapsed,
-                tokens_output,
-            });
-        }
-        if total > 5 {
-            rows.push(AgentRowData::Overflow(total - 5));
-        }
-        if rows.len() <= 1 {
-            Vec::new()
-        } else {
-            rows
-        }
     }
 
     /// Paints agent rows into `area` (below footer) and records hits.
@@ -2025,7 +1973,7 @@ impl App {
     /// Facts for the waiting slot when root is idle but children run (C3-04).
     #[cfg(test)]
     pub(super) fn waiting_children_facts(&self) -> Option<margarita_ui::throbber::Facts> {
-        let rows = self.agent_rows();
+        let rows = agent_rows(&self.conversation, &self.jobs);
         self.waiting_children_facts_with(&rows)
     }
 
@@ -2077,7 +2025,7 @@ impl App {
 
     #[cfg(test)]
     pub(super) fn activity_facts(&mut self) -> Option<margarita_ui::throbber::Facts> {
-        let rows = self.agent_rows();
+        let rows = agent_rows(&self.conversation, &self.jobs);
         self.activity_facts_with(&rows)
     }
 
@@ -2188,47 +2136,7 @@ impl App {
 
     /// Whether running child rows exist (C3-04 list; C3-03 viewing-notice rule).
     pub(super) fn agent_list_visible(&self) -> bool {
-        self.agent_rows_preview().is_some()
-    }
-
-    /// Preview of the C3-04 agent rows: Some(()) when any running child exists.
-    pub(super) fn agent_rows_preview(&self) -> Option<()> {
-        let root = self.root_session_key()?;
-        let has_child = self
-            .root_jobs()
-            .running()
-            .iter()
-            .any(|job| job.kind == "subagent" && job.child_session_id.is_some());
-        let _ = root;
-        has_child.then_some(())
-    }
-
-    /// Root session for the agent list: the opened session, or the parent when viewing a child.
-    pub(super) fn root_session_key(&self) -> Option<identity::SessionKey> {
-        if let Some(parent) = &self.conversation.parent {
-            Some(parent.session.clone())
-        } else {
-            self.conversation.session.clone()
-        }
-    }
-
-    /// Jobs rooted at the parent while a child is displayed: the retained
-    /// parent jobs, not the child's own snapshot jobs.
-    pub(super) fn root_jobs(&self) -> &crate::jobs::JobsView {
-        if let Some(parent) = &self.conversation.parent {
-            &parent.jobs
-        } else {
-            &self.jobs
-        }
-    }
-
-    /// Mutable counterpart of [`Self::root_jobs`], for selection.
-    pub(super) fn root_jobs_mut(&mut self) -> &mut crate::jobs::JobsView {
-        if let Some(parent) = &mut self.conversation.parent {
-            &mut parent.jobs
-        } else {
-            &mut self.jobs
-        }
+        agent_rows_preview(&self.conversation, &self.jobs).is_some()
     }
 
     /// The row above the prompt: the current notice on the left, toned like
@@ -2788,6 +2696,75 @@ pub(crate) fn safe_text(text: &str) -> String {
             }
         })
         .collect()
+}
+
+pub(super) fn agent_rows(
+    conversation: &Conversation,
+    jobs: &crate::jobs::JobsView,
+) -> Vec<AgentRowData> {
+    let Some(root) = conversation.root_session_key() else {
+        return Vec::new();
+    };
+    let snapshot = conversation.snapshot.as_deref();
+    let mut rows = vec![AgentRowData::Main];
+    let mut child_jobs: Vec<&runtime::JobInfo> = conversation
+        .root_jobs(jobs)
+        .running()
+        .iter()
+        .filter(|j| j.kind == "subagent" && j.child_session_id.is_some())
+        .copied()
+        .collect();
+    child_jobs.sort_by(|a, b| a.id.cmp(&b.id));
+    let total = child_jobs.len();
+    for job in child_jobs.iter().take(5) {
+        let Some(child_id_str) = &job.child_session_id else {
+            continue;
+        };
+        let Ok(child_id) = identity::SessionId::try_new(child_id_str.clone()) else {
+            continue;
+        };
+        let child_key = identity::SessionKey::new(root.server(), child_id);
+        let summary =
+            snapshot.and_then(|snap| snap.sessions.iter().find(|item| item.key == child_key));
+        let title = summary.map_or_else(|| child_id_str.clone(), |item| item.title.clone());
+        let activity_label = snapshot
+            .and_then(|snap| snap.child_activity.get(&child_key))
+            .and_then(|a| a.label.clone());
+        let busy_ms = summary.and_then(|item| item.busy_ms);
+        let elapsed =
+            snapshot.and_then(|snap| crate::jobs::elapsed_label(busy_ms, snap.server_now_ms));
+        let tokens_output = summary.map_or(0.0, |item| item.tokens.output);
+        rows.push(AgentRowData::Child {
+            child_key,
+            job_id: job.id.clone(),
+            title,
+            activity_label,
+            elapsed,
+            tokens_output,
+        });
+    }
+    if total > 5 {
+        rows.push(AgentRowData::Overflow(total - 5));
+    }
+    if rows.len() <= 1 {
+        Vec::new()
+    } else {
+        rows
+    }
+}
+
+pub(super) fn agent_rows_preview(
+    conversation: &Conversation,
+    jobs: &crate::jobs::JobsView,
+) -> Option<()> {
+    let root = conversation.root_session_key()?;
+    let has_child = conversation
+        .root_jobs(jobs)
+        .running()
+        .iter()
+        .any(|job| job.kind == "subagent" && job.child_session_id.is_some());
+    let _ = root;
+    has_child.then_some(())
 }
 
 #[cfg(test)]
@@ -3597,7 +3574,7 @@ mod tests {
     #[test]
     fn agent_list_renders_main_and_children() {
         let (mut app, _root, child1, _child2) = app_with_children();
-        let rows = app.agent_rows();
+        let rows = super::agent_rows(&app.conversation, &app.jobs);
         assert_eq!(rows.len(), 3, "main + 2 children: {rows:?}");
         let mut terminal = Terminal::new(TestBackend::new(120, 35)).expect("backend");
         terminal.draw(|f| app.render(f)).expect("draw");
@@ -3643,7 +3620,7 @@ mod tests {
     #[test]
     fn agent_list_hidden_without_children_and_pending_permission_waiting() {
         let (app, _session) = composer_app("");
-        assert!(app.agent_rows().is_empty());
+        assert!(super::agent_rows(&app.conversation, &app.jobs).is_empty());
         assert!(app.waiting_children_facts().is_none());
         let (app2, _r, _c1, _c2) = app_with_children();
         assert!(

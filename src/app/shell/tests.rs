@@ -2954,7 +2954,7 @@ mod amaretto_subagents {
             Some(0),
             "down focuses the agent list"
         );
-        let rows = app.agent_rows();
+        let rows = crate::app::draw::agent_rows(&app.conversation, &app.jobs);
         assert!(
             matches!(rows.first(), Some(crate::app::draw::AgentRowData::Main)),
             "the menu renders with its Main row: {rows:?}"
@@ -3018,16 +3018,22 @@ mod amaretto_subagents {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         loop {
             app.refresh(&mut service, server).await;
-            let spawned_running = app.root_jobs().jobs().iter().any(|job| {
-                job.child_session_id.as_deref() == Some(SPAWNED) && job.status == "running"
-            });
+            let spawned_running = app
+                .conversation
+                .root_jobs(&app.jobs)
+                .jobs()
+                .iter()
+                .any(|job| {
+                    job.child_session_id.as_deref() == Some(SPAWNED) && job.status == "running"
+                });
             if spawned_running {
                 break;
             }
             assert!(
                 tokio::time::Instant::now() < deadline,
                 "the new sibling never appeared in the retained parent jobs: {:?}",
-                app.root_jobs()
+                app.conversation
+                    .root_jobs(&app.jobs)
                     .jobs()
                     .iter()
                     .map(|job| (job.id.as_str(), job.status.as_str()))
@@ -3036,11 +3042,13 @@ mod amaretto_subagents {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         assert!(
-            app.agent_rows().iter().any(|row| matches!(
-                row,
-                crate::app::draw::AgentRowData::Child { child_key, .. }
-                    if child_key.session().as_str() == SPAWNED
-            )),
+            crate::app::draw::agent_rows(&app.conversation, &app.jobs)
+                .iter()
+                .any(|row| matches!(
+                    row,
+                    crate::app::draw::AgentRowData::Child { child_key, .. }
+                        if child_key.session().as_str() == SPAWNED
+                )),
             "the agent list shows the new sibling"
         );
 
@@ -3067,7 +3075,8 @@ mod amaretto_subagents {
         loop {
             app.refresh(&mut service, server).await;
             let still_running = app
-                .root_jobs()
+                .conversation
+                .root_jobs(&app.jobs)
                 .jobs()
                 .iter()
                 .filter(|job| {
@@ -3083,7 +3092,8 @@ mod amaretto_subagents {
             assert!(
                 tokio::time::Instant::now() < deadline,
                 "finished children still show running in the retained parent jobs: {:?}",
-                app.root_jobs()
+                app.conversation
+                    .root_jobs(&app.jobs)
                     .jobs()
                     .iter()
                     .map(|job| (job.id.as_str(), job.status.as_str()))
@@ -3092,17 +3102,19 @@ mod amaretto_subagents {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         assert!(
-            !app.agent_rows().iter().any(|row| matches!(
-                row,
-                crate::app::draw::AgentRowData::Child { child_key, .. }
-                    if child_key.session().as_str() == CANCEL
-                        || child_key.session().as_str() == SPAWNED
-            )),
+            !crate::app::draw::agent_rows(&app.conversation, &app.jobs)
+                .iter()
+                .any(|row| matches!(
+                    row,
+                    crate::app::draw::AgentRowData::Child { child_key, .. }
+                        if child_key.session().as_str() == CANCEL
+                            || child_key.session().as_str() == SPAWNED
+                )),
             "finished children leave the agent list: {:?}",
-            app.agent_rows()
+            crate::app::draw::agent_rows(&app.conversation, &app.jobs)
         );
         // And the finished child's row no longer offers stop.
-        app.root_jobs_mut().select(CANCEL);
+        app.conversation.root_jobs_mut(&mut app.jobs).select(CANCEL);
         let mut effects = Effects::new();
         app.stop_selected_child(&service, &mut effects)
             .expect("stop on a finished child is a no-op");

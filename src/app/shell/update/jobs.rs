@@ -22,7 +22,7 @@ impl App {
         let Some(focused) = self.catalog.agent_focus else {
             return Ok(false);
         };
-        let rows = self.agent_rows();
+        let rows = super::super::draw::agent_rows(&self.conversation, &self.jobs);
         let count = rows.len();
         if count == 0 {
             self.catalog.agent_focus = None;
@@ -53,7 +53,9 @@ impl App {
                     rows.get(focused)
                 {
                     let job_id = job_id.clone();
-                    self.root_jobs_mut().select(&job_id);
+                    self.conversation
+                        .root_jobs_mut(&mut self.jobs)
+                        .select(&job_id);
                     self.stop_selected_child(service, effects)?;
                 }
             }

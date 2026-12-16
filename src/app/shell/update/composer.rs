@@ -206,7 +206,8 @@ impl App {
                     && self
                         .composer
                         .draft_is_empty(self.conversation.session.as_ref())
-                    && !self.agent_rows().is_empty() =>
+                    && !super::super::draw::agent_rows(&self.conversation, &self.jobs)
+                        .is_empty() =>
             {
                 self.refresh_jobs();
                 self.catalog.agent_focus = Some(0);

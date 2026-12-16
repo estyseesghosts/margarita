@@ -549,7 +549,10 @@ impl App {
     /// show them, and the notice always names them so a prefix for
     /// `/attach` is at hand.
     async fn children_command(&mut self, service: &mut ClientService) -> Result<()> {
-        let root = self.root_session_key().context("select a session first")?;
+        let root = self
+            .conversation
+            .root_session_key()
+            .context("select a session first")?;
         let Some(snapshot) = self.conversation.snapshot.clone() else {
             self.notice_info("Waiting for the server snapshot.");
             return Ok(());
@@ -565,9 +568,8 @@ impl App {
             }
             count => {
                 self.refresh_jobs();
-                if !self.agent_rows().is_empty() {
-                    let first_child = self
-                        .agent_rows()
+                if !super::draw::agent_rows(&self.conversation, &self.jobs).is_empty() {
+                    let first_child = super::draw::agent_rows(&self.conversation, &self.jobs)
                         .iter()
                         .position(|row| matches!(row, crate::app::draw::AgentRowData::Child { .. }))
                         .unwrap_or(0);
@@ -1138,7 +1140,7 @@ impl App {
         service: &ClientService,
         effects: &mut Effects,
     ) -> Result<()> {
-        let Some(job) = self.root_jobs().selected_job() else {
+        let Some(job) = self.conversation.root_jobs(&self.jobs).selected_job() else {
             return Ok(());
         };
         if !crate::jobs::can_stop_child(job) {
@@ -1147,7 +1149,7 @@ impl App {
         let Some(child_id) = job.child_session_id.as_deref() else {
             return Ok(());
         };
-        let Some(parent) = self.root_session_key() else {
+        let Some(parent) = self.conversation.root_session_key() else {
             return Ok(());
         };
         let child_id = SessionId::try_new(child_id).context("invalid child session id")?;

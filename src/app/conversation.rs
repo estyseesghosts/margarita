@@ -80,6 +80,35 @@ impl Conversation {
         }
     }
 
+    /// Root session for the agent list: the opened session, or the parent
+    /// when viewing a child.
+    pub(super) fn root_session_key(&self) -> Option<SessionKey> {
+        if let Some(parent) = &self.parent {
+            Some(parent.session.clone())
+        } else {
+            self.session.clone()
+        }
+    }
+
+    /// Jobs rooted at the parent while a child is displayed: the retained
+    /// parent jobs, not the child's own snapshot jobs.
+    pub(super) fn root_jobs<'a>(&'a self, current: &'a JobsView) -> &'a JobsView {
+        if let Some(parent) = &self.parent {
+            &parent.jobs
+        } else {
+            current
+        }
+    }
+
+    /// Mutable counterpart of [`Self::root_jobs`], for selection.
+    pub(super) fn root_jobs_mut<'a>(&'a mut self, current: &'a mut JobsView) -> &'a mut JobsView {
+        if let Some(parent) = &mut self.parent {
+            &mut parent.jobs
+        } else {
+            current
+        }
+    }
+
     /// Applies the loaded snapshot to the transcript view.
     pub(super) fn project(&mut self, detailed: bool) {
         #[cfg(test)]

@@ -1408,7 +1408,7 @@ impl App {
                     }
                 }
                 AgentTarget::Child(child_id) => {
-                    let Some(root) = self.root_session_key() else {
+                    let Some(root) = self.conversation.root_session_key() else {
                         return;
                     };
                     let child_key = SessionKey::new(root.server(), child_id);
@@ -2109,15 +2109,20 @@ impl App {
         let Some(snapshot) = service.snapshot(root.server()) else {
             return;
         };
-        let missing = self.root_jobs().jobs().iter().any(|job| {
-            job.kind == "subagent"
-                && job.child_session_id.as_deref().is_some_and(|child| {
-                    !snapshot
-                        .sessions
-                        .iter()
-                        .any(|summary| summary.key.session().as_str() == child)
-                })
-        });
+        let missing = self
+            .conversation
+            .root_jobs(&self.jobs)
+            .jobs()
+            .iter()
+            .any(|job| {
+                job.kind == "subagent"
+                    && job.child_session_id.as_deref().is_some_and(|child| {
+                        !snapshot
+                            .sessions
+                            .iter()
+                            .any(|summary| summary.key.session().as_str() == child)
+                    })
+            });
         if !missing {
             return;
         }
@@ -2146,8 +2151,8 @@ impl App {
 
     /// Toggles A8 child watching for the current root (C3-04).
     async fn sync_child_watch(&mut self, service: &mut ClientService) {
-        let want = if self.agent_rows_preview().is_some() {
-            self.root_session_key()
+        let want = if draw::agent_rows_preview(&self.conversation, &self.jobs).is_some() {
+            self.conversation.root_session_key()
         } else {
             None
         };
