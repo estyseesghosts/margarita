@@ -129,11 +129,54 @@ impl App {
             };
         }
         if matches!(self.screen.route, Route::Jobs) {
-            return self.jobs_key(service, effects, key).await;
+            if let Some(action) =
+                super::update::jobs::jobs_key(&mut self.screen, &mut self.jobs, key)
+            {
+                self.apply_jobs_action(service, effects, action).await?;
+            }
+            return Ok(());
         }
-        if self.side_panel_key(service, effects, key).await? {
+        let (consumed, action) = super::update::jobs::side_panel_key(
+            &mut self.conversation,
+            &mut self.jobs,
+            &mut self.screen,
+            &mut self.changes,
+            &mut self.catalog,
+            key,
+        )?;
+        if let Some(action) = action {
+            self.apply_jobs_action(service, effects, action).await?;
+        }
+        if consumed {
             return Ok(());
         }
         self.composer_key(service, effects, key).await
+    }
+
+    /// Applies the shell operation a jobs key asked for.
+    async fn apply_jobs_action(
+        &mut self,
+        service: &mut ClientService,
+        effects: &mut Effects,
+        action: super::update::jobs::JobsAction,
+    ) -> Result<()> {
+        use super::update::jobs::JobsAction;
+        match action {
+            JobsAction::ReturnToParent => self.return_to_parent(service).await?,
+            JobsAction::OpenChild => self.open_child(service).await?,
+            JobsAction::OpenChildSession(child) => {
+                self.open_child_session(service, &child).await?;
+            }
+            JobsAction::StopChild => self.stop_selected_child(service, effects)?,
+            JobsAction::KillShell(job) => {
+                if let Err(error) = self.kill_shell(service, effects, &job) {
+                    self.notice_error(error.to_string());
+                }
+            }
+            JobsAction::RequestChanges => self.request_changes(service, effects, None)?,
+            JobsAction::CyclePermissions => self.cycle_permissions(service, effects)?,
+            JobsAction::CycleAgent(delta) => self.cycle_agent(service, effects, delta)?,
+        }
+        Ok(())
     }
 }

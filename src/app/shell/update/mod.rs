@@ -5,7 +5,7 @@
 //! target from the current route.
 
 mod composer;
-mod jobs;
+pub(super) mod jobs;
 mod overlay;
 pub(super) mod overview;
 pub(super) mod permissions;
