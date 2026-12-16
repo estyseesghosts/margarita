@@ -235,7 +235,7 @@ impl App {
             .overview
             .project
             .as_ref()
-            .map_or(self.working_directory.as_str(), |(location, _)| {
+            .map_or(self.overview.working_directory.as_str(), |(location, _)| {
                 location.as_str()
             });
         let directory = directory_name(location);
@@ -861,7 +861,7 @@ impl App {
                 self.overview
                     .project
                     .as_ref()
-                    .map_or(self.working_directory.clone(), |(location, _)| {
+                    .map_or(self.overview.working_directory.clone(), |(location, _)| {
                         location.as_str().to_owned()
                     })
             },
@@ -3023,7 +3023,7 @@ mod tests {
     fn conversation_places_welcome_and_prompt_in_the_reference_regions() {
         let mut terminal = Terminal::new(TestBackend::new(136, 44)).expect("test backend");
         let mut app = App::new(None, None);
-        app.working_directory = r"C:\work\margarita".to_owned();
+        app.overview.working_directory = r"C:\work\margarita".to_owned();
         app.screen.route = Route::Conversation;
         app.catalog.fresh_greeting = "hey!".to_owned();
         terminal
@@ -3095,7 +3095,7 @@ mod tests {
     fn launching_without_a_session_opens_a_blank_new_session() {
         let mut terminal = Terminal::new(TestBackend::new(100, 24)).expect("test backend");
         let mut app = App::new(None, None);
-        app.working_directory = "/work/margarita".to_owned();
+        app.overview.working_directory = "/work/margarita".to_owned();
         app.catalog.fresh_greeting = "hey!".to_owned();
         terminal
             .draw(|frame| app.render(frame))
@@ -3117,7 +3117,7 @@ mod tests {
     #[test]
     fn welcome_lines_are_cached_across_identical_frames() {
         let mut app = App::new(None, None);
-        app.working_directory = "/work/margarita".to_owned();
+        app.overview.working_directory = "/work/margarita".to_owned();
         app.catalog.fresh_greeting = "hey!".to_owned();
         let _ = app.welcome_lines(80);
         let after_first = app.activity.counters.welcome_rebuilds;
@@ -3140,7 +3140,7 @@ mod tests {
     fn overview_has_tabs_and_uses_the_same_bottom_composer() {
         let mut terminal = Terminal::new(TestBackend::new(100, 24)).expect("test backend");
         let mut app = App::new(None, None);
-        app.working_directory = "/work/margarita".to_owned();
+        app.overview.working_directory = "/work/margarita".to_owned();
         app.screen.fresh = false;
         app.overview.focused = false;
         terminal
@@ -3168,7 +3168,7 @@ mod tests {
                 Terminal::new(TestBackend::new(width, height)).expect("test backend");
             let mut app = App::new(None, None);
             app.screen.route = Route::Conversation;
-            app.working_directory = "/work/margarita".to_owned();
+            app.overview.working_directory = "/work/margarita".to_owned();
             app.catalog.fresh_greeting = "hey!".to_owned();
             terminal
                 .draw(|frame| app.render(frame))

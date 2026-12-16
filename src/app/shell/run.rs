@@ -81,7 +81,7 @@ pub(crate) async fn run(
     storage: storage_redb::StorageHandle,
 ) -> Result<()> {
     let mut app = App::new(launch.session.clone(), Some(storage));
-    app.working_directory = location.as_str().to_owned();
+    app.overview.working_directory = location.as_str().to_owned();
     app.catalog.home = Some((location.clone(), server));
     app.catalog.new_choice_target = app.catalog.home.clone();
     // A blank launch still owns the selected server: overview creation and

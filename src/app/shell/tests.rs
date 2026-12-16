@@ -5994,7 +5994,7 @@ fn a_new_last_error_becomes_an_error_notice_once() {
     assert_eq!(app.notice.text, "the server stopped");
     assert_eq!(app.notice.tone, super::Tone::Error);
     assert_eq!(
-        app.last_error_seen.as_deref(),
+        app.connection.last_error_seen(),
         Some("the server stopped"),
         "it is recorded as seen so it is not re-announced"
     );

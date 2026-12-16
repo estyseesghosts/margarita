@@ -18,6 +18,8 @@ pub(crate) struct Overview {
     pub(super) revision: u64,
     pub(super) literal: bool,
     pub(super) project: Option<(LocationKey, ServerId)>,
+    /// The launch directory, used when no project is selected.
+    pub(super) working_directory: String,
     pub(super) focused: bool,
 }
 
@@ -29,6 +31,7 @@ impl Overview {
             revision: 0,
             literal: false,
             project: None,
+            working_directory: String::new(),
             focused,
         }
     }

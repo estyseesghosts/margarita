@@ -21,6 +21,7 @@ use super::conversation;
 use super::dispatches;
 use super::dispatches::Settling;
 use super::dispatches::SettlingKind;
+use super::exit;
 use super::notice;
 use super::notice::Tone;
 use super::overview;
@@ -510,16 +511,13 @@ pub(crate) struct App {
     persistence: persistence::Persistence,
     permissions: permissions::Permissions,
     activity: activity::Activity,
-    working_directory: String,
     jobs: JobsView,
     /// In-flight dispatches and what each one holds pending.
     dispatches: dispatches::Dispatches,
     queue: queue::Queue,
     notice: Notice,
-    /// The last server error already surfaced, so it is announced once.
-    last_error_seen: Option<String>,
     /// The first idle Ctrl+C arms exit; only a second press quits.
-    exit_armed: bool,
+    exit: exit::Exit,
 }
 
 fn arc_ptr_eq<T: ?Sized>(left: &Arc<T>, right: &Arc<T>) -> bool {
@@ -759,7 +757,6 @@ impl App {
     fn new(initial: Option<SessionKey>, storage: Option<storage_redb::StorageHandle>) -> Self {
         let fresh = initial.is_none();
         Self {
-            working_directory: String::new(),
             jobs: JobsView::new(),
             activity: activity::Activity::new(),
             permissions: permissions::Permissions::new(),
@@ -774,8 +771,7 @@ impl App {
             dispatches: dispatches::Dispatches::new(),
             queue: queue::Queue::new(),
             notice: Notice::default(),
-            exit_armed: false,
-            last_error_seen: None,
+            exit: exit::Exit::new(),
         }
     }
 
@@ -1005,7 +1001,7 @@ impl App {
                 Some(SessionActivity::Busy | SessionActivity::Retry { .. })
             );
         if running {
-            self.exit_armed = false;
+            self.exit.disarm();
             if let Some(session) = self.conversation.session.clone() {
                 self.interrupt(service, effects, session)?;
             }
@@ -1019,17 +1015,16 @@ impl App {
                 .and_then(|session| self.composer.drafts.get(session))
                 .is_some_and(|draft| !draft.editor.text().is_empty());
         if has_draft {
-            self.exit_armed = false;
+            self.exit.disarm();
             self.edit(service, |editor| {
                 editor.set_text(String::new());
                 true
             });
             return Ok(CtrlC::Handled);
         }
-        if self.exit_armed {
+        if self.exit.press() {
             return Ok(CtrlC::Exit);
         }
-        self.exit_armed = true;
         self.notice_info(EXIT_HINT);
         Ok(CtrlC::Handled)
     }
@@ -1037,7 +1032,7 @@ impl App {
     /// Any other key disarms the exit and retires its hint.
     fn disarm_exit(&mut self) {
         self.composer.esc_armed = None;
-        if std::mem::take(&mut self.exit_armed) && self.notice.text == EXIT_HINT {
+        if self.exit.disarm() && self.notice.text == EXIT_HINT {
             self.notice.clear();
         }
     }
@@ -1052,15 +1047,12 @@ impl App {
             .snapshot
             .as_ref()
             .and_then(|snapshot| snapshot.last_error.clone());
-        if error != self.last_error_seen {
-            if let Some(text) = &error {
-                self.notice_error(text.clone());
-            }
-            self.last_error_seen = error;
+        if let Some(text) = self.connection.new_error(error) {
+            self.notice_error(text);
         }
         if self.notice.retire(Instant::now()) {
             // A retired exit hint also disarms, as in the reference.
-            self.exit_armed = false;
+            self.exit.disarm();
         }
     }
 

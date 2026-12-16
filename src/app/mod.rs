@@ -13,6 +13,7 @@ mod composer;
 mod connection;
 mod conversation;
 mod dispatches;
+mod exit;
 mod notice;
 mod overview;
 mod permissions;

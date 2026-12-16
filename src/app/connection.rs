@@ -40,6 +40,8 @@ pub(crate) struct Connection {
     /// and every 60th after that so a persistently failing listing
     /// is visible without flooding the log.
     pub(super) child_listing_failures: u32,
+    /// The last server error already surfaced, so it is announced once.
+    last_error_seen: Option<String>,
 }
 
 impl Connection {
@@ -53,6 +55,22 @@ impl Connection {
             missing_children_listed_at: None,
             child_watch_enable_failed_at: None,
             child_listing_failures: 0,
+            last_error_seen: None,
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn last_error_seen(&self) -> Option<&str> {
+        self.last_error_seen.as_deref()
+    }
+
+    /// Returns a server error the first time it is seen, so a persistent
+    /// failure is announced once instead of on every refresh.
+    pub(super) fn new_error(&mut self, error: Option<String>) -> Option<String> {
+        if error == self.last_error_seen {
+            return None;
+        }
+        self.last_error_seen = error.clone();
+        error
     }
 }
