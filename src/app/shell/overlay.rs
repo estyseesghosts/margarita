@@ -19,7 +19,10 @@ use ratatui::Frame;
 
 use margarita_ui::ui;
 
+use crate::app::composer::Composer;
 use crate::app::conversation::Conversation;
+use crate::app::permissions::Permissions;
+use crate::app::screen::Screen;
 
 /// Line-list content: title/subtitle/hints plus prebuilt body lines.
 /// `scroll` is clamped in `paint_overlay` so the last row can show.
@@ -278,6 +281,80 @@ pub(crate) fn current_model_has_variants(conversation: &Conversation) -> bool {
             candidate.model_id() == model.id && candidate.provider_id == model.provider_id
         })
         .is_none_or(|candidate| !candidate.variants.is_empty())
+}
+
+pub(crate) fn overlay_body_rows(screen: &Screen) -> usize {
+    usize::from(screen.overlay_area.height.saturating_sub(5)).max(1)
+}
+
+pub(crate) fn help_scroll_max(conversation: &Conversation, screen: &Screen) -> usize {
+    let commands = conversation
+        .snapshot
+        .as_ref()
+        .filter(|snapshot| snapshot.status == runtime::ConnectionStatus::Ready)
+        .zip(conversation.session.as_ref())
+        .and_then(|(snapshot, session)| snapshot.catalog_for(session))
+        .and_then(|catalog| catalog.commands.loaded())
+        .unwrap_or_default();
+    let (hidden_commands, hidden_keys) = help_unavailable(conversation);
+    let rows = crate::help::rows(
+        commands,
+        &crate::help::Unavailable {
+            commands: &hidden_commands,
+            keys: &hidden_keys,
+        },
+    );
+    let width = if screen.overlay_area.width > 0 {
+        screen.overlay_area.width
+    } else {
+        conversation.transcript_area.width
+    };
+    let lines = if width >= 80 {
+        rows.len().div_ceil(3).max(1)
+    } else {
+        rows.len()
+    };
+    lines.saturating_sub(overlay_body_rows(screen))
+}
+
+pub(crate) fn status_scroll_max(
+    conversation: &Conversation,
+    composer: &Composer,
+    permissions: &Permissions,
+    screen: &Screen,
+) -> usize {
+    let Some(snapshot) = &conversation.snapshot else {
+        return 0;
+    };
+    let Some(summary) = snapshot
+        .sessions
+        .iter()
+        .find(|summary| Some(&summary.key) == conversation.session.as_ref())
+    else {
+        return 0;
+    };
+    let mut lines = 5
+        + usize::from(summary.archived)
+        + usize::from(!snapshot.children_of(&summary.key).is_empty())
+        + usize::from(
+            composer.pending_models.contains_key(&summary.key) || summary.pending_model.is_some(),
+        )
+        + usize::from(summary.pending_agent.is_some())
+        + usize::from(
+            permissions
+                .policy
+                .as_ref()
+                .is_some_and(|policy| policy.session == summary.key),
+        )
+        + 2;
+    lines += snapshot
+        .catalog_for(&summary.key)
+        .map_or(1, |catalog| catalog.mcp_servers.items.len() + 2)
+        .max(1);
+    if !snapshot.diagnostics.is_empty() {
+        lines += 2 + snapshot.diagnostics.len();
+    }
+    lines.saturating_sub(overlay_body_rows(screen))
 }
 
 #[cfg(test)]

@@ -1,7 +1,5 @@
 //! Typed OpenCode operations and asynchronous completion reconciliation.
 
-use std::path::PathBuf;
-
 use anyhow::Context;
 
 use crate::app::shell::effects::Effects;
@@ -1309,32 +1307,6 @@ impl App {
         }
         self.screen.overlay_base = Some(super::OverlayBase::Conversation);
         self.screen.route = Route::Catalog(Box::new(picker));
-        Ok(())
-    }
-
-    pub(super) fn export_to(
-        &mut self,
-        service: &ClientService,
-        effects: &mut Effects,
-        path: &str,
-    ) -> Result<()> {
-        anyhow::ensure!(!path.trim().is_empty(), "enter a local export destination");
-        let session = self
-            .conversation
-            .session
-            .clone()
-            .context("select a session first")?;
-        let coordinator = service.coordinator();
-        let target = coordinator.action_target(&session)?;
-        let handle = coordinator
-            .servers()
-            .handle(session.server())
-            .context("the session’s server is detached")?
-            .clone();
-        let destination = PathBuf::from(path);
-        self.screen.close_overlay();
-        self.notice_info("Exporting transcript…");
-        effects.export(handle, target, destination, session);
         Ok(())
     }
 

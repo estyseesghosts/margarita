@@ -32,7 +32,20 @@ impl App {
             self.composer.esc_armed = None;
         }
         if matches!(self.screen.route, Route::Search(_) | Route::Export(_)) {
-            return self.overlay_key(service, effects, key).await;
+            return super::update::overlay::overlay_key(
+                &mut self.screen,
+                &mut self.conversation,
+                &mut self.composer,
+                &mut self.persistence,
+                &mut self.queue,
+                &mut self.dispatches,
+                &self.permissions,
+                &mut self.notice,
+                service,
+                effects,
+                key,
+            )
+            .await;
         }
         if matches!(self.screen.route, Route::Question(_)) {
             return super::update::permissions::question_key(
@@ -86,14 +99,40 @@ impl App {
                 | Route::Plan(_)
                 | Route::Rewind(_)
         ) {
-            return self.overlay_key(service, effects, key).await;
+            return super::update::overlay::overlay_key(
+                &mut self.screen,
+                &mut self.conversation,
+                &mut self.composer,
+                &mut self.persistence,
+                &mut self.queue,
+                &mut self.dispatches,
+                &self.permissions,
+                &mut self.notice,
+                service,
+                effects,
+                key,
+            )
+            .await;
         }
         if key.code == KeyCode::F(1) {
             self.screen.open_help();
             return Ok(());
         }
         if matches!(self.screen.route, Route::Help | Route::Status) {
-            return self.overlay_key(service, effects, key).await;
+            return super::update::overlay::overlay_key(
+                &mut self.screen,
+                &mut self.conversation,
+                &mut self.composer,
+                &mut self.persistence,
+                &mut self.queue,
+                &mut self.dispatches,
+                &self.permissions,
+                &mut self.notice,
+                service,
+                effects,
+                key,
+            )
+            .await;
         }
         if key.code == KeyCode::F(2) {
             super::update::overview::toggle_overview(

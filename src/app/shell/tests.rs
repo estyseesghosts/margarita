@@ -5310,10 +5310,11 @@ async fn help_scrolls_and_lists_generated_rows() {
     assert!(app.screen.help_scroll > 0);
     assert_eq!(
         app.screen.help_scroll,
-        app.help_scroll_max(),
+        super::overlay::help_scroll_max(&app.conversation, &app.screen),
         "down keys clamp at the last useful offset"
     );
-    let below_max = app.help_scroll_max().saturating_sub(10);
+    let below_max =
+        super::overlay::help_scroll_max(&app.conversation, &app.screen).saturating_sub(10);
     app.screen.help_scroll = below_max;
     let wheel = crossterm::event::MouseEvent {
         // ScrollUp moves toward older content, i.e. down the help
@@ -5327,14 +5328,17 @@ async fn help_scrolls_and_lists_generated_rows() {
     app.mouse(&mut service, &mut effects, wheel).await;
     assert_eq!(
         app.screen.help_scroll,
-        (below_max + 3).min(app.help_scroll_max()),
+        (below_max + 3).min(super::overlay::help_scroll_max(
+            &app.conversation,
+            &app.screen
+        )),
         "wheel scrolling advances by the wheel step from below the maximum"
     );
-    app.screen.help_scroll = app.help_scroll_max();
+    app.screen.help_scroll = super::overlay::help_scroll_max(&app.conversation, &app.screen);
     app.mouse(&mut service, &mut effects, wheel).await;
     assert_eq!(
         app.screen.help_scroll,
-        app.help_scroll_max(),
+        super::overlay::help_scroll_max(&app.conversation, &app.screen),
         "wheel scrolling clamps at the same offset"
     );
     terminal

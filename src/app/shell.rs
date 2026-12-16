@@ -1031,82 +1031,6 @@ impl App {
         }
     }
 
-    /// Rows the overlay body can show this frame (five fixed chrome rows
-    /// around it); one before the first paint, so clamps stay safe.
-    fn overlay_body_rows(&self) -> usize {
-        usize::from(self.screen.overlay_area.height.saturating_sub(5)).max(1)
-    }
-
-    /// Highest useful Help scroll offset: last line at the body's bottom.
-    fn help_scroll_max(&self) -> usize {
-        let commands = self
-            .conversation
-            .snapshot
-            .as_ref()
-            .filter(|snapshot| snapshot.status == runtime::ConnectionStatus::Ready)
-            .zip(self.conversation.session.as_ref())
-            .and_then(|(snapshot, session)| snapshot.catalog_for(session))
-            .and_then(|catalog| catalog.commands.loaded())
-            .unwrap_or_default();
-        let (hidden_commands, hidden_keys) = overlay::help_unavailable(&self.conversation);
-        let rows = crate::help::rows(
-            commands,
-            &crate::help::Unavailable {
-                commands: &hidden_commands,
-                keys: &hidden_keys,
-            },
-        );
-        let width = if self.screen.overlay_area.width > 0 {
-            self.screen.overlay_area.width
-        } else {
-            self.conversation.transcript_area.width
-        };
-        let lines = if width >= 80 {
-            rows.len().div_ceil(3).max(1)
-        } else {
-            rows.len()
-        };
-        lines.saturating_sub(self.overlay_body_rows())
-    }
-
-    /// Highest useful Status scroll offset, from the same rows the
-    /// status overlay paints (an upper bound for the MCP section).
-    fn status_scroll_max(&self) -> usize {
-        let Some(snapshot) = &self.conversation.snapshot else {
-            return 0;
-        };
-        let Some(summary) = snapshot
-            .sessions
-            .iter()
-            .find(|summary| Some(&summary.key) == self.conversation.session.as_ref())
-        else {
-            return 0;
-        };
-        let mut lines = 5
-            + usize::from(summary.archived)
-            + usize::from(!snapshot.children_of(&summary.key).is_empty())
-            + usize::from(
-                self.composer.pending_models.contains_key(&summary.key)
-                    || summary.pending_model.is_some(),
-            )
-            + usize::from(summary.pending_agent.is_some())
-            + usize::from(
-                self.permissions
-                    .policy
-                    .as_ref()
-                    .is_some_and(|policy| policy.session == summary.key),
-            )
-            + 2;
-        lines += snapshot
-            .catalog_for(&summary.key)
-            .map_or(1, |catalog| catalog.mcp_servers.items.len() + 2)
-            .max(1);
-        if !snapshot.diagnostics.is_empty() {
-            lines += 2 + snapshot.diagnostics.len();
-        }
-        lines.saturating_sub(self.overlay_body_rows())
-    }
-
     /// Sets an informational notice.
     pub(crate) fn notice_info(&mut self, text: impl Into<String>) {
         self.notice = Notice::info(text.into());
@@ -1285,7 +1209,7 @@ impl App {
                             .screen
                             .help_scroll
                             .saturating_add(rows as usize)
-                            .min(self.help_scroll_max());
+                            .min(overlay::help_scroll_max(&self.conversation, &self.screen));
                     } else {
                         self.screen.help_scroll = self
                             .screen

@@ -6,7 +6,7 @@
 
 mod composer;
 pub(super) mod jobs;
-mod overlay;
+pub(super) mod overlay;
 pub(super) mod overview;
 pub(super) mod permissions;
 mod session;

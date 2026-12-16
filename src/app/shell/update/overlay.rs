@@ -15,16 +15,20 @@ use crate::app::dispatches::Dispatches;
 use crate::app::dispatches::Settling;
 use crate::app::dispatches::SettlingKind;
 use crate::app::notice::Notice;
+use crate::app::permissions::Permissions;
 use crate::app::persistence::Persistence;
 use crate::app::screen::Route;
 use crate::app::screen::Screen;
+use crate::app::shell::overlay::help_scroll_max;
+use crate::app::shell::overlay::status_scroll_max;
+use crate::app::shell::queue::queue_key;
+use crate::app::shell::queue::Queue;
 use crate::app::shell::RevertStep;
 use crate::history::HistoryAction;
 use crate::rewind::FilesChoice;
 use crate::rewind::RewindAction;
 use crate::service::ClientService;
 
-use super::super::App;
 use crate::app::shell::operations::dispatch_rewind_commit;
 use crate::app::shell::operations::esc_clear_should_close;
 use crate::app::shell::operations::start_rewind_preview;
@@ -415,182 +419,189 @@ pub(in crate::app::shell) async fn rewind_key(
     Ok(())
 }
 
-impl App {
-    /// Handles a key for the bounded overlay routes: their editors,
-    /// the popups they delegate to, and the help/status scrolls.
-    pub(in crate::app::shell) async fn overlay_key(
-        &mut self,
-        service: &mut ClientService,
-        effects: &mut Effects,
-        key: KeyEvent,
-    ) -> Result<()> {
-        let exporting = matches!(self.screen.route, Route::Export(_));
-        if let Route::Search(editor) | Route::Export(editor) = &mut self.screen.route {
-            return match key.code {
-                KeyCode::Esc => {
-                    self.screen.close_overlay();
-                    Ok(())
-                }
-                KeyCode::Enter if exporting => {
-                    let destination = editor.text().to_owned();
-                    self.export_to(service, effects, &destination)
-                }
-                KeyCode::Enter => {
-                    self.screen.search = editor.text().to_owned();
-                    self.screen.close_overlay();
-                    super::session::find(
-                        &self.screen,
-                        &mut self.conversation,
-                        &mut self.notice,
-                        false,
-                    );
-                    Ok(())
-                }
-                KeyCode::Backspace => {
-                    editor.backspace();
-                    Ok(())
-                }
-                KeyCode::Delete => {
-                    editor.delete();
-                    Ok(())
-                }
-                KeyCode::Left => {
-                    editor.move_left();
-                    Ok(())
-                }
-                KeyCode::Right => {
-                    editor.move_right();
-                    Ok(())
-                }
-                KeyCode::Home => {
-                    editor.home();
-                    Ok(())
-                }
-                KeyCode::End => {
-                    editor.end();
-                    Ok(())
-                }
-                KeyCode::Char(ch)
-                    if !ch.is_control()
-                        && !key
-                            .modifiers
-                            .intersects(KeyModifiers::ALT | KeyModifiers::CONTROL) =>
-                {
-                    editor.insert(ch.encode_utf8(&mut [0; 4]));
-                    Ok(())
-                }
-                _ => Ok(()),
-            };
-        }
-        if matches!(self.screen.route, Route::Queue) {
-            return super::super::queue::queue_key(
-                &mut self.screen,
-                &self.conversation,
-                &mut self.queue,
-                &mut self.dispatches,
-                &mut self.notice,
-                service,
-                effects,
-                key,
-            );
-        }
-        if matches!(self.screen.route, Route::Review(_)) {
-            return review_key(
-                &mut self.screen,
-                &self.conversation,
-                &mut self.notice,
-                service,
-                effects,
-                key,
-            );
-        }
-        if matches!(self.screen.route, Route::Usage) {
-            if key.code == KeyCode::Esc {
-                self.screen.close_overlay();
+#[allow(clippy::too_many_arguments)]
+pub(in crate::app::shell) async fn overlay_key(
+    screen: &mut Screen,
+    conversation: &mut Conversation,
+    composer: &mut Composer,
+    persistence: &mut Persistence,
+    queue: &mut Queue,
+    dispatches: &mut Dispatches,
+    permissions: &Permissions,
+    notice: &mut Notice,
+    service: &mut ClientService,
+    effects: &mut Effects,
+    key: KeyEvent,
+) -> Result<()> {
+    let exporting = matches!(screen.route, Route::Export(_));
+    if let Route::Search(editor) | Route::Export(editor) = &mut screen.route {
+        return match key.code {
+            KeyCode::Esc => {
+                screen.close_overlay();
+                Ok(())
             }
-            return Ok(());
-        }
-        if matches!(self.screen.route, Route::History(_)) {
-            return history_key(
-                &mut self.screen,
-                &self.conversation,
-                &mut self.composer,
-                &mut self.persistence,
-                service,
-                key,
-            )
-            .await;
-        }
-        if matches!(self.screen.route, Route::Plan(_)) {
-            if key.code == KeyCode::Esc {
-                self.screen.close_overlay();
+            KeyCode::Enter if exporting => {
+                let destination = editor.text().to_owned();
+                export_to(screen, conversation, notice, service, effects, &destination)
             }
-            return Ok(());
-        }
-        if matches!(self.screen.route, Route::Rewind(_)) {
-            return rewind_key(
-                &mut self.screen,
-                &mut self.dispatches,
-                service,
-                effects,
-                key,
-            )
-            .await;
-        }
-        if matches!(self.screen.route, Route::Help) {
-            match key.code {
-                KeyCode::Esc => {
-                    self.screen.close_overlay();
-                }
-                KeyCode::Up => self.screen.help_scroll = self.screen.help_scroll.saturating_sub(1),
-                KeyCode::Down => {
-                    self.screen.help_scroll = self
-                        .screen
-                        .help_scroll
-                        .saturating_add(1)
-                        .min(self.help_scroll_max());
-                }
-                KeyCode::PageUp => {
-                    self.screen.help_scroll = self.screen.help_scroll.saturating_sub(10)
-                }
-                KeyCode::PageDown => {
-                    self.screen.help_scroll = self
-                        .screen
-                        .help_scroll
-                        .saturating_add(10)
-                        .min(self.help_scroll_max());
-                }
-                _ => {}
+            KeyCode::Enter => {
+                screen.search = editor.text().to_owned();
+                screen.close_overlay();
+                super::session::find(screen, conversation, notice, false);
+                Ok(())
             }
-            return Ok(());
-        }
-        if matches!(self.screen.route, Route::Status) {
-            match key.code {
-                KeyCode::Esc => self.screen.close_overlay(),
-                KeyCode::Up => {
-                    self.screen.status_scroll = self.screen.status_scroll.saturating_sub(1)
-                }
-                KeyCode::Down => {
-                    self.screen.status_scroll = self
-                        .screen
-                        .status_scroll
-                        .saturating_add(1)
-                        .min(self.status_scroll_max());
-                }
-                KeyCode::PageUp => {
-                    self.screen.status_scroll = self.screen.status_scroll.saturating_sub(10)
-                }
-                KeyCode::PageDown => {
-                    self.screen.status_scroll = self
-                        .screen
-                        .status_scroll
-                        .saturating_add(10)
-                        .min(self.status_scroll_max());
-                }
-                _ => {}
+            KeyCode::Backspace => {
+                editor.backspace();
+                Ok(())
             }
-            return Ok(());
-        }
-        Ok(())
+            KeyCode::Delete => {
+                editor.delete();
+                Ok(())
+            }
+            KeyCode::Left => {
+                editor.move_left();
+                Ok(())
+            }
+            KeyCode::Right => {
+                editor.move_right();
+                Ok(())
+            }
+            KeyCode::Home => {
+                editor.home();
+                Ok(())
+            }
+            KeyCode::End => {
+                editor.end();
+                Ok(())
+            }
+            KeyCode::Char(ch)
+                if !ch.is_control()
+                    && !key
+                        .modifiers
+                        .intersects(KeyModifiers::ALT | KeyModifiers::CONTROL) =>
+            {
+                editor.insert(ch.encode_utf8(&mut [0; 4]));
+                Ok(())
+            }
+            _ => Ok(()),
+        };
     }
+    if matches!(screen.route, Route::Queue) {
+        return queue_key(
+            screen,
+            conversation,
+            queue,
+            dispatches,
+            notice,
+            service,
+            effects,
+            key,
+        );
+    }
+    if matches!(screen.route, Route::Review(_)) {
+        return review_key(screen, conversation, notice, service, effects, key);
+    }
+    if matches!(screen.route, Route::Usage) {
+        if key.code == KeyCode::Esc {
+            screen.close_overlay();
+        }
+        return Ok(());
+    }
+    if matches!(screen.route, Route::History(_)) {
+        return history_key(screen, conversation, composer, persistence, service, key).await;
+    }
+    if matches!(screen.route, Route::Plan(_)) {
+        if key.code == KeyCode::Esc {
+            screen.close_overlay();
+        }
+        return Ok(());
+    }
+    if matches!(screen.route, Route::Rewind(_)) {
+        return rewind_key(screen, dispatches, service, effects, key).await;
+    }
+    if matches!(screen.route, Route::Help) {
+        match key.code {
+            KeyCode::Esc => {
+                screen.close_overlay();
+            }
+            KeyCode::Up => screen.help_scroll = screen.help_scroll.saturating_sub(1),
+            KeyCode::Down => {
+                screen.help_scroll = screen
+                    .help_scroll
+                    .saturating_add(1)
+                    .min(help_scroll_max(conversation, screen));
+            }
+            KeyCode::PageUp => screen.help_scroll = screen.help_scroll.saturating_sub(10),
+            KeyCode::PageDown => {
+                screen.help_scroll = screen
+                    .help_scroll
+                    .saturating_add(10)
+                    .min(help_scroll_max(conversation, screen));
+            }
+            _ => {}
+        }
+        return Ok(());
+    }
+    if matches!(screen.route, Route::Status) {
+        match key.code {
+            KeyCode::Esc => screen.close_overlay(),
+            KeyCode::Up => screen.status_scroll = screen.status_scroll.saturating_sub(1),
+            KeyCode::Down => {
+                screen.status_scroll =
+                    screen
+                        .status_scroll
+                        .saturating_add(1)
+                        .min(status_scroll_max(
+                            conversation,
+                            composer,
+                            permissions,
+                            screen,
+                        ));
+            }
+            KeyCode::PageUp => screen.status_scroll = screen.status_scroll.saturating_sub(10),
+            KeyCode::PageDown => {
+                screen.status_scroll =
+                    screen
+                        .status_scroll
+                        .saturating_add(10)
+                        .min(status_scroll_max(
+                            conversation,
+                            composer,
+                            permissions,
+                            screen,
+                        ));
+            }
+            _ => {}
+        }
+        return Ok(());
+    }
+    Ok(())
+}
+
+/// Starts a transcript export to a local destination.
+fn export_to(
+    screen: &mut Screen,
+    conversation: &Conversation,
+    notice: &mut Notice,
+    service: &ClientService,
+    effects: &mut Effects,
+    path: &str,
+) -> Result<()> {
+    anyhow::ensure!(!path.trim().is_empty(), "enter a local export destination");
+    let session = conversation
+        .session
+        .clone()
+        .context("select a session first")?;
+    let coordinator = service.coordinator();
+    let target = coordinator.action_target(&session)?;
+    let handle = coordinator
+        .servers()
+        .handle(session.server())
+        .context("the session’s server is detached")?
+        .clone();
+    let destination = std::path::PathBuf::from(path);
+    screen.close_overlay();
+    *notice = Notice::info("Exporting transcript…".to_owned());
+    effects.export(handle, target, destination, session);
+    Ok(())
 }
