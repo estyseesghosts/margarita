@@ -31,7 +31,6 @@ pub(super) struct HeldActivity {
 #[derive(Debug, Default)]
 pub(super) struct RuntimeCounters {
     pub(super) refreshes: u64,
-    pub(super) projections: u64,
     pub(super) renders: u64,
     pub(super) welcome_rebuilds: u64,
 }

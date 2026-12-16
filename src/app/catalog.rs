@@ -16,13 +16,22 @@ use identity::SessionKey;
 use ratatui::layout::Rect;
 use runtime::ServerSnapshot;
 
+use super::overview::Overview;
+use super::screen::Route;
+use super::screen::Screen;
 use super::AgentTarget;
 use super::InitialPrompt;
-use super::NewEditor;
 use super::NewLocationRead;
 use super::PendingForkLanding;
 use super::PendingUnknownCreate;
 use super::WelcomeCache;
+use anyhow::Context;
+use anyhow::Result;
+
+use crate::catalog::CatalogKind;
+use crate::catalog::CatalogPicker;
+use crate::editor::Editor;
+use crate::service::ClientService;
 use harness_api::ModelRef;
 
 /// The not-yet-created session's model and agent choice.
@@ -49,6 +58,13 @@ pub(super) enum NewModelSource {
     Picker,
     /// A project or application pin from the shared preference store.
     Pin,
+}
+
+/// The blank session's editor and the revision its text was last saved at.
+pub(crate) struct NewEditor {
+    pub(super) editor: Editor,
+    pub(super) revision: u64,
+    pub(super) literal: bool,
 }
 
 /// Everything captured for the not-yet-created session.
@@ -152,5 +168,189 @@ impl Catalog {
             }
         }
         Ok(())
+    }
+
+    /// The location and server a blank new session will be created at.
+    pub(super) fn new_target(&self, overview: &Overview) -> Option<(LocationKey, ServerId)> {
+        overview.project.clone().or_else(|| self.home.clone())
+    }
+
+    /// Keeps the blank session's choice and editor cache in step with the
+    /// selected target and its server snapshot.
+    pub(super) fn sync_new_location(
+        &mut self,
+        overview: &mut Overview,
+        screen: &Screen,
+        service: &ClientService,
+    ) {
+        if !screen.choosing_new() {
+            return;
+        }
+        let target = self.new_target(overview);
+        if self.new_choice_target != target {
+            if let Some(previous) = self.new_choice_target.take() {
+                self.new_choices
+                    .insert(previous.clone(), std::mem::take(&mut self.new_choice));
+                self.new_editors.insert(
+                    previous,
+                    NewEditor {
+                        editor: std::mem::take(&mut overview.editor),
+                        revision: std::mem::take(&mut overview.revision),
+                        literal: std::mem::take(&mut overview.literal),
+                    },
+                );
+            }
+            if let Some(target) = &target {
+                self.new_choice = self.new_choices.remove(target).unwrap_or_default();
+                if let Some(draft) = self.new_editors.remove(target) {
+                    overview.editor = draft.editor;
+                    overview.revision = draft.revision;
+                    overview.literal = draft.literal;
+                }
+            }
+            self.new_choice.seeded = false;
+            self.new_choice_target = target.clone();
+        }
+        let Some((location, server)) = target else {
+            return;
+        };
+        let next = service.snapshot(server);
+        let epoch = next.as_ref().map(|snapshot| snapshot.epoch);
+        if self.new_choice.epoch != epoch {
+            self.new_choice.epoch = epoch;
+            self.new_choice.seeded = false;
+            if matches!(
+                self.new_choice.model_source,
+                NewModelSource::Inherited | NewModelSource::ServerDefault | NewModelSource::Pin
+            ) {
+                self.new_choice.model = None;
+                self.new_choice.model_source = NewModelSource::ServerDefault;
+            }
+            if !self.new_choice.explicit_agent {
+                self.new_choice.agent = None;
+            }
+        }
+        self.new_snapshot = next;
+        self.seed_new_choice(&location);
+    }
+
+    /// Seeds the blank session's agent and model from the newest top-level
+    /// session at the location, once the server has listed them.
+    fn seed_new_choice(&mut self, location: &LocationKey) {
+        if self.new_choice.seeded {
+            return;
+        }
+        let Some(snapshot) = self
+            .new_snapshot
+            .as_ref()
+            .filter(|snapshot| snapshot.status == runtime::ConnectionStatus::Ready)
+        else {
+            return;
+        };
+        let Some(catalog) = snapshot.catalog_for_location(location) else {
+            return;
+        };
+        let (Some(models), Some(agents)) = (catalog.models.loaded(), catalog.agents.loaded())
+        else {
+            return;
+        };
+        let last = snapshot
+            .sessions
+            .iter()
+            .filter(|item| {
+                item.parent.is_none() && !item.archived && item.location == location.as_str()
+            })
+            .max_by_key(|item| item.updated_ms);
+        if !self.new_choice.explicit_agent {
+            self.new_choice.agent = last
+                .and_then(|item| item.agent.as_ref())
+                .filter(|id| {
+                    agents
+                        .iter()
+                        .any(|agent| &agent.id == *id && !agent.hidden && agent.mode.selectable())
+                })
+                .cloned();
+        }
+        if self.new_choice.model_source == NewModelSource::ServerDefault {
+            if let Some(model) = last
+                .and_then(|item| item.model.as_ref())
+                .filter(|model| harness_api::check_model(model, Some(models)).is_ok())
+            {
+                self.new_choice.model = Some(model.clone());
+                self.new_choice.model_source = NewModelSource::Inherited;
+            }
+        }
+        self.new_choice.seeded = true;
+    }
+    /// Builds the picker for the blank session's model or agent choice.
+    pub(super) fn new_picker(
+        &self,
+        overview: &Overview,
+        kind: CatalogKind,
+    ) -> Result<CatalogPicker> {
+        let (location, server) = self
+            .new_target(overview)
+            .context("no directory for a new session")?;
+        let snapshot = self
+            .new_snapshot
+            .as_ref()
+            .filter(|snapshot| snapshot.server == server)
+            .context("waiting for the server snapshot")?;
+        let (feature, catalog_feature, label) = match kind {
+            CatalogKind::Model => (
+                harness_api::Feature::ModelSelection,
+                harness_api::Feature::Models,
+                "model",
+            ),
+            CatalogKind::Agent => (
+                harness_api::Feature::AgentSelection,
+                harness_api::Feature::Agents,
+                "agent",
+            ),
+        };
+        if let Some(reason) = snapshot.capabilities.state(feature).reason() {
+            anyhow::bail!("the selected harness does not offer {label} selection: {reason}");
+        }
+        if let Some(reason) = snapshot.capabilities.state(catalog_feature).reason() {
+            anyhow::bail!("the selected harness does not offer the {label} catalog: {reason}");
+        }
+        Ok(CatalogPicker::for_new_session(
+            snapshot,
+            &location,
+            kind,
+            self.new_choice.model.as_ref(),
+            self.new_choice.agent.as_deref(),
+        )?)
+    }
+
+    /// Opens the picker for the blank session's model or agent choice.
+    pub(super) fn open_new_catalog(
+        &mut self,
+        screen: &mut Screen,
+        overview: &Overview,
+        kind: CatalogKind,
+    ) -> Result<()> {
+        let picker = self.new_picker(overview, kind)?;
+        screen.overlay_base = Some(if screen.fresh {
+            super::screen::OverlayBase::Blank
+        } else {
+            super::screen::OverlayBase::Overview
+        });
+        screen.route = Route::Catalog(Box::new(picker));
+        Ok(())
+    }
+
+    /// Steps the blank session's agent choice.
+    pub(super) fn cycle_new_agent(&mut self, overview: &Overview, delta: isize) -> Result<()> {
+        let mut picker = self.new_picker(overview, CatalogKind::Agent)?;
+        picker.step(delta);
+        self.choose_new(&picker)
+    }
+
+    /// Steps the blank session's model variant.
+    pub(super) fn cycle_new_effort(&mut self, overview: &Overview, delta: isize) -> Result<()> {
+        let mut picker = self.new_picker(overview, CatalogKind::Model)?;
+        picker.step_variant(delta);
+        self.choose_new(&picker)
     }
 }

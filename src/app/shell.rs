@@ -463,12 +463,6 @@ pub(crate) struct InitialPrompt {
     literal: bool,
 }
 
-pub(crate) struct NewEditor {
-    editor: Editor,
-    revision: u64,
-    literal: bool,
-}
-
 pub(crate) struct WelcomeCache {
     key: (String, String, String, usize),
     lines: std::sync::Arc<[ratatui::text::Line<'static>]>,
@@ -903,7 +897,8 @@ impl App {
                 }
             }
         }
-        self.sync_new_location(service);
+        self.catalog
+            .sync_new_location(&mut self.overview, &self.screen, service);
         // The server reports a brief idle between agent steps. Only a gap
         // longer than the grace period starts a new turn; otherwise the
         // throbber keeps its start time, seed and wording.
@@ -983,7 +978,7 @@ impl App {
         self.land_pending_unknown_create(service).await;
         self.land_pending_fork(service).await;
         if changed {
-            self.project();
+            self.conversation.project(self.screen.detailed);
         }
     }
 
@@ -1789,41 +1784,6 @@ impl App {
         margarita_ui::throbber::now_ms().saturating_sub(instant.elapsed().as_millis())
     }
 
-    fn project(&mut self) {
-        #[cfg(test)]
-        {
-            self.activity.counters.projections =
-                self.activity.counters.projections.saturating_add(1);
-        }
-        let active = self
-            .conversation
-            .snapshot
-            .as_ref()
-            .and_then(|snapshot| snapshot.active.as_deref())
-            .filter(|active| Some(&active.key) == self.conversation.session.as_ref());
-        if let Some(active) = active {
-            if self
-                .conversation
-                .restoring_parent
-                .as_ref()
-                .is_some_and(|parent| parent.session == active.key)
-            {
-                if let Some(parent) = self.conversation.restoring_parent.take() {
-                    self.conversation.transcript = parent.transcript;
-                }
-            }
-        }
-        let outputs = self
-            .conversation
-            .snapshot
-            .as_ref()
-            .map_or(&[][..], |snapshot| &snapshot.shell_outputs);
-        let _ = self
-            .conversation
-            .transcript
-            .apply(active, self.screen.detailed, outputs);
-    }
-
     /// Synchronous part of opening a session: flush the draft being left,
     /// select the session (a local mailbox send), reset local view state,
     /// then spawn the subscription and storage reads in the background.
@@ -1880,7 +1840,7 @@ impl App {
         self.screen.overlay_base = None;
         self.screen.route = Route::Conversation;
         self.conversation.transcript.reset();
-        self.project();
+        self.conversation.project(self.screen.detailed);
         self.notice.clear();
         self.persistence.opening = None;
 
@@ -1979,7 +1939,7 @@ impl App {
         // The subscription just completed may have loaded the active
         // conversation; re-read the snapshot so recovery and painting see it.
         self.conversation.snapshot = service.snapshot(session.server());
-        self.project();
+        self.conversation.project(self.screen.detailed);
         let stored = match stored {
             Ok(stored) => stored,
             Err(error) => {
@@ -2427,7 +2387,7 @@ impl App {
             return Err(error);
         }
         self.conversation.restoring_parent = Some(parent);
-        self.project();
+        self.conversation.project(self.screen.detailed);
         Ok(())
     }
 

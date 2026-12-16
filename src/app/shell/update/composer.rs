@@ -155,11 +155,11 @@ impl App {
             }
             KeyCode::F(3) => {
                 self.screen.detailed = !self.screen.detailed;
-                self.project();
+                self.conversation.project(self.screen.detailed);
             }
             KeyCode::Char('o') if modifiers.contains(KeyModifiers::CONTROL) => {
                 self.screen.detailed = !self.screen.detailed;
-                self.project();
+                self.conversation.project(self.screen.detailed);
             }
             KeyCode::Char('p') if modifiers.contains(KeyModifiers::ALT) => {
                 self.open_catalog(CatalogKind::Model)?;
@@ -588,7 +588,7 @@ impl App {
             }
             Route::Overview if !self.dispatches.creating() => {
                 self.overview.focused = true;
-                self.edit_overview(|editor| editor.insert(&text));
+                self.overview.edit(|editor| editor.insert(&text));
             }
             Route::Question(question) => {
                 question.insert_text(&text);

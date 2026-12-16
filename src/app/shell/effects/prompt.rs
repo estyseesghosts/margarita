@@ -200,7 +200,7 @@ impl App {
                             }
                         }
                         Err(error)
-                            if self.choosing_new()
+                            if self.screen.choosing_new()
                                 && self.catalog.new_choice_target.as_ref() == Some(&target) =>
                         {
                             self.notice_error(format!(

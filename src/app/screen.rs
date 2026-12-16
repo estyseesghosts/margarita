@@ -89,6 +89,17 @@ pub(crate) struct Screen {
 }
 
 impl Screen {
+    /// Whether the blank new-session flow owns the screen: the fresh
+    /// conversation, the overview, or a picker opened for it.
+    pub(super) fn choosing_new(&self) -> bool {
+        self.fresh
+            || matches!(self.route, Route::Overview)
+            || matches!(
+                &self.route,
+                Route::Catalog(picker) if matches!(picker.scope(), crate::catalog::PickerScope::New(_))
+            )
+    }
+
     pub(super) fn new(fresh: bool) -> Self {
         Self {
             route: Route::Overview,

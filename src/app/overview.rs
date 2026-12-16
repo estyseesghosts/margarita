@@ -6,9 +6,10 @@
 //! typed since.
 
 use identity::LocationKey;
-use identity::ServerId;
 
 use crate::editor::Editor;
+use identity::ServerId;
+
 use crate::session_overview::SessionOverviewView;
 
 /// The session-overview screen.
@@ -24,6 +25,13 @@ pub(crate) struct Overview {
 }
 
 impl Overview {
+    /// Edits the new-session draft, bumping its revision when it changed.
+    pub(super) fn edit(&mut self, edit: impl FnOnce(&mut Editor) -> bool) {
+        if edit(&mut self.editor) {
+            self.revision = self.revision.wrapping_add(1);
+        }
+    }
+
     pub(super) fn new(focused: bool) -> Self {
         Self {
             view: SessionOverviewView::new(),

@@ -23,11 +23,10 @@ use crate::catalog::CatalogKind;
 
 use crate::catalog::CatalogPicker;
 
-use crate::catalog::PickerScope;
 use identity::LocationKey;
 use identity::ServerId;
 
-use super::{NewEditor, NewLocationRead, NewModelSource, Notice};
+use super::{NewLocationRead, NewModelSource, Notice};
 use crate::app::catalog::NewChoice;
 
 use crate::draft_store;
@@ -301,7 +300,7 @@ impl App {
                 match command {
                     LocalInvocation::Transcript => {
                         self.screen.detailed = !self.screen.detailed;
-                        self.project();
+                        self.conversation.project(self.screen.detailed);
                     }
                     LocalInvocation::Diff => self.request_changes(service, effects, None)?,
                     LocalInvocation::History => self.open_history()?,
@@ -1624,129 +1623,6 @@ impl App {
         effects.load_pending_model(storage, session.clone());
     }
 
-    /// The location and server a blank new session will be created at.
-    pub(super) fn new_target(&self) -> Option<(LocationKey, ServerId)> {
-        self.overview
-            .project
-            .clone()
-            .or_else(|| self.catalog.home.clone())
-    }
-
-    /// Reads the blank session's starting agent and model once its server
-    /// has listed sessions: the newest top-level session at the same
-    /// location, else on the server. With none, both stay unset and the
-    /// server applies its configured default.
-    /// Whether a new session's agent and model are being chosen: in the
-    /// blank new session, or anywhere on the overview.
-    pub(super) fn choosing_new(&self) -> bool {
-        self.screen.fresh
-            || matches!(self.screen.route, Route::Overview)
-            || matches!(&self.screen.route, Route::Catalog(picker) if matches!(picker.scope(), PickerScope::New(_)))
-    }
-
-    pub(super) fn sync_new_location(&mut self, service: &ClientService) {
-        if !self.choosing_new() {
-            return;
-        }
-        let target = self.new_target();
-        if self.catalog.new_choice_target != target {
-            if let Some(previous) = self.catalog.new_choice_target.take() {
-                self.catalog.new_choices.insert(
-                    previous.clone(),
-                    std::mem::take(&mut self.catalog.new_choice),
-                );
-                self.catalog.new_editors.insert(
-                    previous,
-                    NewEditor {
-                        editor: std::mem::take(&mut self.overview.editor),
-                        revision: std::mem::take(&mut self.overview.revision),
-                        literal: std::mem::take(&mut self.overview.literal),
-                    },
-                );
-            }
-            if let Some(target) = &target {
-                self.catalog.new_choice =
-                    self.catalog.new_choices.remove(target).unwrap_or_default();
-                if let Some(draft) = self.catalog.new_editors.remove(target) {
-                    self.overview.editor = draft.editor;
-                    self.overview.revision = draft.revision;
-                    self.overview.literal = draft.literal;
-                }
-            }
-            self.catalog.new_choice.seeded = false;
-            self.catalog.new_choice_target = target.clone();
-        }
-        let Some((location, server)) = target else {
-            return;
-        };
-        let next = service.snapshot(server);
-        let epoch = next.as_ref().map(|snapshot| snapshot.epoch);
-        if self.catalog.new_choice.epoch != epoch {
-            self.catalog.new_choice.epoch = epoch;
-            self.catalog.new_choice.seeded = false;
-            if matches!(
-                self.catalog.new_choice.model_source,
-                NewModelSource::Inherited | NewModelSource::ServerDefault | NewModelSource::Pin
-            ) {
-                self.catalog.new_choice.model = None;
-                self.catalog.new_choice.model_source = NewModelSource::ServerDefault;
-            }
-            if !self.catalog.new_choice.explicit_agent {
-                self.catalog.new_choice.agent = None;
-            }
-        }
-        self.catalog.new_snapshot = next;
-        self.seed_new_choice(&location);
-    }
-
-    fn seed_new_choice(&mut self, location: &LocationKey) {
-        if self.catalog.new_choice.seeded {
-            return;
-        }
-        let Some(snapshot) = self
-            .catalog
-            .new_snapshot
-            .as_ref()
-            .filter(|snapshot| snapshot.status == runtime::ConnectionStatus::Ready)
-        else {
-            return;
-        };
-        let Some(catalog) = snapshot.catalog_for_location(location) else {
-            return;
-        };
-        let (Some(models), Some(agents)) = (catalog.models.loaded(), catalog.agents.loaded())
-        else {
-            return;
-        };
-        let last = snapshot
-            .sessions
-            .iter()
-            .filter(|item| {
-                item.parent.is_none() && !item.archived && item.location == location.as_str()
-            })
-            .max_by_key(|item| item.updated_ms);
-        if !self.catalog.new_choice.explicit_agent {
-            self.catalog.new_choice.agent = last
-                .and_then(|item| item.agent.as_ref())
-                .filter(|id| {
-                    agents
-                        .iter()
-                        .any(|agent| &agent.id == *id && !agent.hidden && agent.mode.selectable())
-                })
-                .cloned();
-        }
-        if self.catalog.new_choice.model_source == NewModelSource::ServerDefault {
-            if let Some(model) = last
-                .and_then(|item| item.model.as_ref())
-                .filter(|model| harness_api::check_model(model, Some(models)).is_ok())
-            {
-                self.catalog.new_choice.model = Some(model.clone());
-                self.catalog.new_choice.model_source = NewModelSource::Inherited;
-            }
-        }
-        self.catalog.new_choice.seeded = true;
-    }
-
     pub(super) fn drive_new_location(&mut self, service: &ClientService, effects: &mut Effects) {
         // Failed catalog slots in the snapshot this drive inherited.
         // The sync below replaces that snapshot, so capture the scopes
@@ -1763,9 +1639,10 @@ impl App {
             })
             .cloned()
             .collect();
-        self.sync_new_location(service);
-        let choosing = self.choosing_new();
-        let target_now = self.new_target();
+        self.catalog
+            .sync_new_location(&mut self.overview, &self.screen, service);
+        let choosing = self.screen.choosing_new();
+        let target_now = self.catalog.new_target(&self.overview);
         // Re-entering the flow (or switching its target) is the retry
         // point for a failed catalog slot: the runtime skips only Loaded
         // slots, so a fresh read is allowed there. Staying in the flow
@@ -1863,89 +1740,6 @@ impl App {
         }
     }
 
-    fn new_picker(&self, kind: CatalogKind) -> Result<CatalogPicker> {
-        let (location, server) = self
-            .new_target()
-            .context("no directory for a new session")?;
-        let snapshot = self
-            .catalog
-            .new_snapshot
-            .as_ref()
-            .filter(|snapshot| snapshot.server == server)
-            .context("waiting for the server snapshot")?;
-        let (feature, catalog_feature, label) = match kind {
-            CatalogKind::Model => (
-                harness_api::Feature::ModelSelection,
-                harness_api::Feature::Models,
-                "model",
-            ),
-            CatalogKind::Agent => (
-                harness_api::Feature::AgentSelection,
-                harness_api::Feature::Agents,
-                "agent",
-            ),
-        };
-        if let Some(reason) = snapshot.capabilities.state(feature).reason() {
-            anyhow::bail!("the selected harness does not offer {label} selection: {reason}");
-        }
-        if let Some(reason) = snapshot.capabilities.state(catalog_feature).reason() {
-            anyhow::bail!("the selected harness does not offer the {label} catalog: {reason}");
-        }
-        Ok(CatalogPicker::for_new_session(
-            snapshot,
-            &location,
-            kind,
-            self.catalog.new_choice.model.as_ref(),
-            self.catalog.new_choice.agent.as_deref(),
-        )?)
-    }
-
-    pub(super) fn open_new_catalog(&mut self, kind: CatalogKind) -> Result<()> {
-        let picker = self.new_picker(kind)?;
-        self.screen.overlay_base = Some(if self.screen.fresh {
-            super::OverlayBase::Blank
-        } else {
-            super::OverlayBase::Overview
-        });
-        self.screen.route = Route::Catalog(Box::new(picker));
-        Ok(())
-    }
-
-    pub(super) fn cycle_new_agent(&mut self, delta: isize) -> Result<()> {
-        let mut picker = self.new_picker(CatalogKind::Agent)?;
-        picker.step(delta);
-        self.choose_new(&picker)
-    }
-
-    pub(super) fn cycle_new_effort(&mut self, delta: isize) -> Result<()> {
-        let mut picker = self.new_picker(CatalogKind::Model)?;
-        picker.step_variant(delta);
-        self.choose_new(&picker)
-    }
-
-    /// Keeps a picker's choice for the blank session; nothing is sent.
-    pub(super) fn choose_new(&mut self, picker: &CatalogPicker) -> Result<()> {
-        let snapshot = self
-            .catalog
-            .new_snapshot
-            .as_ref()
-            .context("waiting for the server snapshot")?;
-        match picker
-            .selected_if_current(snapshot, None)
-            .context("that choice is unavailable")?
-        {
-            CatalogChoice::Model(model) => {
-                self.catalog.new_choice.model = Some(model);
-                self.catalog.new_choice.model_source = NewModelSource::Picker;
-            }
-            CatalogChoice::Agent { id, .. } => {
-                self.catalog.new_choice.agent = Some(id);
-                self.catalog.new_choice.explicit_agent = true;
-            }
-        }
-        Ok(())
-    }
-
     async fn apply_pending_model(
         &mut self,
         service: &mut ClientService,
@@ -1998,12 +1792,16 @@ impl App {
     ) -> Result<()> {
         if matches!(self.screen.route, Route::Overview) {
             return match action {
-                crate::footer::FooterAction::AgentPicker => {
-                    self.open_new_catalog(CatalogKind::Agent)
-                }
-                crate::footer::FooterAction::ModelPicker => {
-                    self.open_new_catalog(CatalogKind::Model)
-                }
+                crate::footer::FooterAction::AgentPicker => self.catalog.open_new_catalog(
+                    &mut self.screen,
+                    &self.overview,
+                    CatalogKind::Agent,
+                ),
+                crate::footer::FooterAction::ModelPicker => self.catalog.open_new_catalog(
+                    &mut self.screen,
+                    &self.overview,
+                    CatalogKind::Model,
+                ),
                 _ => Ok(()),
             };
         }

@@ -6407,7 +6407,7 @@ async fn measure_session_switch_memory_and_operations() {
     println!(
         "margarita session-switch counts: refreshes={} projections={} renders={}",
         app.activity.counters.refreshes,
-        app.activity.counters.projections,
+        app.conversation.projections,
         app.activity.counters.renders
     );
     match (baseline, after) {
@@ -6454,7 +6454,7 @@ async fn modeled_initial_prompt_creates_one_session_and_sends_once() {
     };
     app.catalog.new_choice.model = Some(model.clone());
     app.catalog.new_choice.model_source = super::NewModelSource::Cli;
-    app.edit_overview(|editor| editor.insert("my prompt here"));
+    app.overview.edit(|editor| editor.insert("my prompt here"));
     let mut effects = Effects::new();
     app.drive_new_location(&service, &mut effects);
     let read = tokio::time::timeout(Duration::from_secs(5), effects.join_next())
@@ -6562,7 +6562,7 @@ async fn unknown_create_with_a_concurrent_creation_opens_none_and_keeps_the_draf
         .coordinator_mut()
         .select_server(server)
         .expect("select the launch server");
-    app.edit_overview(|editor| editor.insert("my prompt here"));
+    app.overview.edit(|editor| editor.insert("my prompt here"));
     let mut effects = Effects::new();
     app.overview_key(
         &mut service,
@@ -6839,7 +6839,7 @@ async fn unknown_create_lands_when_the_reconciled_listing_arrives() {
         .coordinator_mut()
         .select_server(server)
         .expect("select the launch server");
-    app.edit_overview(|editor| editor.insert("my prompt here"));
+    app.overview.edit(|editor| editor.insert("my prompt here"));
     let mut effects = Effects::new();
     app.overview_key(
         &mut service,
@@ -7819,8 +7819,9 @@ async fn new_session_reads_follow_the_selected_host_and_restore_its_draft() {
     app.catalog.home = Some((location.clone(), primary.server()));
     app.conversation.session = Some(primary.clone());
     app.conversation.snapshot = service.snapshot(primary.server());
-    app.sync_new_location(&service);
-    app.edit_overview(|editor| editor.insert("primary draft"));
+    app.catalog
+        .sync_new_location(&mut app.overview, &app.screen, &service);
+    app.overview.edit(|editor| editor.insert("primary draft"));
     app.overview.project = Some((location, remote));
     let mut effects = Effects::new();
     app.drive_new_location(&service, &mut effects);
@@ -7841,9 +7842,10 @@ async fn new_session_reads_follow_the_selected_host_and_restore_its_draft() {
         Some(remote)
     );
     assert!(app.overview.editor.text().is_empty());
-    app.edit_overview(|editor| editor.insert("remote draft"));
+    app.overview.edit(|editor| editor.insert("remote draft"));
     let remote_target = app.overview.project.take();
-    app.sync_new_location(&service);
+    app.catalog
+        .sync_new_location(&mut app.overview, &app.screen, &service);
     assert_eq!(app.overview.editor.text(), "primary draft");
     let done = tokio::time::timeout(Duration::from_secs(5), effects.join_next())
         .await
@@ -7853,7 +7855,8 @@ async fn new_session_reads_follow_the_selected_host_and_restore_its_draft() {
     app.complete(&mut service, done).await;
     assert_eq!(app.overview.editor.text(), "primary draft");
     app.overview.project = remote_target;
-    app.sync_new_location(&service);
+    app.catalog
+        .sync_new_location(&mut app.overview, &app.screen, &service);
     assert_eq!(app.overview.editor.text(), "remote draft");
     service.shutdown().await.expect("shut down fixture client");
 }
@@ -9208,7 +9211,11 @@ async fn unsupported_new_session_catalogs_stay_hidden() {
     hidden.catalog.new_snapshot = Some(Arc::new(snapshot));
     hidden.catalog.home = Some((location.clone(), server));
 
-    let model = hidden.open_new_catalog(crate::catalog::CatalogKind::Model);
+    let model = hidden.catalog.open_new_catalog(
+        &mut hidden.screen,
+        &hidden.overview,
+        crate::catalog::CatalogKind::Model,
+    );
     assert!(
         model
             .expect_err("an unsupported new-session model picker is refused")
@@ -9216,7 +9223,11 @@ async fn unsupported_new_session_catalogs_stay_hidden() {
             .contains("does not offer model selection"),
         "the new-session refusal names the missing feature"
     );
-    let agent = hidden.open_new_catalog(crate::catalog::CatalogKind::Agent);
+    let agent = hidden.catalog.open_new_catalog(
+        &mut hidden.screen,
+        &hidden.overview,
+        crate::catalog::CatalogKind::Agent,
+    );
     assert!(
         agent
             .expect_err("an unsupported new-session agent picker is refused")
@@ -9224,7 +9235,7 @@ async fn unsupported_new_session_catalogs_stay_hidden() {
             .contains("does not offer agent selection"),
         "the new-session refusal names the missing feature"
     );
-    let cycle = hidden.cycle_new_agent(1);
+    let cycle = hidden.catalog.cycle_new_agent(&hidden.overview, 1);
     assert!(
         cycle
             .expect_err("unsupported new-session agent cycling is refused")
@@ -9241,7 +9252,12 @@ async fn unsupported_new_session_catalogs_stay_hidden() {
     shown.catalog.new_snapshot = shown.conversation.snapshot.clone();
     shown.catalog.home = Some((location, server));
     shown
-        .open_new_catalog(crate::catalog::CatalogKind::Model)
+        .catalog
+        .open_new_catalog(
+            &mut shown.screen,
+            &shown.overview,
+            crate::catalog::CatalogKind::Model,
+        )
         .expect("the model feature keeps the new-session picker");
     assert!(
         matches!(shown.screen.route, Route::Catalog(_)),

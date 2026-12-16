@@ -29,23 +29,32 @@ impl App {
         location: &LocationKey,
         key: KeyEvent,
     ) -> Result<()> {
-        self.sync_new_location(service);
+        self.catalog
+            .sync_new_location(&mut self.overview, &self.screen, service);
         if !self.dispatches.creating() {
             let modifiers = key.modifiers;
             match key.code {
                 KeyCode::BackTab => {
                     let backwards = modifiers.contains(KeyModifiers::ALT);
-                    return self.cycle_new_agent(if backwards { -1 } else { 1 });
+                    return self
+                        .catalog
+                        .cycle_new_agent(&self.overview, if backwards { -1 } else { 1 });
                 }
                 KeyCode::Tab if modifiers.contains(KeyModifiers::SHIFT) => {
-                    return self.cycle_new_agent(1);
+                    return self.catalog.cycle_new_agent(&self.overview, 1);
                 }
                 KeyCode::Char('p') if modifiers.contains(KeyModifiers::ALT) => {
-                    return self.open_new_catalog(CatalogKind::Model);
+                    return self.catalog.open_new_catalog(
+                        &mut self.screen,
+                        &self.overview,
+                        CatalogKind::Model,
+                    );
                 }
                 KeyCode::Char('e') if modifiers.contains(KeyModifiers::ALT) => {
                     let backwards = modifiers.contains(KeyModifiers::SHIFT);
-                    return self.cycle_new_effort(if backwards { -1 } else { 1 });
+                    return self
+                        .catalog
+                        .cycle_new_effort(&self.overview, if backwards { -1 } else { 1 });
                 }
                 _ => {}
             }
@@ -116,13 +125,13 @@ impl App {
                 }
                 KeyCode::Esc | KeyCode::Up if !self.screen.fresh => self.overview.focused = false,
                 KeyCode::Enter if key.modifiers.contains(KeyModifiers::SHIFT) => {
-                    self.edit_overview(|editor| editor.insert("\n"));
+                    self.overview.edit(|editor| editor.insert("\n"));
                 }
                 KeyCode::Backspace => {
-                    self.edit_overview(Editor::backspace);
+                    self.overview.edit(Editor::backspace);
                 }
                 KeyCode::Delete => {
-                    self.edit_overview(Editor::delete);
+                    self.overview.edit(Editor::delete);
                 }
                 KeyCode::Left => {
                     self.overview.editor.move_left();
@@ -141,7 +150,8 @@ impl App {
                         .modifiers
                         .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
                 {
-                    self.edit_overview(|editor| editor.insert(character.encode_utf8(&mut [0; 4])));
+                    self.overview
+                        .edit(|editor| editor.insert(character.encode_utf8(&mut [0; 4])));
                 }
                 _ => {}
             }
@@ -153,7 +163,8 @@ impl App {
                 .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
             {
                 self.overview.focused = true;
-                self.edit_overview(|editor| editor.insert(character.encode_utf8(&mut [0; 4])));
+                self.overview
+                    .edit(|editor| editor.insert(character.encode_utf8(&mut [0; 4])));
             }
         } else {
             match self.overview.view.handle_key(key) {
@@ -179,12 +190,6 @@ impl App {
         }
         Ok(())
     }
-    pub(in crate::app::shell) fn edit_overview(&mut self, edit: impl FnOnce(&mut Editor) -> bool) {
-        if edit(&mut self.overview.editor) {
-            self.overview.revision = self.overview.revision.wrapping_add(1);
-        }
-    }
-
     /// F2 switches between the conversation and the session list.
     pub(in crate::app::shell) fn toggle_overview(&mut self, service: &mut ClientService) {
         self.conversation.initial = None;

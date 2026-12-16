@@ -54,6 +54,10 @@ pub(crate) struct Conversation {
     /// The open session's last authoritative account usage-window read.
     pub(super) usage_limits: Option<UsageLimitView>,
     pub(super) transcript_area: Rect,
+    /// How many times the snapshot was applied to the transcript view; the
+    /// performance tests assert a path did not over-project.
+    #[cfg(test)]
+    pub(super) projections: u64,
 }
 
 impl Conversation {
@@ -71,7 +75,38 @@ impl Conversation {
             last_frame: None,
             usage_limits: None,
             transcript_area: Rect::default(),
+            #[cfg(test)]
+            projections: 0,
         }
+    }
+
+    /// Applies the loaded snapshot to the transcript view.
+    pub(super) fn project(&mut self, detailed: bool) {
+        #[cfg(test)]
+        {
+            self.projections = self.projections.saturating_add(1);
+        }
+        let active = self
+            .snapshot
+            .as_ref()
+            .and_then(|snapshot| snapshot.active.as_deref())
+            .filter(|active| Some(&active.key) == self.session.as_ref());
+        if let Some(active) = active {
+            if self
+                .restoring_parent
+                .as_ref()
+                .is_some_and(|parent| parent.session == active.key)
+            {
+                if let Some(parent) = self.restoring_parent.take() {
+                    self.transcript = parent.transcript;
+                }
+            }
+        }
+        let outputs = self
+            .snapshot
+            .as_ref()
+            .map_or(&[][..], |snapshot| &snapshot.shell_outputs);
+        let _ = self.transcript.apply(active, detailed, outputs);
     }
 
     /// The open session's summary from the latest snapshot, if both exist.

@@ -27,7 +27,6 @@ pub(crate) use shell::run::run;
 pub(crate) use shell::AgentTarget;
 pub(crate) use shell::Draft;
 pub(crate) use shell::InitialPrompt;
-pub(crate) use shell::NewEditor;
 pub(crate) use shell::NewLocationRead;
 pub(crate) use shell::PendingForkLanding;
 pub(crate) use shell::PendingUnknownCreate;
