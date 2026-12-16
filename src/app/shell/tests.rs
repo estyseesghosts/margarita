@@ -1639,14 +1639,32 @@ async fn sibling_form_double_submit_dispatches_once() {
     question.handle_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
     let mut effects = Effects::new();
     let submit = KeyEvent::new(KeyCode::F(6), KeyModifiers::NONE);
-    app.question_key(&mut service, &mut effects, submit)
-        .expect("first submit dispatches");
+    super::update::permissions::question_key(
+        &mut app.screen,
+        &mut app.permissions,
+        &app.conversation,
+        &mut app.dispatches,
+        &mut app.notice,
+        &mut service,
+        &mut effects,
+        submit,
+    )
+    .expect("first submit dispatches");
     assert!(
         app.permissions.interaction_pending.contains(&idle),
         "the form session is pending after the first submit"
     );
-    app.question_key(&mut service, &mut effects, submit)
-        .expect("second submit is a no-op while pending");
+    super::update::permissions::question_key(
+        &mut app.screen,
+        &mut app.permissions,
+        &app.conversation,
+        &mut app.dispatches,
+        &mut app.notice,
+        &mut service,
+        &mut effects,
+        submit,
+    )
+    .expect("second submit is a no-op while pending");
     assert_eq!(
         effects.len(),
         1,

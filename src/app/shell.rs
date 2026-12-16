@@ -13,6 +13,7 @@ mod queue;
 
 use super::activity;
 use super::catalog;
+use super::catalog::NewModelSource;
 use super::changes;
 use super::composer;
 use super::connection;
@@ -28,6 +29,7 @@ use super::persistence;
 use super::screen;
 use super::screen::OverlayBase;
 use super::screen::Route;
+use update::permissions::open_request;
 
 use run::exit_flush_grace;
 #[cfg(test)]
@@ -483,29 +485,6 @@ pub(crate) enum AgentTarget {
     Child(identity::SessionId),
 }
 
-/// See [`App::new_choice`].
-#[derive(Clone, Debug, Default)]
-pub(crate) struct NewChoice {
-    model: Option<ModelRef>,
-    agent: Option<String>,
-    /// Whether the defaults were read for the current blank session.
-    seeded: bool,
-    model_source: NewModelSource,
-    explicit_agent: bool,
-    epoch: Option<identity::ConnectionEpoch>,
-}
-
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-enum NewModelSource {
-    #[default]
-    ServerDefault,
-    Inherited,
-    Cli,
-    Picker,
-    /// A project or application pin from the shared preference store.
-    Pin,
-}
-
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(crate) struct NewLocationRead {
     server: ServerId,
@@ -924,7 +903,7 @@ impl App {
                     .first_visible_for(&session)
                     .map(|request| request.key.clone())
                 {
-                    self.open_request(&key);
+                    open_request(&mut self.screen, &mut self.permissions, &key);
                 }
             }
         }

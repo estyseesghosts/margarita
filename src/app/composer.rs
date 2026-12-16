@@ -88,4 +88,28 @@ impl Composer {
             esc_armed: None,
         }
     }
+
+    /// Parks one model choice for the next message and returns the notice
+    /// that describes it.
+    pub(super) fn defer_model(
+        &mut self,
+        snapshot: &runtime::ServerSnapshot,
+        session: SessionKey,
+        model: ModelRef,
+    ) -> super::notice::Notice {
+        let current = snapshot
+            .sessions
+            .iter()
+            .find(|summary| summary.key == session)
+            .and_then(|summary| summary.model.as_ref());
+        if current == Some(&model) {
+            self.pending_models.remove(&session);
+            self.pending_model_saves.insert(session);
+            super::notice::Notice::info("Model unchanged".to_owned())
+        } else {
+            self.pending_model_saves.insert(session.clone());
+            self.pending_models.insert(session, model);
+            super::notice::Notice::info("Applies to your next message".to_owned())
+        }
+    }
 }

@@ -29,7 +29,8 @@ use crate::catalog::PickerScope;
 use identity::LocationKey;
 use identity::ServerId;
 
-use super::{NewChoice, NewEditor, NewLocationDefaults, NewLocationRead, NewModelSource, Notice};
+use super::{NewEditor, NewLocationDefaults, NewLocationRead, NewModelSource, Notice};
+use crate::app::catalog::NewChoice;
 
 use crate::draft_store;
 use crate::editor::Editor;
@@ -148,34 +149,34 @@ pub(super) fn target_rewind_model(
     target_prompt_policy(service, session).rewind_model
 }
 
-impl App {
-    /// The tree root of `owner` in the current snapshot: the session a
-    /// reply may be prepared against. Core accepts a request owned by the
-    /// shown session or a descendant, so a picker row for a sibling or the
-    /// parent prepares against their shared root, never against the
-    /// sibling that happens to be displayed. An unknown owner anchors to
-    /// itself, which core then judges directly.
-    pub(super) fn ownership_anchor(
-        sessions: &[runtime::SessionSummary],
-        owner: &SessionKey,
-    ) -> SessionKey {
-        let mut current = owner.clone();
-        let mut visited = std::collections::BTreeSet::new();
-        loop {
-            if !visited.insert(current.clone()) {
-                return current;
-            }
-            let parent = sessions
-                .iter()
-                .find(|summary| summary.key == current)
-                .and_then(|summary| summary.parent.as_ref());
-            match parent {
-                Some(parent) => current = SessionKey::new(owner.server(), parent.clone()),
-                None => return current,
-            }
+/// The tree root of `owner` in the current snapshot: the session a
+/// reply may be prepared against. Core accepts a request owned by the
+/// shown session or a descendant, so a picker row for a sibling or the
+/// parent prepares against their shared root, never against the sibling
+/// that happens to be displayed. An unknown owner anchors to itself,
+/// which core then judges directly.
+pub(super) fn ownership_anchor(
+    sessions: &[runtime::SessionSummary],
+    owner: &SessionKey,
+) -> SessionKey {
+    let mut current = owner.clone();
+    let mut visited = std::collections::BTreeSet::new();
+    loop {
+        if !visited.insert(current.clone()) {
+            return current;
+        }
+        let parent = sessions
+            .iter()
+            .find(|summary| summary.key == current)
+            .and_then(|summary| summary.parent.as_ref());
+        match parent {
+            Some(parent) => current = SessionKey::new(owner.server(), parent.clone()),
+            None => return current,
         }
     }
+}
 
+impl App {
     pub(super) fn action(&self, steer: bool) -> client_core::ComposerAction {
         let busy = self.conversation.snapshot.as_ref().is_some_and(|snapshot| {
             snapshot.sessions.iter().any(|summary| {

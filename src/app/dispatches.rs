@@ -92,6 +92,17 @@ impl Dispatches {
         self.settling.remove(&task)
     }
 
+    /// Holds one interaction reply for its session and remembers the task.
+    pub(super) fn track_interaction(&mut self, task: tokio::task::Id, session: SessionKey) {
+        self.settling.insert(
+            task,
+            Settling {
+                session: Some(session),
+                kind: SettlingKind::Interaction,
+            },
+        );
+    }
+
     pub(super) fn creating(&self) -> bool {
         self.creating
     }

@@ -18,12 +18,38 @@ use runtime::ServerSnapshot;
 
 use super::AgentTarget;
 use super::InitialPrompt;
-use super::NewChoice;
 use super::NewEditor;
 use super::NewLocationRead;
 use super::PendingForkLanding;
 use super::PendingUnknownCreate;
 use super::WelcomeCache;
+use harness_api::ModelRef;
+
+/// The not-yet-created session's model and agent choice.
+///
+/// Fields are `pub(super)`: the shell and its update leaves read and write
+/// them, nothing outside the application does.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct NewChoice {
+    pub(super) model: Option<ModelRef>,
+    pub(super) agent: Option<String>,
+    /// Whether the defaults were read for the current blank session.
+    pub(super) seeded: bool,
+    pub(super) model_source: NewModelSource,
+    pub(super) explicit_agent: bool,
+    pub(super) epoch: Option<identity::ConnectionEpoch>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(super) enum NewModelSource {
+    #[default]
+    ServerDefault,
+    Inherited,
+    Cli,
+    Picker,
+    /// A project or application pin from the shared preference store.
+    Pin,
+}
 
 /// Everything captured for the not-yet-created session.
 pub(crate) struct Catalog {
@@ -97,5 +123,34 @@ impl Catalog {
             agent_focus: None,
             agent_hits: Vec::new(),
         }
+    }
+
+    /// Applies one picker choice to the pending new-session defaults.
+    pub(super) fn choose_new(
+        &mut self,
+        picker: &crate::catalog::CatalogPicker,
+    ) -> anyhow::Result<()> {
+        use anyhow::Context;
+
+        use crate::catalog::CatalogChoice;
+
+        let snapshot = self
+            .new_snapshot
+            .as_ref()
+            .context("waiting for the server snapshot")?;
+        match picker
+            .selected_if_current(snapshot, None)
+            .context("that choice is unavailable")?
+        {
+            CatalogChoice::Model(model) => {
+                self.new_choice.model = Some(model);
+                self.new_choice.model_source = NewModelSource::Picker;
+            }
+            CatalogChoice::Agent { id, .. } => {
+                self.new_choice.agent = Some(id);
+                self.new_choice.explicit_agent = true;
+            }
+        }
+        Ok(())
     }
 }

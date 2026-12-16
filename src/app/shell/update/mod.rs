@@ -8,5 +8,5 @@ mod composer;
 mod jobs;
 mod overlay;
 mod overview;
-mod permissions;
+pub(super) mod permissions;
 mod session;

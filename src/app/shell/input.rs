@@ -34,11 +34,48 @@ impl App {
         if matches!(self.screen.route, Route::Search(_) | Route::Export(_)) {
             return self.overlay_key(service, effects, key).await;
         }
-        if matches!(
-            self.screen.route,
-            Route::Question(_) | Route::Catalog(_) | Route::Permission(_) | Route::Requests
-        ) {
-            return self.permissions_key(service, effects, key).await;
+        if matches!(self.screen.route, Route::Question(_)) {
+            return super::update::permissions::question_key(
+                &mut self.screen,
+                &mut self.permissions,
+                &self.conversation,
+                &mut self.dispatches,
+                &mut self.notice,
+                service,
+                effects,
+                key,
+            );
+        }
+        if matches!(self.screen.route, Route::Catalog(_)) {
+            return super::update::permissions::catalog_key(
+                &mut self.screen,
+                &mut self.catalog,
+                &mut self.composer,
+                &mut self.notice,
+                &self.conversation,
+                service,
+                effects,
+                key,
+            );
+        }
+        if matches!(self.screen.route, Route::Permission(_)) {
+            return super::update::permissions::permission_key(
+                &mut self.screen,
+                &mut self.permissions,
+                &self.conversation,
+                &mut self.dispatches,
+                service,
+                effects,
+                key,
+            );
+        }
+        if matches!(self.screen.route, Route::Requests) {
+            return super::update::permissions::requests_key(
+                &mut self.screen,
+                &mut self.permissions,
+                &self.conversation,
+                key,
+            );
         }
         if matches!(
             self.screen.route,

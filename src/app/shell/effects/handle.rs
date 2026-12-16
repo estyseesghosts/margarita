@@ -21,6 +21,7 @@ use runtime::InboxMutationOutcome;
 use runtime::QueueRecallOutcome;
 
 use crate::app::notice::Notice;
+use crate::app::shell::operations::switch_notice;
 
 use super::super::Completion;
 
@@ -210,6 +211,40 @@ impl Effects {
                 stored,
                 captured,
                 awaiting,
+            }
+        })
+    }
+
+    /// Dispatches one prepared agent switch and reports the selection.
+    pub(in crate::app::shell) fn switch_agent(
+        &mut self,
+        prepared: client_core::PreparedAgentSwitch,
+        session: SessionKey,
+    ) -> tokio::task::AbortHandle {
+        self.spawn(async move {
+            Completion::Notice {
+                session: Some(session),
+                text: switch_notice(prepared.dispatch().await),
+            }
+        })
+    }
+
+    /// Dispatches one prepared interaction reply (permission or form) and
+    /// reports it for its session.
+    pub(in crate::app::shell) fn interaction<F>(
+        &mut self,
+        dispatch: F,
+        session: SessionKey,
+    ) -> tokio::task::AbortHandle
+    where
+        F: Future<Output = client_core::OperationOutcome<runtime::InteractionReplyOutcome>>
+            + Send
+            + 'static,
+    {
+        self.spawn(async move {
+            Completion::Interaction {
+                session,
+                result: dispatch.await,
             }
         })
     }
