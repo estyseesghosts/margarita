@@ -15,11 +15,41 @@ use unicode_segmentation::UnicodeSegmentation;
 
 /// Current wall clock in epoch milliseconds, used only to derive frames from
 /// facts; no timer or mutable clock state lives in this module.
+///
+/// With the `test-clock` feature the harness can pin the value through
+/// [`set_now_ms`], so a golden snapshot never depends on when it ran.
 #[must_use]
 pub fn now_ms() -> u128 {
+    #[cfg(feature = "test-clock")]
+    {
+        let pinned = NOW_MS.load(std::sync::atomic::Ordering::Relaxed);
+        if pinned != NO_PIN {
+            return u128::from(pinned);
+        }
+    }
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_millis())
+}
+
+/// Sentinel meaning "read the real clock".
+#[cfg(feature = "test-clock")]
+const NO_PIN: u64 = u64::MAX;
+
+/// Pinned clock value in epoch milliseconds, or [`NO_PIN`].
+#[cfg(feature = "test-clock")]
+static NOW_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(NO_PIN);
+
+/// Pins [`now_ms`] to `now`, or restores the real clock with `None`.
+///
+/// Only available with the `test-clock` feature, which no production
+/// build enables.
+#[cfg(feature = "test-clock")]
+pub fn set_now_ms(now: Option<u128>) {
+    let value = now
+        .and_then(|value| u64::try_from(value).ok())
+        .unwrap_or(NO_PIN);
+    NOW_MS.store(value, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// `orbitFrames` in `src/domain/throbber.ts`.

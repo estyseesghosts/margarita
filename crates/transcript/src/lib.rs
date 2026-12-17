@@ -56,6 +56,24 @@ struct LayoutLine {
     hit: Option<Hit>,
 }
 
+/// Where the viewport top sits after the reader scrolls away from the
+/// tail: the presentation row, the canonical part it came from, and the
+/// line offset inside the row.
+///
+/// Only available with the `test-support` feature, which the replay
+/// harness in the margarita package enables. Production builds do not
+/// carry it.
+#[cfg(feature = "test-support")]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ScrollPosition {
+    /// Presentation row at the viewport top.
+    pub row: PresentationId,
+    /// Canonical part the row was built from, when it names one.
+    pub part: Option<TranscriptItemId>,
+    /// Byte offset of the first visible line inside the row.
+    pub line_offset: usize,
+}
+
 /// Direction of a Ctrl+Up/Down selection move.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FocusStep {
@@ -563,6 +581,21 @@ impl TranscriptView {
                 .as_ref()
                 .and_then(|anchor| self.row_index(&anchor.id))
                 == Some(0)
+    }
+
+    /// The scroll position at the top of the viewport, when the reader has
+    /// scrolled away from the tail.
+    ///
+    /// Only available with the `test-support` feature; see
+    /// [`ScrollPosition`].
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn scroll_position(&self) -> Option<ScrollPosition> {
+        self.anchor.as_ref().map(|anchor| ScrollPosition {
+            row: anchor.id.clone(),
+            part: anchor.source.clone(),
+            line_offset: anchor.byte_offset,
+        })
     }
 
     /// Scrolls by visual rows. Positive values move toward older content.

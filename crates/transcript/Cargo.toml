@@ -6,6 +6,11 @@ rust-version = "1.98"
 license = "MIT OR Apache-2.0"
 description = "The Margarita terminal transcript renderer."
 
+[features]
+# Test-only accessors used by the replay harness in the margarita package.
+# Off by default, so production builds carry no test surface.
+test-support = []
+
 [dependencies]
 harness-api = { workspace = true }
 identity = { workspace = true }

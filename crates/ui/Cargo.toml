@@ -6,6 +6,11 @@ rust-version = "1.98"
 license = "MIT OR Apache-2.0"
 description = "Reusable terminal renderers and the palette for Margarita."
 
+[features]
+# Test-only clock injection: lets a golden test pin now_ms so spinner
+# phases and elapsed labels never leak into snapshots. Off by default.
+test-clock = []
+
 [dependencies]
 fastrand = "2"
 harness-api = { workspace = true }
