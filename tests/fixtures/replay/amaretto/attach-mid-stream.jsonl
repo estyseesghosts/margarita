@@ -1,2 +1,4 @@
 {"seq":1,"ts":"2026-12-17T00:00:00.000Z","kind":"user-message","payload":{"content":[{"type":"text","text":"explain the pipeline"}]}}
 {"seq":2,"ts":"2026-12-17T00:00:00.000Z","kind":"assistant-message","payload":{"provider":"fake","model":"test-model","message_id":null,"content":[{"type":"text","text":"The pipeline has four stages: "}],"stop_reason":"end_turn","usage":{},"interrupted":false}}
+{"kind":"stream.delta","block_index":0,"block_type":"text","text":"decode, translate, ","tool_name":null}
+{"kind":"stream.delta","block_index":0,"block_type":"text","text":"project, paint.","tool_name":null}
