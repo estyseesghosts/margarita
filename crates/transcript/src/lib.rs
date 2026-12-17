@@ -380,7 +380,12 @@ fn notice_header(body: &str) -> (Option<String>, bool, bool) {
         .next()
         .map_or("", |word| word.trim_end_matches(['.', ',']));
     let failed = match first {
-        "finished" => false,
+        // Amaretto always writes "finished (<reason>)", even when the
+        // child turn ended on an error, so the verb alone proves nothing:
+        // the parenthesized reason decides.
+        "finished" => words
+            .next()
+            .is_some_and(|word| failed_outcome(&outcome_word(word))),
         "failed" | "error" | "cancelled" | "canceled" => true,
         "timed"
             if words
@@ -392,6 +397,34 @@ fn notice_header(body: &str) -> (Option<String>, bool, bool) {
         _ => return (None, false, true),
     };
     (Some(name.to_owned()), failed, true)
+}
+
+/// One outcome word stripped of punctuation and lowercased, so
+/// "(error)." reads as "error".
+fn outcome_word(word: &str) -> String {
+    word.trim_matches(|character: char| {
+        !character.is_ascii_alphanumeric() && character != '-' && character != '_'
+    })
+    .to_ascii_lowercase()
+}
+
+/// Whether an outcome word reports a turn that did not finish cleanly.
+/// Amaretto itself treats error, max_steps and refusal as failures, and
+/// an interrupted, cancelled or timed-out turn is no success either.
+fn failed_outcome(word: &str) -> bool {
+    matches!(
+        word,
+        "error"
+            | "failed"
+            | "failure"
+            | "cancelled"
+            | "canceled"
+            | "interrupted"
+            | "max_steps"
+            | "refusal"
+            | "timeout"
+            | "killed"
+    )
 }
 
 /// One quoted attribute value from an opening tag, when present.
@@ -5547,6 +5580,29 @@ line two"
             .find(|line| line_text(line).contains("Agent Explore finished"))
             .expect("bullet line");
         assert_eq!(bullet.spans[0].style.fg, Some(margarita_ui::theme::SUCCESS));
+    }
+
+    #[test]
+    fn amaretto_wake_note_with_an_error_reason_paints_a_failed_bullet() {
+        // Amaretto writes "finished (<reason>)" for every ending, so an
+        // errored child still says "finished": the reason must decide.
+        for reason in ["error", "max_steps", "refusal", "interrupted"] {
+            let body = format!(
+                "Background agent Explore (child-9) finished ({reason}). \
+                 Read its answer with agent_result id child-9."
+            );
+            let (lines, text) = rendered_system(&body, 160, true);
+            assert!(text.contains("● Agent Explore finished"), "{text}");
+            let bullet = lines
+                .iter()
+                .find(|line| line_text(line).contains("Agent Explore finished"))
+                .expect("bullet line");
+            assert_eq!(
+                bullet.spans[0].style.fg,
+                Some(margarita_ui::theme::ERROR),
+                "reason {reason} must paint a failed bullet"
+            );
+        }
     }
 
     #[test]
