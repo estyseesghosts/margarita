@@ -8,5 +8,5 @@ the reviewed split plan and verification notes. The planned baseline
 
 This is an audited local snapshot rather than filtered Git history. The original
 monorepo bundle and backup ref remain the recovery source. Margarita's workspace
-version is set to `0.2.2` at the user's request; this does not imply
+version is set to `0.2.3` at the user's request; this does not imply
 publication or a release tag.
