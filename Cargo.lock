@@ -1454,9 +1454,11 @@ version = "0.2.3"
 dependencies = [
  "anyhow",
  "arboard",
+ "backend-amaretto",
  "backend-codex",
  "backend-opencode",
  "client-core",
+ "conversations",
  "crossterm",
  "fake-amaretto",
  "fake-opencode",

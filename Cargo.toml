@@ -78,7 +78,19 @@ uuid = { version = "1", features = ["v5"] }
 backend-codex = { git = "https://github.com/estyseesghosts/openclient", rev = "b91dade34fa73c393a3fb71cbf916371df780493" }
 protocol-v2 = { git = "https://github.com/estyseesghosts/openclient", rev = "b91dade34fa73c393a3fb71cbf916371df780493" }
 backend-opencode = { git = "https://github.com/estyseesghosts/openclient", rev = "b91dade34fa73c393a3fb71cbf916371df780493" }
+# Like fake-amaretto below: absent from the pinned revision, so a direct
+# path to the same OpenClient checkout the [patch] table names.
+backend-amaretto = { path = "/home/terezi/workdir/opencode-stuff/openclient/crates/backend-amaretto" }
 fake-opencode = { git = "https://github.com/estyseesghosts/openclient", rev = "b91dade34fa73c393a3fb71cbf916371df780493" }
+# The replay harness applies adapter output to the real conversation store.
+# Not in the [patch] table because it is not otherwise a workspace dependency;
+# the path names the same checkout the patched crates come from.
+conversations = { path = "/home/terezi/workdir/opencode-stuff/openclient/crates/conversations" }
+# The harness renders through the real transcript view; these features add
+# test-only seams (a pinned clock and a scroll-position accessor) that
+# production builds do not carry.
+margarita-transcript = { path = "crates/transcript", features = ["test-support"] }
+margarita-ui = { path = "crates/ui", features = ["test-clock"] }
 
 # The Amaretto daemon double and the wire types it scripts with. FakeDaemon
 # binds a Unix socket, so these stay Unix-only. Direct absolute paths,

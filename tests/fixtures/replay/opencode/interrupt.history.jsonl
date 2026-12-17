@@ -1,0 +1,3 @@
+{"type":"user","id":"msg_user_int","time":{"created":1730000090000},"text":"keep going"}
+{"type":"assistant","id":"msg_asst_int","time":{"created":1730000090100},"agent":null,"model":null,"content":[{"type":"text","text":"I was in the middle of the refactor"}],"finish":"stop","rawFinish":null,"error":null,"cost":null,"tokens":null}
+{"type":"idle","id":"msg_idle_int","time":{"created":1730000090200},"outcome":"interrupted"}

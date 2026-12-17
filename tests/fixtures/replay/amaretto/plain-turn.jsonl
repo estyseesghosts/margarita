@@ -1,0 +1,4 @@
+{"seq":1,"ts":"2026-12-17T00:00:00.000Z","kind":"turn-started","payload":{"turn_id":"t-0000000000000001","trigger":"input"}}
+{"seq":2,"ts":"2026-12-17T00:00:00.000Z","kind":"user-message","payload":{"content":[{"type":"text","text":"say hello"}]}}
+{"seq":3,"ts":"2026-12-17T00:00:00.000Z","kind":"assistant-message","payload":{"provider":"fake","model":"test-model","message_id":null,"content":[{"type":"text","text":"Hello! How can I help?"}],"stop_reason":"end_turn","usage":{},"interrupted":false}}
+{"seq":4,"ts":"2026-12-17T00:00:00.000Z","kind":"turn-ended","payload":{"turn_id":"t-0000000000000001","reason":"end_turn"}}

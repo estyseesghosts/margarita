@@ -1,0 +1,4 @@
+{"id":"evt_write_1","created":1730000050000,"type":"session.tool.input.started","data":{"sessionID":"ses_replay","assistantMessageID":"msg_asst_write","id":"call_write_1","name":"write"}}
+{"id":"evt_write_2","created":1730000050100,"type":"session.tool.input.ended","data":{"sessionID":"ses_replay","assistantMessageID":"msg_asst_write","id":"call_write_1","text":"{\"path\":\"src/new_module.rs\",\"content\":\"pub fn answer() -> u32 {\\n    42\\n}\\n\"}"}}
+{"id":"evt_write_3","created":1730000050200,"type":"session.tool.called","data":{"sessionID":"ses_replay","assistantMessageID":"msg_asst_write","id":"call_write_1","input":{"path":"src/new_module.rs","content":"pub fn answer() -> u32 {\n    42\n}\n"},"executed":true}}
+{"id":"evt_write_4","created":1730000050300,"type":"session.tool.success","data":{"sessionID":"ses_replay","assistantMessageID":"msg_asst_write","id":"call_write_1","content":[{"type":"text","text":"Wrote src/new_module.rs"}],"executed":true}}

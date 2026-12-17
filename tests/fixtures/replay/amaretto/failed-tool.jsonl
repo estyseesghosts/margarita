@@ -1,0 +1,5 @@
+{"seq":1,"ts":"2026-12-17T00:00:00.000Z","kind":"user-message","payload":{"content":[{"type":"text","text":"run the failing command"}]}}
+{"seq":2,"ts":"2026-12-17T00:00:00.000Z","kind":"assistant-message","payload":{"provider":"fake","model":"test-model","message_id":null,"content":[{"type":"tool_call","id":"toolu_fail_1","name":"bash","input":{"command":"false"}}],"stop_reason":"tool_use","usage":{},"interrupted":false}}
+{"seq":3,"ts":"2026-12-17T00:00:00.000Z","kind":"tool-started","payload":{"tool_call_id":"toolu_fail_1","name":"bash","ui":{"title":"Shell","summary":"false"}}}
+{"seq":4,"ts":"2026-12-17T00:00:00.000Z","kind":"tool-result","payload":{"tool_call_id":"toolu_fail_1","name":"bash","content":"command failed with status 1","is_error":true,"duration_ms":3,"ui":{"summary":"exit 1","body_kind":"text","body":"command failed with status 1"}}}
+{"seq":5,"ts":"2026-12-17T00:00:00.000Z","kind":"turn-ended","payload":{"turn_id":"t-0000000000000003","reason":"error"}}

@@ -1,0 +1,7 @@
+
+> run the long job
+
+● Shell(sleep 100)
+  ⎿  timed out after 30s
+
+     timed out after 30s

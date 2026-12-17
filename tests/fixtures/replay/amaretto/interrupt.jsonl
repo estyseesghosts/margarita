@@ -1,0 +1,3 @@
+{"seq":1,"ts":"2026-12-17T00:00:00.000Z","kind":"user-message","payload":{"content":[{"type":"text","text":"keep going"}]}}
+{"seq":2,"ts":"2026-12-17T00:00:00.000Z","kind":"assistant-message","payload":{"provider":"fake","model":"test-model","message_id":null,"content":[{"type":"text","text":"I was in the middle of the refactor"}],"stop_reason":"interrupted","usage":{},"interrupted":true}}
+{"seq":3,"ts":"2026-12-17T00:00:00.000Z","kind":"turn-ended","payload":{"turn_id":"t-0000000000000005","reason":"interrupted"}}

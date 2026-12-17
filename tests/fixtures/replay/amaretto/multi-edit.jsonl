@@ -1,0 +1,4 @@
+{"seq":1,"ts":"2026-12-17T00:00:00.000Z","kind":"user-message","payload":{"content":[{"type":"text","text":"rename beta and epsilon"}]}}
+{"seq":2,"ts":"2026-12-17T00:00:00.000Z","kind":"assistant-message","payload":{"provider":"fake","model":"test-model","message_id":null,"content":[{"type":"tool_call","id":"toolu_edit_2","name":"edit_file","input":{"path":"src/parser.rs","oldString":"beta","newString":"gamma"}}],"stop_reason":"tool_use","usage":{},"interrupted":false}}
+{"seq":3,"ts":"2026-12-17T00:00:00.000Z","kind":"tool-started","payload":{"tool_call_id":"toolu_edit_2","name":"edit_file","ui":{"title":"Edit","summary":"src/parser.rs"}}}
+{"seq":4,"ts":"2026-12-17T00:00:00.000Z","kind":"tool-result","payload":{"tool_call_id":"toolu_edit_2","name":"edit_file","content":"edited","is_error":false,"duration_ms":9,"ui":{"summary":"+2 -2","body_kind":"diff","body":"@@ -3,3 +3,3 @@\n alpha\n-beta\n+gamma\n@@ -20,3 +20,3 @@\n delta\n-epsilon\n+zeta"}}}

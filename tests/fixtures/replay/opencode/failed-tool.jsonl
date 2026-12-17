@@ -1,0 +1,3 @@
+{"id":"evt_fail_1","created":1730000060000,"type":"session.tool.input.started","data":{"sessionID":"ses_replay","assistantMessageID":"msg_asst_fail","id":"call_fail_1","name":"bash"}}
+{"id":"evt_fail_2","created":1730000060100,"type":"session.tool.called","data":{"sessionID":"ses_replay","assistantMessageID":"msg_asst_fail","id":"call_fail_1","input":{"command":"false"},"executed":true}}
+{"id":"evt_fail_3","created":1730000060200,"type":"session.tool.failed","data":{"sessionID":"ses_replay","assistantMessageID":"msg_asst_fail","id":"call_fail_1","error":{"type":"tool","message":"exit status 1"},"content":[{"type":"text","text":"command failed with status 1"}],"executed":true}}

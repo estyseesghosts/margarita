@@ -1,0 +1,5 @@
+{"id":"evt_plain_1","created":1730000001000,"type":"session.text.started","data":{"sessionID":"ses_replay","assistantMessageID":"msg_asst_plain","ordinal":0}}
+{"id":"evt_plain_2","created":1730000001100,"type":"session.text.delta","data":{"sessionID":"ses_replay","assistantMessageID":"msg_asst_plain","ordinal":0,"delta":"Hello! "}}
+{"id":"evt_plain_3","created":1730000001200,"type":"session.text.delta","data":{"sessionID":"ses_replay","assistantMessageID":"msg_asst_plain","ordinal":0,"delta":"How can I help?"}}
+{"id":"evt_plain_4","created":1730000001300,"type":"session.text.ended","data":{"sessionID":"ses_replay","assistantMessageID":"msg_asst_plain","ordinal":0,"text":"Hello! How can I help?"}}
+{"id":"evt_plain_5","created":1730000001400,"type":"session.idle","data":{"sessionID":"ses_replay"}}

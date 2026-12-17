@@ -1,0 +1,6 @@
+{"id":"evt_bash_1","created":1730000020000,"type":"session.tool.input.started","data":{"sessionID":"ses_replay","assistantMessageID":"msg_asst_bash","id":"call_bash_1","name":"bash"}}
+{"id":"evt_bash_2","created":1730000020100,"type":"session.tool.input.delta","data":{"sessionID":"ses_replay","assistantMessageID":"msg_asst_bash","id":"call_bash_1","delta":"{\"command\":\"cargo test\"}"}}
+{"id":"evt_bash_3","created":1730000020200,"type":"session.tool.input.ended","data":{"sessionID":"ses_replay","assistantMessageID":"msg_asst_bash","id":"call_bash_1","text":"{\"command\":\"cargo test\"}"}}
+{"id":"evt_bash_4","created":1730000020300,"type":"session.tool.called","data":{"sessionID":"ses_replay","assistantMessageID":"msg_asst_bash","id":"call_bash_1","input":{"command":"cargo test"},"executed":true}}
+{"id":"evt_bash_5","created":1730000020400,"type":"session.tool.progress","data":{"sessionID":"ses_replay","assistantMessageID":"msg_asst_bash","id":"call_bash_1","metadata":{"output":"running 3 tests\ntest parser ... ok\n"}}}
+{"id":"evt_bash_6","created":1730000020500,"type":"session.tool.success","data":{"sessionID":"ses_replay","assistantMessageID":"msg_asst_bash","id":"call_bash_1","content":[{"type":"text","text":"test result: ok. 3 passed; 0 failed"}],"executed":true}}

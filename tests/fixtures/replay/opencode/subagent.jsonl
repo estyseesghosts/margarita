@@ -1,0 +1,4 @@
+{"id":"evt_sub_1","created":1730000080000,"type":"session.tool.input.started","data":{"sessionID":"ses_replay","assistantMessageID":"msg_asst_sub","id":"call_sub_1","name":"agent_researcher"}}
+{"id":"evt_sub_2","created":1730000080100,"type":"session.tool.called","data":{"sessionID":"ses_replay","assistantMessageID":"msg_asst_sub","id":"call_sub_1","input":{"description":"look into the parser bug"},"executed":true}}
+{"id":"evt_sub_3","created":1730000080200,"type":"session.tool.progress","data":{"sessionID":"ses_replay","assistantMessageID":"msg_asst_sub","id":"call_sub_1","metadata":{"sessionID":"ses_child_1","summary":"exploring src/parser.rs"}}}
+{"id":"evt_sub_4","created":1730000080300,"type":"session.tool.success","data":{"sessionID":"ses_replay","assistantMessageID":"msg_asst_sub","id":"call_sub_1","content":[{"type":"text","text":"The bug is an off-by-one in parse_header."}],"executed":true}}

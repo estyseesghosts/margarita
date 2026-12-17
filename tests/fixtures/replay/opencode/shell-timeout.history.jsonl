@@ -1,0 +1,3 @@
+{"type":"user","id":"msg_user_shell","time":{"created":1730000070000},"text":"run the long job"}
+{"type":"assistant","id":"msg_asst_shell","time":{"created":1730000070100},"agent":null,"model":null,"content":[{"type":"tool","id":"call_shell_1","name":"bash","executed":true,"time":{"created":1730000070200},"state":{"status":"running","input":{"command":"sleep 100"},"metadata":{"output":"started\n"}}}],"finish":"tool-calls","rawFinish":null,"error":null,"cost":null,"tokens":null}
+{"type":"shell","id":"msg_shell_1","time":{"created":1730000070300},"shellID":"sh_timeout_1","command":"sleep 100","status":"timeout","exit":{"code":124},"output":{"output":"timed out after 30s\n","cursor":22,"size":22,"truncated":false}}

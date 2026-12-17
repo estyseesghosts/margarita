@@ -1,0 +1,7 @@
+
+> run the failing command
+
+● Shell(false)
+  ⎿  command failed with status 1
+
+     command failed with status 1

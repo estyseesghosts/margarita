@@ -1,0 +1,2 @@
+{"type":"user","id":"msg_user_attach","time":{"created":1730000100000},"text":"explain the pipeline"}
+{"type":"assistant","id":"msg_asst_attach","time":{"created":1730000100100},"agent":null,"model":null,"content":[{"type":"text","text":"The pipeline has four stages: "}],"finish":"stop","rawFinish":null,"error":null,"cost":null,"tokens":null}

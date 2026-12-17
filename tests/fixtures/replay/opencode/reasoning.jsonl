@@ -1,0 +1,6 @@
+{"id":"evt_reason_1","created":1730000010000,"type":"session.reasoning.started","data":{"sessionID":"ses_replay","assistantMessageID":"msg_asst_reason","ordinal":0}}
+{"id":"evt_reason_2","created":1730000010100,"type":"session.reasoning.delta","data":{"sessionID":"ses_replay","assistantMessageID":"msg_asst_reason","ordinal":0,"delta":"The user wants a haiku. Count the syllables first."}}
+{"id":"evt_reason_3","created":1730000010200,"type":"session.reasoning.ended","data":{"sessionID":"ses_replay","assistantMessageID":"msg_asst_reason","ordinal":0,"text":"The user wants a haiku. Count the syllables first."}}
+{"id":"evt_reason_4","created":1730000010300,"type":"session.text.started","data":{"sessionID":"ses_replay","assistantMessageID":"msg_asst_reason","ordinal":0}}
+{"id":"evt_reason_5","created":1730000010400,"type":"session.text.delta","data":{"sessionID":"ses_replay","assistantMessageID":"msg_asst_reason","ordinal":0,"delta":"An old silent pond: a frog jumps in, the sound of water."}}
+{"id":"evt_reason_6","created":1730000010500,"type":"session.text.ended","data":{"sessionID":"ses_replay","assistantMessageID":"msg_asst_reason","ordinal":0,"text":"An old silent pond: a frog jumps in, the sound of water."}}

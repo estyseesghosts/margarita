@@ -1,0 +1,9 @@
+
+> investigate the parser bug
+
+● Delegate(look into the parser bug)
+  ⎿  Done
+
+● Agent helper finished
+  Background agent helper (s-child-1) finished (end_turn). The bug is an off-by-
+one.

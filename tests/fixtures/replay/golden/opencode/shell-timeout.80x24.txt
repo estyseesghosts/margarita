@@ -1,0 +1,9 @@
+
+> run the long job
+
+   Running 1 shell command…
+    └ $ sleep 100
+
+! sleep 100
+  ⎿  pending
+    timed out after 30s
