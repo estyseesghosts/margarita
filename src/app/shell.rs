@@ -12,6 +12,8 @@ mod operations;
 pub(crate) mod overlay;
 mod persist;
 mod queue;
+#[cfg(test)]
+mod replay_referee_tests;
 
 use super::activity;
 use super::catalog;
@@ -525,6 +527,25 @@ fn arc_opt_ptr_eq<T: ?Sized>(left: &Option<Arc<T>>, right: &Option<Arc<T>>) -> b
     }
 }
 
+/// Whether a new snapshot carries anything the transcript view re-reads:
+/// its row revisions, its connection generation, or the history bounds the
+/// view shows. Applying an unchanged conversation is cheap, so the gate
+/// errs toward applying.
+fn transcript_inputs_changed(
+    previous: Option<&ServerSnapshot>,
+    next: Option<&ServerSnapshot>,
+) -> bool {
+    match (previous, next) {
+        (Some(previous), Some(next)) => {
+            previous.transcript_revision != next.transcript_revision
+                || previous.shell_output_revision != next.shell_output_revision
+                || previous.epoch != next.epoch
+        }
+        (None, None) => false,
+        _ => true,
+    }
+}
+
 /// Whether two snapshots differ in any field the draw path paints.
 /// `server_now_ms` and `publication_revision` move on every publish
 /// without changing a cell, so they are excluded; everything else that
@@ -764,15 +785,8 @@ impl App {
             .as_ref()
             .map_or(server, SessionKey::server);
         let next = service.snapshot(display_server);
-        let changed = match (&self.conversation.snapshot, &next) {
-            (Some(previous), Some(next)) => {
-                previous.transcript_revision != next.transcript_revision
-                    || previous.shell_output_revision != next.shell_output_revision
-                    || previous.epoch != next.epoch
-            }
-            (None, None) => false,
-            _ => true,
-        };
+        let changed =
+            transcript_inputs_changed(self.conversation.snapshot.as_deref(), next.as_deref());
         let painted_changed =
             overview_changed || snapshot_painted_changed(&self.conversation.snapshot, &next);
         if painted_changed {
