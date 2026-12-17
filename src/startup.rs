@@ -234,16 +234,42 @@ fn is_loopback_endpoint(endpoint: &ServerEndpoint) -> bool {
 mod tests {
     use super::*;
 
+    /// Writes a registration record for `port` into `root` and reads it
+    /// back through the validated file path, as production does. The raw
+    /// parser is crate-private (OC-13#2), so tests must not reach it.
+    fn registration(
+        root: &std::path::Path,
+        channel: ServiceChannel,
+        port: u16,
+    ) -> platform_api::ServiceRegistration {
+        let file = ServiceRegistrationFile::new(root, channel);
+        std::fs::create_dir_all(file.path().parent().expect("registration directory"))
+            .expect("create the registration directory");
+        std::fs::write(
+            file.path(),
+            format!(
+                r#"{{"id":"svc_{port}","version":"2.4.3","url":"http://127.0.0.1:{port}","pid":1}}"#
+            ),
+        )
+        .expect("write the registration");
+        // The reader refuses a group/world-readable record, as the real
+        // service never writes one; a fresh file lands at the umask mode.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(file.path(), std::fs::Permissions::from_mode(0o600))
+                .expect("restrict the registration to its owner");
+        }
+        file.read()
+            .expect("valid registration")
+            .expect("the registration was written")
+    }
+
     #[test]
     fn default_channel_precedes_local_and_local_is_the_fallback() {
-        let registration = |port: u16| {
-            platform_api::ServiceRegistration::parse(&format!(
-                r#"{{"id":"svc_{port}","version":"2.4.3","url":"http://127.0.0.1:{port}","pid":1}}"#
-            ))
-            .expect("valid registration")
-        };
-        let default = registration(4100);
-        let local = registration(4200);
+        let root = tempfile::tempdir().expect("temporary service state");
+        let default = registration(root.path(), ServiceChannel::Default, 4100);
+        let local = registration(root.path(), ServiceChannel::Local, 4200);
         let primary = Primary::from_candidates(
             [Ok(Some(default.clone())), Ok(Some(local.clone()))].into_iter(),
             TransportSecurity::TlsOnly,
@@ -295,13 +321,8 @@ mod tests {
     }
     #[test]
     fn a_malformed_default_registration_falls_back_to_local() {
-        let registration = |port: u16| {
-            platform_api::ServiceRegistration::parse(&format!(
-                r#"{{"id":"svc_{port}","version":"2.4.3","url":"http://127.0.0.1:{port}","pid":1}}"#
-            ))
-            .expect("valid registration")
-        };
-        let local = registration(4200);
+        let root = tempfile::tempdir().expect("temporary service state");
+        let local = registration(root.path(), ServiceChannel::Local, 4200);
         let corrupt_default: Result<Option<platform_api::ServiceRegistration>> =
             Err(anyhow::anyhow!("corrupt default registration"));
         let fallback = Primary::from_candidates(
