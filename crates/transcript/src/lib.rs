@@ -7,7 +7,6 @@ mod markdown;
 mod test_support;
 mod text;
 
-use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::collections::HashMap;
@@ -184,6 +183,25 @@ struct LiveCache {
 
 type StickyCacheKey = (PresentationId, usize, usize, usize, u64);
 
+/// One transcript line the frame paints, with its focus treatment decided.
+struct PaintedLine {
+    y: u16,
+    row_index: usize,
+    line: LayoutLine,
+    focused: bool,
+}
+
+/// Everything one frame paints. The layout steps build it with `&mut self`
+/// and `paint` only reads it.
+#[derive(Default)]
+struct FramePlan {
+    header: Vec<(u16, Line<'static>)>,
+    rows: Vec<PaintedLine>,
+    live: Vec<(u16, Line<'static>)>,
+    activity_y: Option<u16>,
+    sticky: Option<PaintedLine>,
+}
+
 /// Semantic transcript state plus a terminal-local reading position.
 #[derive(Debug)]
 pub struct TranscriptView {
@@ -247,7 +265,7 @@ pub struct TranscriptView {
     live_cache: Option<LiveCache>,
     reduced_motion: bool,
     layout_cache: LayoutCache,
-    stream_prefix: RefCell<Option<StreamPrefix>>,
+    stream_prefix: Option<StreamPrefix>,
 }
 
 impl Default for TranscriptView {
@@ -344,7 +362,7 @@ impl TranscriptView {
             live_cache: None,
             reduced_motion: std::env::var_os("MARGARITA_REDUCED_MOTION").is_some(),
             layout_cache: LayoutCache::default(),
-            stream_prefix: RefCell::new(None),
+            stream_prefix: None,
         }
     }
 
@@ -385,7 +403,7 @@ impl TranscriptView {
         self.session = active.map(|conversation| conversation.key.clone());
 
         if old_session != self.session {
-            *self.stream_prefix.get_mut() = None;
+            self.stream_prefix = None;
             self.child_pages.clear();
             self.layout_cache.clear();
             self.anchor = None;
@@ -425,7 +443,7 @@ impl TranscriptView {
         self.live = None;
         self.live_cache = None;
         self.child_pages.clear();
-        *self.stream_prefix.get_mut() = None;
+        self.stream_prefix = None;
         self.layout_cache.clear();
     }
 
@@ -982,7 +1000,8 @@ impl TranscriptView {
             .map(|cache| Arc::clone(&cache.lines))
     }
 
-    /// Draws only rows needed for the current viewport.
+    /// Draws only rows needed for the current viewport. The frame is decided
+    /// first, with every state write, and then painted from that plan.
     pub fn render(&mut self, frame: &mut Frame<'_>, area: Rect) {
         if area.width == 0 || area.height == 0 {
             return;
@@ -994,122 +1013,19 @@ impl TranscriptView {
         }
         self.line_hits.clear();
 
-        if self.follow_tail {
-            self.render_tail(frame, inner);
+        let plan = if self.follow_tail {
+            self.layout_tail(inner)
         } else {
-            self.render_anchor(frame, inner);
-        }
-        self.paint_new_pill(frame, inner);
-    }
-
-    /// Largest laid-out line count of any single presentation row.
-    /// Row budgets bound one row's layout, not the transcript total:
-    /// ten thousand short messages legitimately lay out ten thousand
-    /// two-line rows, while a 400-line diff painting unbounded would
-    /// put hundreds of lines into one row.
-    #[cfg(test)]
-    #[must_use]
-    pub(crate) fn largest_row_line_count(&mut self, width: u16) -> usize {
-        self.row_line_counts(width).into_iter().max().unwrap_or(0)
-    }
-
-    /// Laid-out line count of every presentation row, in row order.
-    /// A non-ignored complexity guard can assert over the whole vector:
-    /// every row resolved its source item (a missed lookup lays out as
-    /// zero lines) without paying for a buffer tall enough to paint
-    /// the full history.
-    #[cfg(test)]
-    #[must_use]
-    pub(crate) fn row_line_counts(&mut self, width: u16) -> Vec<usize> {
-        (0..self.state.ids().len())
-            .map(|index| self.row_lines(index, width).len())
-            .collect()
-    }
-
-    /// While reading history, rows that arrived since leaving the tail are
-    /// counted in a small pill centered on the bottom row. Clicking it (or
-    /// Ctrl+End) returns to the tail.
-    /// Count of Content rows whose source is user/assistant text.
-    fn message_count(&self) -> usize {
-        self.message_total
-    }
-
-    /// The one full-history count, run on snapshot apply; the pill reads
-    /// the maintained total thereafter.
-    fn compute_message_total(&self) -> usize {
-        (0..self.state.ids().len())
-            .filter(|&index| {
-                self.state
-                    .row(index)
-                    .is_some_and(|row| row.kind == PresentationKind::Content)
-                    && self
-                        .state
-                        .row(index)
-                        .and_then(|row| self.source_item(row))
-                        .is_some_and(|item| {
-                            matches!(item.kind, ItemKind::AssistantText | ItemKind::UserText)
-                        })
-            })
-            .count()
-    }
-
-    /// Moves between following the tail and reading history. Leaving the tail
-    /// records how many messages existed at that moment, so the pill counts
-    /// what arrives after the reader left, whether or not a frame was drawn in
-    /// between. Returning to the tail clears the baseline.
-    fn set_follow_tail(&mut self, follow: bool) {
-        if follow {
-            self.messages_when_left = None;
-        } else if self.follow_tail {
-            self.messages_when_left = Some(self.message_count());
-        }
-        self.follow_tail = follow;
-    }
-
-    fn paint_new_pill(&mut self, frame: &mut Frame<'_>, area: Rect) {
-        self.pill = None;
-        if self.follow_tail {
-            return;
-        }
-        let current = self.message_count();
-        let baseline = self.messages_when_left.unwrap_or(current);
-        let new = current.saturating_sub(baseline);
-        let text = if new > 0 {
-            let noun = if new == 1 { "message" } else { "messages" };
-            format!(" {new} new {noun} (ctrl+End) ↓ ")
-        } else {
-            " Jump to bottom (ctrl+End) ↓ ".to_owned()
+            self.layout_anchor(inner)
         };
-        let width = u16::try_from(text.width())
-            .unwrap_or(u16::MAX)
-            .min(area.width);
-        let pill = Rect::new(
-            area.x + (area.width - width) / 2,
-            area.y + area.height.saturating_sub(1),
-            width,
-            1,
-        );
-        frame.render_widget(ratatui::widgets::Clear, pill);
-        frame.render_widget(
-            Line::from(text).style(
-                Style::default()
-                    .fg(margarita_ui::theme::PILL_FG)
-                    .bg(margarita_ui::theme::PILL_BG),
-            ),
-            pill,
-        );
-        self.pill = Some(pill);
+        let pill = self.plan_new_pill(inner);
+        self.paint(frame, inner, &plan, pill.as_ref());
     }
 
-    /// Whether a click at this cell hit the `↓ N new` pill.
-    #[must_use]
-    pub fn pill_at(&self, column: u16, row: u16) -> bool {
-        self.pill.is_some_and(|pill| {
-            row == pill.y && column >= pill.x && column < pill.x.saturating_add(pill.width)
-        })
-    }
-
-    fn render_tail(&mut self, frame: &mut Frame<'_>, area: Rect) {
+    /// Decides the tail view: the header, the canonical rows that fit, the live
+    /// surface, and the row of the activity line.
+    fn layout_tail(&mut self, area: Rect) -> FramePlan {
+        let mut plan = FramePlan::default();
         let mut visible = Vec::new();
         // The reference view adds one row of space above the indicator. Reserve
         // both rows before selecting visible rows so the live turn cannot push
@@ -1145,7 +1061,7 @@ impl TranscriptView {
         if reached_top && self.header_available() && remaining > 0 {
             let shown = self.header.len().min(remaining);
             for line in self.header[self.header.len() - shown..].iter().cloned() {
-                frame.render_widget(line, Rect::new(area.x, y, area.width, 1));
+                plan.header.push((y, line));
                 y = y.saturating_add(1);
             }
         }
@@ -1164,7 +1080,8 @@ impl TranscriptView {
                 if y >= area.y.saturating_add(area.height) {
                     break;
                 }
-                self.paint_line(frame, area, y, row_index, line);
+                let painted = self.plan_row(y, row_index, line);
+                plan.rows.push(painted);
                 y = y.saturating_add(1);
             }
         }
@@ -1175,73 +1092,30 @@ impl TranscriptView {
                 if y >= bottom {
                     break;
                 }
-                frame.render_widget(line.clone(), Rect::new(area.x, y, area.width, 1));
+                plan.live.push((y, line.clone()));
                 y = y.saturating_add(1);
             }
         }
-        if let Some(facts) = &self.activity {
-            let bottom = area.y.saturating_add(area.height);
+        if self.activity.is_some() {
             // marginTop={1} in throbber-view.tsx: one blank row separates the
             // indicator from the turn's last output.
+            let bottom = area.y.saturating_add(area.height);
             y = y.saturating_add(1);
             if y < bottom {
-                let now_ms = margarita_ui::throbber::now_ms();
-                let resolved =
-                    margarita_ui::throbber::describe(facts, now_ms, usize::from(area.width));
-                let mut spans = Vec::new();
-                // The reference paints a static row dim and an animated row
-                // with the accent shimmer. Both keep the same glyph and text.
-                let glyph_color = if resolved.animated {
-                    blend(
-                        blend_accent(resolved.shimmer.first().copied().unwrap_or(0)),
-                        margarita_ui::theme::ERROR,
-                        facts.stall,
-                    )
-                } else {
-                    margarita_ui::theme::DIM
-                };
-                spans.push(Span::styled(
-                    resolved.glyph.to_owned(),
-                    Style::default().fg(glyph_color),
-                ));
-                if !resolved.label.is_empty() {
-                    spans.push(Span::raw(" "));
-                    for (index, grapheme) in resolved.label.graphemes(true).enumerate() {
-                        let color = if resolved.animated {
-                            blend(
-                                blend_accent(resolved.shimmer.get(index).copied().unwrap_or(0)),
-                                margarita_ui::theme::ERROR,
-                                facts.stall,
-                            )
-                        } else {
-                            margarita_ui::theme::DIM
-                        };
-                        spans.push(Span::styled(
-                            grapheme.to_owned(),
-                            Style::default().fg(color),
-                        ));
-                    }
-                }
-                if !resolved.meta.is_empty() {
-                    if !resolved.label.is_empty() {
-                        spans.push(Span::raw(" "));
-                    }
-                    spans.push(Span::styled(
-                        resolved.meta,
-                        Style::default().fg(margarita_ui::theme::DIM),
-                    ));
-                }
-                frame.render_widget(Line::from(spans), Rect::new(area.x, y, area.width, 1));
+                plan.activity_y = Some(y);
             }
         }
+        plan
     }
 
-    fn render_anchor(&mut self, frame: &mut Frame<'_>, area: Rect) {
+    /// Decides the reading view, from the anchor down. Without an anchor it
+    /// falls back to the tail.
+    fn layout_anchor(&mut self, area: Rect) -> FramePlan {
         let Some(anchor) = self.current_anchor(area.width, area.height) else {
             self.set_follow_tail(true);
-            self.render_tail(frame, area);
-            return;
+            return self.layout_tail(area);
         };
+        let mut plan = FramePlan::default();
         let mut anchor = anchor;
         let mut row_index = self.row_index(&anchor.id).unwrap_or_else(|| {
             anchor
@@ -1275,14 +1149,15 @@ impl TranscriptView {
                 if y >= area.y.saturating_add(area.height) {
                     break;
                 }
-                frame.render_widget(line, Rect::new(area.x, y, area.width, 1));
+                plan.header.push((y, line));
                 y = y.saturating_add(1);
             }
         }
 
         while y < area.y.saturating_add(area.height) {
             if let Some(line) = lines.get(line_index) {
-                self.paint_line(frame, area, y, row_index, line);
+                let painted = self.plan_row(y, row_index, line);
+                plan.rows.push(painted);
                 y = y.saturating_add(1);
                 line_index += 1;
             } else if row_index + 1 < self.state.ids().len() {
@@ -1294,80 +1169,15 @@ impl TranscriptView {
             }
         }
         if let Some(prompt) = sticky {
-            self.paint_sticky_prompt(frame, area, prompt);
+            plan.sticky = self.plan_sticky(area, prompt);
         }
+        plan
     }
 
-    /// The newest user prompt the reader has scrolled past, if any. Only the
-    /// reading position pins it: a followed tail lets the prompt scroll away.
-    fn sticky_prompt(&mut self, anchor: &Anchor, top_row: usize, top_line: usize) -> Option<usize> {
-        let key = (
-            anchor.id.clone(),
-            anchor.byte_offset,
-            top_row,
-            top_line,
-            self.snapshot_rev,
-        );
-        if let Some((cached_key, value)) = self.sticky_cache.as_ref() {
-            if *cached_key == key {
-                return *value;
-            }
-        }
-        // Line 0 is the block's blank row and line 1 its `> ` line; once that
-        // line is above the viewport the prompt itself has been passed.
-        let value = (|| {
-            let first = if top_line > 1 {
-                top_row
-            } else {
-                top_row.checked_sub(1)?
-            };
-            (0..=first).rev().find(|&index| {
-                self.state
-                    .row(index)
-                    .filter(|row| row.kind == PresentationKind::Content)
-                    .and_then(|row| self.source_item(row))
-                    .is_some_and(|item| item.kind == ItemKind::UserText)
-            })
-        })();
-        self.sticky_cache = Some((key, value));
-        value
-    }
-
-    /// Paints the prompt's first line over the top row, clipped to one row.
-    /// The covered transcript line stays reachable by scrolling one row.
-    fn paint_sticky_prompt(&mut self, frame: &mut Frame<'_>, area: Rect, row_index: usize) {
-        if area.height < 2 {
-            return;
-        }
-        let lines = self.row_lines(row_index, area.width);
-        let Some(line) = lines.get(1).cloned() else {
-            return;
-        };
-        // A click on the pinned row must not open whatever it covers.
-        self.line_hits.retain(|(y, _)| *y != area.y);
-        frame.render_widget(
-            ratatui::widgets::Clear,
-            Rect::new(area.x, area.y, area.width, 1),
-        );
-        self.paint_line(frame, area, area.y, row_index, &line);
-    }
-
-    fn paint_line(
-        &mut self,
-        frame: &mut Frame<'_>,
-        area: Rect,
-        y: u16,
-        row_index: usize,
-        line: &LayoutLine,
-    ) {
-        let Some(row) = self.state.row(row_index) else {
-            return;
-        };
-        // The selected item's first painted line takes the reference focus
-        // treatment: accent text, a marker in the focus slot and an (Enter)
-        // hint. The hint is appended only when the whole line plus hint
-        // fits the row; otherwise the title is truncated cumulatively to
-        // the row width and the hint is omitted.
+    /// Decides how one transcript line is drawn at `y` and records its click
+    /// target. The focus treatment goes to the first painted line of the
+    /// focused target, so lines already recorded in this frame are checked.
+    fn plan_row(&mut self, y: u16, row_index: usize, line: &LayoutLine) -> PaintedLine {
         let focused = line.hit.is_some()
             && line.hit == self.focused
             && !self
@@ -1377,6 +1187,108 @@ impl TranscriptView {
         if let Some(hit) = &line.hit {
             self.line_hits.push((y, hit.clone()));
         }
+        PaintedLine {
+            y,
+            row_index,
+            line: line.clone(),
+            focused,
+        }
+    }
+
+    /// The pinned prompt's first line over the top row, if it fits. A click on
+    /// the pinned row must not open whatever it covers, so its hits are dropped.
+    fn plan_sticky(&mut self, area: Rect, row_index: usize) -> Option<PaintedLine> {
+        if area.height < 2 {
+            return None;
+        }
+        let lines = self.row_lines(row_index, area.width);
+        let line = lines.get(1).cloned()?;
+        self.line_hits.retain(|(y, _)| *y != area.y);
+        Some(self.plan_row(area.y, row_index, &line))
+    }
+
+    /// Decides the `↓ N new` pill: its text and rectangle on the bottom row.
+    /// While reading history, rows that arrived since leaving the tail are
+    /// counted from the baseline set when the reader left.
+    fn plan_new_pill(&mut self, area: Rect) -> Option<(Rect, String)> {
+        self.pill = None;
+        if self.follow_tail {
+            return None;
+        }
+        let current = self.message_count();
+        let baseline = self.messages_when_left.unwrap_or(current);
+        let new = current.saturating_sub(baseline);
+        let text = if new > 0 {
+            let noun = if new == 1 { "message" } else { "messages" };
+            format!(" {new} new {noun} (ctrl+End) ↓ ")
+        } else {
+            " Jump to bottom (ctrl+End) ↓ ".to_owned()
+        };
+        let width = u16::try_from(text.width())
+            .unwrap_or(u16::MAX)
+            .min(area.width);
+        let pill = Rect::new(
+            area.x + (area.width - width) / 2,
+            area.y + area.height.saturating_sub(1),
+            width,
+            1,
+        );
+        self.pill = Some(pill);
+        Some((pill, text))
+    }
+
+    /// Draws a planned frame. It reads state only: every write happened in the
+    /// layout steps.
+    fn paint(
+        &self,
+        frame: &mut Frame<'_>,
+        area: Rect,
+        plan: &FramePlan,
+        pill: Option<&(Rect, String)>,
+    ) {
+        for (y, line) in &plan.header {
+            frame.render_widget(line.clone(), Rect::new(area.x, *y, area.width, 1));
+        }
+        for row in &plan.rows {
+            self.paint_row(frame, area, row);
+        }
+        for (y, line) in &plan.live {
+            frame.render_widget(line.clone(), Rect::new(area.x, *y, area.width, 1));
+        }
+        if let Some(y) = plan.activity_y {
+            self.paint_activity(frame, area, y);
+        }
+        if let Some(sticky) = &plan.sticky {
+            frame.render_widget(
+                ratatui::widgets::Clear,
+                Rect::new(area.x, area.y, area.width, 1),
+            );
+            self.paint_row(frame, area, sticky);
+        }
+        if let Some((rect, text)) = pill {
+            frame.render_widget(ratatui::widgets::Clear, *rect);
+            frame.render_widget(
+                Line::from(text.clone()).style(
+                    Style::default()
+                        .fg(margarita_ui::theme::PILL_FG)
+                        .bg(margarita_ui::theme::PILL_BG),
+                ),
+                *rect,
+            );
+        }
+    }
+
+    /// Paints one planned transcript line at its row.
+    fn paint_row(&self, frame: &mut Frame<'_>, area: Rect, painted: &PaintedLine) {
+        let Some(row) = self.state.row(painted.row_index) else {
+            return;
+        };
+        let (y, line, focused) = (painted.y, &painted.line, painted.focused);
+        // The selected item's first painted line takes the reference focus
+        // treatment: accent text, a marker in the focus slot and an (Enter)
+        // hint. The hint is appended only when the whole line plus hint
+        // fits the row; otherwise the title is truncated cumulatively to
+        // the row width and the hint is omitted.
         let width_limit = usize::from(area.width);
         let rect = Rect::new(area.x, y, area.width, 1);
         if focused {
@@ -1446,6 +1358,166 @@ impl TranscriptView {
             );
             x = next;
         }
+    }
+
+    /// The activity row at `y`: the spinner glyph, its label and its meta.
+    fn paint_activity(&self, frame: &mut Frame<'_>, area: Rect, y: u16) {
+        let Some(facts) = &self.activity else {
+            return;
+        };
+        let now_ms = margarita_ui::throbber::now_ms();
+        let resolved = margarita_ui::throbber::describe(facts, now_ms, usize::from(area.width));
+        let mut spans = Vec::new();
+        // The reference paints a static row dim and an animated row
+        // with the accent shimmer. Both keep the same glyph and text.
+        let glyph_color = if resolved.animated {
+            blend(
+                blend_accent(resolved.shimmer.first().copied().unwrap_or(0)),
+                margarita_ui::theme::ERROR,
+                facts.stall,
+            )
+        } else {
+            margarita_ui::theme::DIM
+        };
+        spans.push(Span::styled(
+            resolved.glyph.to_owned(),
+            Style::default().fg(glyph_color),
+        ));
+        if !resolved.label.is_empty() {
+            spans.push(Span::raw(" "));
+            for (index, grapheme) in resolved.label.graphemes(true).enumerate() {
+                let color = if resolved.animated {
+                    blend(
+                        blend_accent(resolved.shimmer.get(index).copied().unwrap_or(0)),
+                        margarita_ui::theme::ERROR,
+                        facts.stall,
+                    )
+                } else {
+                    margarita_ui::theme::DIM
+                };
+                spans.push(Span::styled(
+                    grapheme.to_owned(),
+                    Style::default().fg(color),
+                ));
+            }
+        }
+        if !resolved.meta.is_empty() {
+            if !resolved.label.is_empty() {
+                spans.push(Span::raw(" "));
+            }
+            spans.push(Span::styled(
+                resolved.meta,
+                Style::default().fg(margarita_ui::theme::DIM),
+            ));
+        }
+        frame.render_widget(Line::from(spans), Rect::new(area.x, y, area.width, 1));
+    }
+
+    /// Largest laid-out line count of any single presentation row.
+    /// Row budgets bound one row's layout, not the transcript total:
+    /// ten thousand short messages legitimately lay out ten thousand
+    /// two-line rows, while a 400-line diff painting unbounded would
+    /// put hundreds of lines into one row.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn largest_row_line_count(&mut self, width: u16) -> usize {
+        self.row_line_counts(width).into_iter().max().unwrap_or(0)
+    }
+
+    /// Laid-out line count of every presentation row, in row order.
+    /// A non-ignored complexity guard can assert over the whole vector:
+    /// every row resolved its source item (a missed lookup lays out as
+    /// zero lines) without paying for a buffer tall enough to paint
+    /// the full history.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn row_line_counts(&mut self, width: u16) -> Vec<usize> {
+        (0..self.state.ids().len())
+            .map(|index| self.row_lines(index, width).len())
+            .collect()
+    }
+
+    /// While reading history, rows that arrived since leaving the tail are
+    /// counted in a small pill centered on the bottom row. Clicking it (or
+    /// Ctrl+End) returns to the tail.
+    /// Count of Content rows whose source is user/assistant text.
+    fn message_count(&self) -> usize {
+        self.message_total
+    }
+
+    /// The one full-history count, run on snapshot apply; the pill reads
+    /// the maintained total thereafter.
+    fn compute_message_total(&self) -> usize {
+        (0..self.state.ids().len())
+            .filter(|&index| {
+                self.state
+                    .row(index)
+                    .is_some_and(|row| row.kind == PresentationKind::Content)
+                    && self
+                        .state
+                        .row(index)
+                        .and_then(|row| self.source_item(row))
+                        .is_some_and(|item| {
+                            matches!(item.kind, ItemKind::AssistantText | ItemKind::UserText)
+                        })
+            })
+            .count()
+    }
+
+    /// Moves between following the tail and reading history. Leaving the tail
+    /// records how many messages existed at that moment, so the pill counts
+    /// what arrives after the reader left, whether or not a frame was drawn in
+    /// between. Returning to the tail clears the baseline.
+    fn set_follow_tail(&mut self, follow: bool) {
+        if follow {
+            self.messages_when_left = None;
+        } else if self.follow_tail {
+            self.messages_when_left = Some(self.message_count());
+        }
+        self.follow_tail = follow;
+    }
+
+    /// Whether a click at this cell hit the `↓ N new` pill.
+    #[must_use]
+    pub fn pill_at(&self, column: u16, row: u16) -> bool {
+        self.pill.is_some_and(|pill| {
+            row == pill.y && column >= pill.x && column < pill.x.saturating_add(pill.width)
+        })
+    }
+
+    /// The newest user prompt the reader has scrolled past, if any. Only the
+    /// reading position pins it: a followed tail lets the prompt scroll away.
+    fn sticky_prompt(&mut self, anchor: &Anchor, top_row: usize, top_line: usize) -> Option<usize> {
+        let key = (
+            anchor.id.clone(),
+            anchor.byte_offset,
+            top_row,
+            top_line,
+            self.snapshot_rev,
+        );
+        if let Some((cached_key, value)) = self.sticky_cache.as_ref() {
+            if *cached_key == key {
+                return *value;
+            }
+        }
+        // Line 0 is the block's blank row and line 1 its `> ` line; once that
+        // line is above the viewport the prompt itself has been passed.
+        let value = (|| {
+            let first = if top_line > 1 {
+                top_row
+            } else {
+                top_row.checked_sub(1)?
+            };
+            (0..=first).rev().find(|&index| {
+                self.state
+                    .row(index)
+                    .filter(|row| row.kind == PresentationKind::Content)
+                    .and_then(|row| self.source_item(row))
+                    .is_some_and(|item| item.kind == ItemKind::UserText)
+            })
+        })();
+        self.sticky_cache = Some((key, value));
+        value
     }
 
     fn row_lines(&mut self, row_index: usize, width: u16) -> Arc<[LayoutLine]> {
@@ -1529,6 +1601,7 @@ impl TranscriptView {
                 return lines;
             }
         }
+        let mut prefix_update: Option<StreamPrefix> = None;
         let (lines, _length) = match row.kind {
             PresentationKind::Shell => {
                 let source = self.source_item(row);
@@ -1552,9 +1625,12 @@ impl TranscriptView {
                 let item = (row.kind == PresentationKind::Content)
                     .then(|| self.source_item(row))
                     .flatten();
-                self.content_lines(row, item, context.width)
+                self.content_lines(row, item, context.width, &mut prefix_update)
             }
         };
+        if let Some(update) = prefix_update {
+            self.stream_prefix = Some(update);
+        }
         let lines = Arc::from(lines);
         // The cache itself enforces the total byte bound; a long row is
         // cached on repaint instead of being re-laid out every frame.
@@ -1673,6 +1749,7 @@ impl TranscriptView {
         row: &PresentationRow,
         item: Option<&TranscriptItem>,
         width_cells: usize,
+        prefix_out: &mut Option<StreamPrefix>,
     ) -> (Vec<LayoutLine>, usize) {
         let mut lines = vec![LayoutLine {
             spans: vec![Span::raw(String::new())],
@@ -1712,7 +1789,7 @@ impl TranscriptView {
                         // the whole prefix on every delta, so per-delta
                         // work grew with the message instead of the delta.
                         let cached: Option<(Arc<[LayoutLine]>, usize, Option<usize>)> = {
-                            let cache = self.stream_prefix.borrow();
+                            let cache = self.stream_prefix.as_ref();
                             let entry = cache.as_ref().filter(|entry| {
                                 entry.id == row.id
                                     && entry.width == width_cells as u16
@@ -1786,7 +1863,7 @@ impl TranscriptView {
                                     (extended, old_rendered_len + added)
                                 };
                                 let wrapped = Arc::from(extended);
-                                *self.stream_prefix.borrow_mut() = Some(StreamPrefix {
+                                *prefix_out = Some(StreamPrefix {
                                     id: row.id.clone(),
                                     width: width_cells as u16,
                                     detailed: self.detailed,
@@ -1808,7 +1885,7 @@ impl TranscriptView {
                                     Some("● "),
                                 );
                                 let wrapped = Arc::from(wrapped);
-                                *self.stream_prefix.borrow_mut() = Some(StreamPrefix {
+                                *prefix_out = Some(StreamPrefix {
                                     id: row.id.clone(),
                                     width: width_cells as u16,
                                     detailed: self.detailed,
@@ -4278,7 +4355,7 @@ line two"
             step += 100;
         }
         assert!(
-            view.stream_prefix.borrow().is_some(),
+            view.stream_prefix.is_some(),
             "the stream prefix cache engages on a long reply"
         );
         super::markdown::reset_rendered_source_bytes();
@@ -4365,7 +4442,7 @@ line two"
             "one delta after a 16 KiB single-paragraph prefix rendered              {rendered} source bytes"
         );
         {
-            let cache = view.stream_prefix.borrow();
+            let cache = view.stream_prefix.as_ref();
             let prefix = cache.as_ref().expect("fallback prefix is cached");
             assert!(!prefix.paragraph, "the fallback split engaged");
             assert!(prefix.prefix_len >= 2048, "prefix reaches the minimum");
