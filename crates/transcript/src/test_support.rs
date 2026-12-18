@@ -5,6 +5,7 @@
 //! presentation items and captures real buffer rows, so a visual regression
 //! is asserted against cells painted from current source, not mock text.
 
+use presentation::CallDetail;
 use std::sync::Arc;
 
 use harness_api::ToolKind;
@@ -386,12 +387,21 @@ fn build_child(spec: &Value, id: &str) -> ToolChild {
 #[must_use]
 pub(crate) fn capture(
     conversation: &ActiveConversation,
-    detailed: bool,
+    detailed: CallDetail,
     width: u16,
     height: u16,
 ) -> Vec<String> {
+    let detailed = detailed == presentation::CallDetail::Itemized;
     let mut view = TranscriptView::new();
-    view.apply(Some(conversation), detailed, &[]);
+    view.apply(
+        Some(conversation),
+        if detailed {
+            presentation::CallDetail::Itemized
+        } else {
+            presentation::CallDetail::Grouped
+        },
+        &[],
+    );
     let backend = TestBackend::new(width, height);
     let mut terminal = Terminal::new(backend).expect("test backend");
     terminal
@@ -434,12 +444,21 @@ pub(crate) struct CapturedCell {
 #[must_use]
 pub(crate) fn capture_cells(
     conversation: &ActiveConversation,
-    detailed: bool,
+    detailed: CallDetail,
     width: u16,
     height: u16,
 ) -> Vec<Vec<CapturedCell>> {
+    let detailed = detailed == presentation::CallDetail::Itemized;
     let mut view = TranscriptView::new();
-    view.apply(Some(conversation), detailed, &[]);
+    view.apply(
+        Some(conversation),
+        if detailed {
+            presentation::CallDetail::Itemized
+        } else {
+            presentation::CallDetail::Grouped
+        },
+        &[],
+    );
     let backend = TestBackend::new(width, height);
     let mut terminal = Terminal::new(backend).expect("test backend");
     terminal
@@ -475,11 +494,20 @@ pub(crate) fn capture_cells(
 #[must_use]
 pub(crate) fn largest_row_rows(
     conversation: &ActiveConversation,
-    detailed: bool,
+    detailed: CallDetail,
     width: u16,
 ) -> usize {
+    let detailed = detailed == presentation::CallDetail::Itemized;
     let mut view = TranscriptView::new();
-    view.apply(Some(conversation), detailed, &[]);
+    view.apply(
+        Some(conversation),
+        if detailed {
+            presentation::CallDetail::Itemized
+        } else {
+            presentation::CallDetail::Grouped
+        },
+        &[],
+    );
     view.largest_row_line_count(width)
 }
 
@@ -487,11 +515,20 @@ pub(crate) fn largest_row_rows(
 #[must_use]
 pub(crate) fn row_line_counts(
     conversation: &ActiveConversation,
-    detailed: bool,
+    detailed: CallDetail,
     width: u16,
 ) -> Vec<usize> {
+    let detailed = detailed == presentation::CallDetail::Itemized;
     let mut view = TranscriptView::new();
-    view.apply(Some(conversation), detailed, &[]);
+    view.apply(
+        Some(conversation),
+        if detailed {
+            presentation::CallDetail::Itemized
+        } else {
+            presentation::CallDetail::Grouped
+        },
+        &[],
+    );
     view.row_line_counts(width)
 }
 
@@ -543,7 +580,16 @@ mod tests {
             for (width, height) in SIZES {
                 for detailed in [false, true] {
                     // Rendering must not panic at any target size.
-                    let _rows = capture(&conversation, detailed, width, height);
+                    let _rows = capture(
+                        &conversation,
+                        if detailed {
+                            presentation::CallDetail::Itemized
+                        } else {
+                            presentation::CallDetail::Grouped
+                        },
+                        width,
+                        height,
+                    );
                     // The budget bounds one row's laid-out lines before
                     // clipping, not rows painted inside a height-row
                     // buffer (which cannot exceed the buffer by
@@ -551,7 +597,15 @@ mod tests {
                     // logical-row budget for the case; multiplying the
                     // compact budget by a child count made the Detailed
                     // bound vacuous (48,000 lines for large-diff).
-                    let largest = largest_row_rows(&conversation, detailed, width);
+                    let largest = largest_row_rows(
+                        &conversation,
+                        if detailed {
+                            presentation::CallDetail::Itemized
+                        } else {
+                            presentation::CallDetail::Grouped
+                        },
+                        width,
+                    );
                     let bound = if detailed {
                         fixture.detailed_max_rows()
                     } else {
@@ -573,7 +627,16 @@ mod tests {
             let conversation = fixture.conversation();
             for (width, height) in SIZES {
                 for detailed in [false, true] {
-                    let cells = capture_cells(&conversation, detailed, width, height);
+                    let cells = capture_cells(
+                        &conversation,
+                        if detailed {
+                            presentation::CallDetail::Itemized
+                        } else {
+                            presentation::CallDetail::Grouped
+                        },
+                        width,
+                        height,
+                    );
                     // The cell after a wide grapheme is its continuation.
                     // Ratatui paints it blank, so a nonblank symbol there
                     // would mean a glyph was split across cells.
@@ -595,7 +658,16 @@ mod tests {
                     }
                     assert_eq!(
                         captured_text(&cells),
-                        capture(&conversation, detailed, width, height),
+                        capture(
+                            &conversation,
+                            if detailed {
+                                presentation::CallDetail::Itemized
+                            } else {
+                                presentation::CallDetail::Grouped
+                            },
+                            width,
+                            height
+                        ),
                         "{} at {width}x{height} (detailed={detailed})",
                         fixture.id()
                     );
@@ -616,7 +688,12 @@ mod tests {
                 .find(|fixture| fixture.id() == id)
                 .expect("fixture");
             let conversation = fixture.conversation();
-            let rows = capture(&conversation, true, width, height);
+            let rows = capture(
+                &conversation,
+                presentation::CallDetail::Itemized,
+                width,
+                height,
+            );
             let joined = rows.join("\n");
             for marker in fixture.detailed_expectations() {
                 assert!(
@@ -637,13 +714,31 @@ mod tests {
             let conversation = fixture.conversation();
             for (width, height) in [(20_u16, 5_u16), (12, 3)] {
                 for detailed in [false, true] {
-                    let cells = capture_cells(&conversation, detailed, width, height);
+                    let cells = capture_cells(
+                        &conversation,
+                        if detailed {
+                            presentation::CallDetail::Itemized
+                        } else {
+                            presentation::CallDetail::Grouped
+                        },
+                        width,
+                        height,
+                    );
                     // The two capture paths extract the same painted
                     // content; buffer dimensions are theirs to construct,
                     // so asserting them would prove nothing.
                     assert_eq!(
                         captured_text(&cells),
-                        capture(&conversation, detailed, width, height),
+                        capture(
+                            &conversation,
+                            if detailed {
+                                presentation::CallDetail::Itemized
+                            } else {
+                                presentation::CallDetail::Grouped
+                            },
+                            width,
+                            height
+                        ),
                         "{} at {width}x{height} (detailed={detailed})",
                         fixture.id()
                     );
@@ -682,7 +777,7 @@ mod tests {
                 .map(|item| item.heading.as_str())
                 .collect::<Vec<_>>()
         );
-        let compact = capture(&conversation, false, 120, 35).join("\n");
+        let compact = capture(&conversation, presentation::CallDetail::Grouped, 120, 35).join("\n");
         assert!(
             compact.contains("same upstream id on first server"),
             "{compact}"
@@ -707,7 +802,17 @@ mod tests {
         // Shell rows paint their heading, so the location qualifier
         // the loader folds into the heading must reach the buffer:
         for detailed in [false, true] {
-            let painted = capture(&conversation, detailed, 120, 35).join(
+            let painted = capture(
+                &conversation,
+                if detailed {
+                    presentation::CallDetail::Itemized
+                } else {
+                    presentation::CallDetail::Grouped
+                },
+                120,
+                35,
+            )
+            .join(
                 "
 ",
             );
@@ -731,7 +836,17 @@ mod tests {
             .clone();
         assert_eq!(heading, "stale", "the loader carries the stale label");
         for detailed in [false, true] {
-            let painted = capture(&conversation, detailed, 120, 35).join(
+            let painted = capture(
+                &conversation,
+                if detailed {
+                    presentation::CallDetail::Itemized
+                } else {
+                    presentation::CallDetail::Grouped
+                },
+                120,
+                35,
+            )
+            .join(
                 "
 ",
             );
@@ -760,7 +875,17 @@ mod tests {
         // production usage popup lines render the cumulative
         // since-compaction figure from the same conversation usage.
         for detailed in [false, true] {
-            let painted = capture(&conversation, detailed, 120, 35).join(
+            let painted = capture(
+                &conversation,
+                if detailed {
+                    presentation::CallDetail::Itemized
+                } else {
+                    presentation::CallDetail::Grouped
+                },
+                120,
+                35,
+            )
+            .join(
                 "
 ",
             );
@@ -814,13 +939,30 @@ mod tests {
             // and stay inside the per-row budget. An O(n) rescan per row
             // would make this pass very slowly rather than fail, so the
             // painted check below is the correctness half of the guard.
-            let counts = row_line_counts(&conversation, detailed, 80);
+            let counts = row_line_counts(
+                &conversation,
+                if detailed {
+                    presentation::CallDetail::Itemized
+                } else {
+                    presentation::CallDetail::Grouped
+                },
+                80,
+            );
             assert_eq!(counts.len(), 10_000, "every message became a row");
             assert!(
                 counts.iter().all(|&lines| (1..=bound).contains(&lines)),
                 "detailed={detailed} row line counts left the 1..={bound} budget"
             );
-            let rows = capture(&conversation, detailed, 80, 30_000);
+            let rows = capture(
+                &conversation,
+                if detailed {
+                    presentation::CallDetail::Itemized
+                } else {
+                    presentation::CallDetail::Grouped
+                },
+                80,
+                30_000,
+            );
             for marker in ["short 00", "short 5000", "short 9999"] {
                 assert!(
                     rows.iter().any(|row| row.contains(marker)),
@@ -833,7 +975,9 @@ mod tests {
     #[test]
     #[should_panic(expected = "exceeds the 10000 cap")]
     fn loader_rejects_an_over_cap_repeat() {
-        let _ = expand(&serde_json::json!({"repeat": 10_001, "of": {"kind": "UserText"}}));
+        drop(expand(
+            &serde_json::json!({"repeat": 10_001, "of": {"kind": "UserText"}}),
+        ));
     }
 
     #[test]
@@ -843,7 +987,7 @@ mod tests {
             {"kind": "UserText", "status": "Bogus", "body": "x"}
         ));
         let session = super::session_key();
-        let _ = super::build_item(&expanded[0], &session, 0);
+        drop(super::build_item(&expanded[0], &session, 0));
     }
 
     #[test]
@@ -853,8 +997,9 @@ mod tests {
             .find(|fixture| fixture.id() == "many-reads-live-call")
             .expect("fixture");
         let conversation = fixture.conversation();
-        let compact = capture(&conversation, false, 120, 35).join("\n");
-        let detailed = capture(&conversation, true, 120, 35).join("\n");
+        let compact = capture(&conversation, presentation::CallDetail::Grouped, 120, 35).join("\n");
+        let detailed =
+            capture(&conversation, presentation::CallDetail::Itemized, 120, 35).join("\n");
         assert!(
             !compact.contains("contents of f00"),
             "Compact must stay a quiet outcome summary:\n{compact}"
@@ -871,14 +1016,15 @@ mod tests {
         let mut misses = Vec::new();
         for fixture in Fixture::all() {
             let conversation = fixture.conversation();
-            let compact = capture(&conversation, false, 120, 35).join(
+            let compact = capture(&conversation, presentation::CallDetail::Grouped, 120, 35).join(
                 "
 ",
             );
-            let detailed = capture(&conversation, true, 120, 35).join(
-                "
+            let detailed = capture(&conversation, presentation::CallDetail::Itemized, 120, 35)
+                .join(
+                    "
 ",
-            );
+                );
             for marker in fixture.compact_expectations() {
                 if !compact.contains(marker) {
                     misses.push(format!(

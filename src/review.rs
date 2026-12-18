@@ -15,13 +15,13 @@ use crate::editor::Editor;
 
 /// Whether the text is the bare `/review` command.
 #[must_use]
-pub fn is_command(text: &str) -> bool {
+pub(crate) fn is_command(text: &str) -> bool {
     text.trim() == "/review"
 }
 
 /// One review target choice.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ReviewChoice {
+pub(crate) enum ReviewChoice {
     /// The current working tree, including staged and untracked changes.
     Uncommitted,
     /// Changes from a named base branch.
@@ -32,7 +32,7 @@ pub enum ReviewChoice {
 
 /// What one key did.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ReviewAction {
+pub(crate) enum ReviewAction {
     /// The key did not belong to the picker.
     Unhandled,
     /// The selection or its argument changed.
@@ -46,7 +46,7 @@ pub enum ReviewAction {
 impl ReviewChoice {
     /// The row label.
     #[must_use]
-    pub const fn label(self) -> &'static str {
+    pub(crate) const fn label(self) -> &'static str {
         match self {
             Self::Uncommitted => "Uncommitted changes",
             Self::Base => "Changes from a base branch",
@@ -56,13 +56,13 @@ impl ReviewChoice {
 
     /// Whether this choice needs the reader to type a name.
     #[must_use]
-    pub const fn needs_argument(self) -> bool {
+    pub(crate) const fn needs_argument(self) -> bool {
         matches!(self, Self::Base | Self::Commit)
     }
 
     /// The hint for the argument line.
     #[must_use]
-    pub const fn argument_label(self) -> &'static str {
+    pub(crate) const fn argument_label(self) -> &'static str {
         match self {
             Self::Base => "Base branch",
             Self::Commit => "Commit",
@@ -72,7 +72,7 @@ impl ReviewChoice {
 }
 
 /// Bounded target picker state.
-pub struct ReviewPicker {
+pub(crate) struct ReviewPicker {
     choices: Vec<ReviewChoice>,
     selected: usize,
     argument: Editor,
@@ -81,7 +81,7 @@ pub struct ReviewPicker {
 impl ReviewPicker {
     /// Starts on the safest target: the current working tree.
     #[must_use]
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             choices: vec![
                 ReviewChoice::Uncommitted,
@@ -95,12 +95,12 @@ impl ReviewPicker {
 
     /// The selected choice.
     #[must_use]
-    pub fn selected(&self) -> ReviewChoice {
+    pub(crate) fn selected(&self) -> ReviewChoice {
         self.choices[self.selected]
     }
 
     /// The exact typed target, or why it cannot be started yet.
-    pub fn target(&self) -> Result<NativeReviewTarget, String> {
+    pub(crate) fn target(&self) -> Result<NativeReviewTarget, String> {
         match self.selected() {
             ReviewChoice::Uncommitted => Ok(NativeReviewTarget::UncommittedChanges),
             ReviewChoice::Base => {
@@ -123,7 +123,7 @@ impl ReviewPicker {
     }
 
     /// Applies one key.
-    pub fn handle_key(&mut self, key: KeyEvent) -> ReviewAction {
+    pub(crate) fn handle_key(&mut self, key: KeyEvent) -> ReviewAction {
         if key.code == KeyCode::Esc {
             return ReviewAction::Cancel;
         }
@@ -164,7 +164,7 @@ impl Default for ReviewPicker {
 
 impl ReviewPicker {
     /// Overlay body lines (C1-06).
-    pub fn overlay_lines(&self) -> crate::app::overlay::LinesContent {
+    pub(crate) fn overlay_lines(&self) -> crate::app::overlay::LinesContent {
         let mut lines: Vec<Line<'static>> = Vec::new();
         let label_width = self
             .choices

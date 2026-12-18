@@ -20,7 +20,7 @@ const READER: &str = "margarita";
 
 /// The storage scope of one session for this reader.
 #[must_use]
-pub fn scope(session: &SessionKey) -> DraftScope {
+pub(crate) fn scope(session: &SessionKey) -> DraftScope {
     DraftScope::new(
         session.clone(),
         DraftOrigin::reader(READER).expect("static reader name is valid"),
@@ -38,7 +38,7 @@ fn timestamp_ms() -> i64 {
 /// An unsent draft. The revision comes from the storage worker at edit time,
 /// never from the clock, so a delayed older write is rejected as stale.
 #[must_use]
-pub fn draft_record(text: &str, revision: u64) -> DraftRecord {
+pub(crate) fn draft_record(text: &str, revision: u64) -> DraftRecord {
     DraftRecord {
         text: text.to_owned(),
         updated_ms: timestamp_ms(),
@@ -54,7 +54,7 @@ pub fn draft_record(text: &str, revision: u64) -> DraftRecord {
 /// operation comes from the prepared core command and is unique within a run;
 /// the revision is unique across restarts.
 #[must_use]
-pub fn submission_record(text: &str, revision: u64, operation: u64) -> SubmissionRecord {
+pub(crate) fn submission_record(text: &str, revision: u64, operation: u64) -> SubmissionRecord {
     SubmissionRecord {
         revision,
         operation,

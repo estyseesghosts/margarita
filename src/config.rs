@@ -26,7 +26,7 @@ const ACCENT_KEY: &str = "accent";
 
 /// The settings startup applies, plus anything healed on the way.
 #[derive(Debug, PartialEq, Eq)]
-pub struct Loaded {
+pub(crate) struct Loaded {
     pub accent: Color,
     /// Plain-language notices, one per healed or unavailable setting.
     pub notices: Vec<String>,
@@ -35,7 +35,7 @@ pub struct Loaded {
 impl Loaded {
     /// The settings when no config file can be used at all.
     #[must_use]
-    pub fn defaults() -> Self {
+    pub(crate) fn defaults() -> Self {
         Self {
             accent: theme::DEFAULT_ACCENT,
             notices: Vec::new(),
@@ -47,7 +47,7 @@ impl Loaded {
 /// `~/.config/margarita/config.json`, the same rule amaretto uses for its own
 /// directory. `None` when neither variable gives a usable base.
 #[must_use]
-pub fn config_file() -> Option<PathBuf> {
+pub(crate) fn config_file() -> Option<PathBuf> {
     config_file_from(|name| std::env::var(name).ok().filter(|value| !value.is_empty()))
 }
 
@@ -61,7 +61,7 @@ fn config_file_from(get: impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
 
 /// Loads and heals the config at `path`, rewriting it in canonical form.
 #[must_use]
-pub fn load(path: &Path) -> Loaded {
+pub(crate) fn load(path: &Path) -> Loaded {
     load_at(path, now_ms())
 }
 
@@ -199,7 +199,8 @@ fn write_atomic(path: &Path, contents: &[u8]) -> io::Result<()> {
         .and_then(|name| name.to_str())
         .unwrap_or(FILE_NAME);
     let temp = dir.join(format!(".{name}.tmp-{}", std::process::id()));
-    let _ = fs::remove_file(&temp);
+    // A temp file left by an earlier crash may not exist; removing it is best-effort.
+    drop(fs::remove_file(&temp));
     let result = (|| {
         let mut file = private_options().write(true).create_new(true).open(&temp)?;
         file.write_all(contents)?;
@@ -207,7 +208,8 @@ fn write_atomic(path: &Path, contents: &[u8]) -> io::Result<()> {
         fs::rename(&temp, path)
     })();
     if result.is_err() {
-        let _ = fs::remove_file(&temp);
+        // Remove the temp file so a failed write leaves nothing behind; the write error is returned.
+        drop(fs::remove_file(&temp));
     }
     result
 }
@@ -233,7 +235,6 @@ fn set_private_dir(_dir: &Path) -> io::Result<()> {
 }
 
 fn private_options() -> fs::OpenOptions {
-    #[allow(unused_mut)]
     let mut options = fs::OpenOptions::new();
     #[cfg(unix)]
     {

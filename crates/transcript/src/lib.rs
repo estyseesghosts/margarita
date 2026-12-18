@@ -7,287 +7,42 @@ mod markdown;
 mod paint;
 mod scroll;
 mod search;
+pub use search::Direction;
 mod selection;
 #[cfg(test)]
 mod test_support;
 mod text;
 mod view_model;
 
-use std::collections::BTreeMap;
-use std::collections::BTreeSet;
-use std::collections::HashMap;
-use std::sync::Arc;
-
-use cache::LayoutCache;
 #[cfg(test)]
 use cache::LayoutCacheKey;
-use std::time::Duration;
-use std::time::Instant;
 use text::clip;
 use text::display_width;
 use text::fit_spans;
 use text::grapheme_width;
 use text::sanitize;
 
-use identity::SessionKey;
-use presentation::PresentationId;
-use presentation::TranscriptState;
-use projection::ItemStatus;
-use projection::TranscriptItem;
-use projection::TranscriptItemId;
-use projection::TranscriptRows;
-use ratatui::layout::Rect;
-use ratatui::style::Color;
-use ratatui::text::Line;
-use ratatui::text::Span;
-use runtime::LiveState;
-
-#[derive(Clone, Debug, PartialEq)]
-struct Anchor {
-    id: PresentationId,
-    source: Option<TranscriptItemId>,
-    byte_offset: usize,
-}
-
-#[derive(Clone, Debug)]
-struct LayoutLine {
-    spans: Vec<Span<'static>>,
-    start: usize,
-    /// What a click on this painted line discloses, if anything.
-    hit: Option<Hit>,
-    /// A span whose text or colour depends on the clock. Layout leaves it
-    /// as a placeholder so the cached line stays time-free; paint fills it.
-    live: Option<LiveSlot>,
-}
-
-/// The clock-dependent part of a laid-out line, filled in at paint.
-#[derive(Clone, Debug, PartialEq)]
-enum LiveSlot {
-    /// The status dot, always span 0: colour pulses while the status is
-    /// running, or has no status yet.
-    Dot(ItemStatus),
-    /// The elapsed label, always the last span: its text is the time since
-    /// the call was first seen running.
-    Elapsed(TranscriptItemId),
-}
-
-/// Where the viewport top sits after the reader scrolls away from the
-/// tail: the presentation row, the canonical part it came from, and the
-/// line offset inside the row.
-///
-/// Only available with the `test-support` feature, which the replay
-/// harness in the margarita package enables. Production builds do not
-/// carry it.
+mod transcript_view;
+#[cfg(test)]
+use cache::LayoutCache;
+use transcript_view::Anchor;
+use transcript_view::BackgroundNotice;
+pub use transcript_view::FocusStep;
+use transcript_view::FocusTarget;
+use transcript_view::FramePlan;
+use transcript_view::Hit;
+use transcript_view::LayoutLine;
+use transcript_view::LiveCache;
+use transcript_view::LiveSlot;
+use transcript_view::NoticeOutcome;
+use transcript_view::PaintedLine;
 #[cfg(feature = "test-support")]
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ScrollPosition {
-    /// Presentation row at the viewport top.
-    pub row: PresentationId,
-    /// Canonical part the row was built from, when it names one.
-    pub part: Option<TranscriptItemId>,
-    /// Byte offset of the first visible line inside the row.
-    pub line_offset: usize,
-}
-
-/// Direction of a Ctrl+Up/Down selection move.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum FocusStep {
-    /// Toward older items.
-    Previous,
-    /// Toward newer items.
-    Next,
-}
-
-/// One keyboard-reachable disclosure target and where it is laid out.
-#[derive(Clone, Debug)]
-struct FocusTarget {
-    hit: Hit,
-    row: usize,
-    start: usize,
-}
-
-/// A clickable disclosure target recorded per painted line.
-#[derive(Clone, Debug, Eq, PartialEq)]
-enum Hit {
-    /// A folded group, keyed by its first call.
-    Group(TranscriptItemId),
-    /// One call inside a group or a standalone tool block.
-    Tool(TranscriptItemId),
-    /// A whole presentation row whose expansion core owns (shells).
-    Row(PresentationId),
-}
-
-/// A hint about a long-running shell is meaningless before it has had time to
-/// run; the reference threshold is two seconds (C2-09).
-const BACKGROUND_HINT_AFTER: Duration = Duration::from_secs(2);
-/// Reference compact budget caps a nested-child page at ten calls.
-const CHILD_PAGE_SIZE: usize = 10;
-/// `accentLight` in the reference theme: the shine's peak, paired with the
-/// configured accent for the throbber's per-grapheme shimmer.
-const ACCENT_LIGHT: Color = margarita_ui::theme::ACCENT_LIGHT;
-
-/// Stable prefix of a streaming assistant message, reused across deltas
-/// so per-delta work stays flat as the message grows.
-#[derive(Debug)]
-struct StreamPrefix {
-    id: PresentationId,
-    width: u16,
-    detailed: bool,
-    prefix_len: usize,
-    prefix_hash: u64,
-    /// Byte length of the rendered prefix text the cached lines'
-    /// `start` offsets index into. The tail is rebased by this, not by
-    /// the source-byte split, so starts stay monotonic when Markdown
-    /// rendering expands or shrinks the prefix (table borders, quotes).
-    rendered_len: usize,
-    /// True for a blank-line (paragraph) split; false for the
-    /// word-boundary fallback split of a single-paragraph stream.
-    /// The two seam shapes render differently, so a cached prefix is
-    /// only reused or extended by a split of the same kind.
-    paragraph: bool,
-    lines: Arc<[LayoutLine]>,
-}
-
-/// Rendered live lines for one `LiveState` Arc at one width. Spinner
-/// wakeups repaint frames without a new live state; the cache makes
-/// those repaints reuse these lines instead of re-wrapping the stream.
-/// `complete` records that the lines hold everything the source had,
-/// so a taller viewport may reuse them; an incomplete entry is only
-/// reused when it already holds at least the wanted rows.
-#[derive(Debug)]
-struct LiveCache {
-    state: Arc<LiveState>,
-    width: u16,
-    complete: bool,
-    lines: Arc<[Line<'static>]>,
-}
-
-type StickyCacheKey = (PresentationId, usize, usize, usize, u64);
-
-/// One transcript line the frame paints, with its focus treatment decided.
-struct PaintedLine {
-    y: u16,
-    row_index: usize,
-    line: LayoutLine,
-    focused: bool,
-}
-
-/// Everything one frame paints. The layout steps build it with `&mut self`
-/// and `paint` only reads it.
-#[derive(Default)]
-struct FramePlan {
-    header: Vec<(u16, Line<'static>)>,
-    rows: Vec<PaintedLine>,
-    live: Vec<(u16, Line<'static>)>,
-    activity_y: Option<u16>,
-    sticky: Option<PaintedLine>,
-}
-
-/// Semantic transcript state plus a terminal-local reading position.
-#[derive(Debug)]
-pub struct TranscriptView {
-    state: TranscriptState,
-    items: TranscriptRows,
-    /// Canonical items keyed by stable identity, rebuilt with each snapshot so
-    /// hit testing and styling are bounded lookups, not a reverse scan of all
-    /// loaded history for every visible row on every frame.
-    source_index: HashMap<TranscriptItemId, Arc<TranscriptItem>>,
-    session: Option<SessionKey>,
-    anchor: Option<Anchor>,
-    follow_tail: bool,
-    /// The session header painted above the first row (`WelcomePanel`).
-    header: Arc<[Line<'static>]>,
-    /// Message-row total maintained in apply, so the new-message pill is
-    /// an O(1) read instead of a full-history scan on every frame.
-    message_total: usize,
-    /// Bumped on every applied snapshot; part of the sticky-prompt cache key.
-    snapshot_rev: u64,
-    /// Cached sticky-prompt row keyed by anchor identity, reading position
-    /// and snapshot revision.
-    sticky_cache: Option<(StickyCacheKey, Option<usize>)>,
-    /// How many header lines are scrolled into view above row 0.
-    header_shown: usize,
-    /// Message-row count when the reader left the live tail.
-    messages_when_left: Option<usize>,
-    /// Where the `↓ N new` pill was painted, for clicks.
-    pill: Option<Rect>,
-    detailed: bool,
-    older_available: bool,
-    /// Screen row to presentation row, recorded during the last paint so a
-    /// click can disclose exactly the group the user sees.
-    line_hits: Vec<(u16, Hit)>,
-    /// The keyboard-selected disclosure target (`focusedGroup`).
-    focused: Option<Hit>,
-    /// Groups opened by the user, keyed by their first call (`group:<id>`).
-    expanded_groups: BTreeSet<TranscriptItemId>,
-    /// Calls opened by the user (`tool:<id>`).
-    expanded_tools: BTreeSet<TranscriptItemId>,
-    /// Start of the current live shell call. Marginalia about backgrounding is
-    /// meaningless before the call has had time to run (TS uses ten seconds).
-    running_since: Option<(PresentationId, Instant)>,
-    /// First-seen Running time per tool child (C2-09 shell tails).
-    running_seen: HashMap<TranscriptItemId, Instant>,
-    /// Retained shell sizes by shell id, for the shell entry status line.
-    shell_sizes: HashMap<String, u64>,
-    /// Selected nested-child page per folded group, keyed by the group's
-    /// first call so each group pages independently of its row-mates.
-    /// Entries for groups that shrink or vanish are not pruned
-    /// incrementally: `blocks::displayed_child_page` clamps the selection
-    /// to the current page count both when painting and when paging, so a
-    /// stale entry can land on the last page but never out of range, and
-    /// the map is cleared whole on session change and reset.
-    child_pages: BTreeMap<TranscriptItemId, usize>,
-    /// Running-turn label owned by the live turn and painted as a transcript
-    /// row. It is never a notice and never reserves composer space.
-    activity: Option<margarita_ui::throbber::Facts>,
-    /// Ephemeral live state of the in-flight turn, painted after the
-    /// canonical tail. Never transcript rows: cleared when the turn ends.
-    live: Option<Arc<LiveState>>,
-    live_cache: Option<LiveCache>,
-    reduced_motion: bool,
-    layout_cache: LayoutCache,
-    stream_prefix: Option<StreamPrefix>,
-}
-
-impl Default for TranscriptView {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-/// Display facts for a background-agent completion notice, read from the
-/// typed `item.background` payload only. The prose body is never scanned
-/// for a name or an outcome.
-struct BackgroundNotice<'a> {
-    name: Option<&'a str>,
-    outcome: NoticeOutcome,
-}
-
-/// How a notice paints. `Unclassified` covers an outcome the adapter could
-/// not place and a marked row without a typed payload; it paints as a dim
-/// finished notice, never as a success.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum NoticeOutcome {
-    Succeeded,
-    Failed,
-    Running,
-    Unclassified,
-}
-
-impl NoticeOutcome {
-    /// Failed notices paint a red bullet and white prose.
-    fn is_failed(self) -> bool {
-        self == Self::Failed
-    }
-
-    /// Running is a progress report, so it is not finished.
-    fn is_finished(self) -> bool {
-        self != Self::Running
-    }
-}
-
-impl TranscriptView {}
-
+pub use transcript_view::ScrollPosition;
+use transcript_view::StreamPrefix;
+pub use transcript_view::TranscriptView;
+use transcript_view::ACCENT_LIGHT;
+use transcript_view::BACKGROUND_HINT_AFTER;
+use transcript_view::CHILD_PAGE_SIZE;
 #[cfg(test)]
 mod tests {
     use identity::BindingRevision;
@@ -400,7 +155,7 @@ mod tests {
         let active = conversation_items(key, vec![item("a", "alpha"), item("b", "bravo")]);
         let published = active.items.clone();
         let mut view = TranscriptView::new();
-        view.apply(Some(&active), false, &[]);
+        view.apply(Some(&active), presentation::CallDetail::Grouped, &[]);
         assert!(
             view.items.same(&published),
             "a snapshot must be cloned as one row revision, not flattened and rebuilt"
@@ -515,7 +270,7 @@ mod tests {
             ],
         );
         let full = conversation_items(key, vec![tree]);
-        view.apply(Some(&full), false, &[]);
+        view.apply(Some(&full), presentation::CallDetail::Grouped, &[]);
         let text = rendered(&view.row_lines(0, 80));
         assert!(text.contains("3 agents finished · 1 failed"), "{text}");
     }
@@ -544,7 +299,7 @@ mod tests {
             .collect();
         let group = group_item("group-many", vec![edit]);
         let full = conversation_items(key, vec![group]);
-        view.apply(Some(&full), false, &[]);
+        view.apply(Some(&full), presentation::CallDetail::Grouped, &[]);
         let text = rendered(&view.row_lines(0, 80));
         let titles: Vec<&str> = text
             .lines()
@@ -603,7 +358,7 @@ mod tests {
             ],
         );
         let full = conversation_items(key, vec![group]);
-        view.apply(Some(&full), false, &[]);
+        view.apply(Some(&full), presentation::CallDetail::Grouped, &[]);
         let text = rendered(&view.row_lines(0, 80));
         let expected = [
             "",
@@ -649,7 +404,7 @@ mod tests {
 line two"
             .to_owned();
         let full = conversation_items(key, vec![group_item("group", vec![read])]);
-        view.apply(Some(&full), true, &[]);
+        view.apply(Some(&full), presentation::CallDetail::Itemized, &[]);
         let text = rendered(&view.row_lines(0, 80));
         assert!(
             text.contains(
@@ -674,7 +429,7 @@ line two"
             );
         let shell = shell_item("shell", "cargo test", &body, ItemStatus::Completed);
         let full = conversation_items(key, vec![shell]);
-        view.apply(Some(&full), false, &[]);
+        view.apply(Some(&full), presentation::CallDetail::Grouped, &[]);
         let text = rendered(&view.row_lines(0, 80));
         assert!(
             text.contains(
@@ -703,7 +458,7 @@ line two"
             .join("\n");
         let shell = shell_item("shell", "cargo test", &body, ItemStatus::Completed);
         let full = conversation_items(key, vec![shell]);
-        view.apply(Some(&full), true, &[]);
+        view.apply(Some(&full), presentation::CallDetail::Itemized, &[]);
         let text = rendered(&view.row_lines(0, 80));
         assert!(
             text.contains("line 01"),
@@ -732,7 +487,7 @@ line two"
             vec![child("read-a", "Read a.rs", ItemStatus::Completed)],
         );
         let full = conversation_items(key, vec![group]);
-        view.apply(Some(&full), false, &[]);
+        view.apply(Some(&full), presentation::CallDetail::Grouped, &[]);
         let mut terminal = Terminal::new(TestBackend::new(40, 6)).expect("terminal");
         terminal
             .draw(|frame| view.render(frame, ratatui::layout::Rect::new(0, 0, 40, 6)))
@@ -754,7 +509,7 @@ line two"
         std::sync::Arc::get_mut(&mut user).expect("fresh item").kind = ItemKind::UserText;
         items.push(user);
         let full = conversation_items(key, items);
-        view.apply(Some(&full), false, &[]);
+        view.apply(Some(&full), presentation::CallDetail::Grouped, &[]);
         // Paint once so the index is populated before the first row_style,
         // as the render path guarantees.
         let mut terminal = Terminal::new(TestBackend::new(120, 36)).expect("terminal");
@@ -778,7 +533,7 @@ line two"
         let key = session("ses_a");
         let mut view = TranscriptView::new();
         let full = conversation_items(key.clone(), vec![item("a1", "one"), item("a2", "two")]);
-        view.apply(Some(&full), false, &[]);
+        view.apply(Some(&full), presentation::CallDetail::Grouped, &[]);
         assert_eq!(
             view.source_index.len(),
             2,
@@ -789,7 +544,7 @@ line two"
             .contains_key(&TranscriptItemId::from_encoded("a1")));
 
         let shorter = conversation_items(key, vec![item("a1", "one")]);
-        view.apply(Some(&shorter), false, &[]);
+        view.apply(Some(&shorter), presentation::CallDetail::Grouped, &[]);
         assert_eq!(
             view.source_index.len(),
             1,
@@ -971,7 +726,7 @@ line two"
         let key = session("ses_a");
         let mut view = TranscriptView::new();
         let full = conversation_items(key, vec![item("a1", "committed")]);
-        view.apply(Some(&full), false, &[]);
+        view.apply(Some(&full), presentation::CallDetail::Grouped, &[]);
         let rows_before = view.state.ids().len();
         view.set_live(Some(live_state(vec![live_answer("streaming words")])));
         let mut terminal = Terminal::new(TestBackend::new(80, 10)).expect("test backend");
@@ -1042,7 +797,7 @@ line two"
         let key = session("ses_a");
         let mut view = TranscriptView::new();
         let full = conversation_items(key, vec![item("a1", "committed")]);
-        view.apply(Some(&full), false, &[]);
+        view.apply(Some(&full), presentation::CallDetail::Grouped, &[]);
         view.set_live(Some(live_state(vec![live_answer("streaming words")])));
         let mut terminal = Terminal::new(TestBackend::new(80, 10)).expect("test backend");
         let paint = |view: &mut TranscriptView, terminal: &mut Terminal<TestBackend>| {
@@ -1093,7 +848,7 @@ line two"
         let key = session("ses_m7");
         let mut view = TranscriptView::new();
         let full = conversation_items(key, vec![item("a1", "latest output")]);
-        view.apply(Some(&full), false, &[]);
+        view.apply(Some(&full), presentation::CallDetail::Grouped, &[]);
         let cases = [
             (
                 "Compacting the context…",
@@ -1161,7 +916,7 @@ line two"
         let key = session("ses_a");
         let mut view = TranscriptView::new();
         let full = conversation_items(key, vec![item("a1", "latest output")]);
-        view.apply(Some(&full), false, &[]);
+        view.apply(Some(&full), presentation::CallDetail::Grouped, &[]);
         let start = margarita_ui::throbber::now_ms().saturating_sub(3_000);
         view.set_activity(Some(margarita_ui::throbber::Facts {
             phase: margarita_ui::throbber::Phase::Running,
@@ -1206,7 +961,7 @@ line two"
             item("a3", "latest answer"),
         ];
         let full = conversation_items(key, rows);
-        view.apply(Some(&full), false, &[]);
+        view.apply(Some(&full), presentation::CallDetail::Grouped, &[]);
         let start = margarita_ui::throbber::now_ms().saturating_sub(13 * 60_000 + 3_000);
         view.set_activity(Some(margarita_ui::throbber::Facts {
             phase: margarita_ui::throbber::Phase::Running,
@@ -1282,7 +1037,7 @@ line two"
         }
         let full = conversation_items(key, items);
         let mut view = TranscriptView::new();
-        view.apply(Some(&full), false, &[]);
+        view.apply(Some(&full), presentation::CallDetail::Grouped, &[]);
         let mut terminal = Terminal::new(TestBackend::new(40, 8)).expect("terminal");
         let top = |terminal: &Terminal<TestBackend>| -> String {
             let buffer = terminal.backend().buffer();
@@ -1329,7 +1084,7 @@ line two"
             .collect();
         let full = conversation(key, &borrowed);
         let mut view = TranscriptView::new();
-        view.apply(Some(&full), false, &[]);
+        view.apply(Some(&full), presentation::CallDetail::Grouped, &[]);
         let mut terminal = Terminal::new(TestBackend::new(40, 6)).expect("terminal");
         terminal
             .draw(|frame| view.render(frame, frame.area()))
@@ -1360,7 +1115,11 @@ line two"
             .map(|(id, body)| (id.as_str(), body.as_str()))
             .collect();
         let mut view = TranscriptView::new();
-        view.apply(Some(&conversation(key, &borrowed)), true, &[]);
+        view.apply(
+            Some(&conversation(key, &borrowed)),
+            presentation::CallDetail::Itemized,
+            &[],
+        );
         let mut terminal = Terminal::new(TestBackend::new(40, 6)).expect("terminal");
         let mut screen = |view: &mut TranscriptView| {
             terminal
@@ -1407,7 +1166,7 @@ line two"
             .collect();
         let full = conversation(key.clone(), &borrowed);
         let mut view = TranscriptView::new();
-        view.apply(Some(&full), false, &[]);
+        view.apply(Some(&full), presentation::CallDetail::Grouped, &[]);
         view.set_header(Arc::from(vec![
             ratatui::text::Line::from("HEADER A"),
             ratatui::text::Line::from("HEADER B"),
@@ -1440,7 +1199,11 @@ line two"
         let mut more = borrowed.clone();
         more.push(("r12", "reply 12"));
         more.push(("r13", "reply 13"));
-        view.apply(Some(&conversation(key, &more)), false, &[]);
+        view.apply(
+            Some(&conversation(key, &more)),
+            presentation::CallDetail::Grouped,
+            &[],
+        );
         let reading = screen(&mut terminal, &mut view);
         // The pill overlays only the middle of the row, not the whole row.
         assert!(
@@ -1471,7 +1234,7 @@ line two"
             ],
         );
         let mut view = TranscriptView::new();
-        view.apply(Some(&base), false, &[]);
+        view.apply(Some(&base), presentation::CallDetail::Grouped, &[]);
         let mut terminal = Terminal::new(TestBackend::new(80, 6)).expect("terminal");
         let bottom = |terminal: &mut Terminal<TestBackend>, view: &mut TranscriptView| {
             terminal
@@ -1496,7 +1259,11 @@ line two"
             "g0",
             vec![child("c0", "Read a.rs", ItemStatus::Completed)],
         ));
-        view.apply(Some(&conversation_items(key.clone(), items)), false, &[]);
+        view.apply(
+            Some(&conversation_items(key.clone(), items)),
+            presentation::CallDetail::Grouped,
+            &[],
+        );
         view.scroll(2, 80, 6);
         assert!(
             bottom(&mut terminal, &mut view).contains("Jump to bottom (ctrl+End) ↓"),
@@ -1516,7 +1283,11 @@ line two"
             "g1",
             vec![child("c1", "Shell make", ItemStatus::Completed)],
         ));
-        view.apply(Some(&conversation_items(key.clone(), items2)), false, &[]);
+        view.apply(
+            Some(&conversation_items(key.clone(), items2)),
+            presentation::CallDetail::Grouped,
+            &[],
+        );
         let after_tool = bottom(&mut terminal, &mut view);
         assert!(
             after_tool.contains("Jump to bottom"),
@@ -1537,7 +1308,11 @@ line two"
         ));
         items3.push(item("a1", "next answer"));
         items3.push(item("a2", "another answer"));
-        view.apply(Some(&conversation_items(key, items3)), false, &[]);
+        view.apply(
+            Some(&conversation_items(key, items3)),
+            presentation::CallDetail::Grouped,
+            &[],
+        );
         assert!(bottom(&mut terminal, &mut view).contains("2 new messages (ctrl+End) ↓"));
         view.jump_to_tail();
         assert!(!bottom(&mut terminal, &mut view).contains("new messages"));
@@ -1555,7 +1330,7 @@ line two"
         );
         let full = conversation_items(key, vec![group]);
         let mut view = TranscriptView::new();
-        view.apply(Some(&full), false, &[]);
+        view.apply(Some(&full), presentation::CallDetail::Grouped, &[]);
         let mut terminal = Terminal::new(TestBackend::new(40, 6)).expect("terminal");
         let draw = |terminal: &mut Terminal<TestBackend>, view: &mut TranscriptView| {
             terminal
@@ -1594,7 +1369,7 @@ line two"
         let mut view = TranscriptView::new();
         let shell = shell_item("shell", "cargo test", "first", ItemStatus::Running);
         let full = conversation_items(key, vec![shell]);
-        view.apply(Some(&full), false, &[]);
+        view.apply(Some(&full), presentation::CallDetail::Grouped, &[]);
         let id = view.state.ids()[0].clone();
         view.running_since = Some((id, Instant::now()));
         assert!(!view.background_hint());
@@ -1622,17 +1397,20 @@ line two"
             key.clone(),
             &[("a", "alpha"), ("b", "bravo"), ("c", "charlie")],
         );
-        view.apply(Some(&full), false, &[]);
+        view.apply(Some(&full), presentation::CallDetail::Grouped, &[]);
         view.scroll(1, 80, 8);
         assert!(!view.follows_tail());
         let anchor = view.anchor.clone();
 
-        assert_eq!(view.apply(None, false, &[]), presentation::ListPlan::None);
+        assert_eq!(
+            view.apply(None, presentation::CallDetail::Grouped, &[]),
+            presentation::ListPlan::None
+        );
         assert_eq!(view.anchor, anchor);
         assert!(!view.follows_tail());
 
         let other = conversation(session("ses_b"), &[("x", "xray")]);
-        view.apply(Some(&other), false, &[]);
+        view.apply(Some(&other), presentation::CallDetail::Grouped, &[]);
         assert_eq!(view.anchor, anchor);
         assert!(!view.follows_tail());
     }
@@ -1650,7 +1428,7 @@ line two"
                 ("f", "foxtrot"),
             ],
         );
-        view.apply(Some(&tail), false, &[]);
+        view.apply(Some(&tail), presentation::CallDetail::Grouped, &[]);
         view.scroll(2, 40, 4);
         assert!(!view.follows_tail());
         let anchored = view
@@ -1669,7 +1447,7 @@ line two"
                 ("f", "foxtrot"),
             ],
         );
-        view.apply(Some(&full), false, &[]);
+        view.apply(Some(&full), presentation::CallDetail::Grouped, &[]);
         assert!(
             !view.follows_tail(),
             "older history must not jump the reader to the tail"
@@ -1691,12 +1469,12 @@ line two"
             key.clone(),
             &[("a", "alpha"), ("b", "bravo"), ("c", "charlie")],
         );
-        view.apply(Some(&full), false, &[]);
+        view.apply(Some(&full), presentation::CallDetail::Grouped, &[]);
         view.scroll(1, 80, 8);
         assert!(!view.follows_tail());
 
         let trimmed = conversation(key, &[("a", "alpha"), ("c", "charlie")]);
-        view.apply(Some(&trimmed), false, &[]);
+        view.apply(Some(&trimmed), presentation::CallDetail::Grouped, &[]);
         assert!(
             !view.follows_tail(),
             "losing a row must never jump the reader to the tail"
@@ -1718,12 +1496,12 @@ line two"
                 ("e", "echo"),
             ],
         );
-        view.apply(Some(&full), false, &[]);
+        view.apply(Some(&full), presentation::CallDetail::Grouped, &[]);
         view.anchor = view.anchor_at(3);
         view.anchor.as_mut().expect("anchored").byte_offset = 4;
 
         let replaced = conversation(key, &[("x", "xray"), ("y", "yankee")]);
-        view.apply(Some(&replaced), false, &[]);
+        view.apply(Some(&replaced), presentation::CallDetail::Grouped, &[]);
 
         let anchor = view.anchor.clone().expect("still reading history");
         assert_eq!(
@@ -1739,7 +1517,7 @@ line two"
         let mut view = TranscriptView::new();
         view.apply(
             Some(&conversation(session("ses_a"), &[("a", "alpha")])),
-            false,
+            presentation::CallDetail::Grouped,
             &[],
         );
         let id = view.state.ids()[0].clone();
@@ -1781,7 +1559,7 @@ line two"
         let full = conversation_items(key, vec![group_item("g", vec![shell_child])]);
         let mut view = TranscriptView::new();
 
-        view.apply(Some(&full), false, &[]);
+        view.apply(Some(&full), presentation::CallDetail::Grouped, &[]);
 
         let row = view.state.ids()[0].clone();
         assert_eq!(
@@ -1801,7 +1579,7 @@ line two"
         let mut view = TranscriptView::new();
         view.apply(
             Some(&conversation_items(key.clone(), items.clone())),
-            false,
+            presentation::CallDetail::Grouped,
             &[],
         );
         view.scroll(2, 80, 6);
@@ -1809,7 +1587,11 @@ line two"
         // The reader leaves the tail; two replies arrive before any frame.
         items.push(item("r12", "reply 12"));
         items.push(item("r13", "reply 13"));
-        view.apply(Some(&conversation_items(key, items)), false, &[]);
+        view.apply(
+            Some(&conversation_items(key, items)),
+            presentation::CallDetail::Grouped,
+            &[],
+        );
 
         let mut terminal = Terminal::new(TestBackend::new(80, 6)).expect("terminal");
         terminal
@@ -1832,7 +1614,10 @@ line two"
             .collect::<Vec<_>>()
             .join("\n\n");
         assert!(body.len() > 2048, "fixture exercises the prefix cache");
-        #[allow(unused_assignments)]
+        #[expect(
+            unused_assignments,
+            reason = "the initial None is overwritten inside the loop before any read of incremental"
+        )]
         let mut incremental: Option<Arc<[LayoutLine]>> = None;
         let mut step = 0usize;
         while step < body.len() {
@@ -1842,8 +1627,8 @@ line two"
             // bumps it per delta, which is what invalidates the cache.
             Arc::get_mut(&mut streamed).expect("fresh item").content_rev = step as u64 + 1;
             let full = conversation_items(key.clone(), vec![streamed]);
-            view.apply(Some(&full), false, &[]);
-            let _ = view.row_lines(0, 80);
+            view.apply(Some(&full), presentation::CallDetail::Grouped, &[]);
+            drop(view.row_lines(0, 80));
             step += 100;
         }
         let mut streamed_item = item("stream", &body);
@@ -1851,11 +1636,11 @@ line two"
             .expect("fresh item")
             .content_rev = u64::MAX;
         let full = conversation_items(key.clone(), vec![streamed_item]);
-        view.apply(Some(&full), false, &[]);
+        view.apply(Some(&full), presentation::CallDetail::Grouped, &[]);
         incremental = Some(view.row_lines(0, 80));
         let mut fresh = TranscriptView::new();
         let full = conversation(key, &[("stream", &body)]);
-        fresh.apply(Some(&full), false, &[]);
+        fresh.apply(Some(&full), presentation::CallDetail::Grouped, &[]);
         let once = fresh.row_lines(0, 80);
         // Full span text, styles and start offsets, not joined text
         // alone: a seam that drifted in style or offset must fail here,
@@ -1899,8 +1684,8 @@ line two"
             let mut streamed = item("stream", partial);
             Arc::get_mut(&mut streamed).expect("fresh item").content_rev = step as u64 + 1;
             let full = conversation_items(key.clone(), vec![streamed]);
-            view.apply(Some(&full), false, &[]);
-            let _ = view.row_lines(0, 80);
+            view.apply(Some(&full), presentation::CallDetail::Grouped, &[]);
+            drop(view.row_lines(0, 80));
             step += 100;
         }
         assert!(
@@ -1912,8 +1697,8 @@ line two"
         let mut streamed = item("stream", partial);
         Arc::get_mut(&mut streamed).expect("fresh item").content_rev = step as u64 + 1;
         let full = conversation_items(key.clone(), vec![streamed]);
-        view.apply(Some(&full), false, &[]);
-        let _ = view.row_lines(0, 80);
+        view.apply(Some(&full), presentation::CallDetail::Grouped, &[]);
+        drop(view.row_lines(0, 80));
         let rendered = super::markdown::rendered_source_bytes();
         assert!(
             rendered < 4096,
@@ -1975,13 +1760,13 @@ line two"
             let mut streamed = item("stream", partial);
             Arc::get_mut(&mut streamed).expect("fresh item").content_rev = step as u64 + 1;
             let full = conversation_items(key.clone(), vec![streamed]);
-            view.apply(Some(&full), false, &[]);
+            view.apply(Some(&full), presentation::CallDetail::Grouped, &[]);
             if step >= measure_at && measured.is_none() {
                 super::markdown::reset_rendered_source_bytes();
-                let _ = view.row_lines(0, 80);
+                drop(view.row_lines(0, 80));
                 measured = Some(super::markdown::rendered_source_bytes());
             } else {
-                let _ = view.row_lines(0, 80);
+                drop(view.row_lines(0, 80));
             }
             step += 100;
         }
@@ -2007,7 +1792,7 @@ line two"
             .expect("fresh item")
             .content_rev = u64::MAX - 1;
         let full = conversation_items(key, vec![final_item]);
-        view.apply(Some(&full), false, &[]);
+        view.apply(Some(&full), presentation::CallDetail::Grouped, &[]);
         let lines = view.row_lines(0, 80);
         assert_eq!(
             line_facts(&lines),
@@ -2026,7 +1811,7 @@ line two"
         assert!(body.len() > 16_384, "fixture past the old per-row gate");
         let conv = conversation_items(key, vec![item("a0", &body)]);
         let mut view = TranscriptView::new();
-        view.apply(Some(&conv), false, &[]);
+        view.apply(Some(&conv), presentation::CallDetail::Grouped, &[]);
         let first = view.row_lines(0, 80);
         assert!(!first.is_empty());
         assert!(
@@ -2048,7 +1833,7 @@ line two"
         let group = group_item("g0", vec![running]);
         let conv = conversation_items(key, vec![group]);
         let mut view = TranscriptView::new();
-        view.apply(Some(&conv), false, &[]);
+        view.apply(Some(&conv), presentation::CallDetail::Grouped, &[]);
         let mut terminal = Terminal::new(TestBackend::new(80, 8)).expect("test backend");
         terminal
             .draw(|frame| view.render(frame, frame.area()))
@@ -2070,11 +1855,26 @@ line two"
 
         use super::paint::dot_color;
 
-        assert_eq!(dot_color(ItemStatus::Running, false, 0), theme::DIM);
-        assert_eq!(dot_color(ItemStatus::Running, false, 600), theme::TEXT);
-        assert_eq!(dot_color(ItemStatus::Running, false, 1200), theme::DIM);
-        assert_eq!(dot_color(ItemStatus::Running, true, 600), theme::DIM);
-        assert_eq!(dot_color(ItemStatus::Failed, false, 600), theme::ERROR);
+        assert_eq!(
+            dot_color(ItemStatus::Running, crate::paint::DotPulse::Pulsing, 0),
+            theme::DIM
+        );
+        assert_eq!(
+            dot_color(ItemStatus::Running, crate::paint::DotPulse::Pulsing, 600),
+            theme::TEXT
+        );
+        assert_eq!(
+            dot_color(ItemStatus::Running, crate::paint::DotPulse::Pulsing, 1200),
+            theme::DIM
+        );
+        assert_eq!(
+            dot_color(ItemStatus::Running, crate::paint::DotPulse::Steady, 600),
+            theme::DIM
+        );
+        assert_eq!(
+            dot_color(ItemStatus::Failed, crate::paint::DotPulse::Pulsing, 600),
+            theme::ERROR
+        );
     }
 
     #[test]
@@ -2085,7 +1885,7 @@ line two"
         shell_child.kind = harness_api::ToolKind::Shell;
         let full = conversation_items(key, vec![group_item("g", vec![shell_child])]);
         let mut view = TranscriptView::new();
-        view.apply(Some(&full), false, &[]);
+        view.apply(Some(&full), presentation::CallDetail::Grouped, &[]);
         let id = TranscriptItemId::from_encoded("sh1");
         let mut terminal = Terminal::new(TestBackend::new(80, 10)).expect("test backend");
         let paint = |view: &mut TranscriptView, terminal: &mut Terminal<TestBackend>| -> String {
@@ -2122,12 +1922,12 @@ line two"
         let key = session("ses_a");
         let mut view = TranscriptView::new();
         let full = conversation(key, &[("a", "alpha"), ("b", "bravo")]);
-        view.apply(Some(&full), false, &[]);
+        view.apply(Some(&full), presentation::CallDetail::Grouped, &[]);
         let compact = view.row_lines(0, 80);
         assert_eq!(compact.len(), 2, "one blank row precedes every block");
         assert!(view.row_lines(0, 3).len() > 2, "a narrow width rewraps");
 
-        view.apply(Some(&full), true, &[]);
+        view.apply(Some(&full), presentation::CallDetail::Itemized, &[]);
         let detailed = view.row_lines(0, 80);
         assert_eq!(detailed.len(), 2, "Detailed keeps the same block spacing");
     }
@@ -2140,7 +1940,7 @@ line two"
             .collect();
         let conversation = conversation_items(key, items);
         let mut view = TranscriptView::new();
-        view.apply(Some(&conversation), false, &[]);
+        view.apply(Some(&conversation), presentation::CallDetail::Grouped, &[]);
         assert_eq!(view.state.ids().len(), 10_000);
 
         // Measuring a long window fills the cache only up to its bound.
@@ -2151,7 +1951,7 @@ line two"
         assert!(!view.layout_cache.map.is_empty());
         let cached = view.layout_cache.map.len();
         for index in 0..1_000 {
-            let _ = view.row_lines(index, 80);
+            drop(view.row_lines(index, 80));
         }
         assert_eq!(
             view.layout_cache.map.len(),
@@ -2193,7 +1993,7 @@ line two"
         }
         let mut view = TranscriptView::new();
         let conv = conversation_items(key.clone(), vec![marker_item]);
-        view.apply(Some(&conv), true, &[]);
+        view.apply(Some(&conv), presentation::CallDetail::Itemized, &[]);
         let lines = view.row_lines(0, 80);
         let text = rendered(&lines);
         assert!(
@@ -2211,7 +2011,7 @@ line two"
         }
         let mut view = TranscriptView::new();
         let conv = conversation_items(key, vec![system_item]);
-        view.apply(Some(&conv), true, &[]);
+        view.apply(Some(&conv), presentation::CallDetail::Itemized, &[]);
         assert!(
             view.row_lines(0, 80).is_empty(),
             "system rows stay filtered in Detailed"
@@ -2228,7 +2028,7 @@ line two"
         let key = session("ses_stream");
         let conv = conversation_items(key, vec![item("a0", &body)]);
         let mut view = TranscriptView::new();
-        view.apply(Some(&conv), false, &[]);
+        view.apply(Some(&conv), presentation::CallDetail::Grouped, &[]);
         for _ in 0..2 {
             // Twice: the second pass takes the cached-prefix path.
             let lines = view.row_lines(0, 80);
@@ -2278,7 +2078,7 @@ line two"
         let key = session("ses_stream");
         let conv = conversation_items(key, vec![item("a0", &body)]);
         let mut view = TranscriptView::new();
-        view.apply(Some(&conv), false, &[]);
+        view.apply(Some(&conv), presentation::CallDetail::Grouped, &[]);
         for _ in 0..2 {
             // Twice: the second pass takes the cached-prefix path.
             let lines = view.row_lines(0, 80);
@@ -2325,9 +2125,9 @@ line two"
         let key = session("ses_a");
         let mut view = TranscriptView::new();
         let empty = conversation(key.clone(), &[("q", ""), ("a", "")]);
-        view.apply(Some(&empty), false, &[]);
+        view.apply(Some(&empty), presentation::CallDetail::Grouped, &[]);
         let brief = conversation(key, &[("q", ""), ("a", "ok")]);
-        view.apply(Some(&brief), false, &[]);
+        view.apply(Some(&brief), presentation::CallDetail::Grouped, &[]);
         let mut terminal = Terminal::new(TestBackend::new(40, 8)).expect("short final backend");
         terminal
             .draw(|frame| view.render(frame, frame.area()))
@@ -2355,7 +2155,7 @@ line two"
         Arc::get_mut(&mut prompt).expect("fresh item").kind = ItemKind::UserText;
         let full = conversation_items(key, vec![prompt]);
         let mut view = TranscriptView::new();
-        view.apply(Some(&full), false, &[]);
+        view.apply(Some(&full), presentation::CallDetail::Grouped, &[]);
         let lines = view.row_lines(0, 80);
         // Line 0 is the blank separator; line 1 is the prompt itself.
         assert!(
@@ -2400,7 +2200,7 @@ line two"
         Arc::get_mut(&mut prompt).expect("fresh item").kind = ItemKind::UserText;
         let full = conversation_items(key, vec![prompt]);
         let mut view = TranscriptView::new();
-        view.apply(Some(&full), false, &[]);
+        view.apply(Some(&full), presentation::CallDetail::Grouped, &[]);
         let text = rendered(&view.row_lines(0, 80));
         assert!(text.contains("… +"), "cut marker painted: {text:.200}");
         assert!(text.contains("lines …"), "cut marker painted");
@@ -2431,7 +2231,7 @@ line two"
         );
         for (width, height) in [(80u16, 24u16), (120, 35)] {
             let mut view = TranscriptView::new();
-            view.apply(Some(&full), false, &[]);
+            view.apply(Some(&full), presentation::CallDetail::Grouped, &[]);
             let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("terminal");
             terminal
                 .draw(|frame| view.render(frame, frame.area()))
@@ -2489,7 +2289,7 @@ line two"
             );
             for (w, h) in [(80u16, 24u16), (120, 35)] {
                 let mut v = TranscriptView::new();
-                v.apply(Some(&conv), false, &[]);
+                v.apply(Some(&conv), presentation::CallDetail::Grouped, &[]);
                 let mut term = Terminal::new(TestBackend::new(w, h)).expect("agents terminal");
                 term.draw(|f| v.render(f, f.area())).expect("draw");
                 let buf = term.backend().buffer();
@@ -2530,7 +2330,7 @@ line two"
             );
             for (w, h) in [(80u16, 24u16), (120, 35)] {
                 let mut v = TranscriptView::new();
-                v.apply(Some(&conv), false, &[]);
+                v.apply(Some(&conv), presentation::CallDetail::Grouped, &[]);
                 v.running_seen.insert(
                     TranscriptItemId::from_encoded("sh1"),
                     Instant::now() - Duration::from_secs(3),
@@ -2558,7 +2358,7 @@ line two"
                 .collect();
             let conv = conversation_items(key2.clone(), items.clone());
             let mut v = TranscriptView::new();
-            v.apply(Some(&conv), false, &[]);
+            v.apply(Some(&conv), presentation::CallDetail::Grouped, &[]);
             let mut term = Terminal::new(TestBackend::new(80, 24)).expect("pill terminal");
             let dump = |term: &mut Terminal<TestBackend>, v: &mut TranscriptView, tag: &str| {
                 term.draw(|f| v.render(f, f.area())).expect("draw");
@@ -2578,7 +2378,11 @@ line two"
             dump(&mut term, &mut v, "jump");
             items.push(item("n1", "fresh answer one"));
             items.push(item("n2", "fresh answer two"));
-            v.apply(Some(&conversation_items(key2, items)), false, &[]);
+            v.apply(
+                Some(&conversation_items(key2, items)),
+                presentation::CallDetail::Grouped,
+                &[],
+            );
             dump(&mut term, &mut v, "new2");
         }
         // C2-07 live-turn line: running with tokens/stall, and the done line.
@@ -2635,7 +2439,7 @@ line two"
             for (w, h) in [(80u16, 24u16), (120, 35)] {
                 let conv = conversation_items(key.clone(), vec![item("a0", "latest output")]);
                 let mut v = TranscriptView::new();
-                v.apply(Some(&conv), false, &[]);
+                v.apply(Some(&conv), presentation::CallDetail::Grouped, &[]);
                 v.set_activity(Some(facts.clone()));
                 let mut term = Terminal::new(TestBackend::new(w, h)).expect("live terminal");
                 term.draw(|f| v.render(f, f.area())).expect("draw");
@@ -2731,7 +2535,7 @@ line two"
                 e.diffs = vec![make_diff(numbered)];
                 let conv = conversation_items(key.clone(), vec![group_item("g6", vec![e])]);
                 let mut v = TranscriptView::new();
-                v.apply(Some(&conv), true, &[]);
+                v.apply(Some(&conv), presentation::CallDetail::Itemized, &[]);
                 let term_lines = v.row_lines(0, w);
                 println!("diff-{w} numbered={numbered}");
                 for line in term_lines.iter() {
@@ -2756,7 +2560,7 @@ line two"
                     ],
                 )],
             );
-            v.apply(Some(&live), false, &[]);
+            v.apply(Some(&live), presentation::CallDetail::Grouped, &[]);
             let mut term = Terminal::new(TestBackend::new(w, h)).expect("summary terminal");
             term.draw(|f| v.render(f, f.area())).expect("draw");
             let buf = term.backend().buffer();
@@ -2797,7 +2601,7 @@ line two"
         );
         for (w, h) in [(80u16, 24u16), (120, 35)] {
             let mut v = TranscriptView::new();
-            v.apply(Some(&results), true, &[]);
+            v.apply(Some(&results), presentation::CallDetail::Itemized, &[]);
             let mut term = Terminal::new(TestBackend::new(w, h)).expect("results terminal");
             term.draw(|f| v.render(f, f.area())).expect("draw");
             let buf = term.backend().buffer();
@@ -2836,7 +2640,7 @@ line two"
         );
         for (w, h) in [(80u16, 24u16), (120, 35)] {
             let mut v = TranscriptView::new();
-            v.apply(Some(&tools), true, &[]);
+            v.apply(Some(&tools), presentation::CallDetail::Itemized, &[]);
             let mut term = Terminal::new(TestBackend::new(w, h)).expect("tools terminal");
             term.draw(|f| v.render(f, f.area())).expect("draw");
             let buf = term.backend().buffer();
@@ -2857,7 +2661,11 @@ line two"
             "# Top heading\n\nWait ~5 minutes, see [docs](https://example.invalid) and run `make it`.\n\n> quoted line\n\n---\n\n```\nfenced block\n```",
         );
         let mut md_view = TranscriptView::new();
-        md_view.apply(Some(&conversation_items(key.clone(), vec![md])), false, &[]);
+        md_view.apply(
+            Some(&conversation_items(key.clone(), vec![md])),
+            presentation::CallDetail::Grouped,
+            &[],
+        );
         let mut md_terminal = Terminal::new(TestBackend::new(80, 24)).expect("md terminal");
         md_terminal
             .draw(|frame| md_view.render(frame, frame.area()))
@@ -2881,7 +2689,11 @@ line two"
         Arc::get_mut(&mut long).expect("fresh item").kind = ItemKind::UserText;
         let mut long_view = {
             let mut v = TranscriptView::new();
-            v.apply(Some(&conversation_items(key, vec![long])), false, &[]);
+            v.apply(
+                Some(&conversation_items(key, vec![long])),
+                presentation::CallDetail::Grouped,
+                &[],
+            );
             v
         };
         for line in long_view.row_lines(0, 80).iter() {
@@ -2904,7 +2716,7 @@ line two"
             .join("\n");
         let full = conversation_items(key.clone(), vec![group_item("g", vec![shell_child])]);
         let mut view = TranscriptView::new();
-        view.apply(Some(&full), false, &[]);
+        view.apply(Some(&full), presentation::CallDetail::Grouped, &[]);
         // Freshly seen: only the command line.
         let fresh = rendered(&view.row_lines(0, 80));
         assert!(fresh.contains("└ $ cargo test"), "{fresh}");
@@ -2929,7 +2741,7 @@ line two"
         shell_child.kind = harness_api::ToolKind::Shell;
         let full = conversation_items(key, vec![group_item("g", vec![shell_child])]);
         let mut view = TranscriptView::new();
-        view.apply(Some(&full), false, &[]);
+        view.apply(Some(&full), presentation::CallDetail::Grouped, &[]);
         view.running_seen.insert(
             TranscriptItemId::from_encoded("sh1"),
             Instant::now() - Duration::from_secs(3),
@@ -2949,7 +2761,7 @@ line two"
         let shell = shell_item("shell", "cargo test", "done output", ItemStatus::Completed);
         let full = conversation_items(key, vec![shell]);
         view.shell_sizes.insert("sh-x".to_owned(), 2048);
-        view.apply(Some(&full), false, &[]);
+        view.apply(Some(&full), presentation::CallDetail::Grouped, &[]);
         let lines = view.row_lines(0, 80);
         let title = &lines[1];
         assert_eq!(title.spans[0].content, "!");
@@ -2979,7 +2791,7 @@ line two"
             )],
         );
         let mut view = TranscriptView::new();
-        view.apply(Some(&full), false, &[]);
+        view.apply(Some(&full), presentation::CallDetail::Grouped, &[]);
         let text = rendered(&view.row_lines(0, 80));
         assert!(text.contains("● 3 background agents launched…"), "{text}");
         assert!(text.contains("├─ Agent reviewer · running"), "{text}");
@@ -3003,7 +2815,7 @@ line two"
             )],
         );
         let mut view = TranscriptView::new();
-        view.apply(Some(&full), false, &[]);
+        view.apply(Some(&full), presentation::CallDetail::Grouped, &[]);
         let text = rendered(&view.row_lines(0, 80));
         assert!(text.contains("3 agents finished · 1 failed"), "{text}");
     }
@@ -3034,7 +2846,7 @@ line two"
             )],
         );
         let mut view = TranscriptView::new();
-        view.apply(Some(&full), false, &[]);
+        view.apply(Some(&full), presentation::CallDetail::Grouped, &[]);
         let lines = view.row_lines(0, 80);
         let text = rendered(&lines);
         assert!(text.contains("5 background agents launched"), "{text}");
@@ -3079,7 +2891,7 @@ line two"
             )],
         );
         let mut view = TranscriptView::new();
-        view.apply(Some(&full), false, &[]);
+        view.apply(Some(&full), presentation::CallDetail::Grouped, &[]);
         let text = rendered(&view.row_lines(0, 80));
         assert!(text.contains("5 agents finished"), "{text}");
         assert!(!text.contains("launched"), "{text}");
@@ -3094,7 +2906,15 @@ line two"
         let key = session("ses_a");
         let full = conversation_items(key, vec![system_item("s1", body)]);
         let mut view = TranscriptView::new();
-        view.apply(Some(&full), detailed, &[]);
+        view.apply(
+            Some(&full),
+            if detailed {
+                presentation::CallDetail::Itemized
+            } else {
+                presentation::CallDetail::Grouped
+            },
+            &[],
+        );
         let lines: Vec<LayoutLine> = view.row_lines(0, width).iter().cloned().collect();
         let text = rendered(&lines);
         (lines, text)
@@ -3124,7 +2944,15 @@ line two"
         let key = session("ses_a");
         let full = conversation_items(key, vec![background_system(body, outcome)]);
         let mut view = TranscriptView::new();
-        view.apply(Some(&full), detailed, &[]);
+        view.apply(
+            Some(&full),
+            if detailed {
+                presentation::CallDetail::Itemized
+            } else {
+                presentation::CallDetail::Grouped
+            },
+            &[],
+        );
         let lines: Vec<LayoutLine> = view.row_lines(0, width).iter().cloned().collect();
         let text = rendered(&lines);
         (lines, text)
@@ -3278,7 +3106,7 @@ line two"
         value.kind = ItemKind::UserText;
         let full = conversation_items(key, vec![Arc::new(value)]);
         let mut view = TranscriptView::new();
-        view.apply(Some(&full), false, &[]);
+        view.apply(Some(&full), presentation::CallDetail::Grouped, &[]);
         let text = rendered(&view.row_lines(0, 80));
         assert!(text.contains("> hello there"), "{text}");
         assert!(!text.contains("Agent finished"), "{text}");
@@ -3295,7 +3123,7 @@ line two"
             )],
         );
         let mut view = TranscriptView::new();
-        view.apply(Some(&full), false, &[]);
+        view.apply(Some(&full), presentation::CallDetail::Grouped, &[]);
         let text = rendered(&view.row_lines(0, 80));
         assert!(text.contains("● Delegate(reviewer)"), "{text}");
         assert!(text.contains("  ⎿  Done"), "{text}");
@@ -3315,7 +3143,7 @@ line two"
             )],
         );
         let mut view = TranscriptView::new();
-        view.apply(Some(&full), false, &[]);
+        view.apply(Some(&full), presentation::CallDetail::Grouped, &[]);
         view.expanded_groups
             .insert(TranscriptItemId::from_encoded("a1"));
         let text = rendered(&view.row_lines(0, 80));
@@ -3343,7 +3171,7 @@ line two"
             .collect();
         let full = conversation_items(key, vec![group_item("g", children)]);
         let mut view = TranscriptView::new();
-        view.apply(Some(&full), false, &[]);
+        view.apply(Some(&full), presentation::CallDetail::Grouped, &[]);
         view.expanded_groups
             .insert(TranscriptItemId::from_encoded("c00"));
         view
@@ -3365,7 +3193,7 @@ line two"
             .collect();
         let full = conversation_items(key, vec![group_item("g", children)]);
         let mut view = TranscriptView::new();
-        view.apply(Some(&full), false, &[]);
+        view.apply(Some(&full), presentation::CallDetail::Grouped, &[]);
         view.expanded_groups
             .insert(TranscriptItemId::from_encoded("c00"));
 
@@ -3415,7 +3243,7 @@ line two"
             .collect();
         let full = conversation_items(key, vec![group_item("g", children)]);
         let mut view = TranscriptView::new();
-        view.apply(Some(&full), false, &[]);
+        view.apply(Some(&full), presentation::CallDetail::Grouped, &[]);
         view.expanded_groups
             .insert(TranscriptItemId::from_encoded("c00"));
         assert!(!view.page_children(1));
@@ -3509,7 +3337,7 @@ line two"
         children[21].body = "boom at 21".to_owned();
         let full = conversation_items(key, vec![group_item("g", children)]);
         let mut view = TranscriptView::new();
-        view.apply(Some(&full), false, &[]);
+        view.apply(Some(&full), presentation::CallDetail::Grouped, &[]);
         view.expanded_groups
             .insert(TranscriptItemId::from_encoded("c00"));
 
@@ -3560,7 +3388,7 @@ line two"
         children.extend(read_range("c", 26, 15));
         let full = conversation_items(key, vec![group_item("g", children)]);
         let mut view = TranscriptView::new();
-        view.apply(Some(&full), false, &[]);
+        view.apply(Some(&full), presentation::CallDetail::Grouped, &[]);
         view.expanded_groups
             .insert(TranscriptItemId::from_encoded("c00"));
         view.expanded_groups
@@ -3610,7 +3438,7 @@ line two"
             ],
         );
         let mut view = TranscriptView::new();
-        view.apply(Some(&full), false, &[]);
+        view.apply(Some(&full), presentation::CallDetail::Grouped, &[]);
         view.expanded_groups
             .insert(TranscriptItemId::from_encoded("b00"));
         view.expanded_groups
@@ -3650,7 +3478,7 @@ line two"
         children.extend(read_range("b", 0, 3));
         let full = conversation_items(key, vec![group_item("g", children)]);
         let mut view = TranscriptView::new();
-        view.apply(Some(&full), false, &[]);
+        view.apply(Some(&full), presentation::CallDetail::Grouped, &[]);
         let open = |view: &mut TranscriptView, id: &str| {
             assert!(view.toggle_hit(super::Hit::Group(TranscriptItemId::from_encoded(id))));
         };
@@ -3690,7 +3518,7 @@ line two"
             children.extend(second);
             let full = conversation_items(key, vec![group_item("g", children)]);
             let mut view = TranscriptView::new();
-            view.apply(Some(&full), false, &[]);
+            view.apply(Some(&full), presentation::CallDetail::Grouped, &[]);
             view.expanded_groups
                 .insert(TranscriptItemId::from_encoded("c00"));
             view
@@ -3750,7 +3578,7 @@ line two"
         }
         let full = conversation_items(key, vec![group_item("g", children)]);
         let mut view = TranscriptView::new();
-        view.apply(Some(&full), false, &[]);
+        view.apply(Some(&full), presentation::CallDetail::Grouped, &[]);
         view.expanded_groups
             .insert(TranscriptItemId::from_encoded("a00"));
         view.expanded_groups
@@ -3782,7 +3610,7 @@ line two"
         }
         let full = conversation_items(key, vec![group_item("g", children)]);
         let mut view = TranscriptView::new();
-        view.apply(Some(&full), false, &[]);
+        view.apply(Some(&full), presentation::CallDetail::Grouped, &[]);
         let expanded = |view: &TranscriptView| -> Vec<String> {
             view.expanded_groups
                 .iter()
@@ -3813,7 +3641,7 @@ line two"
             .expect("fixture");
         let conversation = fixture.conversation();
         let mut view = TranscriptView::new();
-        view.apply(Some(&conversation), false, &[]);
+        view.apply(Some(&conversation), presentation::CallDetail::Grouped, &[]);
         view.expanded_groups
             .insert(TranscriptItemId::from_encoded("fixture-00000-c000"));
         let text = rendered(&view.row_lines(0, 120));
@@ -3882,7 +3710,7 @@ line two"
         }
         let full = conversation_items(key, vec![item("a0", "working"), marker]);
         let mut view = TranscriptView::new();
-        view.apply(Some(&full), false, &[]);
+        view.apply(Some(&full), presentation::CallDetail::Grouped, &[]);
         let mut found = false;
         for row in 0..view.state.ids().len() {
             let text = rendered(&view.row_lines(row, 80));
@@ -4019,7 +3847,7 @@ line two"
         let group = group_item("ghint", calls);
         let full = conversation_items(key, vec![group]);
         let mut view = TranscriptView::new();
-        view.apply(Some(&full), false, &[]);
+        view.apply(Some(&full), presentation::CallDetail::Grouped, &[]);
         let mut terminal = Terminal::new(TestBackend::new(80, 8)).expect("terminal");
         terminal
             .draw(|frame| view.render(frame, frame.area()))

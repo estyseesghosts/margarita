@@ -122,7 +122,7 @@ impl RequestInbox {
     /// Returns whether the request that was open is no longer actionable. The
     /// caller closes that editor in response; a request that merely moved
     /// position stays open.
-    pub(crate) fn sync(&mut self, source: InboxSource<'_>, selected: Option<&SessionKey>) -> bool {
+    pub(crate) fn sync(&mut self, source: &InboxSource<'_>, selected: Option<&SessionKey>) -> bool {
         // Remember where the selection sat in the displayed tree list, so
         // the rebuilt list can land on the same row by identity rather
         // than reusing a global index against a filtered list.
@@ -661,13 +661,16 @@ mod tests {
         let b_form = form(server, "ses_b", "form_b", "B question");
         let a_form = form(server, "ses_a", "form_a", "A question");
         let mut inbox = RequestInbox::default();
-        inbox.sync(source(&sessions, &[], &[], &[]), None);
+        inbox.sync(&source(&sessions, &[], &[], &[]), None);
         inbox.sync(
-            source(&sessions, std::slice::from_ref(&b_form), &[], &[]),
+            &source(&sessions, std::slice::from_ref(&b_form), &[], &[]),
             None,
         );
         assert_eq!(inbox.selected_key.as_ref(), Some(&form_key(&b_form)));
-        inbox.sync(source(&sessions, &[a_form, b_form.clone()], &[], &[]), None);
+        inbox.sync(
+            &source(&sessions, &[a_form, b_form.clone()], &[], &[]),
+            None,
+        );
         assert_eq!(
             inbox.selected_key.as_ref(),
             Some(&form_key(&b_form)),
@@ -689,7 +692,7 @@ mod tests {
             summary(&c, Some(a.session().clone())),
         ];
         let mut inbox = RequestInbox::default();
-        inbox.sync(source(&sessions, &[], &[], &[]), Some(&a));
+        inbox.sync(&source(&sessions, &[], &[], &[]), Some(&a));
         assert_eq!(inbox.tree_root(&a), a);
         assert_eq!(inbox.tree_root(&b), a);
         assert_eq!(inbox.tree_root(&c), a);
@@ -726,7 +729,7 @@ mod tests {
         }];
         let mut inbox = RequestInbox::default();
         assert!(!inbox.sync(
-            source(&sessions, &forms, &permissions, &location_forms),
+            &source(&sessions, &forms, &permissions, &location_forms),
             Some(&foreground)
         ));
         assert_eq!(inbox.pending().len(), 4);
@@ -764,7 +767,7 @@ mod tests {
             form(server, "ses_unrelated", "form_unrelated", "Unrelated"),
         ];
         let mut inbox = RequestInbox::default();
-        inbox.sync(source(&sessions, &forms, &[], &[]), Some(&child));
+        inbox.sync(&source(&sessions, &forms, &[], &[]), Some(&child));
 
         // From every thread in the tree the whole tree needs input; the
         // foreign tree does not count, and vice versa.
@@ -800,7 +803,7 @@ mod tests {
         // even though the child's tree still needs input.
         let sibling_only = [form(server, "ses_sibling", "form_sibling", "Sibling")];
         let mut scoped = RequestInbox::default();
-        scoped.sync(source(&sessions, &sibling_only, &[], &[]), Some(&child));
+        scoped.sync(&source(&sessions, &sibling_only, &[], &[]), Some(&child));
         assert!(scoped.needs_input(Some(&child)));
         assert!(!scoped.needs_input_in_subtree(&child));
         assert!(scoped.needs_input_in_subtree(&sibling));
@@ -837,7 +840,7 @@ mod tests {
             form(server, "ses_e", "form_sibling", "Sibling"),
         ];
         let mut inbox = RequestInbox::default();
-        inbox.sync(source(&sessions, &forms, &[], &[]), Some(&viewer));
+        inbox.sync(&source(&sessions, &forms, &[], &[]), Some(&viewer));
         // The foreign request sits before the root request in the global
         // list, so a global index for the root row is not its tree index.
         inbox.open_key(&form_key(&root_form));
@@ -847,7 +850,7 @@ mod tests {
             .expect("a tree row is selected");
         assert_eq!(selected.key, form_key(&root_form));
         // A resync keeps the same identity selected.
-        inbox.sync(source(&sessions, &forms, &[], &[]), Some(&viewer));
+        inbox.sync(&source(&sessions, &forms, &[], &[]), Some(&viewer));
         assert_eq!(
             inbox
                 .selected_request(Some(&viewer))
@@ -875,10 +878,10 @@ mod tests {
             form(server, "ses_a", "form_f2", "Foreign two"),
         ];
         let mut inbox = RequestInbox::default();
-        inbox.sync(source(&sessions, &forms, &[], &[]), Some(&root));
+        inbox.sync(&source(&sessions, &forms, &[], &[]), Some(&root));
         // Global row 2 is a foreign request, outside the displayed tree.
         inbox.select(2);
-        inbox.sync(source(&sessions, &forms, &[], &[]), Some(&root));
+        inbox.sync(&source(&sessions, &forms, &[], &[]), Some(&root));
         assert_eq!(inbox.selected_index_for(Some(&root)), 0);
         assert_eq!(
             inbox
@@ -902,7 +905,7 @@ mod tests {
         // The catalog has not shown the child yet: the request is
         // retained in the inbox, but no known tree claims it.
         let sessions = [summary(&parent, None)];
-        inbox.sync(source(&sessions, &forms, &[], &[]), Some(&parent));
+        inbox.sync(&source(&sessions, &forms, &[], &[]), Some(&parent));
         assert_eq!(inbox.pending().len(), 1, "the request is not lost");
         assert!(inbox.needs_input(None), "the overview still counts it");
         assert!(!inbox.needs_input(Some(&parent)));
@@ -915,7 +918,7 @@ mod tests {
             summary(&parent, None),
             summary(&child, Some(parent.session().clone())),
         ];
-        inbox.sync(source(&sessions, &forms, &[], &[]), Some(&parent));
+        inbox.sync(&source(&sessions, &forms, &[], &[]), Some(&parent));
         assert_eq!(inbox.pending().len(), 1);
         assert!(inbox.needs_input(Some(&parent)));
         assert!(inbox.first_visible_for(&parent).is_some());
@@ -929,7 +932,7 @@ mod tests {
         let sessions = [summary(&foreground, None)];
         let forms = [view.clone()];
         let mut inbox = RequestInbox::default();
-        inbox.sync(source(&sessions, &forms, &[], &[]), Some(&foreground));
+        inbox.sync(&source(&sessions, &forms, &[], &[]), Some(&foreground));
         let key = form_key(&view);
         let mut question = QuestionView::new(view.clone());
         question.insert_text("kept");
@@ -950,7 +953,7 @@ mod tests {
         let sessions = [summary(&foreground, None)];
         let forms = [first.clone()];
         let mut inbox = RequestInbox::default();
-        inbox.sync(source(&sessions, &forms, &[], &[]), Some(&foreground));
+        inbox.sync(&source(&sessions, &forms, &[], &[]), Some(&foreground));
         inbox.stash_question(form_key(&first), QuestionView::new(first));
 
         // The same raw form ID on a newer binding is a new instance.
@@ -961,7 +964,7 @@ mod tests {
             ConnectionEpoch::new(2),
         );
         let forms = [replaced.clone()];
-        inbox.sync(source(&sessions, &forms, &[], &[]), Some(&foreground));
+        inbox.sync(&source(&sessions, &forms, &[], &[]), Some(&foreground));
         assert!(!inbox.is_dismissed(&form_key(&replaced)));
         assert!(inbox.first_visible_for(&foreground).is_some());
     }
@@ -977,21 +980,21 @@ mod tests {
         let both_permissions = [second];
         let mut inbox = RequestInbox::default();
         inbox.sync(
-            source(&sessions, &both_forms, &both_permissions, &[]),
+            &source(&sessions, &both_forms, &both_permissions, &[]),
             Some(&foreground),
         );
         inbox.open_key(&form_key(&first));
         assert!(!inbox.sync(
-            source(&sessions, &both_forms, &both_permissions, &[]),
+            &source(&sessions, &both_forms, &both_permissions, &[]),
             Some(&foreground)
         ));
 
         // Answering the permission leaves the question open.
-        assert!(!inbox.sync(source(&sessions, &both_forms, &[], &[]), Some(&foreground)));
+        assert!(!inbox.sync(&source(&sessions, &both_forms, &[], &[]), Some(&foreground)));
         assert_eq!(inbox.open(), Some(&form_key(&first)));
 
         // Resolving the question closes it.
-        assert!(inbox.sync(source(&sessions, &[], &[], &[]), Some(&foreground)));
+        assert!(inbox.sync(&source(&sessions, &[], &[], &[]), Some(&foreground)));
         assert!(inbox.open().is_none());
     }
 
@@ -1007,7 +1010,7 @@ mod tests {
             form(second, "ses_same", "form_1", "Two"),
         ];
         let mut inbox = RequestInbox::default();
-        inbox.sync(source(&sessions, &forms, &[], &[]), Some(&one));
+        inbox.sync(&source(&sessions, &forms, &[], &[]), Some(&one));
         assert_eq!(inbox.pending().len(), 2);
         assert_ne!(inbox.pending()[0].key, inbox.pending()[1].key);
         inbox.select(0);
@@ -1015,7 +1018,7 @@ mod tests {
         assert_eq!(inbox.selected(), 1);
         inbox.move_selection(None, 1);
         assert_eq!(inbox.selected(), 0);
-        let _ = two;
+        drop(two);
     }
 
     #[test]
@@ -1035,7 +1038,7 @@ mod tests {
         };
         let locations = [location.clone()];
         let mut inbox = RequestInbox::default();
-        inbox.sync(source(&sessions, &[], &[], &locations), Some(&owner));
+        inbox.sync(&source(&sessions, &[], &[], &locations), Some(&owner));
         let key = location_form_key(&location);
         assert_eq!(inbox.pending()[0].key, key);
         assert_eq!(inbox.pending()[0].directory.as_deref(), Some("/work/other"));
@@ -1047,7 +1050,7 @@ mod tests {
         let mut stale = location;
         stale.stale = true;
         let locations = [stale];
-        inbox.sync(source(&sessions, &[], &[], &locations), Some(&owner));
+        inbox.sync(&source(&sessions, &[], &[], &locations), Some(&owner));
         assert!(inbox.pending().is_empty());
     }
 

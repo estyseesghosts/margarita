@@ -26,7 +26,7 @@ use tokio::sync::broadcast;
 /// The registry owns server supervisors and their shared storage worker. The
 /// coordinator owns client navigation and draft state, while the snapshots
 /// remain authoritative in the runtime.
-pub struct ClientService {
+pub(crate) struct ClientService {
     registry: ServerRegistry,
     coordinator: ClientCoordinator<String>,
 }
@@ -77,7 +77,7 @@ mod model_catalog_failure_tests {
 
 impl ClientService {
     /// Opens the shared client registry on an existing Tokio runtime.
-    pub fn try_new(
+    pub(crate) fn try_new(
         database: impl AsRef<Path>,
         storage: StorageConfig,
         runtime: tokio::runtime::Handle,
@@ -96,7 +96,7 @@ impl ClientService {
     /// `initial_session` is qualified by `server` and is opened by the
     /// supervisor after it connects. The coordinator route is selected later,
     /// after the corresponding session appears in a published snapshot.
-    pub fn register_server(
+    pub(crate) fn register_server(
         &mut self,
         server: ServerId,
         endpoint: ServerEndpoint,
@@ -113,7 +113,7 @@ impl ClientService {
     /// The connector's harness is fixed by the stored profile. Registering it
     /// here starts nothing and touches no service; the supervisor owns the
     /// connection generation and publishes an independent snapshot.
-    pub fn register_connector(
+    pub(crate) fn register_connector(
         &mut self,
         server: ServerId,
         connector: std::sync::Arc<dyn harness_api::Connector>,
@@ -152,13 +152,13 @@ impl ClientService {
 
     /// Subscribes to snapshot publications from all registered servers.
     #[must_use]
-    pub fn subscribe(&self) -> broadcast::Receiver<Arc<ServerSnapshot>> {
+    pub(crate) fn subscribe(&self) -> broadcast::Receiver<Arc<ServerSnapshot>> {
         self.registry.subscribe()
     }
 
     /// Returns the latest authoritative snapshot for one registered server.
     #[must_use]
-    pub fn snapshot(&self, server: ServerId) -> Option<Arc<ServerSnapshot>> {
+    pub(crate) fn snapshot(&self, server: ServerId) -> Option<Arc<ServerSnapshot>> {
         self.registry.snapshot(server)
     }
 
@@ -269,20 +269,20 @@ impl ClientService {
 
     /// Portable storage handle owned by this process's server registry.
     #[must_use]
-    pub fn storage(&self) -> storage_redb::StorageHandle {
+    pub(crate) fn storage(&self) -> storage_redb::StorageHandle {
         self.registry.storage()
     }
 
     /// Shared client coordinator.
     #[must_use]
-    pub const fn coordinator(&self) -> &ClientCoordinator<String> {
+    pub(crate) const fn coordinator(&self) -> &ClientCoordinator<String> {
         &self.coordinator
     }
 
     /// Asks a server to read every catalog for `location` (models, agents,
     /// commands), e.g. for a blank new session there. Already loaded or
     /// in-flight catalogs are not read again.
-    pub async fn load_catalogs(
+    pub(crate) async fn load_catalogs(
         &self,
         server: ServerId,
         location: identity::LocationKey,
@@ -291,7 +291,7 @@ impl ClientService {
     }
 
     /// Captures a catalog read for the event loop to run off the input path.
-    pub fn request_location_catalogs(
+    pub(crate) fn request_location_catalogs(
         &self,
         server: ServerId,
         location: identity::LocationKey,
@@ -310,7 +310,7 @@ impl ClientService {
     }
 
     /// Captures a read of the server's configured default for `directory`.
-    pub fn request_default_model(
+    pub(crate) fn request_default_model(
         &self,
         server: ServerId,
         directory: String,
@@ -336,7 +336,7 @@ impl ClientService {
     }
 
     /// Mutable client coordinator for frontend-owned navigation and drafts.
-    pub fn coordinator_mut(&mut self) -> &mut ClientCoordinator<String> {
+    pub(crate) fn coordinator_mut(&mut self) -> &mut ClientCoordinator<String> {
         &mut self.coordinator
     }
 
@@ -346,7 +346,7 @@ impl ClientService {
     /// Sending first keeps the current route intact when the supervisor has
     /// already stopped. The session must already be present in the server's
     /// catalog or active conversation snapshot.
-    pub async fn select_session(&mut self, session: &SessionKey) -> Result<()> {
+    pub(crate) async fn select_session(&mut self, session: &SessionKey) -> Result<()> {
         let server = session.server();
         let snapshot = self
             .registry
@@ -381,7 +381,7 @@ impl ClientService {
 
     /// Retires client-owned outstanding prompts, then shuts down all
     /// supervisors and the shared storage worker.
-    pub async fn shutdown(mut self) -> Result<Vec<RetiredPrompt<String>>> {
+    pub(crate) async fn shutdown(mut self) -> Result<Vec<RetiredPrompt<String>>> {
         let retired_prompts = self.coordinator.shutdown();
         self.registry
             .shutdown()
@@ -1284,7 +1284,8 @@ mod tests {
         let (mut service, server, session) =
             amaretto_service(directory.path(), daemon.socket_path());
         let mut updates = service.subscribe();
-        let _ = wait_for_active_session(&service, &mut updates, server, &session).await;
+
+        drop(wait_for_active_session(&service, &mut updates, server, &session).await);
 
         // The approval seeded on attach surfaces as a pending permission.
         let pending = wait_for_amaretto_snapshot(
@@ -1318,11 +1319,12 @@ mod tests {
             outcome.result.is_ok(),
             "allowing once should be admitted: {outcome:?}"
         );
-        let _ =
+        drop(
             wait_for_amaretto_snapshot(&service, server, "the permission to clear", |snapshot| {
                 snapshot.permissions.is_empty()
             })
-            .await;
+            .await,
+        );
         let responded = daemon.received_of_type(amaretto_proto::client::SESSION_RESPOND);
         assert_eq!(responded.len(), 1);
         assert_eq!(responded[0].body["prompt_id"], prompt.prompt_id);
@@ -1364,10 +1366,12 @@ mod tests {
             outcome.result.is_ok(),
             "answering the question should be admitted: {outcome:?}"
         );
-        let _ = wait_for_amaretto_snapshot(&service, server, "the form to clear", |snapshot| {
-            snapshot.forms.is_empty()
-        })
-        .await;
+        drop(
+            wait_for_amaretto_snapshot(&service, server, "the form to clear", |snapshot| {
+                snapshot.forms.is_empty()
+            })
+            .await,
+        );
         let responded = daemon.received_of_type(amaretto_proto::client::SESSION_RESPOND);
         assert_eq!(responded.len(), 2);
         assert_eq!(responded[1].body["prompt_id"], question.prompt_id);

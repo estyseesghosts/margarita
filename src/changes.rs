@@ -26,7 +26,7 @@ use runtime::DiffOutcome;
 
 /// Latest-turn diff data and terminal-local file and hunk selection.
 #[derive(Debug, Default)]
-pub struct ChangesPanel {
+pub(crate) struct ChangesPanel {
     review: DiffReview,
     scope: Option<DiffRange>,
     files: Vec<FileDiff>,
@@ -41,13 +41,17 @@ pub struct ChangesPanel {
 impl ChangesPanel {
     /// Creates a closed panel with no selected scope.
     #[must_use]
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self::default()
     }
 
     /// Starts a fresh request for `session`, either from `from` to the latest
     /// state, or the server newest turn when `from` is `None`.
-    pub fn begin_turn(&mut self, session: SessionKey, from: Option<MessageId>) -> DiffTicket {
+    pub(crate) fn begin_turn(
+        &mut self,
+        session: SessionKey,
+        from: Option<MessageId>,
+    ) -> DiffTicket {
         self.review.reset();
         let ticket = self.review.begin(session, from, None);
         self.scope = Some(ticket.range().clone());
@@ -63,22 +67,22 @@ impl ChangesPanel {
 
     /// The files in the current request's result. Test-only evidence.
     #[cfg(test)]
-    pub fn files(&self) -> &[FileDiff] {
+    pub(crate) fn files(&self) -> &[FileDiff] {
         &self.files
     }
 
     /// Applies a diff response only while its request ticket remains current.
     ///
     /// Returns `false` for a late response from a closed or superseded scope.
-    pub fn apply_result(&mut self, ticket: DiffTicket, outcome: DiffOutcome) -> bool {
-        if !self.review.is_current(&ticket) || !self.review.finish(&ticket) {
+    pub(crate) fn apply_result(&mut self, ticket: &DiffTicket, outcome: &DiffOutcome) -> bool {
+        if !self.review.is_current(ticket) || !self.review.finish(ticket) {
             return false;
         }
 
         self.loading = false;
         match outcome {
             DiffOutcome::Loaded { files } => {
-                self.files = files;
+                self.files = files.clone();
                 self.unavailable = None;
                 // A new diff for the same selected index must not reuse
                 // the previous diff's cached patch line count.
@@ -87,7 +91,7 @@ impl ChangesPanel {
             }
             DiffOutcome::Unavailable { reason } => {
                 self.files.clear();
-                self.unavailable = Some(reason);
+                self.unavailable = Some(reason.clone());
                 self.patch_file_index = None;
                 self.patch_line_count = 0;
             }
@@ -99,7 +103,7 @@ impl ChangesPanel {
     }
 
     /// Moves the selected file by a relative number of rows.
-    pub fn move_file(&mut self, delta: i32) {
+    pub(crate) fn move_file(&mut self, delta: i32) {
         if self.files.is_empty() {
             return;
         }
@@ -118,7 +122,7 @@ impl ChangesPanel {
     }
 
     /// Scrolls the selected patch by logical diff lines.
-    pub fn scroll_hunks(&mut self, delta: i32) {
+    pub(crate) fn scroll_hunks(&mut self, delta: i32) {
         if delta < 0 {
             self.hunk_offset = self
                 .hunk_offset
@@ -132,7 +136,7 @@ impl ChangesPanel {
     }
 
     /// Closes the panel and invalidates any pending result ticket.
-    pub fn close(&mut self) {
+    pub(crate) fn close(&mut self) {
         self.review.reset();
         self.scope = None;
         self.files.clear();
@@ -145,7 +149,7 @@ impl ChangesPanel {
     }
 
     /// Renders a split file list and patch body, stacking them at narrow widths.
-    pub fn render(&mut self, frame: &mut Frame<'_>, area: Rect) {
+    pub(crate) fn render(&mut self, frame: &mut Frame<'_>, area: Rect) {
         if area.width == 0 || area.height == 0 {
             return;
         }
@@ -456,8 +460,8 @@ mod tests {
         let second = panel.begin_turn(session, None);
         assert!(
             !panel.apply_result(
-                first,
-                DiffOutcome::Unavailable {
+                &first,
+                &DiffOutcome::Unavailable {
                     reason: "the server reconnected".to_owned()
                 }
             ),
@@ -470,8 +474,8 @@ mod tests {
             "the replacement request stays pending"
         );
         assert!(panel.apply_result(
-            second,
-            DiffOutcome::Unavailable {
+            &second,
+            &DiffOutcome::Unavailable {
                 reason: "the server reconnected".to_owned()
             }
         ));
@@ -499,16 +503,16 @@ mod tests {
         let mut panel = ChangesPanel::new();
         let first = panel.begin_turn(session.clone(), None);
         assert!(panel.apply_result(
-            first,
-            DiffOutcome::Loaded {
+            &first,
+            &DiffOutcome::Loaded {
                 files: vec![file("one\ntwo\nthree")]
             }
         ));
         assert_eq!(panel.patch_line_count, 3);
         let second = panel.review.begin(session, None, None);
         assert!(panel.apply_result(
-            second,
-            DiffOutcome::Loaded {
+            &second,
+            &DiffOutcome::Loaded {
                 files: vec![file(
                     "1
 2

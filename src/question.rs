@@ -29,7 +29,7 @@ use crate::editor::Editor;
 
 /// Result of handling one key in the focused question view.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum QuestionAction {
+pub(crate) enum QuestionAction {
     /// The key did not apply in the current field or focus context.
     Ignored,
     /// Local answer or focus state changed and the view should redraw.
@@ -44,7 +44,7 @@ pub enum QuestionAction {
 
 /// Error while converting the current form input into a validated answer.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub enum QuestionError {
+pub(crate) enum QuestionError {
     /// The shared form schema validator rejected the answer.
     Interaction(InteractionError),
     /// A numeric field contains text that cannot be parsed as a finite number.
@@ -94,7 +94,7 @@ enum Captured {
 
 /// Editable state for one server form and its original captured target.
 #[derive(Debug)]
-pub struct QuestionView {
+pub(crate) struct QuestionView {
     captured: Captured,
     editor: FormEditorState,
     visible_fields: Vec<usize>,
@@ -120,13 +120,13 @@ fn field_default_text(field: &FormField) -> String {
 impl QuestionView {
     /// Captures the exact form and target published by the runtime.
     #[must_use]
-    pub fn new(captured: FormView) -> Self {
+    pub(crate) fn new(captured: FormView) -> Self {
         Self::from_captured(Captured::Session(captured))
     }
 
     /// Captures a form owned by a location rather than a session.
     #[must_use]
-    pub fn for_location(captured: LocationFormView) -> Self {
+    pub(crate) fn for_location(captured: LocationFormView) -> Self {
         Self::from_captured(Captured::Location(captured))
     }
 
@@ -178,7 +178,7 @@ impl QuestionView {
 
     /// The form being answered.
     #[must_use]
-    pub fn form(&self) -> &FormInfo {
+    pub(crate) fn form(&self) -> &FormInfo {
         match &self.captured {
             Captured::Session(view) => &view.form,
             Captured::Location(view) => &view.form,
@@ -194,7 +194,7 @@ impl QuestionView {
 
     /// Whether the publishing connection has been replaced.
     #[must_use]
-    pub fn stale(&self) -> bool {
+    pub(crate) fn stale(&self) -> bool {
         match &self.captured {
             Captured::Session(view) => view.stale,
             Captured::Location(view) => view.stale,
@@ -203,7 +203,7 @@ impl QuestionView {
 
     /// The session-scoped capture, when this form is session-owned.
     #[must_use]
-    pub fn session_view(&self) -> Option<&FormView> {
+    pub(crate) fn session_view(&self) -> Option<&FormView> {
         match &self.captured {
             Captured::Session(view) => Some(view),
             Captured::Location(_) => None,
@@ -212,7 +212,7 @@ impl QuestionView {
 
     /// The location-scoped capture, when this form is location-owned.
     #[must_use]
-    pub fn location_view(&self) -> Option<&LocationFormView> {
+    pub(crate) fn location_view(&self) -> Option<&LocationFormView> {
         match &self.captured {
             Captured::Session(_) => None,
             Captured::Location(view) => Some(view),
@@ -264,7 +264,7 @@ impl QuestionView {
     }
 
     /// Inserts pasted or typed text into the focused free-form field.
-    pub fn insert_text(&mut self, text: &str) -> QuestionAction {
+    pub(crate) fn insert_text(&mut self, text: &str) -> QuestionAction {
         let Some((key, kind, has_options, multiline)) = self.selected_field().map(|field| {
             (
                 field.key.clone(),
@@ -301,7 +301,7 @@ impl QuestionView {
     }
 
     /// Returns the validated answer without marking it submitted or dispatching it.
-    pub fn validated_answer(&self) -> Result<FormAnswer, QuestionError> {
+    pub(crate) fn validated_answer(&self) -> Result<FormAnswer, QuestionError> {
         if self.stale() {
             return Err(InteractionError::Stale.into());
         }
@@ -351,7 +351,7 @@ impl QuestionView {
     }
 
     /// Routes one key to the focused field. Submission requires Ctrl+Enter or F6.
-    pub fn handle_key(&mut self, event: KeyEvent) -> QuestionAction {
+    pub(crate) fn handle_key(&mut self, event: KeyEvent) -> QuestionAction {
         if event.code == KeyCode::Char('x') && event.modifiers.contains(KeyModifiers::CONTROL) {
             return QuestionAction::CancelRequested;
         }
@@ -446,7 +446,7 @@ impl QuestionView {
     }
 
     /// Overlay body lines (C1-06): the form without its border box.
-    pub fn overlay_lines(&self) -> crate::app::overlay::LinesContent {
+    pub(crate) fn overlay_lines(&self) -> crate::app::overlay::LinesContent {
         let mut lines: Vec<Line<'static>> = Vec::new();
         for &index in &self.visible_fields {
             let field = &self.form().fields[index];

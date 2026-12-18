@@ -15,7 +15,7 @@ use ratatui::text::Line;
 
 /// Whether `/rewind` stages files or `/revert` drops conversation turns.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum RewindMode {
+pub(crate) enum RewindMode {
     /// Restore files to before the chosen turn, reversibly.
     Staged,
     /// Drop the chosen turn and every later one, leaving files untouched.
@@ -28,7 +28,7 @@ pub enum RewindMode {
 /// harness_api::RewindOptions at stage time, so the preview gate,
 /// the recorded stage, and the clear path are the same for both.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub enum FilesChoice {
+pub(crate) enum FilesChoice {
     /// Restore the checkpoint's files on commit.
     #[default]
     Restore,
@@ -38,7 +38,7 @@ pub enum FilesChoice {
 
 /// One consumed key.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum RewindAction {
+pub(crate) enum RewindAction {
     /// The key did not belong to this popup.
     Unhandled,
     /// The selection moved; the app should refresh the diff preview.
@@ -60,7 +60,7 @@ pub enum RewindAction {
 }
 
 /// The session's user turns plus the read-only file preview.
-pub struct RewindView {
+pub(crate) struct RewindView {
     review: RewindReview,
     mode: RewindMode,
     files_choice: FilesChoice,
@@ -97,7 +97,7 @@ pub struct RewindView {
 impl RewindView {
     /// Builds the picker from canonical user messages, oldest first.
     #[must_use]
-    pub fn new(review: RewindReview, mode: RewindMode) -> Self {
+    pub(crate) fn new(review: RewindReview, mode: RewindMode) -> Self {
         Self {
             review,
             mode,
@@ -116,7 +116,7 @@ impl RewindView {
 
     /// Gathers rewind boundaries from loaded canonical user messages.
     #[must_use]
-    pub fn from_items(
+    pub(crate) fn from_items(
         session: &SessionKey,
         items: &[std::sync::Arc<TranscriptItem>],
         mode: RewindMode,
@@ -146,18 +146,18 @@ impl RewindView {
 
     /// The mode this popup was opened for.
     #[must_use]
-    pub const fn mode(&self) -> RewindMode {
+    pub(crate) const fn mode(&self) -> RewindMode {
         self.mode
     }
 
     /// The reviewed session and boundaries.
     #[must_use]
-    pub const fn review(&self) -> &RewindReview {
+    pub(crate) const fn review(&self) -> &RewindReview {
         &self.review
     }
 
     /// The review, for starting a preview and applying its result.
-    pub fn review_mut(&mut self) -> &mut RewindReview {
+    pub(crate) fn review_mut(&mut self) -> &mut RewindReview {
         &mut self.review
     }
 
@@ -165,7 +165,7 @@ impl RewindView {
     /// its file preview was shown. Preparation re-checks this against
     /// the review, so a boundary captured here is only a candidate.
     #[must_use]
-    pub fn stageable_boundary(&self) -> Option<MessageId> {
+    pub(crate) fn stageable_boundary(&self) -> Option<MessageId> {
         if !self.review.preview_shown() {
             return None;
         }
@@ -176,12 +176,12 @@ impl RewindView {
 
     /// The staged boundary, once the server accepted a stage.
     #[must_use]
-    pub fn staged(&self) -> Option<&MessageId> {
+    pub(crate) fn staged(&self) -> Option<&MessageId> {
         self.staged.as_ref()
     }
 
     /// Records an accepted or refused stage/commit/clear.
-    pub fn set_status(&mut self, status: String, staged: Option<MessageId>) {
+    pub(crate) fn set_status(&mut self, status: String, staged: Option<MessageId>) {
         self.status = status;
         let no_staged = staged.is_none();
         self.staged = staged;
@@ -193,30 +193,30 @@ impl RewindView {
 
     /// Records a locally refused action without disturbing the staged
     /// boundary or a recorded conflict.
-    pub fn refuse_with_status(&mut self, status: String) {
+    pub(crate) fn refuse_with_status(&mut self, status: String) {
         self.status = status;
     }
 
     /// Marks a stage dispatch in flight under the current files choice.
-    pub fn begin_stage(&mut self) {
+    pub(crate) fn begin_stage(&mut self) {
         self.staging = true;
         self.staged_choice = Some(self.files_choice);
     }
 
     /// Whether a stage dispatch is in flight.
     #[must_use]
-    pub const fn staging(&self) -> bool {
+    pub(crate) const fn staging(&self) -> bool {
         self.staging
     }
 
     /// The files choice the confirmed stage was made under, if any.
     #[must_use]
-    pub const fn staged_choice(&self) -> Option<FilesChoice> {
+    pub(crate) const fn staged_choice(&self) -> Option<FilesChoice> {
         self.staged_choice
     }
 
     /// Records that the server confirmed the staged boundary.
-    pub fn confirm_staged(&mut self, boundary: MessageId) {
+    pub(crate) fn confirm_staged(&mut self, boundary: MessageId) {
         self.staged = Some(boundary);
         self.staging = false;
         if self.staged_choice.is_none() {
@@ -226,7 +226,7 @@ impl RewindView {
     }
 
     /// Marks an in-flight stage settled without a confirmation.
-    pub fn finish_stage(&mut self) {
+    pub(crate) fn finish_stage(&mut self) {
         self.staging = false;
         if self.staged.is_none() {
             self.staged_choice = None;
@@ -235,26 +235,26 @@ impl RewindView {
 
     /// The files scope this picker will rewind with.
     #[must_use]
-    pub const fn files_choice(&self) -> FilesChoice {
+    pub(crate) const fn files_choice(&self) -> FilesChoice {
         self.files_choice
     }
 
     /// Whether this picker forks the conversation only.
     #[must_use]
-    pub const fn conversation_only(&self) -> bool {
+    pub(crate) const fn conversation_only(&self) -> bool {
         matches!(self.files_choice, FilesChoice::ConversationOnly)
     }
 
     /// Files a failed commit named as blocking, when it stopped on a
     /// rewind conflict and can be retried with force.
     #[must_use]
-    pub fn conflict(&self) -> Option<&[String]> {
+    pub(crate) fn conflict(&self) -> Option<&[String]> {
         self.conflict.as_deref()
     }
 
     /// Records a commit that stopped on the named changed files. The
     /// stage is kept, so the same commit can be retried with force.
-    pub fn record_conflict(&mut self, files: Vec<String>) {
+    pub(crate) fn record_conflict(&mut self, files: Vec<String>) {
         self.status = format!(
             "Rewind conflicts with changed files: {} \u{b7} f to retry with force",
             files.join(", ")
@@ -264,65 +264,65 @@ impl RewindView {
 
     /// Whether a commit is in flight and its keys are disarmed.
     #[must_use]
-    pub const fn committing(&self) -> bool {
+    pub(crate) const fn committing(&self) -> bool {
         self.committing
     }
 
     /// Marks a dispatched commit in flight, until its completion
     /// settles through finish_commit.
-    pub fn begin_commit(&mut self) {
+    pub(crate) fn begin_commit(&mut self) {
         self.committing = true;
     }
 
     /// Marks the in-flight commit settled, success or failure.
-    pub fn finish_commit(&mut self) {
+    pub(crate) fn finish_commit(&mut self) {
         self.committing = false;
     }
 
     /// Whether a clear dispatch is in flight.
     #[must_use]
-    pub const fn clearing(&self) -> bool {
+    pub(crate) const fn clearing(&self) -> bool {
         self.clearing
     }
 
     /// Marks a dispatched clear in flight, until its completion
     /// settles through finish_clear.
-    pub fn begin_clear(&mut self) {
+    pub(crate) fn begin_clear(&mut self) {
         self.clearing = true;
     }
 
     /// Marks the in-flight clear settled, success or failure.
-    pub fn finish_clear(&mut self) {
+    pub(crate) fn finish_clear(&mut self) {
         self.clearing = false;
     }
 
     /// Whether a turn-removal dispatch is in flight.
     #[must_use]
-    pub const fn removing(&self) -> bool {
+    pub(crate) const fn removing(&self) -> bool {
         self.removing
     }
 
     /// Marks a dispatched removal in flight, until its completion
     /// settles through finish_remove.
-    pub fn begin_remove(&mut self) {
+    pub(crate) fn begin_remove(&mut self) {
         self.removing = true;
     }
 
     /// Marks the in-flight removal settled, success or failure.
-    pub fn finish_remove(&mut self) {
+    pub(crate) fn finish_remove(&mut self) {
         self.removing = false;
     }
 
     /// Whether the conversation-only scope is offered on this picker.
     #[must_use]
-    pub const fn conversation_only_offered(&self) -> bool {
+    pub(crate) const fn conversation_only_offered(&self) -> bool {
         self.conversation_only_offered
     }
 
     /// Sets whether this harness can honor a conversation-only stage.
     /// Turning the offer off also drops a conversation-only choice, so
     /// a stage dispatch can never carry a scope the harness refuses.
-    pub fn set_conversation_only_offered(&mut self, offered: bool) {
+    pub(crate) fn set_conversation_only_offered(&mut self, offered: bool) {
         self.conversation_only_offered = offered;
         if !offered {
             self.files_choice = FilesChoice::Restore;
@@ -332,7 +332,7 @@ impl RewindView {
     /// Settles an in-flight preview as unavailable, for a preview task
     /// that died without a completion. A stale ticket is ignored by
     /// the review, exactly as a late completion would be.
-    pub fn fail_preview(&mut self, ticket: &client_core::DiffTicket, reason: String) {
+    pub(crate) fn fail_preview(&mut self, ticket: &client_core::DiffTicket, reason: String) {
         self.review.finish_preview(ticket, Err(reason));
     }
 
@@ -344,7 +344,7 @@ impl RewindView {
     }
 
     /// Handles one key without changing anything on the server.
-    pub fn handle_key(&mut self, key: crossterm::event::KeyEvent) -> RewindAction {
+    pub(crate) fn handle_key(&mut self, key: crossterm::event::KeyEvent) -> RewindAction {
         if key.modifiers.intersects(
             crossterm::event::KeyModifiers::CONTROL | crossterm::event::KeyModifiers::ALT,
         ) {
@@ -411,7 +411,7 @@ impl RewindView {
     }
 
     /// Overlay body lines (C1-06): warning (remove-turns), rows, preview, status.
-    pub fn overlay_lines(&self, width: u16) -> crate::app::overlay::LinesContent {
+    pub(crate) fn overlay_lines(&self, width: u16) -> crate::app::overlay::LinesContent {
         let mut lines: Vec<Line<'static>> = Vec::new();
         if self.mode == RewindMode::RemoveTurns {
             lines.push(

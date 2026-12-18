@@ -460,7 +460,7 @@ mod tests {
             "{}",
             row_text(&buffer, 11)
         );
-        let _ = buffer;
+        drop(buffer);
     }
 
     #[test]

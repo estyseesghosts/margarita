@@ -10,7 +10,7 @@ use unicode_width::UnicodeWidthStr;
 
 /// Server-backed execution state, plus the one local needs-input condition.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ExecutionState {
+pub(crate) enum ExecutionState {
     /// No snapshot yet.
     Connecting,
     /// The server cannot be reached.
@@ -38,7 +38,7 @@ pub enum ExecutionState {
 impl ExecutionState {
     /// The status word painted in the footer.
     #[must_use]
-    pub const fn label(self) -> &'static str {
+    pub(crate) const fn label(self) -> &'static str {
         match self {
             Self::Connecting => "connecting",
             Self::Offline => "offline",
@@ -57,7 +57,7 @@ impl ExecutionState {
 
 /// What one visible footer segment means.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum SegmentRole {
+pub(crate) enum SegmentRole {
     /// Selected agent identity.
     Agent,
     /// Reported permission policy for the open session.
@@ -76,7 +76,7 @@ pub enum SegmentRole {
 
 /// A route owned by the frontend and bound to a visible segment only.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum FooterAction {
+pub(crate) enum FooterAction {
     /// Open the agent chooser.
     AgentPicker,
     /// Open the model and variant picker.
@@ -93,7 +93,7 @@ pub enum FooterAction {
 
 /// One painted run of the footer row.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct FooterSegment {
+pub(crate) struct FooterSegment {
     /// Display text after width degradation.
     pub text: String,
     /// Semantic meaning, for styling and hit testing.
@@ -107,7 +107,7 @@ pub struct FooterSegment {
 /// Lifetimes are borrowed from the authoritative snapshot; the selector never
 /// retains a competing copy of server state.
 #[derive(Clone, Copy, Debug)]
-pub struct FooterFacts<'a> {
+pub(crate) struct FooterFacts<'a> {
     /// Server-reported selected agent.
     pub agent: Option<&'a str>,
     /// Harness-reported permission policy words for the open session,
@@ -151,7 +151,7 @@ const SEPARATOR: &str = " · ";
 /// first, then agent, tokens and spend, then the model. No segment is painted
 /// outside the row and no unavailable figure is rendered as zero.
 #[must_use]
-pub fn footer_segments(facts: &FooterFacts<'_>, width: u16) -> Vec<FooterSegment> {
+pub(crate) fn footer_segments(facts: &FooterFacts<'_>, width: u16) -> Vec<FooterSegment> {
     let mut candidates = Vec::new();
     if let Some(agent) = facts.agent {
         let name =
@@ -294,7 +294,11 @@ pub fn footer_segments(facts: &FooterFacts<'_>, width: u16) -> Vec<FooterSegment
 /// counts, manage) dropping manage first, then interruptible, when the
 /// right side plus a 3-cell gap does not fit after `left_cells`.
 #[must_use]
-pub fn footer_right(facts: &FooterFacts<'_>, width: u16, left_cells: usize) -> Vec<FooterSegment> {
+pub(crate) fn footer_right(
+    facts: &FooterFacts<'_>,
+    width: u16,
+    left_cells: usize,
+) -> Vec<FooterSegment> {
     let mut parts: Vec<FooterSegment> = Vec::new();
     if facts.interruptible {
         parts.push(FooterSegment {
@@ -379,7 +383,7 @@ fn display_order(role: SegmentRole) -> u8 {
 /// spans at the same cell positions it reports in its hit map.
 #[cfg(test)]
 #[must_use]
-pub fn footer_text(segments: &[FooterSegment]) -> String {
+pub(crate) fn footer_text(segments: &[FooterSegment]) -> String {
     segments
         .iter()
         .map(|segment| segment.text.as_str())

@@ -8,7 +8,7 @@ use runtime::NativeGoalState;
 
 /// One parsed `/goal` invocation.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub enum GoalCommand {
+pub(crate) enum GoalCommand {
     /// `/goal` alone: show the current state, change nothing.
     Show,
     /// An explicit user-selected native change.
@@ -20,7 +20,7 @@ pub enum GoalCommand {
 /// `None` means the text is not a `/goal` invocation at all. `Some(Err(..))`
 /// means it is one this client refuses before dispatching anything.
 #[must_use]
-pub fn parse_command(text: &str) -> Option<Result<GoalCommand, String>> {
+pub(crate) fn parse_command(text: &str) -> Option<Result<GoalCommand, String>> {
     let rest = text.trim_start().strip_prefix("/goal")?;
     if !rest.is_empty() && !rest.starts_with(char::is_whitespace) {
         return None;
@@ -55,7 +55,7 @@ pub fn parse_command(text: &str) -> Option<Result<GoalCommand, String>> {
 
 /// One line describing the current native goal, for `/goal` and status.
 #[must_use]
-pub fn status_text(state: &NativeGoalState) -> String {
+pub(crate) fn status_text(state: &NativeGoalState) -> String {
     match state {
         NativeGoalState::Unknown => "Goal state unknown".to_owned(),
         NativeGoalState::Loading => "Loading goal…".to_owned(),
@@ -133,10 +133,30 @@ const fn native_status_word(status: NativeGoalStatus) -> &'static str {
     }
 }
 
+/// Whether the server advertises the goal feature.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Advertised {
+    Advertised,
+    Hidden,
+}
+
+/// Whether the goal's server is connected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Connection {
+    Connected,
+    Disconnected,
+}
+
 /// The badge text for the open session. Sessions without an advertised goal
 /// command only show a badge when the server has reported a goal.
 #[must_use]
-pub fn badge(state: &NativeGoalState, advertised: bool, connected: bool) -> Option<String> {
+pub(crate) fn badge(
+    state: &NativeGoalState,
+    advertised: Advertised,
+    connected: Connection,
+) -> Option<String> {
+    let connected = connected == Connection::Connected;
+    let advertised = advertised == Advertised::Advertised;
     match state {
         NativeGoalState::Verified(goal) if !connected => Some(stale(goal)),
         NativeGoalState::Verified(goal) => Some(current(goal)),
@@ -156,7 +176,7 @@ pub fn badge(state: &NativeGoalState, advertised: bool, connected: bool) -> Opti
 
 /// Whether a badge's goal is active (painted in GOAL; others DIM, C3-03).
 #[must_use]
-pub const fn badge_active(state: &NativeGoalState) -> bool {
+pub(crate) const fn badge_active(state: &NativeGoalState) -> bool {
     match state {
         NativeGoalState::Verified(goal) => matches!(goal.status, GoalStatus::Active),
         NativeGoalState::VerifiedTokenGoal(goal) => match goal {
@@ -239,14 +259,19 @@ mod tests {
         assert_eq!(
             super::badge(
                 &NativeGoalState::VerifiedTokenGoal(rounds.clone()),
-                true,
-                true
+                Advertised::Advertised,
+                Connection::Connected
             )
             .as_deref(),
             Some("◎ goal · round 3")
         );
         assert_eq!(
-            super::badge(&NativeGoalState::VerifiedTokenGoal(rounds), true, false).as_deref(),
+            super::badge(
+                &NativeGoalState::VerifiedTokenGoal(rounds),
+                Advertised::Advertised,
+                Connection::Disconnected
+            )
+            .as_deref(),
             Some("◎ goal · stale")
         );
 
@@ -260,7 +285,12 @@ mod tests {
             updated_at: 0,
         };
         assert_eq!(
-            super::badge(&NativeGoalState::VerifiedTokenGoal(tokens), true, true).as_deref(),
+            super::badge(
+                &NativeGoalState::VerifiedTokenGoal(tokens),
+                Advertised::Advertised,
+                Connection::Connected
+            )
+            .as_deref(),
             Some("◌ goal paused"),
             "a token goal shows its status; it has no round count"
         );
@@ -268,7 +298,9 @@ mod tests {
 
     #[test]
     fn badges_follow_the_reference_wording() {
-        let badge = |state: &NativeGoalState| super::badge(state, true, true);
+        let badge = |state: &NativeGoalState| {
+            super::badge(state, Advertised::Advertised, Connection::Connected)
+        };
         assert_eq!(badge(&NativeGoalState::None), None);
         assert_eq!(
             badge(&NativeGoalState::Verified(goal(GoalStatus::Active, 3))).as_deref(),
@@ -294,13 +326,30 @@ mod tests {
 
     #[test]
     fn advertised_goal_reads_distinguish_loading_unavailable_and_stale() {
-        assert_eq!(badge(&NativeGoalState::Unknown, false, true), None);
         assert_eq!(
-            badge(&NativeGoalState::Unknown, true, true).as_deref(),
+            badge(
+                &NativeGoalState::Unknown,
+                Advertised::Hidden,
+                Connection::Connected
+            ),
+            None
+        );
+        assert_eq!(
+            badge(
+                &NativeGoalState::Unknown,
+                Advertised::Advertised,
+                Connection::Connected
+            )
+            .as_deref(),
             Some("Goal state unknown")
         );
         assert_eq!(
-            badge(&NativeGoalState::Loading, true, true).as_deref(),
+            badge(
+                &NativeGoalState::Loading,
+                Advertised::Advertised,
+                Connection::Connected
+            )
+            .as_deref(),
             Some("Loading goal…")
         );
         let unavailable = NativeGoalState::Unavailable {
@@ -308,12 +357,12 @@ mod tests {
             reason: String::new(),
         };
         assert_eq!(
-            badge(&unavailable, true, true).as_deref(),
+            badge(&unavailable, Advertised::Advertised, Connection::Connected).as_deref(),
             Some("Goal state unavailable")
         );
         let verified = NativeGoalState::Verified(goal(GoalStatus::Active, 3));
         assert_eq!(
-            badge(&verified, false, false).as_deref(),
+            badge(&verified, Advertised::Hidden, Connection::Disconnected).as_deref(),
             Some("◎ goal · stale")
         );
     }

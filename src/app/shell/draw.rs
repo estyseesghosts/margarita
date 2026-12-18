@@ -1,5 +1,9 @@
 //! Terminal drawing and cell measurement for application routes.
 
+use crate::app::shell::layout::Latch;
+use crate::goal::Advertised;
+use crate::goal::Connection;
+use crate::session_overview::Focus;
 use ratatui::layout::Constraint;
 use ratatui::layout::Layout;
 use ratatui::layout::Rect;
@@ -237,9 +241,15 @@ impl App {
             );
             super::overlay::paint_lines(frame, inset, &header, 0);
         } else {
-            self.overview
-                .view
-                .render(frame, list, !self.overview.focused);
+            self.overview.view.render(
+                frame,
+                list,
+                if !self.overview.focused {
+                    Focus::Focused
+                } else {
+                    Focus::Unfocused
+                },
+            );
         }
         self.render_notice(frame, notice, self.agent_list_visible());
         let inner = prompt_box(frame, composer, None, None);
@@ -1777,7 +1787,7 @@ impl App {
             (None, Vec::new(), 0)
         } else {
             let queued = self.queued_projection();
-            let queued_lines = queued_lines(&queued);
+            let queued_lines = queued_lines(queued.as_ref());
             let queued_count = queued.as_ref().map_or(0, QueueProjection::pending_count);
             (queued, queued_lines, queued_count)
         };
@@ -1795,7 +1805,16 @@ impl App {
     /// The notice row's height rule: on from 8 body rows, off only at 6
     /// or fewer, so a height that oscillates across 8 keeps the row.
     fn notice_height_on(&self, body_height: u16) -> bool {
-        super::layout::hysteresis(body_height, self.screen.layout_state.notice_shown, 8, 6)
+        super::layout::hysteresis(
+            body_height,
+            if self.screen.layout_state.notice_shown {
+                Latch::On
+            } else {
+                Latch::Off
+            },
+            8,
+            6,
+        )
     }
 
     fn render_session(
@@ -1812,7 +1831,11 @@ impl App {
         let wide = self.changes.open
             && super::layout::hysteresis(
                 area.width,
-                self.screen.layout_state.changes_shown,
+                if self.screen.layout_state.changes_shown {
+                    Latch::On
+                } else {
+                    Latch::Off
+                },
                 112,
                 107,
             );
@@ -2294,8 +2317,16 @@ impl App {
         let active = crate::goal::badge_active(&snapshot.goal);
         crate::goal::badge(
             &snapshot.goal,
-            advertised,
-            snapshot.status == runtime::ConnectionStatus::Ready,
+            if advertised {
+                Advertised::Advertised
+            } else {
+                Advertised::Hidden
+            },
+            if snapshot.status == runtime::ConnectionStatus::Ready {
+                Connection::Connected
+            } else {
+                Connection::Disconnected
+            },
         )
         .map(|text| (text, active))
     }
@@ -2428,7 +2459,7 @@ const QUEUED_SHOWN: usize = 3;
 /// oldest prompts show oldest first; one already steering is marked `⤷` and
 /// dimmed. The next prompt still queued carries the F6 hint, and when it is
 /// past the shown rows the overflow line carries it instead.
-fn queued_lines(queue: &Option<QueueProjection>) -> Vec<Line<'static>> {
+fn queued_lines(queue: Option<&QueueProjection>) -> Vec<Line<'static>> {
     let Some(queue) = queue else {
         return Vec::new();
     };
@@ -2911,7 +2942,7 @@ pub(super) fn agent_rows_preview(conversation: &Conversation) -> Option<()> {
         .running()
         .iter()
         .any(|job| job.kind == "subagent" && job.child_session_id.is_some());
-    let _ = root;
+    drop(root);
     has_child.then_some(())
 }
 
@@ -3098,16 +3129,19 @@ mod tests {
     #[test]
     fn queued_preview_matches_the_reference_rows() {
         assert_eq!(
-            plain(&queued_lines(&queue(&[("first", "queue")]))),
+            plain(&queued_lines(queue(&[("first", "queue")]).as_ref())),
             [" ❯ first", "  └ Queued · F6 to steer now"]
         );
         assert_eq!(
-            plain(&queued_lines(&queue(&[
-                ("steering", "steer"),
-                ("next", "queue"),
-                ("later", "queue"),
-                ("last", "queue"),
-            ]))),
+            plain(&queued_lines(
+                queue(&[
+                    ("steering", "steer"),
+                    ("next", "queue"),
+                    ("later", "queue"),
+                    ("last", "queue"),
+                ])
+                .as_ref(),
+            )),
             [
                 " ⤷ steering",
                 " ❯ next",
@@ -3120,12 +3154,15 @@ mod tests {
 
     #[test]
     fn the_overflow_line_carries_the_hint_when_the_next_prompt_is_hidden() {
-        let lines = queued_lines(&queue(&[
-            ("a", "steer"),
-            ("b", "steer"),
-            ("c", "steer"),
-            ("d", "queue"),
-        ]));
+        let lines = queued_lines(
+            queue(&[
+                ("a", "steer"),
+                ("b", "steer"),
+                ("c", "steer"),
+                ("d", "queue"),
+            ])
+            .as_ref(),
+        );
         assert_eq!(
             plain(&lines),
             [
@@ -3135,7 +3172,7 @@ mod tests {
                 "  └ … and 1 more queued · F6 to steer the next now",
             ]
         );
-        assert!(queued_lines(&None).is_empty());
+        assert!(queued_lines(None).is_empty());
     }
 
     #[test]
@@ -3257,16 +3294,16 @@ mod tests {
         let mut app = App::new(None, None);
         app.overview.working_directory = "/work/margarita".to_owned();
         app.catalog.fresh_greeting = "hey!".to_owned();
-        let _ = app.welcome_lines(80);
+        drop(app.welcome_lines(80));
         let after_first = app.activity.counters.welcome_rebuilds;
         assert_eq!(after_first, 1);
-        let _ = app.welcome_lines(80);
-        let _ = app.welcome_lines(80);
+        drop(app.welcome_lines(80));
+        drop(app.welcome_lines(80));
         assert_eq!(
             app.activity.counters.welcome_rebuilds, after_first,
             "same inputs do not rebuild"
         );
-        let _ = app.welcome_lines(120);
+        drop(app.welcome_lines(120));
         assert_eq!(
             app.activity.counters.welcome_rebuilds,
             after_first + 1,
@@ -4282,10 +4319,10 @@ mod tests {
 
     #[test]
     fn editor_overlay_wraps_at_the_frame_width_not_a_fixed_width() {
+        use unicode_width::UnicodeWidthStr as _;
         let (app, _session) = composer_app("");
         let editor = Editor::with_text("x".repeat(60));
         let content = app.editor_overlay_lines(40, "Find in transcript", &editor, vec![]);
-        use unicode_width::UnicodeWidthStr as _;
         assert!(
             content.lines.len() > 1,
             "long search text wraps at 40 columns: {} lines",

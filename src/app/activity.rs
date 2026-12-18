@@ -6,6 +6,7 @@
 //! one continuous story: a turn starts, an activity is held steady, progress
 //! resets the stall, and the turn ends with a done line.
 
+use margarita_ui::throbber::StallMotion;
 use std::time::Duration;
 use std::time::Instant;
 
@@ -113,7 +114,14 @@ impl Activity {
     /// so a stalled frame rate cannot stall the fade itself.
     pub(super) fn stall_now(&mut self) -> u64 {
         let target = self.last_progress.map_or(0, |since| {
-            throbber::stall_weight(since.elapsed().as_millis(), self.reduced_motion)
+            throbber::stall_weight(
+                since.elapsed().as_millis(),
+                if self.reduced_motion {
+                    StallMotion::Reduced
+                } else {
+                    StallMotion::Animated
+                },
+            )
         });
         let now = Instant::now();
         let elapsed_ms = self

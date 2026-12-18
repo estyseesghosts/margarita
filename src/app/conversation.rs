@@ -5,6 +5,7 @@
 //! subscription or a transcript without that key is meaningless, so they
 //! live together and move together when the reader switches sessions.
 
+use presentation::CallDetail;
 use std::sync::Arc;
 
 use identity::SessionKey;
@@ -232,9 +233,15 @@ impl Conversation {
                 ..conversation.clone()
             })
         });
-        let _ = self
-            .transcript
-            .apply(echoed.as_ref().or(active), detailed, outputs);
+        drop(self.transcript.apply(
+            echoed.as_ref().or(active),
+            if detailed {
+                CallDetail::Itemized
+            } else {
+                CallDetail::Grouped
+            },
+            outputs,
+        ))
     }
 
     /// The newest server error of the open turn, for the throbber or the

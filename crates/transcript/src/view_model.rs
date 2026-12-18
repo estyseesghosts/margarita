@@ -71,9 +71,10 @@ impl TranscriptView {
     pub fn apply(
         &mut self,
         active: Option<&ActiveConversation>,
-        detailed: bool,
+        detailed: CallDetail,
         shell_outputs: &[ShellOutputView],
     ) -> ListPlan {
+        let detailed = detailed == presentation::CallDetail::Itemized;
         // A transient snapshot without the selected conversation must not
         // discard the reader's position. Navigation resets explicitly.
         if let Some(current) = &self.session {
@@ -128,7 +129,7 @@ impl TranscriptView {
     /// Clears reading state when the application navigates to another session.
     pub fn reset(&mut self) {
         let detailed = self.detailed;
-        let _ = self.state.apply(None, call_detail(detailed), &[]);
+        drop(self.state.apply(None, call_detail(detailed), &[]));
         self.items = TranscriptRows::new();
         self.message_total = 0;
         self.snapshot_rev = self.snapshot_rev.wrapping_add(1);
@@ -325,9 +326,9 @@ pub(super) fn background_notice(item: &TranscriptItem) -> Option<BackgroundNotic
 /// detail: the detailed view paints every call on its own row.
 const fn call_detail(detailed: bool) -> CallDetail {
     if detailed {
-        CallDetail::Itemized
+        presentation::CallDetail::Itemized
     } else {
-        CallDetail::Grouped
+        presentation::CallDetail::Grouped
     }
 }
 

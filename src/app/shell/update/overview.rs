@@ -37,7 +37,10 @@ pub(in crate::app::shell) enum OverviewOutcome {
 }
 
 // Ten explicit domains beat one borrowed bag; the router passes each.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "overview_key takes one explicit borrow per domain; a single borrowed bag would hide which domains it touches"
+)]
 pub(in crate::app::shell) async fn overview_key(
     overview: &mut Overview,
     conversation: &mut Conversation,

@@ -22,7 +22,7 @@ const MAX_ECHOES: usize = 32;
 /// does not echo. A clear names the objective it removed, so it needs the
 /// goal the snapshot held before the change; without one there is no text.
 #[must_use]
-pub fn echo_text(action: &NativeGoalAction, previous: &NativeGoalState) -> Option<String> {
+pub(crate) fn echo_text(action: &NativeGoalAction, previous: &NativeGoalState) -> Option<String> {
     match action {
         NativeGoalAction::Set { objective, .. } => Some(format!("Goal set: {objective}")),
         NativeGoalAction::Clear => match previous {
@@ -45,7 +45,7 @@ struct Echo {
 
 /// The echoes of one app, in recording order.
 #[derive(Debug, Default)]
-pub struct GoalEchoes {
+pub(crate) struct GoalEchoes {
     next: u64,
     echoes: Vec<Echo>,
 }
@@ -54,7 +54,7 @@ impl GoalEchoes {
     /// Records one confirmed change's text for `session`, placed after the
     /// server row named by `after`. An identity the item model refuses is
     /// dropped rather than shown with a guessed identity.
-    pub fn record(&mut self, session: &SessionKey, text: &str, after: Option<String>) {
+    pub(crate) fn record(&mut self, session: &SessionKey, text: &str, after: Option<String>) {
         let key = format!("goal-echo-{}", self.next);
         self.next = self.next.wrapping_add(1);
         let Ok(item) = TranscriptItem::local_user_text(session, &key, text) else {
@@ -76,7 +76,11 @@ impl GoalEchoes {
     /// placed there. An anchor the server no longer lists sends the echo to
     /// the end.
     #[must_use]
-    pub fn merge(&self, session: &SessionKey, items: &TranscriptRows) -> Option<TranscriptRows> {
+    pub(crate) fn merge(
+        &self,
+        session: &SessionKey,
+        items: &TranscriptRows,
+    ) -> Option<TranscriptRows> {
         let mut rows = items.to_vec();
         let mut merged = false;
         for echo in self.echoes.iter().filter(|echo| &echo.session == session) {

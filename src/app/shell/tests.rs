@@ -4,6 +4,9 @@
 // the detached supervisor/storage tasks and the fake server task, so
 // teardown relies on runtime drop rather than a shutdown guard (a
 // guard cannot await the consuming shutdown(self) from Drop).
+use crate::app::shell::operations::Compaction;
+use crate::app::shell::operations::Steering;
+use crate::app::shell::persist::Flush;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -59,7 +62,7 @@ async fn submit_text(
         editor.set_text(text.to_owned());
         true
     });
-    app.submit(service, effects, false)
+    app.submit(service, effects, Steering::Queue)
         .await
         .expect("submit local command");
 }
@@ -905,7 +908,7 @@ async fn a_fork_completion_does_not_open_over_a_newer_navigation() {
         true
     });
     let mut effects = Effects::new();
-    app.submit(&mut service, &mut effects, false)
+    app.submit(&mut service, &mut effects, Steering::Queue)
         .await
         .expect("dispatch the fork");
     let second = SessionKey::new(
@@ -1042,7 +1045,7 @@ async fn busy_enter_queues_and_f6_steers_explicitly() {
         draft.editor.set_text("steer this now".to_owned());
         draft.pending = false;
     }
-    app.submit(&mut service, &mut effects, true)
+    app.submit(&mut service, &mut effects, Steering::Steer)
         .await
         .expect("submit explicit steer");
     let completion = tokio::time::timeout(Duration::from_secs(5), effects.join_next())
@@ -1088,7 +1091,7 @@ async fn a_dead_dispatch_releases_its_draft_so_enter_sends_again() {
 
     // A dispatch that dies never sends its completion.
     let task = effects.spawn(async move { panic!("dispatch died before settling") });
-    app.track_settling(task.id(), &session, false);
+    app.track_settling(task.id(), &session, Compaction::Inactive);
     assert!(
         app.composer.drafts[&session].pending,
         "the dispatch holds the draft"
@@ -1097,7 +1100,7 @@ async fn a_dead_dispatch_releases_its_draft_so_enter_sends_again() {
     let Some(Err(error)) = effects.join_next_with_id().await else {
         panic!("the panicking dispatch fails its join");
     };
-    app.task_failed(error);
+    app.task_failed(&error);
     assert!(
         !app.composer.drafts[&session].pending,
         "a dead dispatch must not hold the draft pending"
@@ -1111,7 +1114,7 @@ async fn a_dead_dispatch_releases_its_draft_so_enter_sends_again() {
     if let Some(draft) = app.composer.drafts.get_mut(&session) {
         draft.editor.set_text("send after the failure".to_owned());
     }
-    app.submit(&mut service, &mut effects, false)
+    app.submit(&mut service, &mut effects, Steering::Queue)
         .await
         .expect("submit after the failure");
     assert_eq!(
@@ -1192,7 +1195,7 @@ async fn busy_server_command_takes_the_composer_delivery_and_client_commands_run
         draft.editor.set_text("/review later".to_owned());
         draft.pending = false;
     }
-    app.submit(&mut service, &mut effects, true)
+    app.submit(&mut service, &mut effects, Steering::Steer)
         .await
         .expect("submit explicit steer of a command");
     let completion = tokio::time::timeout(Duration::from_secs(5), effects.join_next())
@@ -1208,7 +1211,7 @@ async fn busy_server_command_takes_the_composer_delivery_and_client_commands_run
         draft.editor.set_text("/transcript".to_owned());
         draft.pending = false;
     }
-    app.submit(&mut service, &mut effects, false)
+    app.submit(&mut service, &mut effects, Steering::Queue)
         .await
         .expect("submit a client-side command while busy");
     assert_ne!(
@@ -2177,7 +2180,7 @@ async fn an_unsupported_native_review_explains_itself() {
     );
     let mut effects = Effects::new();
     let error = app
-        .submit(&mut service, &mut effects, false)
+        .submit(&mut service, &mut effects, Steering::Queue)
         .await
         .expect_err("native review is refused");
     assert!(
@@ -2231,7 +2234,7 @@ async fn review_falls_back_to_an_advertised_server_command() {
         },
     );
     let mut effects = Effects::new();
-    app.submit(&mut service, &mut effects, false)
+    app.submit(&mut service, &mut effects, Steering::Queue)
         .await
         .expect("fall through to the advertised command");
     let completion = tokio::time::timeout(Duration::from_secs(5), effects.join_next())
@@ -3590,7 +3593,12 @@ async fn a_large_paste_shows_a_placeholder_and_submits_the_full_text() {
     assert_eq!(shown, "[Pasted text #1 · 50,000 chars]");
     // The stored draft holds the full text, not the placeholder.
     let mut effects = Effects::new();
-    super::persist::flush_due(&mut app.persistence, &mut app.composer, &mut effects, true);
+    super::persist::flush_due(
+        &mut app.persistence,
+        &mut app.composer,
+        &mut effects,
+        Flush::All,
+    );
     while let Some(done) = tokio::time::timeout(Duration::from_secs(5), effects.join_next())
         .await
         .expect("draft save settles")
@@ -3608,7 +3616,7 @@ async fn a_large_paste_shows_a_placeholder_and_submits_the_full_text() {
     assert_eq!(stored.text, big, "the stored draft holds the full text");
     // Submitting sends the full text whole.
     let mut effects = Effects::new();
-    app.submit(&mut service, &mut effects, false)
+    app.submit(&mut service, &mut effects, Steering::Queue)
         .await
         .expect("submit the collapsed paste");
     while let Some(done) = tokio::time::timeout(Duration::from_secs(5), effects.join_next())
@@ -3679,7 +3687,7 @@ async fn a_panicking_task_sets_a_notice_instead_of_exiting() {
     let mut effects = Effects::new();
     effects.spawn(async {
         panic!("intentional task panic for the failure-handling test");
-        #[allow(unreachable_code)]
+        #[expect(unreachable_code, reason = "panic! diverges, so the value after it is unreachable; it keeps the async block typed as a Completion for spawn")]
         Completion::DraftSaved {
             session: SessionKey::new(ServerId::new(), SessionId::try_new("ses_x").expect("id")),
             result: Ok(()),
@@ -3689,11 +3697,10 @@ async fn a_panicking_task_sets_a_notice_instead_of_exiting() {
         .await
         .expect("task settles")
         .expect("task result");
-    let error = match failed {
-        Ok(_) => panic!("the task panicked"),
-        Err(e) => e,
+    let Err(error) = failed else {
+        panic!("the task panicked")
     };
-    app.task_failed(error);
+    app.task_failed(&error);
     assert!(
         app.notice.text.contains("details in margarita.log"),
         "notice: {:?}",
@@ -3717,7 +3724,7 @@ async fn a_panicking_task_sets_a_notice_instead_of_exiting() {
         .expect("cancel settles")
         .expect("cancel result");
     let before = app.notice.clone();
-    app.task_failed(match cancelled {
+    app.task_failed(&match cancelled {
         Ok(_) => panic!("the task was aborted"),
         Err(e) => e,
     });
@@ -4039,7 +4046,7 @@ async fn opening_a_then_b_quickly_ignores_the_late_completion() {
     while !effects.is_empty() {
         match tokio::time::timeout(Duration::from_secs(5), effects.join_next()).await {
             Ok(Some(Ok(completion))) => app.complete(&mut service, completion).await,
-            Ok(Some(Err(error))) => app.task_failed(error),
+            Ok(Some(Err(error))) => app.task_failed(&error),
             Ok(None) => break,
             Err(_) => panic!("open effects settle"),
         }
@@ -4431,7 +4438,7 @@ async fn question_help_requests_alias_and_ctrl_b_bindings() {
         editor.set_text("/requests".to_owned());
         true
     });
-    app.submit(&mut service, &mut effects, false)
+    app.submit(&mut service, &mut effects, Steering::Queue)
         .await
         .expect("requests alias");
     assert!(matches!(app.screen.route, Route::Conversation));
@@ -4888,7 +4895,7 @@ async fn a_dead_guarded_task_releases_its_flag() {
         let mut effects: Effects = Effects::new();
         let task = effects.spawn(async move {
             panic!("guarded dispatch died");
-            #[allow(unreachable_code)]
+            #[expect(unreachable_code, reason = "panic! diverges, so the value after it is unreachable; it keeps the async block typed as a Completion for spawn")]
             Completion::OlderLoaded {
                 session: SessionKey::new(
                     ServerId::new(),
@@ -4907,7 +4914,7 @@ async fn a_dead_guarded_task_releases_its_flag() {
         let Some(Err(error)) = effects.join_next_with_id().await else {
             panic!("the panicking task fails its join");
         };
-        app.task_failed(error);
+        app.task_failed(&error);
         match name {
             "creating" => {
                 assert!(!app.dispatches.creating(), "creating released");
@@ -4983,7 +4990,7 @@ async fn a_saved_background_draft_is_evicted_after_a_switch() {
     while !effects.is_empty() {
         match tokio::time::timeout(Duration::from_secs(5), effects.join_next()).await {
             Ok(Some(Ok(completion))) => app.complete(&mut service, completion).await,
-            Ok(Some(Err(error))) => app.task_failed(error),
+            Ok(Some(Err(error))) => app.task_failed(&error),
             Ok(None) => break,
             Err(_) => panic!("open effects settle"),
         }
@@ -5420,7 +5427,7 @@ async fn help_scrolls_and_lists_generated_rows() {
 #[test]
 fn help_overlay_at_40x12_paints_rule_title_hints_and_nothing_below() {
     let mut app = App::new(
-        Some(SessionKey::new(
+        Some(&SessionKey::new(
             ServerId::new(),
             SessionId::try_new("ses_help").expect("session"),
         )),
@@ -5458,21 +5465,6 @@ fn help_overlay_at_40x12_paints_rule_title_hints_and_nothing_below() {
 
 #[tokio::test]
 async fn notice_tone_decides_the_colour_not_the_words() {
-    let fake = FakeServer::start(FakeConfig::long(6))
-        .await
-        .expect("fake OpenCode");
-    let (_state, mut service, session) = connect_fake(&fake);
-    let server = session.server();
-    service
-        .ready_snapshot(server)
-        .await
-        .expect("fake server ready");
-    let mut app = App::new(None, None);
-    app.open(&mut service, session.clone())
-        .await
-        .expect("open fixture conversation");
-    let mut terminal =
-        ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).expect("test backend");
     fn notice_fg(
         terminal: &mut ratatui::Terminal<ratatui::backend::TestBackend>,
         app: &mut App,
@@ -5495,6 +5487,21 @@ async fn notice_tone_decides_the_colour_not_the_words() {
         }
         panic!("notice not painted: {:?}", app.notice.text);
     }
+    let fake = FakeServer::start(FakeConfig::long(6))
+        .await
+        .expect("fake OpenCode");
+    let (_state, mut service, session) = connect_fake(&fake);
+    let server = session.server();
+    service
+        .ready_snapshot(server)
+        .await
+        .expect("fake server ready");
+    let mut app = App::new(None, None);
+    app.open(&mut service, session.clone())
+        .await
+        .expect("open fixture conversation");
+    let mut terminal =
+        ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).expect("test backend");
     // Info text that merely contains error-ish words stays dim.
     app.notice_info("No errors found");
     assert_eq!(
@@ -5835,7 +5842,7 @@ fn painted_change_detects_prompt_policy_only_change() {
         vec![pending_summary(&key, runtime::SessionActivity::Idle, None)],
     );
     assert!(
-        !super::snapshot_painted_changed(&Some(base.clone()), &Some(base.clone())),
+        !super::snapshot_painted_changed(Some(&base), Some(&base)),
         "identical snapshots paint no change"
     );
     let mut changed: runtime::ServerSnapshot = (*base).clone();
@@ -5844,7 +5851,7 @@ fn painted_change_detects_prompt_policy_only_change() {
         ..harness_api::PromptPolicy::default()
     };
     assert!(
-        super::snapshot_painted_changed(&Some(base), &Some(Arc::new(changed))),
+        super::snapshot_painted_changed(Some(&base), Some(&Arc::new(changed))),
         "a prompt-policy-only change must repaint (Help reads it)"
     );
 }
@@ -6279,7 +6286,12 @@ async fn typing_does_not_wait_for_storage() {
     for due in app.persistence.draft_saves.values_mut() {
         *due = Instant::now() - Duration::from_secs(1);
     }
-    super::persist::flush_due(&mut app.persistence, &mut app.composer, &mut effects, false);
+    super::persist::flush_due(
+        &mut app.persistence,
+        &mut app.composer,
+        &mut effects,
+        Flush::Due,
+    );
     assert!(app.persistence.draft_saves.is_empty());
     let done = tokio::time::timeout(Duration::from_secs(5), effects.join_next())
         .await
@@ -6317,7 +6329,7 @@ async fn a_submit_is_never_resurrected_by_a_late_draft_save() {
     });
     assert_eq!(app.persistence.draft_saves.len(), 1);
     let mut effects = Effects::new();
-    app.submit(&mut service, &mut effects, false)
+    app.submit(&mut service, &mut effects, Steering::Queue)
         .await
         .expect("submit the typed prompt");
     while let Some(done) = tokio::time::timeout(Duration::from_secs(5), effects.join_next())
@@ -6331,7 +6343,12 @@ async fn a_submit_is_never_resurrected_by_a_late_draft_save() {
     // the submission record, so flushing it must not resurrect the
     // prompt as an unsent draft. (The accepted clear also scheduled a
     // save of the empty text, which removes the draft.)
-    super::persist::flush_due(&mut app.persistence, &mut app.composer, &mut effects, true);
+    super::persist::flush_due(
+        &mut app.persistence,
+        &mut app.composer,
+        &mut effects,
+        Flush::All,
+    );
     while let Some(done) = tokio::time::timeout(Duration::from_secs(5), effects.join_next())
         .await
         .expect("late save settles")
@@ -6372,7 +6389,12 @@ async fn exit_flushes_pending_drafts() {
     });
     assert_eq!(app.persistence.draft_saves.len(), 1);
     let mut effects = Effects::new();
-    super::persist::flush_due(&mut app.persistence, &mut app.composer, &mut effects, true);
+    super::persist::flush_due(
+        &mut app.persistence,
+        &mut app.composer,
+        &mut effects,
+        Flush::All,
+    );
     while let Some(done) = tokio::time::timeout(Duration::from_secs(5), effects.join_next())
         .await
         .expect("exit flush settles")
@@ -7218,7 +7240,7 @@ async fn busy_send_queues_and_explicit_steer_steers_exactly_once() {
         editor.set_text("queued while busy".to_owned());
         true
     });
-    app.submit(&mut service, &mut effects, false)
+    app.submit(&mut service, &mut effects, Steering::Queue)
         .await
         .expect("queue busy prompt");
     let queued = tokio::time::timeout(Duration::from_secs(5), effects.join_next())
@@ -7237,7 +7259,7 @@ async fn busy_send_queues_and_explicit_steer_steers_exactly_once() {
         client_core::ComposerAction::Steer,
         "a busy session with the steer modifier must steer"
     );
-    app.submit(&mut service, &mut effects, true)
+    app.submit(&mut service, &mut effects, Steering::Steer)
         .await
         .expect("steer prompt");
     let steered = tokio::time::timeout(Duration::from_secs(5), effects.join_next())
@@ -7324,7 +7346,7 @@ async fn local_history_plan_and_rewind_use_bounded_views_without_prompt_admissio
         editor.set_text("/history".to_owned());
         true
     });
-    app.submit(&mut service, &mut effects, false)
+    app.submit(&mut service, &mut effects, Steering::Queue)
         .await
         .expect("open history");
     assert!(matches!(app.screen.route, Route::History(_)));
@@ -7338,7 +7360,7 @@ async fn local_history_plan_and_rewind_use_bounded_views_without_prompt_admissio
         editor.set_text("/plan".to_owned());
         true
     });
-    app.submit(&mut service, &mut effects, false)
+    app.submit(&mut service, &mut effects, Steering::Queue)
         .await
         .expect("read plan");
     let done = tokio::time::timeout(Duration::from_secs(5), effects.join_next())
@@ -7356,7 +7378,7 @@ async fn local_history_plan_and_rewind_use_bounded_views_without_prompt_admissio
         editor.set_text("/rewind".to_owned());
         true
     });
-    app.submit(&mut service, &mut effects, false)
+    app.submit(&mut service, &mut effects, Steering::Queue)
         .await
         .expect("open rewind");
     assert!(matches!(app.screen.route, Route::Rewind(_)));
@@ -7821,7 +7843,7 @@ async fn revert_requires_the_history_only_operation() {
     });
     // OpenCode advertises staged rewind but not history-only removal.
     let error = app
-        .submit(&mut service, &mut effects, false)
+        .submit(&mut service, &mut effects, Steering::Queue)
         .await
         .expect_err("history removal is refused");
     assert_eq!(
@@ -7854,7 +7876,7 @@ async fn criteria_and_plan_are_saved_on_this_device_only() {
         editor.set_text("/criteria the build is green; tests pass".to_owned());
         true
     });
-    app.submit(&mut service, &mut effects, false)
+    app.submit(&mut service, &mut effects, Steering::Queue)
         .await
         .expect("save criteria");
     let saved = tokio::time::timeout(Duration::from_secs(5), effects.join_next())
@@ -7902,7 +7924,7 @@ async fn changed_initial_draft_never_sends_automatically() {
         session.clone(),
         ready.epoch,
         "captured prompt".to_owned(),
-        true,
+        super::operations::Interpretation::Literal,
     )
     .await
     .expect("stage initial prompt");
@@ -8034,7 +8056,7 @@ async fn compaction_acknowledgement_reports_pending_and_blocks_duplicates() {
         editor.set_text("/compact".to_owned());
         true
     });
-    app.submit(&mut service, &mut effects, false)
+    app.submit(&mut service, &mut effects, Steering::Queue)
         .await
         .expect("request compaction");
     let done = tokio::time::timeout(Duration::from_secs(5), effects.join_next())
@@ -8066,7 +8088,7 @@ async fn compaction_acknowledgement_reports_pending_and_blocks_duplicates() {
         true
     });
     let duplicate = app
-        .submit(&mut service, &mut effects, false)
+        .submit(&mut service, &mut effects, Steering::Queue)
         .await
         .expect_err("duplicate compaction is blocked");
     assert!(duplicate.to_string().contains("already"));
@@ -8156,7 +8178,7 @@ async fn compaction_lost_acknowledgement_preserves_newer_draft_and_never_retries
         true
     });
     let mut effects = Effects::new();
-    app.submit(&mut service, &mut effects, false)
+    app.submit(&mut service, &mut effects, Steering::Queue)
         .await
         .expect("request compaction");
     app.edit(&mut service, |editor| {
@@ -8390,7 +8412,7 @@ async fn native_goal_commands_use_prepared_operations_and_never_admit_a_prompt()
         editor.set_text("/goal".to_owned());
         true
     });
-    app.submit(&mut service, &mut effects, false)
+    app.submit(&mut service, &mut effects, Steering::Queue)
         .await
         .expect("show the goal");
     assert!(effects.is_empty(), "showing a goal is not an operation");
@@ -8400,7 +8422,7 @@ async fn native_goal_commands_use_prepared_operations_and_never_admit_a_prompt()
             editor.set_text(format!("/goal {argument}"));
             true
         });
-        app.submit(&mut service, &mut effects, false)
+        app.submit(&mut service, &mut effects, Steering::Queue)
             .await
             .expect("submit native goal action");
         let completion = tokio::time::timeout(Duration::from_secs(5), effects.join_next())
@@ -8464,7 +8486,7 @@ async fn an_unsupported_native_goal_explains_itself_and_sends_nothing() {
     );
     let mut effects = Effects::new();
     let error = app
-        .submit(&mut service, &mut effects, false)
+        .submit(&mut service, &mut effects, Steering::Queue)
         .await
         .expect_err("an unsupported goal is refused");
     assert!(
@@ -9107,7 +9129,9 @@ async fn unsupported_fork_and_rename_stay_hidden() {
         },
     );
     let mut effects = Effects::new();
-    let fork = hidden.submit(&mut service, &mut effects, false).await;
+    let fork = hidden
+        .submit(&mut service, &mut effects, Steering::Queue)
+        .await;
     assert!(
         fork.expect_err("unsupported fork is refused")
             .to_string()
@@ -9123,7 +9147,9 @@ async fn unsupported_fork_and_rename_stay_hidden() {
         .expect("draft")
         .editor
         .set_text("/rename New title".to_owned());
-    let rename = hidden.submit(&mut service, &mut effects, false).await;
+    let rename = hidden
+        .submit(&mut service, &mut effects, Steering::Queue)
+        .await;
     assert!(
         rename
             .expect_err("unsupported rename is refused")

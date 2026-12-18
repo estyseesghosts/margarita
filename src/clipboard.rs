@@ -12,7 +12,7 @@ use std::sync::OnceLock;
 
 /// What a copy actually achieved.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub enum CopyOutcome {
+pub(crate) enum CopyOutcome {
     /// The desktop clipboard accepted the text.
     Written,
     /// Only the OSC 52 sequence could be sent.
@@ -24,7 +24,7 @@ pub enum CopyOutcome {
 impl CopyOutcome {
     /// The reference notice for copying `label`.
     #[must_use]
-    pub fn notice(&self, label: &str) -> String {
+    pub(crate) fn notice(&self, label: &str) -> String {
         match self {
             Self::Written => format!("copied {label} to the clipboard."),
             Self::Unconfirmed => {
@@ -78,7 +78,7 @@ fn osc52_sequence(text: &str, in_tmux: bool) -> String {
 
 /// Copies `text`, falling back to OSC 52 when the desktop clipboard fails.
 #[must_use]
-pub fn copy(text: &str) -> CopyOutcome {
+pub(crate) fn copy(text: &str) -> CopyOutcome {
     if desktop_available_now() {
         if let Ok(mut guard) = clipboard().lock() {
             if let Some(instance) = guard.as_mut() {
@@ -101,7 +101,7 @@ pub fn copy(text: &str) -> CopyOutcome {
 
 /// Reads text from the desktop clipboard; there is no portable terminal read.
 #[must_use]
-pub fn paste() -> Option<String> {
+pub(crate) fn paste() -> Option<String> {
     if !desktop_available_now() {
         return None;
     }

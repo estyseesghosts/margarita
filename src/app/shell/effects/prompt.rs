@@ -42,11 +42,11 @@ impl App {
                         ));
                     }
                 }
-                let _ = service.coordinator_mut().settle_prompt(
+                drop(service.coordinator_mut().settle_prompt(
                     *result,
                     self.conversation.session.as_ref(),
                     ComposerContent::HasText,
-                );
+                ));
                 if current {
                     self.notice = notice;
                 }

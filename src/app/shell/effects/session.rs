@@ -8,6 +8,7 @@ use super::super::App;
 use super::super::Completion;
 use super::super::RevertStep;
 use super::super::Route;
+use crate::app::shell::operations::Acceptance;
 use crate::service::ClientService;
 use anyhow::Result;
 
@@ -143,9 +144,19 @@ impl App {
                 text,
                 succeeded,
             } => {
-                let _ = self
-                    .finish_command_draft(service, &session, revision, succeeded)
-                    .await;
+                drop(
+                    self.finish_command_draft(
+                        service,
+                        &session,
+                        revision,
+                        if succeeded {
+                            Acceptance::Accepted
+                        } else {
+                            Acceptance::Rejected
+                        },
+                    )
+                    .await,
+                );
                 if self.conversation.session.as_ref() == Some(&session) {
                     self.notice = text;
                 }

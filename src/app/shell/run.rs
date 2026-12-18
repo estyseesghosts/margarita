@@ -2,6 +2,7 @@
 //! then update and draw.
 
 use super::super::screen::Route;
+use crate::app::shell::persist::Flush;
 
 use std::sync::Arc;
 
@@ -80,7 +81,7 @@ pub(crate) async fn run(
     launch: crate::startup::Conversation,
     storage: storage_redb::StorageHandle,
 ) -> Result<()> {
-    let mut app = App::new(launch.session.clone(), Some(storage));
+    let mut app = App::new(launch.session.as_ref(), Some(storage));
     app.overview.working_directory = location.as_str().to_owned();
     app.catalog.home = Some((location.clone(), server));
     app.catalog.new_choice_target = app.catalog.home.clone();
@@ -124,7 +125,10 @@ pub(crate) async fn run(
 /// update receiver so tests can drive a real error exit (a closed
 /// update channel) with a draft outstanding. `run` supplies the
 /// terminal's crossterm event stream and the service subscription.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "run_loop takes the terminal, event stream and service subscription separately, so tests can inject a closed update channel"
+)]
 pub(super) async fn run_loop<B, E>(
     app: &mut App,
     terminal: &mut ratatui::Terminal<B>,
@@ -178,7 +182,7 @@ where
     let mut loop_reason = "user exit";
     let mut exit_error: Option<anyhow::Error> = None;
     loop {
-        super::persist::flush_due(&mut app.persistence, &mut app.composer, effects, false);
+        super::persist::flush_due(&mut app.persistence, &mut app.composer, effects, Flush::Due);
         super::persist::flush_pending_models(&app.persistence, &mut app.composer, effects);
         app.drive_new_location(service, effects);
         if resumed_prompt
@@ -193,7 +197,13 @@ where
                     .map(|snapshot| snapshot.epoch)
                 {
                     if let Err(error) = app
-                        .stage_initial_prompt(service, session, epoch, prompt, true)
+                        .stage_initial_prompt(
+                            service,
+                            session,
+                            epoch,
+                            prompt,
+                            super::operations::Interpretation::Literal,
+                        )
                         .await
                     {
                         app.notice_error(error.to_string());
@@ -331,7 +341,7 @@ where
                         needs_draw = true;
                     }
                     Err(error) => {
-                        app.task_failed(error);
+                        app.task_failed(&error);
                         // A failed effect may only have changed the notice,
                         // but that notice must reach the screen.
                         needs_draw = true;

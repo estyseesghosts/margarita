@@ -117,6 +117,7 @@ pub fn byline(parts: &[&str]) -> Line<'static> {
 }
 
 /// One selectable list row.
+#[derive(Debug)]
 pub struct Row<'a> {
     /// The row's main text.
     pub label: &'a str,

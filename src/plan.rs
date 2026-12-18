@@ -10,7 +10,7 @@ use ratatui::text::Line;
 
 /// What the window knows about one session's saved document.
 #[derive(Clone, Debug)]
-pub enum PlanState {
+pub(crate) enum PlanState {
     /// A read is in flight or has not started.
     Loading,
     /// The document is saved and readable.
@@ -22,7 +22,7 @@ pub enum PlanState {
 }
 
 /// The bounded plan inspector for one session.
-pub struct PlanView {
+pub(crate) struct PlanView {
     state: PlanState,
     title: String,
 }
@@ -30,17 +30,17 @@ pub struct PlanView {
 impl PlanView {
     /// Wraps the latest state with the session's display title.
     #[must_use]
-    pub fn new(state: PlanState, title: String) -> Self {
+    pub(crate) fn new(state: PlanState, title: String) -> Self {
         Self { state, title }
     }
 
     /// Replaces the shown state, e.g. after an asynchronous save.
-    pub fn set_state(&mut self, state: PlanState) {
+    pub(crate) fn set_state(&mut self, state: PlanState) {
         self.state = state;
     }
 
     /// Overlay body lines (C1-06).
-    pub fn overlay_lines(&self) -> crate::app::overlay::LinesContent {
+    pub(crate) fn overlay_lines(&self) -> crate::app::overlay::LinesContent {
         crate::app::overlay::LinesContent {
             title: "Criteria and plan".to_owned(),
             subtitle: Some(self.title.clone()),
@@ -53,7 +53,7 @@ impl PlanView {
 
 /// Formats the inspector's document lines.
 #[must_use]
-pub fn lines(state: &PlanState) -> Vec<Line<'static>> {
+pub(crate) fn lines(state: &PlanState) -> Vec<Line<'static>> {
     match state {
         PlanState::Loading => vec![Line::from("Reading the saved plan…")],
         PlanState::Missing => vec![Line::from(

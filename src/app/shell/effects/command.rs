@@ -7,11 +7,15 @@ use super::super::App;
 use super::super::Completion;
 use super::super::Notice;
 use super::super::Route;
+use crate::app::shell::operations::Acceptance;
 use crate::service::ClientService;
 use runtime::CommandOutcome;
 
 impl App {
-    #[allow(clippy::collapsible_match)] // arms moved verbatim; the family match needs its wildcard
+    #[expect(
+        clippy::collapsible_match,
+        reason = "arms are moved verbatim from the original match; the family match needs its wildcard arm"
+    )] // arms moved verbatim; the family match needs its wildcard
     pub(super) async fn complete_command(
         &mut self,
         service: &mut ClientService,
@@ -62,7 +66,16 @@ impl App {
                 };
                 if let Some(session) = &result.session {
                     if let Err(error) = self
-                        .finish_command_draft(service, session, revision, accepted)
+                        .finish_command_draft(
+                            service,
+                            session,
+                            revision,
+                            if accepted {
+                                Acceptance::Accepted
+                            } else {
+                                Acceptance::Rejected
+                            },
+                        )
                         .await
                     {
                         notice = Notice::error(format!(
@@ -75,7 +88,7 @@ impl App {
                 }
             }
             Completion::Diff { ticket, outcome } => {
-                let _ = self.changes.panel.apply_result(ticket, outcome);
+                let _ = self.changes.panel.apply_result(&ticket, &outcome);
             }
             Completion::GoalChange {
                 session,

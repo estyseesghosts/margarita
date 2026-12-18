@@ -134,7 +134,7 @@ impl TranscriptView {
     pub(super) fn toggle_hit(&mut self, hit: Hit) -> bool {
         let index = match hit {
             Hit::Group(id) => {
-                self.toggle_group(id);
+                self.toggle_group(&id);
                 return true;
             }
             Hit::Tool(id) => {
@@ -163,8 +163,8 @@ impl TranscriptView {
     /// (edit) groups are exempt — opening one collapses nothing, and
     /// opening an ordinary group leaves diff groups expanded. Agent
     /// groups key no segment and count as ordinary.
-    pub(super) fn toggle_group(&mut self, id: TranscriptItemId) {
-        if self.expanded_groups.remove(&id) {
+    pub(super) fn toggle_group(&mut self, id: &TranscriptItemId) {
+        if self.expanded_groups.remove(id) {
             return;
         }
         let mut target_edit = false;
@@ -181,7 +181,7 @@ impl TranscriptView {
                 let group_id = row.children[range.start].id.clone();
                 known_groups.insert(group_id.clone());
                 if edit {
-                    if group_id == id {
+                    if group_id == *id {
                         target_edit = true;
                     }
                     edit_groups.insert(group_id);
@@ -193,11 +193,11 @@ impl TranscriptView {
             // Opening a diff group collapses nothing current, but ids
             // that no longer name a segment are swept either way.
             self.expanded_groups
-                .retain(|group_id| group_id == &id || known_groups.contains(group_id));
+                .retain(|group_id| group_id == id || known_groups.contains(group_id));
             return;
         }
         self.expanded_groups
-            .retain(|group_id| group_id == &id || edit_groups.contains(group_id));
+            .retain(|group_id| group_id == id || edit_groups.contains(group_id));
     }
 
     /// Pages the nested calls of one folded group. The target is the

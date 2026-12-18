@@ -27,11 +27,19 @@ pub(in crate::app) struct LayoutState {
     pub composer_rows: u16,
 }
 
+/// Whether the threshold was already showing on the previous frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Latch {
+    On,
+    Off,
+}
+
 /// A threshold with hysteresis: turns on at `enter_at` or above, and
 /// stays on until the value falls to `leave_at` or below. A value that
 /// oscillates between the two never flips the state.
 #[must_use]
-pub(super) fn hysteresis(value: u16, was_on: bool, enter_at: u16, leave_at: u16) -> bool {
+pub(super) fn hysteresis(value: u16, was_on: Latch, enter_at: u16, leave_at: u16) -> bool {
+    let was_on = was_on == Latch::On;
     if was_on {
         value > leave_at
     } else {
@@ -160,7 +168,16 @@ pub(super) fn conversation_layout(area: Rect, facts: &ScreenFacts) -> ScreenArea
         composer_rows_shown(facts.composer_rows.max(1), facts.previous.composer_rows)
             .min(u16::try_from(cap).unwrap_or(u16::MAX));
     // Queue: on from 7 rows, off only at 4 or fewer (2 rows past 6).
-    let queued_on = hysteresis(height, facts.previous.queued_shown, 7, 4);
+    let queued_on = hysteresis(
+        height,
+        if facts.previous.queued_shown {
+            Latch::On
+        } else {
+            Latch::Off
+        },
+        7,
+        4,
+    );
     let mut queued = if queued_on {
         facts.queued_rows.min(height / 4)
     } else {
@@ -261,7 +278,16 @@ mod tests {
         let mut on = false;
         let mut seen = Vec::new();
         for height in [7u16, 8, 7, 8, 7, 6, 7] {
-            on = hysteresis(height, on, 8, 6);
+            on = hysteresis(
+                height,
+                if on {
+                    super::Latch::On
+                } else {
+                    super::Latch::Off
+                },
+                8,
+                6,
+            );
             seen.push(on);
         }
         assert_eq!(seen, [false, true, true, true, true, false, false]);
@@ -299,7 +325,16 @@ mod tests {
         let mut on = false;
         let mut seen = Vec::new();
         for width in [111u16, 112, 111, 108, 107, 108, 112] {
-            on = hysteresis(width, on, 112, 107);
+            on = hysteresis(
+                width,
+                if on {
+                    super::Latch::On
+                } else {
+                    super::Latch::Off
+                },
+                112,
+                107,
+            );
             seen.push(on);
         }
         assert_eq!(seen, [false, true, true, true, false, false, true]);

@@ -26,13 +26,21 @@ use crate::service::ClientService;
 const SETUP_TIMEOUT: Duration = Duration::from_secs(30);
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(600);
 
-pub async fn run(
+/// Whether the print command emits JSON or text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Output {
+    Json,
+    Text,
+}
+
+pub(crate) async fn run(
     service: &mut ClientService,
     server: ServerId,
     location: LocationKey,
     launch: crate::startup::Conversation,
-    json: bool,
+    json: Output,
 ) -> Result<()> {
+    let json = json == Output::Json;
     let session = launch.session;
     let model = launch.model;
     let prompt = launch.prompt.context("--print requires a prompt")?;

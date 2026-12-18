@@ -28,7 +28,7 @@ fn session() -> identity::SessionKey {
     replay::session_key()
 }
 
-fn envelope(id: &str, kind: &str, data: Value) -> EventEnvelope {
+fn envelope(id: &str, kind: &str, data: &Value) -> EventEnvelope {
     serde_json::from_value(json!({ "id": id, "type": kind, "data": data }))
         .expect("fixture envelope is well formed")
 }
@@ -52,12 +52,12 @@ fn edit_with_files_trace() -> replay::OpencodeTrace {
         envelope(
             "evt_a5_1",
             "session.tool.input.started",
-            json!({ "sessionID": "ses_replay", "assistantMessageID": message, "id": call, "name": "edit" }),
+            &json!({ "sessionID": "ses_replay", "assistantMessageID": message, "id": call, "name": "edit" }),
         ),
         envelope(
             "evt_a5_2",
             "session.tool.called",
-            json!({
+            &json!({
                 "sessionID": "ses_replay",
                 "assistantMessageID": message,
                 "id": call,
@@ -68,7 +68,7 @@ fn edit_with_files_trace() -> replay::OpencodeTrace {
         envelope(
             "evt_a5_3",
             "session.tool.progress",
-            json!({
+            &json!({
                 "sessionID": "ses_replay",
                 "assistantMessageID": message,
                 "id": call,
@@ -86,7 +86,7 @@ fn edit_with_files_trace() -> replay::OpencodeTrace {
         envelope(
             "evt_a5_4",
             "session.tool.success",
-            json!({
+            &json!({
                 "sessionID": "ses_replay",
                 "assistantMessageID": message,
                 "id": call,
@@ -207,7 +207,7 @@ fn marker_item() -> Arc<TranscriptItem> {
 #[test]
 #[ignore = "F3: canonical order [Tool A, Marker M, Tool B] is preserved in the buffer"]
 fn a_marker_between_tools_keeps_its_canonical_order() {
-    let active = replay::conversation(vec![
+    let active = replay::conversation(&[
         edit_group("item-a", "child-a", "+ first-tool-line", 1),
         marker_item(),
         edit_group("item-b", "child-b", "+ second-tool-line", 3),

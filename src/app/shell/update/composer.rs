@@ -1,6 +1,9 @@
 //! Composer keys: editing, submission, steering, history and the
 //! conversation-wide shortcuts that act on the draft.
 
+use crate::app::shell::update::session::FindDirection;
+use crate::app::shell::update::session::Page;
+use crate::editor::VerticalStep;
 use std::time::Duration;
 use std::time::Instant;
 
@@ -164,7 +167,10 @@ pub(in crate::app::shell) fn request_mention_files(
 }
 
 // Pasted text lands in whichever domain owns the focused surface.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "composer steps take one separate borrow per App field, so callers can split borrows across them"
+)]
 pub(in crate::app::shell) async fn paste(
     screen: &mut Screen,
     changes: &mut Changes,
@@ -251,7 +257,10 @@ impl App {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "composer steps take one separate borrow per App field, so callers can split borrows across them"
+)]
 pub(in crate::app::shell) async fn composer_key(
     composer: &mut Composer,
     conversation: &mut Conversation,
@@ -324,7 +333,11 @@ pub(in crate::app::shell) async fn composer_key(
                 screen,
                 conversation,
                 notice,
-                modifiers.contains(KeyModifiers::SHIFT),
+                if modifiers.contains(KeyModifiers::SHIFT) {
+                    FindDirection::Backward
+                } else {
+                    FindDirection::Forward
+                },
             );
         }
         KeyCode::Esc if key.kind == KeyEventKind::Press && modifiers.is_empty() => {
@@ -368,10 +381,9 @@ pub(in crate::app::shell) async fn composer_key(
                 if armed {
                     composer.esc_armed = None;
                     return Ok(Some(ComposerAction::OpenRewind));
-                } else {
-                    composer.esc_armed = Some(Instant::now());
-                    notice.set_info("Esc again to open rewind");
                 }
+                composer.esc_armed = Some(Instant::now());
+                notice.set_info("Esc again to open rewind");
             }
         }
         KeyCode::Left
@@ -414,7 +426,11 @@ pub(in crate::app::shell) async fn composer_key(
                     .and_then(|session| composer.drafts.get_mut(session))
                     .is_some_and(|draft| {
                         draft.editor.move_vertical(
-                            key.code == KeyCode::Down,
+                            if key.code == KeyCode::Down {
+                                VerticalStep::Down
+                            } else {
+                                VerticalStep::Up
+                            },
                             composer.composer_width.max(1),
                         )
                     }) => {}
@@ -454,14 +470,27 @@ pub(in crate::app::shell) async fn composer_key(
             return Ok(Some(ComposerAction::RecallNewestQueued));
         }
         KeyCode::Up | KeyCode::Down if modifiers.is_empty() => {
-            super::session::history(composer, conversation, persistence, key.code == KeyCode::Up);
+            super::session::history(
+                composer,
+                conversation,
+                persistence,
+                if key.code == KeyCode::Up {
+                    Page::Older
+                } else {
+                    Page::Newest
+                },
+            );
         }
         KeyCode::Char('p' | 'n') if modifiers == KeyModifiers::CONTROL => {
             super::session::history(
                 composer,
                 conversation,
                 persistence,
-                key.code == KeyCode::Char('p'),
+                if key.code == KeyCode::Char('p') {
+                    Page::Older
+                } else {
+                    Page::Newest
+                },
             );
         }
         KeyCode::F(8) => conversation.transcript.toggle_top(),

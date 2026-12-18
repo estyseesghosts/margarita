@@ -9,7 +9,7 @@ use crate::editor::Editor;
 
 /// Which key the picker consumed.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum HistoryAction {
+pub(crate) enum HistoryAction {
     /// The key did not belong to the picker.
     Unhandled,
     /// The selection or query moved; nothing else happened.
@@ -21,7 +21,7 @@ pub enum HistoryAction {
 }
 
 /// A bounded list of accepted prompts for one session.
-pub struct HistoryView {
+pub(crate) struct HistoryView {
     entries: Vec<String>,
     history: PromptHistory,
     selected: usize,
@@ -32,7 +32,7 @@ pub struct HistoryView {
 impl HistoryView {
     /// Builds the picker from canonical user prompts, oldest first.
     #[must_use]
-    pub fn new(entries: Vec<String>, title: String) -> Self {
+    pub(crate) fn new(entries: Vec<String>, title: String) -> Self {
         let entries: Vec<String> = entries
             .into_iter()
             .filter(|entry| !entry.trim().is_empty())
@@ -78,14 +78,14 @@ impl HistoryView {
 
     /// The selected prompt, if any row is selected.
     #[must_use]
-    pub fn selected(&self) -> Option<&str> {
+    pub(crate) fn selected(&self) -> Option<&str> {
         let shown = self.shown();
         let position = shown.iter().position(|index| *index == self.selected)?;
         self.entries.get(shown[position]).map(String::as_str)
     }
 
     /// Handles one key without sending anything.
-    pub fn handle_key(&mut self, key: crossterm::event::KeyEvent) -> HistoryAction {
+    pub(crate) fn handle_key(&mut self, key: crossterm::event::KeyEvent) -> HistoryAction {
         if key.modifiers.intersects(
             crossterm::event::KeyModifiers::CONTROL | crossterm::event::KeyModifiers::ALT,
         ) {
@@ -140,7 +140,7 @@ impl HistoryView {
     }
 
     /// Inserts pasted text into whatever is accepting text.
-    pub fn insert_query(&mut self, text: &str) {
+    pub(crate) fn insert_query(&mut self, text: &str) {
         let text = text.replace(['\n', '\r', '\t'], " ");
         if self.query.insert(&text) {
             self.reconcile();
@@ -148,7 +148,7 @@ impl HistoryView {
     }
 
     /// Overlay body lines (C1-06): query, then rows.
-    pub fn overlay_lines(&self) -> crate::app::overlay::LinesContent {
+    pub(crate) fn overlay_lines(&self) -> crate::app::overlay::LinesContent {
         let mut lines: Vec<Line<'static>> = Vec::new();
         let query = crate::app::draw::safe_text(self.query.text());
         if query.is_empty() {

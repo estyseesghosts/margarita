@@ -10,7 +10,7 @@ use unicode_width::UnicodeWidthStr;
 
 /// A press-and-drag gesture in screen cells.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Selection {
+pub(crate) struct Selection {
     anchor: Position,
     head: Position,
     /// Whether the pointer moved after the press: a plain click selects
@@ -21,7 +21,7 @@ pub struct Selection {
 impl Selection {
     /// A press at `at`.
     #[must_use]
-    pub const fn begin(at: Position) -> Self {
+    pub(crate) const fn begin(at: Position) -> Self {
         Self {
             anchor: at,
             head: at,
@@ -30,14 +30,14 @@ impl Selection {
     }
 
     /// The pointer moved to `at` with the button held.
-    pub fn drag(&mut self, at: Position) {
+    pub(crate) fn drag(&mut self, at: Position) {
         self.dragged |= at != self.anchor;
         self.head = at;
     }
 
     /// Whether this gesture selects anything (`isDragSelection`).
     #[must_use]
-    pub const fn dragged(&self) -> bool {
+    pub(crate) const fn dragged(&self) -> bool {
         self.dragged
     }
 
@@ -57,7 +57,7 @@ impl Selection {
     }
 
     /// Reverses the selected cells so the range is visible.
-    pub fn highlight(&self, buffer: &mut Buffer) {
+    pub(crate) fn highlight(&self, buffer: &mut Buffer) {
         if !self.dragged {
             return;
         }
@@ -77,7 +77,7 @@ impl Selection {
     /// The selected text: rows joined by newlines, trailing blanks trimmed,
     /// wide characters read once.
     #[must_use]
-    pub fn text(&self, buffer: &Buffer) -> String {
+    pub(crate) fn text(&self, buffer: &Buffer) -> String {
         let (start, end) = self.ordered();
         let area = buffer.area;
         let mut rows = Vec::new();

@@ -27,7 +27,7 @@ use std::time::UNIX_EPOCH;
 const MAX_LOG_BYTES: u64 = 1_000_000;
 
 /// Appends one timestamped line to `<state dir>/margarita.log`.
-pub fn append(line: &str) {
+pub(crate) fn append(line: &str) {
     let Ok(directory) = crate::state_directory() else {
         return;
     };

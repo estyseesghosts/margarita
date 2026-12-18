@@ -5,6 +5,7 @@
 //! whole application, so the dependency set of an open is visible in one
 //! signature.
 
+use crate::app::shell::persist::Flush;
 use std::time::Instant;
 
 use anyhow::Result;
@@ -46,7 +47,10 @@ use super::PASTE_COLLAPSE_CHARS;
 /// Twelve explicit domains plus the session is the honest dependency set
 /// of a session switch; a new field dependency forces a signature change
 /// here.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "begin_open takes one explicit borrow per domain it reads, keeping the dependency set visible in the signature"
+)]
 pub(super) async fn begin_open(
     conversation: &mut Conversation,
     composer: &mut Composer,
@@ -66,7 +70,7 @@ pub(super) async fn begin_open(
         if leaving != &session {
             let leaving = leaving.clone();
             persistence.draft_saves.insert(leaving, Instant::now());
-            persist::flush_due(persistence, composer, effects, false);
+            persist::flush_due(persistence, composer, effects, Flush::Due);
         }
     }
     if conversation.session.as_ref() != Some(&session) {
@@ -237,7 +241,7 @@ pub(super) async fn complete_opened(
     match recovery {
         Recovery::KeepCurrent | Recovery::Nothing => {}
         Recovery::Restore(draft) => {
-            load_recovered(composer, service, &session, draft.text, draft.revision);
+            load_recovered(composer, service, &session, &draft.text, draft.revision);
         }
         Recovery::AlreadyConfirmed(sent) => {
             if let Some(storage) = persistence.storage.clone() {
@@ -251,7 +255,7 @@ pub(super) async fn complete_opened(
             }
         }
         Recovery::RequiresReview(sent) => {
-            load_recovered(composer, service, &session, sent.text.clone(), 0);
+            load_recovered(composer, service, &session, &sent.text, 0);
             notice.set_info("A message was not confirmed as sent. Check the conversation before sending it again.");
             if let Some(storage) = persistence.storage.clone() {
                 let scope = draft_store::scope(&session);
@@ -284,16 +288,16 @@ fn load_recovered(
     composer: &mut Composer,
     service: &mut ClientService,
     session: &SessionKey,
-    text: String,
+    text: &str,
     storage_revision: u64,
 ) {
     // The stored baseline keeps the full text so later comparisons and
     // generation checks see what was written; the editor shows a
     // collapsed placeholder for an over-limit draft.
     let shown = if text.chars().count() > PASTE_COLLAPSE_CHARS {
-        collapse_recovered(composer, session, text.clone())
+        collapse_recovered(composer, session, text.to_owned())
     } else {
-        text.clone()
+        text.to_owned()
     };
     if let Some(draft) = composer.drafts.get_mut(session) {
         draft.editor.set_text(shown);

@@ -104,7 +104,10 @@ use crate::queues::QueueIdentity;
 use crate::queues::QueueProjection;
 use crate::service::ClientService;
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "queue steps take one separate borrow per App field, so callers can split borrows across them"
+)]
 pub(in crate::app::shell) fn queue_key(
     screen: &mut Screen,
     conversation: &Conversation,
@@ -217,7 +220,10 @@ pub(in crate::app::shell) fn queue_key(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "queue steps take one separate borrow per App field, so callers can split borrows across them"
+)]
 fn dispatch_remove(
     queue: &mut Queue,
     dispatches: &mut Dispatches,
@@ -259,7 +265,10 @@ fn dispatch_remove(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "queue steps take one separate borrow per App field, so callers can split borrows across them"
+)]
 fn dispatch_server(
     queue: &mut Queue,
     dispatches: &mut Dispatches,
@@ -339,7 +348,10 @@ fn dispatch_local(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "queue steps take one separate borrow per App field, so callers can split borrows across them"
+)]
 fn dispatch_local_recall(
     queue: &mut Queue,
     dispatches: &mut Dispatches,

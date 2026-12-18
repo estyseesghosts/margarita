@@ -1156,6 +1156,7 @@ fn pair_word_ranges(
     old: &str,
     new: &str,
 ) -> (Vec<std::ops::Range<usize>>, Vec<std::ops::Range<usize>>) {
+    const LCS_CAP: usize = 40_000;
     let old_words: Vec<(usize, &str)> = old.split_word_bound_indices().collect();
     let new_words: Vec<(usize, &str)> = new.split_word_bound_indices().collect();
     let (n, m) = (old_words.len(), new_words.len());
@@ -1164,7 +1165,6 @@ fn pair_word_ranges(
     // LCS over words, capped: past the cap, common prefix/suffix words are
     // kept and everything between them counts as changed, which keeps the
     // 40% rule honest without quadratic work on huge lines.
-    const LCS_CAP: usize = 40_000;
     if n.saturating_mul(m) > LCS_CAP {
         let mut prefix = 0usize;
         while prefix < n.min(m) && old_words[prefix].1 == new_words[prefix].1 {
@@ -1243,6 +1243,13 @@ fn pair_word_ranges(
         .collect();
     (old_ranges, new_ranges)
 }
+/// Whether the tool body is shown in full or collapsed to its preview.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Expansion {
+    Expanded,
+    Collapsed,
+}
+
 /// The reference shell node: `! command`, `  └ status (exit N)`, then output.
 #[must_use]
 pub(super) fn shell(
@@ -1251,8 +1258,9 @@ pub(super) fn shell(
     full_body: Option<&str>,
     context: &Context<'_>,
     row_hit: Hit,
-    expanded: bool,
+    expanded: Expansion,
 ) -> Vec<LayoutLine> {
+    let expanded = expanded == crate::blocks::Expansion::Expanded;
     let mut lines = Vec::new();
     blank(&mut lines);
     push_spans(
@@ -1382,7 +1390,6 @@ pub(super) fn shell(
 
 #[cfg(test)]
 mod tests {
-    use presentation::CallDetail;
     use presentation::RowNode;
     use projection::ItemStatus;
     use projection::ToolChild;
@@ -1439,7 +1446,7 @@ mod tests {
             call("d", "edit"),
             call("e", "bash"),
         ];
-        let nodes = presentation::row_nodes(&calls, CallDetail::Grouped);
+        let nodes = presentation::row_nodes(&calls, presentation::CallDetail::Grouped);
         assert_eq!(nodes.len(), 1, "mergeAdjacentGroups leaves one group");
         let RowNode::Group { range, .. } = &nodes[0] else {
             panic!("expected a group");

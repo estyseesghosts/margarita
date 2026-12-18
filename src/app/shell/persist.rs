@@ -16,6 +16,13 @@ use super::exit_flush_grace;
 use super::expand_pastes;
 use super::Effects;
 
+/// Whether every pending write flushes or only the ones that are due.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Flush {
+    All,
+    Due,
+}
+
 /// Spawns due (or, with `all`, every) pending draft saves. One pending save
 /// per session; the revision is taken here, at flush time, so a late write
 /// cannot beat a newer one.
@@ -23,8 +30,9 @@ pub(super) fn flush_due(
     persistence: &mut Persistence,
     composer: &mut Composer,
     effects: &mut Effects,
-    all: bool,
+    all: Flush,
 ) {
+    let all = all == Flush::All;
     let Some(storage) = persistence.storage.clone() else {
         persistence.draft_saves.clear();
         return;
@@ -133,7 +141,7 @@ pub(super) async fn flush_on_exit(
     effects: &mut Effects,
 ) {
     let flushed_writes = persistence.draft_saves.len() + composer.pending_model_saves.len();
-    flush_due(persistence, composer, effects, true);
+    flush_due(persistence, composer, effects, Flush::All);
     flush_pending_models(persistence, composer, effects);
     let grace = exit_flush_grace(flushed_writes);
     let timed_out = tokio::time::timeout(grace, async {

@@ -1,2 +1,6 @@
-// Keep the original executable name available to existing installations.
-include!("../main.rs");
+//! The margarita executable: the same client as marg, under the name kept for
+//! existing installations.
+
+fn main() -> anyhow::Result<()> {
+    margarita::run()
+}

@@ -44,7 +44,7 @@ enum Freshness {
 
 /// A bounded task view for one exact qualified session.
 #[derive(Clone, Debug, Default)]
-pub struct JobsView {
+pub(crate) struct JobsView {
     session: Option<SessionKey>,
     jobs: Vec<JobInfo>,
     total_jobs: usize,
@@ -61,12 +61,12 @@ pub struct JobsView {
 impl JobsView {
     /// Creates an empty task view.
     #[must_use]
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self::default()
     }
 
     /// Applies the latest job and shell-tail facts for one qualified session.
-    pub fn update(
+    pub(crate) fn update(
         &mut self,
         session: &SessionKey,
         jobs: &JobsState,
@@ -189,7 +189,7 @@ impl JobsView {
     }
 
     /// Moves focus among the current session's jobs without wrapping.
-    pub fn move_selection(&mut self, delta: i32) {
+    pub(crate) fn move_selection(&mut self, delta: i32) {
         if self.jobs.is_empty() {
             return;
         }
@@ -208,7 +208,7 @@ impl JobsView {
     }
 
     /// Scrolls the selected shell's bounded tail. Positive values move older.
-    pub fn scroll_output(&mut self, delta: i32) {
+    pub(crate) fn scroll_output(&mut self, delta: i32) {
         if delta < 0 {
             self.output_offset = self
                 .output_offset
@@ -230,7 +230,7 @@ impl JobsView {
 
     /// Upstream child session of the selected subagent, when present.
     #[must_use]
-    pub fn selected_child(&self) -> Option<&str> {
+    pub(crate) fn selected_child(&self) -> Option<&str> {
         self.selected_job()
             .and_then(|job| job.child_session_id.as_deref())
     }
@@ -277,7 +277,7 @@ impl JobsView {
     }
 
     /// The running shells and subagents, as the inline panel lists them.
-    pub fn running(&self) -> Vec<&JobInfo> {
+    pub(crate) fn running(&self) -> Vec<&JobInfo> {
         self.jobs
             .iter()
             .filter(|job| job.status == "running")
@@ -285,7 +285,7 @@ impl JobsView {
     }
 
     /// Focuses one job by its server identity, e.g. from the inline panel.
-    pub fn select(&mut self, id: &str) {
+    pub(crate) fn select(&mut self, id: &str) {
         if let Some(index) = self.jobs.iter().position(|job| job.id == id) {
             self.selected = index;
             self.selected_id = Some(id.to_owned());

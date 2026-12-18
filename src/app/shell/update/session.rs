@@ -9,14 +9,23 @@ use crate::app::conversation::Conversation;
 use crate::app::notice::Notice;
 use crate::app::persistence::Persistence;
 use crate::app::screen::Screen;
+use margarita_transcript::Direction;
+
+/// Whether history paging moves to older or to the newest entries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Page {
+    Older,
+    Newest,
+}
 
 /// Walks the open session's prompt history in its draft.
 pub(in crate::app::shell) fn history(
     composer: &mut Composer,
     conversation: &mut Conversation,
     persistence: &mut Persistence,
-    older: bool,
+    older: Page,
 ) {
+    let older = older == Page::Older;
     let Some(session) = conversation.session.clone() else {
         return;
     };
@@ -58,17 +67,32 @@ pub(in crate::app::shell) fn history(
     }
 }
 
+/// Which way the find overlay steps from the current match.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FindDirection {
+    Backward,
+    Forward,
+}
+
 /// Repeats the last transcript search, forward or backward.
 pub(in crate::app::shell) fn find(
     screen: &Screen,
     conversation: &mut Conversation,
     notice: &mut Notice,
-    reverse: bool,
+    reverse: FindDirection,
 ) {
+    let reverse = reverse == FindDirection::Backward;
     if screen.search.trim().is_empty() {
         return;
     }
-    if conversation.transcript.find_next(&screen.search, reverse) {
+    if conversation.transcript.find_next(
+        &screen.search,
+        if reverse {
+            Direction::Backward
+        } else {
+            Direction::Forward
+        },
+    ) {
         notice.clear();
     } else {
         *notice = Notice::info(format!("No match in loaded transcript · {}", screen.search));

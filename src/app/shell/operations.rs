@@ -172,6 +172,34 @@ pub(super) fn ownership_anchor(
     }
 }
 
+/// Whether a submit while busy steers the running turn or queues behind it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Steering {
+    Steer,
+    Queue,
+}
+
+/// Whether the text is sent as typed or parsed as a command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Interpretation {
+    Literal,
+    Parsed,
+}
+
+/// Whether the settling task is a compaction (which clears the notice).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Compaction {
+    Active,
+    Inactive,
+}
+
+/// Whether the command was accepted by the server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Acceptance {
+    Accepted,
+    Rejected,
+}
+
 impl App {
     pub(super) fn action(&self, steer: bool) -> client_core::ComposerAction {
         let busy = self.conversation.snapshot.as_ref().is_some_and(|snapshot| {
@@ -197,19 +225,31 @@ impl App {
         &mut self,
         service: &mut ClientService,
         effects: &mut Effects,
-        steer: bool,
+        steer: Steering,
     ) -> Result<()> {
-        self.submit_with_intent(service, effects, steer, false)
-            .await
+        let steer = steer == Steering::Steer;
+        self.submit_with_intent(
+            service,
+            effects,
+            if steer {
+                Steering::Steer
+            } else {
+                Steering::Queue
+            },
+            Interpretation::Parsed,
+        )
+        .await
     }
 
     pub(super) async fn submit_with_intent(
         &mut self,
         service: &mut ClientService,
         effects: &mut Effects,
-        steer: bool,
-        literal: bool,
+        steer: Steering,
+        literal: Interpretation,
     ) -> Result<()> {
+        let literal = literal == Interpretation::Literal;
+        let steer = steer == Steering::Steer;
         let Some(session) = self.conversation.session.clone() else {
             return Ok(());
         };
@@ -287,7 +327,7 @@ impl App {
             ComposerIntent::ShellCommand(command) => {
                 let prepared = service.coordinator_mut().prepare_shell(&session, command)?;
                 let task = effects.command(prepared.dispatch(), revision);
-                self.track_settling(task.id(), &session, false);
+                self.track_settling(task.id(), &session, Compaction::Inactive);
             }
             ComposerIntent::ServerCommand { name, arguments } => {
                 // A server command takes the composer's delivery like a
@@ -302,7 +342,7 @@ impl App {
                     .coordinator_mut()
                     .prepare_named_command(&session, name, args)?;
                 let task = effects.command(prepared.dispatch(), revision);
-                self.track_settling(task.id(), &session, false);
+                self.track_settling(task.id(), &session, Compaction::Inactive);
             }
             ComposerIntent::LocalCommand(LocalInvocation::Compact) => {
                 self.request_compaction(service, effects, &session, revision)?;
@@ -391,7 +431,7 @@ impl App {
                         // would lose the typed command to a failed switch.
                         defer_local_clear = true;
                         let task = effects.agent_switch(prepared, target, revision);
-                        self.track_settling(task.id(), &session, false);
+                        self.track_settling(task.id(), &session, Compaction::Inactive);
                     }
                     LocalInvocation::Model(Some(choice)) => {
                         let snapshot = service
@@ -437,7 +477,7 @@ impl App {
                     }
                 }
                 if !defer_local_clear {
-                    self.finish_command_draft(service, &session, revision, true)
+                    self.finish_command_draft(service, &session, revision, Acceptance::Accepted)
                         .await?;
                 }
             }
@@ -469,7 +509,7 @@ impl App {
                 .coordinator_mut()
                 .prepare_named_command(session, name.to_owned(), args)?;
         let task = effects.command(prepared.dispatch(), revision);
-        self.track_settling(task.id(), session, false);
+        self.track_settling(task.id(), session, Compaction::Inactive);
         Ok(())
     }
 
@@ -553,7 +593,7 @@ impl App {
                 self.info_command();
             }
         }
-        self.finish_command_draft(service, session, revision, true)
+        self.finish_command_draft(service, session, revision, Acceptance::Accepted)
             .await
     }
 
@@ -958,7 +998,7 @@ impl App {
         }
         let dispatch = prepared.dispatch();
         let task = effects.send_prompt(dispatch, revision);
-        self.track_settling(task.id(), session, false);
+        self.track_settling(task.id(), session, Compaction::Inactive);
         Ok(())
     }
 
@@ -1057,8 +1097,9 @@ impl App {
         &mut self,
         task: tokio::task::Id,
         session: &SessionKey,
-        compaction: bool,
+        compaction: Compaction,
     ) {
+        let compaction = compaction == Compaction::Active;
         self.dispatches.track(
             task,
             Settling {
@@ -1074,8 +1115,9 @@ impl App {
         service: &mut ClientService,
         session: &SessionKey,
         revision: u64,
-        accepted: bool,
+        accepted: Acceptance,
     ) -> Result<()> {
+        let accepted = accepted == Acceptance::Accepted;
         let clear = self.composer.drafts.get_mut(session).is_some_and(|draft| {
             draft.pending = false;
             accepted && draft.revision == revision
@@ -1196,7 +1238,7 @@ impl App {
             .session
             .clone()
             .unwrap_or_else(|| parent.clone());
-        Self::spawn_child_interrupt(service, effects, child, notice_session)
+        Self::spawn_child_interrupt(service, effects, &child, &notice_session)
     }
 
     /// Stops the child session on view while it works, through the same
@@ -1205,19 +1247,19 @@ impl App {
     pub(super) fn stop_viewed_child(
         service: &ClientService,
         effects: &mut Effects,
-        child: SessionKey,
+        child: &SessionKey,
     ) -> Result<()> {
-        Self::spawn_child_interrupt(service, effects, child.clone(), child)
+        Self::spawn_child_interrupt(service, effects, &child.clone(), child)
     }
 
     fn spawn_child_interrupt(
         service: &ClientService,
         effects: &mut Effects,
-        child: SessionKey,
-        notice_session: SessionKey,
+        child: &SessionKey,
+        notice_session: &SessionKey,
     ) -> Result<()> {
-        let access = service.coordinator().session_access(&child)?;
-        effects.interrupt_child(access, notice_session);
+        let access = service.coordinator().session_access(child)?;
+        effects.interrupt_child(access, notice_session.clone());
         Ok(())
     }
 
@@ -1706,12 +1748,14 @@ impl App {
         };
         let mut recents = client_core::model_choice::RecentModels::default();
         recents.remember(server, model, unix_millis());
-        let _ = storage
-            .update_preference(
-                client_core::model_choice::RECENT_MODELS_KEY.to_owned(),
-                move |stored| recents.merge_into_stored(stored.as_deref()),
-            )
-            .await;
+        drop(
+            storage
+                .update_preference(
+                    client_core::model_choice::RECENT_MODELS_KEY.to_owned(),
+                    move |stored| recents.merge_into_stored(stored.as_deref()),
+                )
+                .await,
+        )
     }
 
     /// Handles a click on a visible footer segment. The hit map is rebuilt
@@ -2332,7 +2376,11 @@ Reply with the numbered steps only; do not start working yet.";
                             session.clone(),
                             intent.epoch,
                             draft.text,
-                            draft.literal,
+                            if draft.literal {
+                                Interpretation::Literal
+                            } else {
+                                Interpretation::Parsed
+                            },
                         )
                         .await
                     {
@@ -2647,9 +2695,32 @@ pub(super) async fn bounded_read<T>(
     }
 }
 
+/// Whether a revert is staged on the server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Staging {
+    Staged,
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "production always passes Staged; NotStaged is exercised by the tests"
+        )
+    )]
+    NotStaged,
+}
+
+/// Whether the staged revert was prepared successfully.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Preparation {
+    Prepared,
+    Unprepared,
+}
+
 /// Whether Esc may close the rewind picker after a cancel. A staged
 /// revert whose clear could not be prepared keeps the picker open.
-pub(super) fn esc_clear_should_close(staged: bool, prepared_ok: bool) -> bool {
+pub(super) fn esc_clear_should_close(staged: Staging, prepared_ok: Preparation) -> bool {
+    let prepared_ok = prepared_ok == Preparation::Prepared;
+    let staged = staged == Staging::Staged;
     !staged || prepared_ok
 }
 
@@ -2772,9 +2843,18 @@ mod tests {
 
     #[test]
     fn esc_clear_stays_open_when_clear_preparation_failed() {
-        assert!(!esc_clear_should_close(true, false));
-        assert!(esc_clear_should_close(true, true));
-        assert!(esc_clear_should_close(false, false));
+        assert!(!esc_clear_should_close(
+            super::Staging::Staged,
+            super::Preparation::Unprepared
+        ));
+        assert!(esc_clear_should_close(
+            super::Staging::Staged,
+            super::Preparation::Prepared
+        ));
+        assert!(esc_clear_should_close(
+            super::Staging::NotStaged,
+            super::Preparation::Unprepared
+        ));
     }
 
     #[test]

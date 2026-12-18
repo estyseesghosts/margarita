@@ -213,9 +213,17 @@ pub struct Line {
     pub shimmer: Vec<u64>,
 }
 
+/// Which glyph set the throbber orbit uses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Glyphs {
+    Ascii,
+    Unicode,
+}
+
 /// `frameAt`: `Math.max(0, elapsed) / 150 % frames.len()`.
 #[must_use]
-pub fn frame_at(elapsed_ms: u128, ascii: bool) -> &'static str {
+pub fn frame_at(elapsed_ms: u128, ascii: Glyphs) -> &'static str {
+    let ascii = ascii == Glyphs::Ascii;
     let frames = if ascii { ASCII_FRAMES } else { ORBIT_FRAMES };
     let index = (elapsed_ms / FRAME_INTERVAL_MS) as usize % frames.len();
     frames[index]
@@ -323,11 +331,19 @@ fn label_text(facts: &Facts, now_ms: u128, elapsed_ms: u128) -> String {
     label
 }
 
+/// Whether the stall shimmer is suppressed for reduced motion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StallMotion {
+    Reduced,
+    Animated,
+}
+
 /// Stall weight in thousandths for a gap since the last server progress:
 /// 0 for the first 3 s, then linear to 1000 over the next 2 s. Reduced
 /// motion jumps straight to full at 3 s.
 #[must_use]
-pub fn stall_weight(since_ms: u128, reduced_motion: bool) -> u64 {
+pub fn stall_weight(since_ms: u128, reduced_motion: StallMotion) -> u64 {
+    let reduced_motion = reduced_motion == StallMotion::Reduced;
     if since_ms <= 3_000 {
         return 0;
     }
@@ -411,7 +427,14 @@ pub fn describe(facts: &Facts, now_ms: u128, width: usize) -> Line {
         Phase::Running => {
             let elapsed_ms = now_ms.saturating_sub(facts.started_at_ms);
             let glyph = if !facts.reduced_motion {
-                frame_at(elapsed_ms, facts.ascii)
+                frame_at(
+                    elapsed_ms,
+                    if facts.ascii {
+                        Glyphs::Ascii
+                    } else {
+                        Glyphs::Unicode
+                    },
+                )
             } else if facts.ascii {
                 "*"
             } else {
@@ -505,12 +528,12 @@ mod tests {
 
     #[test]
     fn orbit_frames_and_ascii_fallback_follow_the_reference() {
-        assert_eq!(frame_at(0, false), "◜");
-        assert_eq!(frame_at(150, false), "◝");
-        assert_eq!(frame_at(300, false), "◞");
-        assert_eq!(frame_at(450, false), "◟");
-        assert_eq!(frame_at(600, false), "◜");
-        assert_eq!(frame_at(150, true), "\\");
+        assert_eq!(frame_at(0, super::Glyphs::Unicode), "◜");
+        assert_eq!(frame_at(150, super::Glyphs::Unicode), "◝");
+        assert_eq!(frame_at(300, super::Glyphs::Unicode), "◞");
+        assert_eq!(frame_at(450, super::Glyphs::Unicode), "◟");
+        assert_eq!(frame_at(600, super::Glyphs::Unicode), "◜");
+        assert_eq!(frame_at(150, super::Glyphs::Ascii), "\\");
     }
 
     #[test]
@@ -622,13 +645,22 @@ mod tests {
     }
     #[test]
     fn stall_weights_follow_the_three_second_rule() {
-        assert_eq!(super::stall_weight(2_000, false), 0);
-        assert_eq!(super::stall_weight(3_000, false), 0);
-        assert_eq!(super::stall_weight(4_000, false), 500);
-        assert_eq!(super::stall_weight(5_000, false), 1000);
-        assert_eq!(super::stall_weight(6_000, false), 1000);
+        assert_eq!(super::stall_weight(2_000, super::StallMotion::Animated), 0);
+        assert_eq!(super::stall_weight(3_000, super::StallMotion::Animated), 0);
         assert_eq!(
-            super::stall_weight(4_000, true),
+            super::stall_weight(4_000, super::StallMotion::Animated),
+            500
+        );
+        assert_eq!(
+            super::stall_weight(5_000, super::StallMotion::Animated),
+            1000
+        );
+        assert_eq!(
+            super::stall_weight(6_000, super::StallMotion::Animated),
+            1000
+        );
+        assert_eq!(
+            super::stall_weight(4_000, super::StallMotion::Reduced),
             1000,
             "reduced motion jumps"
         );

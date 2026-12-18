@@ -39,7 +39,7 @@ const PAGE_SIZE: usize = 24;
 
 /// An overview action for the app's route handler.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub enum OverviewAction {
+pub(crate) enum OverviewAction {
     /// The key did not belong to the overview list.
     Unhandled,
     /// The overview selection or filter changed.
@@ -123,7 +123,7 @@ struct ProjectGroup {
 
 /// A view of exact session identities grouped by server and project.
 #[derive(Default)]
-pub struct SessionOverviewView {
+pub(crate) struct SessionOverviewView {
     groups: Vec<ProjectGroup>,
     filter: Filter,
     selected: Option<Target>,
@@ -135,15 +135,22 @@ pub struct SessionOverviewView {
     server_clocks: BTreeMap<ServerId, (i64, Instant)>,
 }
 
+/// Whether the session overview currently holds focus.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Focus {
+    Focused,
+    Unfocused,
+}
+
 impl SessionOverviewView {
     /// Creates an empty overview.
     #[must_use]
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self::default()
     }
 
     /// Updates project and session data while retaining the selected identity.
-    pub fn sync(&mut self, overview: &OverviewCoordinator) {
+    pub(crate) fn sync(&mut self, overview: &OverviewCoordinator) {
         self.groups = overview.projects().map(project_group).collect();
         self.groups.retain(|group| !group.sessions.is_empty());
         for group in &mut self.groups {
@@ -173,7 +180,7 @@ impl SessionOverviewView {
 
     /// Records one server snapshot clock for age rendering. A non-positive
     /// value is unknown and ages for that server stay unshown.
-    pub fn note_server_now(&mut self, server: ServerId, server_now_ms: i64) {
+    pub(crate) fn note_server_now(&mut self, server: ServerId, server_now_ms: i64) {
         if server_now_ms > 0 {
             self.server_clocks
                 .insert(server, (server_now_ms, Instant::now()));
@@ -187,7 +194,7 @@ impl SessionOverviewView {
     }
 
     /// Selects the requested exact session, exposing its page when necessary.
-    pub fn select_session(&mut self, session: &SessionKey) -> bool {
+    pub(crate) fn select_session(&mut self, session: &SessionKey) -> bool {
         let Some((group, index)) = self.groups.iter().find_map(|group| {
             group
                 .sessions
@@ -232,7 +239,7 @@ impl SessionOverviewView {
 
     /// Returns the owning server and directory for the selected project row.
     #[must_use]
-    pub fn selected_location(&self) -> Option<(&LocationKey, ServerId)> {
+    pub(crate) fn selected_location(&self) -> Option<(&LocationKey, ServerId)> {
         let selected = self.selected.as_ref()?;
         let group = self.groups.iter().find(|group| match selected {
             Target::Session(selection) => {
@@ -244,7 +251,7 @@ impl SessionOverviewView {
     }
 
     /// Handles filter tabs, selection, and bounded project pagination.
-    pub fn handle_key(&mut self, key: KeyEvent) -> OverviewAction {
+    pub(crate) fn handle_key(&mut self, key: KeyEvent) -> OverviewAction {
         if !key.modifiers.is_empty()
             && !(key.code == KeyCode::BackTab
                 && key.modifiers == crossterm::event::KeyModifiers::SHIFT)
@@ -345,7 +352,8 @@ impl SessionOverviewView {
     }
 
     /// Draws tabs, project headings, and visible session rows.
-    pub fn render(&self, frame: &mut Frame<'_>, area: Rect, focused: bool) {
+    pub(crate) fn render(&self, frame: &mut Frame<'_>, area: Rect, focused: Focus) {
+        let focused = focused == Focus::Focused;
         if area.is_empty() {
             return;
         }
@@ -923,7 +931,7 @@ mod tests {
         let mut terminal =
             ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).expect("backend");
         terminal
-            .draw(|frame| view.render(frame, frame.area(), true))
+            .draw(|frame| view.render(frame, frame.area(), Focus::Focused))
             .expect("render overview");
         let text: String = (0..24)
             .map(|row| {

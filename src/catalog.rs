@@ -19,7 +19,7 @@ use crate::editor::Editor;
 
 /// Which catalog the picker presents.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum CatalogKind {
+pub(crate) enum CatalogKind {
     /// A chat model and optional model variant.
     Model,
     /// A primary or all-purpose agent.
@@ -28,7 +28,7 @@ pub enum CatalogKind {
 
 /// A typed value ready for the corresponding shared-core operation.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub enum CatalogChoice {
+pub(crate) enum CatalogChoice {
     /// Provider-qualified model identity, including its selected variant.
     Model(ModelRef),
     /// Canonical agent ID and its display name.
@@ -37,7 +37,7 @@ pub enum CatalogChoice {
 
 /// A temporary picker action for the app's route handler.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum PickerAction {
+pub(crate) enum PickerAction {
     /// The key did not belong to this picker.
     Unhandled,
     /// Selection moved to another row.
@@ -50,7 +50,7 @@ pub enum PickerAction {
 
 /// Why a picker could not be created from the latest server snapshot.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub enum PickerUnavailable {
+pub(crate) enum PickerUnavailable {
     /// The requested session belongs to a different server.
     WrongServer,
     /// The requested session is not the active conversation.
@@ -98,7 +98,7 @@ struct PickerEntry {
 ///
 /// The selection remains tied to its server, session, location, and connection
 /// epoch. Call [`Self::selected_if_current`] immediately before dispatching it.
-pub struct CatalogPicker {
+pub(crate) struct CatalogPicker {
     kind: CatalogKind,
     scope: PickerScope,
     location: LocationKey,
@@ -119,7 +119,7 @@ pub struct CatalogPicker {
 /// What a picker chooses for: an open session, or a blank new session that
 /// does not exist on the server yet.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub enum PickerScope {
+pub(crate) enum PickerScope {
     /// The active conversation.
     Session(SessionKey),
     /// A new session at this location; nothing is sent until it is created.
@@ -129,7 +129,7 @@ pub enum PickerScope {
 impl CatalogPicker {
     /// Copies selectable entries for a blank new session at `location`,
     /// starting on the choice it will be created with.
-    pub fn for_new_session(
+    pub(crate) fn for_new_session(
         snapshot: &ServerSnapshot,
         location: &LocationKey,
         kind: CatalogKind,
@@ -162,7 +162,7 @@ impl CatalogPicker {
 
     /// Copies selectable entries from the loaded catalog for the exact active
     /// session and its current server-reported location.
-    pub fn from_snapshot(
+    pub(crate) fn from_snapshot(
         snapshot: &ServerSnapshot,
         session: &SessionKey,
         kind: CatalogKind,
@@ -215,7 +215,7 @@ impl CatalogPicker {
 
     /// Starts the selection on `model`, e.g. a change waiting for the next
     /// message, so the picker and effort cycling continue from it.
-    pub fn select_model(&mut self, model: &ModelRef) {
+    pub(crate) fn select_model(&mut self, model: &ModelRef) {
         let target = CatalogChoice::Model(model.clone());
         if let Some(index) = self.entries.iter().position(|entry| entry.choice == target) {
             self.selected = Some(index);
@@ -226,7 +226,7 @@ impl CatalogPicker {
     /// Starts the selection on `agent`, e.g. a deferred switch waiting
     /// for the next message, so the picker and agent cycling continue
     /// from it.
-    pub fn select_agent(&mut self, agent: &str) {
+    pub(crate) fn select_agent(&mut self, agent: &str) {
         if let Some(index) = self.entries.iter().position(
             |entry| matches!(&entry.choice, CatalogChoice::Agent { id, .. } if id == agent),
         ) {
@@ -238,7 +238,7 @@ impl CatalogPicker {
     /// Starts the selection on `model` with its variants visible, for a bare
     /// `/effort`. The model's default row (`variant: None`) clears an explicit
     /// override exactly as it does in the shared catalog.
-    pub fn select_effort(&mut self, model: &ModelRef) {
+    pub(crate) fn select_effort(&mut self, model: &ModelRef) {
         self.select_model(model);
         if let Some(CatalogChoice::Model(selected)) = self
             .selected
@@ -253,7 +253,7 @@ impl CatalogPicker {
     /// with none has no variant picker to open and nothing for effort
     /// cycling to cycle.
     #[must_use]
-    pub fn selected_model_has_variants(&self) -> bool {
+    pub(crate) fn selected_model_has_variants(&self) -> bool {
         let Some(CatalogChoice::Model(current)) = self
             .selected
             .and_then(|index| self.entries.get(index))
@@ -274,7 +274,7 @@ impl CatalogPicker {
     /// which is a different reason from a loaded model that simply
     /// has no variants, and the refusal says which one it is.
     #[must_use]
-    pub fn variants_refusal(&self) -> Option<&'static str> {
+    pub(crate) fn variants_refusal(&self) -> Option<&'static str> {
         if self.entries.is_empty() {
             return Some("No model is loaded yet, so there are no variants to choose.");
         }
@@ -293,12 +293,12 @@ impl CatalogPicker {
     /// The current filter query. Exposed for the route handler's tests.
     #[cfg(test)]
     #[must_use]
-    pub fn query(&self) -> &str {
+    pub(crate) fn query(&self) -> &str {
         self.query.text()
     }
 
     /// Inserts pasted text into the filter as a single line.
-    pub fn insert_query(&mut self, text: &str) {
+    pub(crate) fn insert_query(&mut self, text: &str) {
         let text = text.replace(['\n', '\r', '\t'], " ");
         if self.query.insert(&text) {
             self.reconcile_selection();
@@ -377,7 +377,7 @@ impl CatalogPicker {
 
     /// Whether Enter may submit: a row must be visible and selected.
     #[must_use]
-    pub fn has_selection(&self) -> bool {
+    pub(crate) fn has_selection(&self) -> bool {
         let query = self.query_text();
         self.selected
             .is_some_and(|index| self.visible(index, &query))
@@ -416,13 +416,13 @@ impl CatalogPicker {
 
     /// What this picker was opened for.
     #[must_use]
-    pub const fn scope(&self) -> &PickerScope {
+    pub(crate) const fn scope(&self) -> &PickerScope {
         &self.scope
     }
 
     /// Advances through the visible entries, wrapping at both ends. Used by
     /// the Shift+Tab agent cycle, which bypasses the picker's key gate.
-    pub fn step(&mut self, delta: isize) {
+    pub(crate) fn step(&mut self, delta: isize) {
         let shown = self.shown();
         // With no selection there is no "next" relative to the current
         // choice, so cycling must not invent one; callers refuse.
@@ -443,7 +443,7 @@ impl CatalogPicker {
     }
 
     /// Advances through the variants of the currently selected model only.
-    pub fn step_variant(&mut self, delta: isize) {
+    pub(crate) fn step_variant(&mut self, delta: isize) {
         let choices = self
             .entries
             .iter()
@@ -467,7 +467,7 @@ impl CatalogPicker {
     }
 
     /// Moves the current row, edits the query, or reports an accept/cancel.
-    pub fn handle_key(&mut self, key: KeyEvent) -> PickerAction {
+    pub(crate) fn handle_key(&mut self, key: KeyEvent) -> PickerAction {
         if key
             .modifiers
             .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
@@ -548,7 +548,7 @@ impl CatalogPicker {
     /// Returns the selected typed value only if the live snapshot still
     /// belongs to this route, connection, location, and catalog entry.
     #[must_use]
-    pub fn selected_if_current(
+    pub(crate) fn selected_if_current(
         &self,
         snapshot: &ServerSnapshot,
         current_session: Option<&SessionKey>,
@@ -612,7 +612,7 @@ impl CatalogPicker {
     }
 
     /// Overlay body lines (C1-06): query line, then list rows.
-    pub fn overlay_lines(&self, width: u16) -> crate::app::overlay::LinesContent {
+    pub(crate) fn overlay_lines(&self, width: u16) -> crate::app::overlay::LinesContent {
         let mut lines: Vec<Line<'static>> = Vec::new();
         let query = safe_text(self.query.text());
         let query_line = if query.is_empty() {

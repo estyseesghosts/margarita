@@ -11,7 +11,10 @@
 //! recorded event envelopes, and Amaretto traces run against the scriptable
 //! fake daemon over a temporary Unix socket.
 
-#![allow(dead_code)]
+#![expect(
+    dead_code,
+    reason = "the replay module is shared by several test binaries, and each one uses a different subset of its helpers"
+)]
 
 use std::fs;
 use std::path::Path;
@@ -38,21 +41,21 @@ use runtime::ActiveConversation;
 use serde_json::Value;
 
 /// The corpus size matrix's representative sizes: narrow and wide.
-pub const SIZES: [(u16, u16); 2] = [(80, 24), (120, 35)];
+pub(crate) const SIZES: [(u16, u16); 2] = [(80, 24), (120, 35)];
 
 /// Environment variable that rewrites goldens instead of comparing them.
-pub const UPDATE_GOLDENS: &str = "MARGARITA_UPDATE_GOLDENS";
+pub(crate) const UPDATE_GOLDENS: &str = "MARGARITA_UPDATE_GOLDENS";
 
 /// The fixture and golden root.
 #[must_use]
-pub fn fixture_root() -> PathBuf {
+pub(crate) fn fixture_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/replay")
 }
 
 /// One fixed session identity shared by every trace, so a golden never
 /// depends on a generated id.
 #[must_use]
-pub fn session_key() -> SessionKey {
+pub(crate) fn session_key() -> SessionKey {
     SessionKey::new(
         ServerId::from_uuid(uuid::Uuid::from_u128(
             0x5e55_1049_0000_0000_0000_0000_0000_0001,
@@ -62,7 +65,7 @@ pub fn session_key() -> SessionKey {
 }
 
 /// The outcome of replaying one trace through the pipeline.
-pub struct Replayed {
+pub(crate) struct Replayed {
     /// Canonical conversation as the application would publish it.
     pub active: ActiveConversation,
     /// Adapter diagnostics, which a clean trace never produces.
@@ -106,9 +109,9 @@ impl Replayed {
 /// Builds a published conversation from explicit canonical items, for
 /// referee tests that target a later pipeline stage than an adapter.
 #[must_use]
-pub fn conversation(items: Vec<Arc<projection::TranscriptItem>>) -> ActiveConversation {
+pub(crate) fn conversation(items: &[Arc<projection::TranscriptItem>]) -> ActiveConversation {
     let key = session_key();
-    Replayed::new(key.clone(), TranscriptRows::from_items(&items), Vec::new()).active
+    Replayed::new(key.clone(), TranscriptRows::from_items(items), Vec::new()).active
 }
 
 /// Paints the view at one size and returns the rows as trimmed text.
@@ -118,7 +121,7 @@ pub fn conversation(items: Vec<Arc<projection::TranscriptItem>>) -> ActiveConver
 /// test cannot reach, and no activity line is set, so nothing else reads
 /// wall time here.
 #[must_use]
-pub fn render(view: &mut TranscriptView, (width, height): (u16, u16)) -> String {
+pub(crate) fn render(view: &mut TranscriptView, (width, height): (u16, u16)) -> String {
     margarita_ui::throbber::set_now_ms(Some(0));
     let backend = TestBackend::new(width, height);
     let mut terminal = Terminal::new(backend).expect("test backend");
@@ -154,15 +157,23 @@ pub fn render(view: &mut TranscriptView, (width, height): (u16, u16)) -> String 
 
 /// Applies the conversation to a fresh view and paints it at one size.
 #[must_use]
-pub fn capture(active: &ActiveConversation, detailed: bool, size: (u16, u16)) -> String {
+pub(crate) fn capture(active: &ActiveConversation, detailed: bool, size: (u16, u16)) -> String {
     let mut view = TranscriptView::new();
-    view.apply(Some(active), detailed, &[]);
+    view.apply(
+        Some(active),
+        if detailed {
+            presentation::CallDetail::Itemized
+        } else {
+            presentation::CallDetail::Grouped
+        },
+        &[],
+    );
     render(&mut view, size)
 }
 
 /// Compares one captured buffer against its golden, or rewrites it when
 /// [`UPDATE_GOLDENS`] is set.
-pub fn assert_golden(harness: &str, case: &str, size: (u16, u16), actual: &str) {
+pub(crate) fn assert_golden(harness: &str, case: &str, size: (u16, u16), actual: &str) {
     let path = fixture_root()
         .join("golden")
         .join(harness)
@@ -207,7 +218,7 @@ fn line_diff(expected: &str, actual: &str) -> String {
 
 /// One OpenCode trace: recorded event envelopes plus an optional history
 /// snapshot of raw server rows.
-pub struct OpencodeTrace {
+pub(crate) struct OpencodeTrace {
     /// Case name, from the fixture file name.
     pub name: String,
     /// Event envelopes in recorded order.
@@ -224,7 +235,7 @@ pub struct OpencodeTrace {
 /// real history decoder before the events; recorded envelopes alone cannot
 /// materialize a user row, which the server only sends in history.
 #[must_use]
-pub fn opencode_traces() -> Vec<OpencodeTrace> {
+pub(crate) fn opencode_traces() -> Vec<OpencodeTrace> {
     let directory = fixture_root().join("opencode");
     let mut names: Vec<String> = fs::read_dir(&directory)
         .unwrap_or_else(|error| panic!("read {}: {error}", directory.display()))
@@ -287,13 +298,13 @@ fn jsonl(path: &Path) -> Vec<(usize, Value)> {
 
 /// Replays an OpenCode trace through the real adapter, store and projection.
 #[must_use]
-pub fn replay_opencode(trace: &OpencodeTrace) -> Replayed {
+pub(crate) fn replay_opencode(trace: &OpencodeTrace) -> Replayed {
     replay_opencode_events(trace, &trace.events)
 }
 
 /// Replays a chosen event order over a trace's history, for property tests.
 #[must_use]
-pub fn replay_opencode_events(
+pub(crate) fn replay_opencode_events(
     trace: &OpencodeTrace,
     events: &[protocol_v2::EventEnvelope],
 ) -> Replayed {
@@ -346,7 +357,7 @@ pub fn replay_opencode_events(
 /// [`amaretto_proto::live::LiveFrame`] broadcast to the attached client after
 /// the history read, which is how a mid-stream attach delivers content with
 /// no `stream.start`.
-pub struct AmarettoTrace {
+pub(crate) struct AmarettoTrace {
     /// Case name, from the fixture file name.
     pub name: String,
     /// Committed events, in sequence order.
@@ -357,7 +368,7 @@ pub struct AmarettoTrace {
 
 /// Loads every Amaretto trace in the fixture directory, sorted by name.
 #[must_use]
-pub fn amaretto_traces() -> Vec<AmarettoTrace> {
+pub(crate) fn amaretto_traces() -> Vec<AmarettoTrace> {
     let directory = fixture_root().join("amaretto");
     let mut paths: Vec<PathBuf> = fs::read_dir(&directory)
         .unwrap_or_else(|error| panic!("read {}: {error}", directory.display()))
@@ -414,7 +425,7 @@ const REPLAY_BARRIER: &str = "replay-barrier";
 /// the connection delivers live frames in order, so the barrier's arrival
 /// proves every earlier frame has been translated and applied, with no
 /// timing guess.
-pub async fn replay_amaretto(trace: &AmarettoTrace) -> Replayed {
+pub(crate) async fn replay_amaretto(trace: &AmarettoTrace) -> Replayed {
     replay_amaretto_attached(trace, 1).await
 }
 
@@ -423,7 +434,7 @@ pub async fn replay_amaretto(trace: &AmarettoTrace) -> Replayed {
 /// that re-attaches after a redelivered snapshot would. A snapshot is a
 /// full replacement, so applying it twice must paint what applying it once
 /// does.
-pub async fn replay_amaretto_attached(trace: &AmarettoTrace, attaches: usize) -> Replayed {
+pub(crate) async fn replay_amaretto_attached(trace: &AmarettoTrace, attaches: usize) -> Replayed {
     let key = session_key();
     let sid = key.session().as_str().to_owned();
     let mut session = fake_amaretto::SessionScenario::new(fake_amaretto::session_meta(&sid));

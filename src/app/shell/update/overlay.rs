@@ -2,6 +2,9 @@
 //! editors they contain.
 
 use crate::app::shell::effects::Effects;
+use crate::app::shell::operations::Preparation;
+use crate::app::shell::operations::Staging;
+use crate::app::shell::update::session::FindDirection;
 use anyhow::Context;
 use anyhow::Result;
 use crossterm::event::KeyCode;
@@ -383,7 +386,14 @@ pub(in crate::app::shell) async fn rewind_key(
                 let prepared = service
                     .coordinator_mut()
                     .prepare_revert_clear_reported(&session);
-                let close_after = esc_clear_should_close(true, prepared.is_ok());
+                let close_after = esc_clear_should_close(
+                    Staging::Staged,
+                    if prepared.is_ok() {
+                        Preparation::Prepared
+                    } else {
+                        Preparation::Unprepared
+                    },
+                );
                 match prepared {
                     Ok(prepared) => {
                         if let Route::Rewind(view) = &mut screen.route {
@@ -419,7 +429,10 @@ pub(in crate::app::shell) async fn rewind_key(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "overlay_key takes one explicit borrow per domain; a single borrowed bag would hide which domains it touches"
+)]
 pub(in crate::app::shell) async fn overlay_key(
     screen: &mut Screen,
     conversation: &mut Conversation,
@@ -447,7 +460,7 @@ pub(in crate::app::shell) async fn overlay_key(
             KeyCode::Enter => {
                 screen.search = editor.text().to_owned();
                 screen.close_overlay();
-                super::session::find(screen, conversation, notice, false);
+                super::session::find(screen, conversation, notice, FindDirection::Forward);
                 Ok(())
             }
             KeyCode::Backspace => {

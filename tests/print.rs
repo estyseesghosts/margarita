@@ -84,7 +84,8 @@ async fn print_refusal_for_unknown_resume_session_writes_no_stdout() {
     })
     .await;
     if exited.is_err() {
-        let _ = child.kill();
+        // The child may have exited already; a failed kill is not a test failure.
+        drop(child.kill());
     }
     let output = child.wait_with_output().expect("collect output");
     assert!(
@@ -121,8 +122,8 @@ async fn print_discovers_the_registered_local_service_and_uses_its_password() {
 }
 
 async fn verify_print(discover: bool) {
-    let session = "ses_print";
     const PASSWORD: &str = "local-fixture-password";
+    let session = "ses_print";
     let directory = tempfile::tempdir().expect("temporary state");
     let message = |id, text| {
         json!({
@@ -193,7 +194,8 @@ async fn verify_print(discover: bool) {
     })
     .await;
     if exited.is_err() {
-        let _ = child.kill();
+        // The child may have exited already; a failed kill is not a test failure.
+        drop(child.kill());
     }
     let output = child.wait_with_output().expect("collect output");
     assert!(

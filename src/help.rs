@@ -76,7 +76,7 @@ const KEY_ROWS: &[(&str, &str)] = &[
 /// A hidden command stays in the list with a one-line reason instead of
 /// its usual description, and a hidden key row is replaced by that same
 /// one line. Nothing is advertised as working when it would only refuse.
-pub struct Unavailable<'a> {
+pub(crate) struct Unavailable<'a> {
     /// Local command names (without the slash) the harness lacks.
     pub commands: &'a [&'a str],
     /// Key-row label prefixes the harness lacks.
@@ -89,7 +89,7 @@ const UNAVAILABLE: &str = "Unavailable on this harness";
 /// `LocalCommand::ALL` as `/name`, then the server commands (same
 /// filter as `completion::items`), the syntax rows, then the keys.
 #[must_use]
-pub fn rows(server: &[CommandInfo], unavailable: &Unavailable<'_>) -> Vec<(String, String)> {
+pub(crate) fn rows(server: &[CommandInfo], unavailable: &Unavailable<'_>) -> Vec<(String, String)> {
     let mut rows: Vec<(String, String)> = LocalCommand::ALL
         .into_iter()
         .map(|command| {
@@ -140,7 +140,7 @@ pub fn rows(server: &[CommandInfo], unavailable: &Unavailable<'_>) -> Vec<(Strin
 /// nothing either way and stays permissive: dispatch then surfaces
 /// the daemon's own refusal instead of a guessed gate.
 #[must_use]
-pub fn permissions_cycle_offered(commands: Option<&[CommandInfo]>) -> bool {
+pub(crate) fn permissions_cycle_offered(commands: Option<&[CommandInfo]>) -> bool {
     match commands {
         Some(list) if !list.is_empty() => list.iter().any(|command| command.name == "permissions"),
         _ => true,

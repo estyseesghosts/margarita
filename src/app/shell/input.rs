@@ -5,6 +5,8 @@
 //! target from the current route.
 
 use crate::app::shell::effects::Effects;
+use crate::app::shell::operations::Steering;
+use crate::app::shell::update::session::Page;
 use anyhow::Result;
 use crossterm::event::KeyCode;
 use crossterm::event::KeyEvent;
@@ -246,11 +248,11 @@ impl App {
         use super::update::composer::ComposerAction;
         match action {
             ComposerAction::Steer => self.steer(service, effects).await?,
-            ComposerAction::Submit => self.submit(service, effects, false).await?,
+            ComposerAction::Submit => self.submit(service, effects, Steering::Queue).await?,
             ComposerAction::Interrupt => {
                 if let Some(session) = self.conversation.session.clone() {
                     if self.conversation.parent.is_some() {
-                        Self::stop_viewed_child(service, effects, session)?;
+                        Self::stop_viewed_child(service, effects, &session)?;
                     } else {
                         self.interrupt(service, effects, session)?;
                     }
@@ -274,7 +276,7 @@ impl App {
                         &mut self.composer,
                         &mut self.conversation,
                         &mut self.persistence,
-                        true,
+                        Page::Older,
                     );
                 }
             }

@@ -54,7 +54,15 @@ pub(crate) struct Conversation {
     pub(crate) notice: Option<String>,
 }
 
-pub(crate) fn location(remote: bool, directory: Option<&str>) -> Result<LocationKey> {
+/// Whether the directory is on a remote server or on this machine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Locality {
+    Remote,
+    Local,
+}
+
+pub(crate) fn location(remote: Locality, directory: Option<&str>) -> Result<LocationKey> {
+    let remote = remote == Locality::Remote;
     if remote {
         return Ok(LocationKey::try_new(
             directory.context("pass a server directory with --cwd")?,
@@ -62,8 +70,8 @@ pub(crate) fn location(remote: bool, directory: Option<&str>) -> Result<Location
     }
     let current = || env::current_dir().context("read the current directory");
     let path = match directory.map(PathBuf::from) {
-        Some(path) if path.is_absolute() => normalize_path(path),
-        Some(path) => normalize_path(current()?.join(path)),
+        Some(path) if path.is_absolute() => normalize_path(&path),
+        Some(path) => normalize_path(&current()?.join(path)),
         None => current()?,
     };
     let path = path
@@ -78,7 +86,7 @@ pub(crate) fn location(remote: bool, directory: Option<&str>) -> Result<Location
 /// lands on the plain directory the server catalog keys on. The
 /// path need not exist: components are resolved without touching
 /// the filesystem, and a `..` at the root stays at the root.
-fn normalize_path(path: PathBuf) -> PathBuf {
+fn normalize_path(path: &Path) -> PathBuf {
     use std::path::Component;
     let mut normalized = PathBuf::new();
     for component in path.components() {
@@ -102,14 +110,14 @@ fn normalize_path(path: PathBuf) -> PathBuf {
     normalized
 }
 
-pub struct Primary {
+pub(crate) struct Primary {
     pub endpoint: ServerEndpoint,
     pub credential: Option<Credential>,
     pub locality: ServerLocality,
 }
 
 impl Primary {
-    pub fn resolve(url: Option<&str>, security: TransportSecurity) -> Result<Self> {
+    pub(crate) fn resolve(url: Option<&str>, security: TransportSecurity) -> Result<Self> {
         if let Some(url) = url {
             let endpoint = ServerEndpoint::parse(url, security)?;
             let credential = margarita_password()?.map(|password| Credential::Basic {
@@ -1328,7 +1336,8 @@ mod saved_profile_tests {
         fn drop(&mut self) {
             self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
             if let Some(handle) = self.handle.take() {
-                let _ = handle.join();
+                // Stopping is best-effort: a panicked server thread must not turn the drop into a second panic.
+                drop(handle.join());
             }
         }
     }
@@ -1354,8 +1363,10 @@ mod saved_profile_tests {
             match listener.accept() {
                 Ok((mut stream, _)) => {
                     thread_connections.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
-                    let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(2)));
+                    // Timeouts only bound the fake server; the test does not depend on them.
+                    drop(stream.set_read_timeout(Some(std::time::Duration::from_secs(2))));
+                    // Timeouts only bound the fake server; the test does not depend on them.
+                    drop(stream.set_write_timeout(Some(std::time::Duration::from_secs(2))));
                     let mut header = [0u8; 4];
                     if stream.read_exact(&mut header).is_ok() {
                         let length = usize::try_from(u32::from_be_bytes(header)).unwrap_or(0);
@@ -1370,7 +1381,8 @@ mod saved_profile_tests {
                                 let mut reply = Vec::with_capacity(4 + payload.len());
                                 reply.extend_from_slice(&(payload.len() as u32).to_be_bytes());
                                 reply.extend_from_slice(payload.as_bytes());
-                                let _ = stream.write_all(&reply);
+                                // The reply is best-effort: the client may already have hung up.
+                                drop(stream.write_all(&reply));
                             }
                         }
                     }
@@ -1415,24 +1427,24 @@ mod saved_profile_tests {
 
     #[test]
     fn a_dot_or_dotdot_cwd_spelling_lands_on_the_plain_directory() {
-        let plain = super::location(false, None).expect("current directory");
+        let plain = super::location(super::Locality::Local, None).expect("current directory");
         assert_eq!(
-            super::location(false, Some(".")).expect("dot cwd"),
+            super::location(super::Locality::Local, Some(".")).expect("dot cwd"),
             plain,
             "--cwd . is the current directory"
         );
         assert_eq!(
-            super::location(false, Some("sub/../")).expect("dotdot cwd"),
+            super::location(super::Locality::Local, Some("sub/../")).expect("dotdot cwd"),
             plain,
             "--cwd sub/../ is the current directory"
         );
         assert_eq!(
-            super::normalize_path(std::path::PathBuf::from("/a/b/../c/")),
+            super::normalize_path(std::path::Path::new("/a/b/../c/")),
             std::path::PathBuf::from("/a/c"),
             "an absolute spelling collapses lexically"
         );
         assert_eq!(
-            super::normalize_path(std::path::PathBuf::from("/../a")),
+            super::normalize_path(std::path::Path::new("/../a")),
             std::path::PathBuf::from("/a"),
             "a .. at the root stays at the root"
         );
@@ -1482,9 +1494,9 @@ mod saved_profile_tests {
             // lands 250ms later, outside what remains of it. A
             // fresh per-read window would accept this reply.
             std::thread::sleep(std::time::Duration::from_millis(150));
-            let _ = stream.write_all(&(payload.len() as u32).to_be_bytes());
+            drop(stream.write_all(&(payload.len() as u32).to_be_bytes()));
             std::thread::sleep(std::time::Duration::from_millis(250));
-            let _ = stream.write_all(payload.as_bytes());
+            drop(stream.write_all(payload.as_bytes()));
         });
         assert!(
             !super::daemon_answers(&socket, std::time::Duration::from_millis(300)),

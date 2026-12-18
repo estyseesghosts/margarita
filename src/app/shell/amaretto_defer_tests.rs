@@ -10,6 +10,7 @@
 //! these tests. Revisit when fake-amaretto grows a Windows transport.
 #![cfg(unix)]
 
+use crate::app::shell::operations::Steering;
 use std::time::Duration;
 
 use crate::app::shell::effects::Effects;
@@ -117,7 +118,7 @@ async fn submit_text(
         editor.set_text(text.to_owned());
         true
     });
-    app.submit(service, effects, false)
+    app.submit(service, effects, Steering::Queue)
         .await
         .expect("submit the composer text");
 }

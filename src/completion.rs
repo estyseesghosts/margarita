@@ -6,11 +6,11 @@ use client_core::LocalCommand;
 use harness_api::CommandInfo;
 
 /// How many candidates the list paints (C3-05: exactly 5 rows).
-pub const VISIBLE: usize = 5;
+pub(crate) const VISIBLE: usize = 5;
 
 /// One candidate: what is shown and what accepting it writes.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct Item {
+pub(crate) struct Item {
     pub label: String,
     pub detail: String,
     /// Byte range in `label` matched by the query (bold, C3-05).
@@ -30,7 +30,7 @@ pub struct Item {
 /// Candidates for `text`, or none when the list should be closed: not a
 /// bare `/prefix`, nothing matches, or the only match is already typed.
 #[must_use]
-pub fn items(text: &str, server: &[CommandInfo]) -> Vec<Item> {
+pub(crate) fn items(text: &str, server: &[CommandInfo]) -> Vec<Item> {
     let Some(prefix) = text.strip_prefix('/') else {
         return Vec::new();
     };
@@ -162,7 +162,7 @@ fn map_folded(
 /// server's matching files and folders once they arrive. Accepting writes
 /// the whole draft with the token in place of what was typed.
 #[must_use]
-pub fn mention_items(
+pub(crate) fn mention_items(
     text: &str,
     cursor: usize,
     agents: &[harness_api::AgentInfo],
@@ -327,9 +327,9 @@ mod tests {
 
     #[test]
     fn mention_items_tolerates_out_of_range_and_mid_codepoint_cursors() {
-        let _ = mention_items("see @a", usize::MAX, &[], &[]);
-        let _ = mention_items("é@a", 1, &[], &[]);
-        let _ = mention_items("é@a", 999, &[], &[]);
+        drop(mention_items("see @a", usize::MAX, &[], &[]));
+        drop(mention_items("é@a", 1, &[], &[]));
+        drop(mention_items("é@a", 999, &[], &[]));
     }
 
     #[test]

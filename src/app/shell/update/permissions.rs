@@ -27,7 +27,10 @@ use crate::service::ClientService;
 use identity::SessionKey;
 
 // Eight explicit domains beat one borrowed bag; the router passes each.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "permission steps take one separate borrow per App field, so callers can split borrows across them"
+)]
 pub(in crate::app::shell) fn question_key(
     screen: &mut Screen,
     permissions: &mut Permissions,
@@ -317,7 +320,10 @@ pub(in crate::app::shell) fn open_request(
 }
 
 /// Keys owned by the request picker.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "permission steps take one separate borrow per App field, so callers can split borrows across them"
+)]
 pub(in crate::app::shell) fn catalog_key(
     screen: &mut Screen,
     catalog: &mut Catalog,

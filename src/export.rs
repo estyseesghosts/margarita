@@ -31,7 +31,7 @@ fn export_timeout_message(timeout: std::time::Duration) -> String {
 
 /// Exports the captured session to a local path without replacing an existing
 /// destination, including when another process creates it during the export.
-pub async fn export(
+pub(crate) async fn export(
     handle: ServerHandle,
     target: OperationTarget,
     destination: PathBuf,

@@ -381,7 +381,11 @@ impl TranscriptView {
                     source.map(|item| item.body.as_str()),
                     &context,
                     Hit::Row(row.id.clone()),
-                    expanded,
+                    if expanded {
+                        crate::blocks::Expansion::Expanded
+                    } else {
+                        crate::blocks::Expansion::Collapsed
+                    },
                 );
                 (lines, 0)
             }

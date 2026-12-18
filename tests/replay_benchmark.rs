@@ -84,7 +84,7 @@ fn measure_streaming_delta_apply_at_10k_rows() {
         requires_reconciliation: false,
     };
     let mut view = margarita_transcript::TranscriptView::new();
-    view.apply(Some(&active), false, &[]);
+    view.apply(Some(&active), presentation::CallDetail::Grouped, &[]);
     assert_eq!(active.items.len(), ROWS, "benchmark row count");
 
     let mut translator = backend_opencode::ServerEventTranslator::new();
@@ -101,7 +101,7 @@ fn measure_streaming_delta_apply_at_10k_rows() {
         }
         projection.refresh(&store);
         active.items = TranscriptRows::from_items(projection.items());
-        view.apply(Some(&active), false, &[]);
+        view.apply(Some(&active), presentation::CallDetail::Grouped, &[]);
     };
     for index in 0..WARMUP {
         apply(index);

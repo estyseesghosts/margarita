@@ -12,7 +12,7 @@ pub const DIM: Color = Color::Rgb(0x8a, 0x8a, 0x8a);
 /// Rules and the composer's border.
 pub const SUBTLE: Color = Color::Rgb(0x59, 0x59, 0x59);
 /// Text on a light selection background.
-#[allow(dead_code)] // spec role; C3 restyles consume it
+// spec role; C3 restyles consume it
 pub const INVERSE_TEXT: Color = Color::Rgb(0x00, 0x00, 0x00);
 /// The default accent: throbber glyph and verb, focus marker, welcome cat.
 pub const DEFAULT_ACCENT: Color = Color::Rgb(0xe4, 0x67, 0x7e);
@@ -51,10 +51,8 @@ pub const DIFF_ADDED_BG: Color = Color::Rgb(0x07, 0x30, 0x44);
 /// Removed diff row background.
 pub const DIFF_REMOVED_BG: Color = Color::Rgb(0x5a, 0x0a, 0x0a);
 /// Changed words in an added row (word-level emphasis, spec role).
-#[allow(dead_code)]
 pub const DIFF_ADDED_WORD: Color = Color::Rgb(0x0e, 0x5a, 0x80);
 /// Changed words in a removed row (word-level emphasis, spec role).
-#[allow(dead_code)]
 pub const DIFF_REMOVED_WORD: Color = Color::Rgb(0x8c, 0x1a, 0x1a);
 /// `+` marker and its line number.
 pub const DIFF_ADDED_MARK: Color = Color::Rgb(0x56, 0xb6, 0xc2);
@@ -93,6 +91,7 @@ pub fn parse_accent(text: &str) -> Option<Color> {
 }
 
 /// RGB components of a role colour, for the throbber shimmer blend.
+#[must_use]
 pub const fn components(color: Color) -> Option<(u8, u8, u8)> {
     match color {
         Color::Rgb(r, g, b) => Some((r, g, b)),
@@ -101,6 +100,7 @@ pub const fn components(color: Color) -> Option<(u8, u8, u8)> {
 }
 
 /// Builds an RGB colour from components (the shimmer blend only).
+#[must_use]
 pub const fn from_components(r: u8, g: u8, b: u8) -> Color {
     Color::Rgb(r, g, b)
 }
@@ -200,10 +200,10 @@ pub fn downsample(color: Color) -> Color {
 /// of the process environment).
 #[must_use]
 pub fn nearest_256(color: Color) -> Color {
+    const LEVELS: [u8; 6] = [0, 95, 135, 175, 215, 255];
     let Color::Rgb(r, g, b) = color else {
         return color;
     };
-    const LEVELS: [u8; 6] = [0, 95, 135, 175, 215, 255];
     let mut best_index = 16u8;
     let mut best_distance = u32::MAX;
     let sq = |x: u8, y: u8, z: u8| -> u32 {

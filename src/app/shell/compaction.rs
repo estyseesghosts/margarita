@@ -1,6 +1,7 @@
 //! Compaction admission and notices for the qualified conversation.
 
 use crate::app::shell::effects::Effects;
+use crate::app::shell::operations::Compaction;
 use anyhow::{ensure, Result};
 use client_core::OperationOutcome;
 use identity::SessionKey;
@@ -37,7 +38,7 @@ impl App {
         let tracked_session = session.clone();
         let task = effects.compaction(prepared, revision, tracked_session);
         // `track_settling` clears the notice, so the progress text follows it.
-        self.track_settling(task.id(), session, true);
+        self.track_settling(task.id(), session, Compaction::Active);
         self.notice_info("Requesting compaction…");
         Ok(())
     }
@@ -83,7 +84,7 @@ impl App {
         self.dispatches.begin_compaction(session.clone());
         let tracked_session = session.clone();
         let task = effects.compaction_command(prepared, revision, tracked_session);
-        self.track_settling(task.id(), session, true);
+        self.track_settling(task.id(), session, Compaction::Active);
         self.notice_info("Requesting compaction…");
         Ok(())
     }

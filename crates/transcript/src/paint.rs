@@ -165,7 +165,11 @@ impl TranscriptView {
                 if let Some(dot) = spans.first_mut() {
                     let color = dot_color(
                         *status,
-                        self.reduced_motion,
+                        if self.reduced_motion {
+                            crate::paint::DotPulse::Steady
+                        } else {
+                            crate::paint::DotPulse::Pulsing
+                        },
                         margarita_ui::throbber::now_ms(),
                     );
                     dot.style = dot.style.fg(color);
@@ -183,6 +187,7 @@ impl TranscriptView {
 
     /// Paints one planned transcript line at its row.
     pub(super) fn paint_row(&self, frame: &mut Frame<'_>, area: Rect, painted: &PaintedLine) {
+        const HINT: &str = "  (Enter)";
         let Some(row) = self.state.row(painted.row_index) else {
             return;
         };
@@ -213,7 +218,6 @@ impl TranscriptView {
                 .iter()
                 .map(|span| display_width(span.content.as_ref()))
                 .sum();
-            const HINT: &str = "  (Enter)";
             if used + HINT.width() <= width_limit {
                 spans.push(Span::styled(HINT, accent));
             } else {
@@ -356,10 +360,18 @@ pub(super) fn blend_accent(weight: u64) -> Color {
     blend(margarita_ui::theme::accent(), ACCENT_LIGHT, weight)
 }
 
+/// Whether a running dot holds still (reduced motion) or pulses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DotPulse {
+    Steady,
+    Pulsing,
+}
+
 /// The status dot's colour at paint. Settled statuses are fixed. A pulsing
 /// status alternates every 600 ms on the clock, and holds still under
 /// reduced motion.
-pub(super) fn dot_color(status: ItemStatus, reduced_motion: bool, now_ms: u128) -> Color {
+pub(super) fn dot_color(status: ItemStatus, reduced_motion: DotPulse, now_ms: u128) -> Color {
+    let reduced_motion = reduced_motion == crate::paint::DotPulse::Steady;
     blocks::settled_dot(status).unwrap_or({
         if reduced_motion || (now_ms / 600).is_multiple_of(2) {
             margarita_ui::theme::DIM

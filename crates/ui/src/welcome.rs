@@ -48,6 +48,7 @@ const ANYTIME: [&str; 7] = [
 ];
 
 /// What the header shows; borrowed from the caller's current state.
+#[derive(Debug)]
 pub struct Facts<'a> {
     pub greeting: &'a str,
     pub directory: &'a str,

@@ -9,35 +9,42 @@ use unicode_width::UnicodeWidthStr;
 /// user-visible character. `home` and `end` move within the current logical
 /// line, while inserted text, including newlines, is preserved verbatim.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct Editor {
+pub(crate) struct Editor {
     text: String,
     cursor: usize,
 }
 
+/// Which way the cursor moves between wrapped rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum VerticalStep {
+    Down,
+    Up,
+}
+
 impl Editor {
     /// Creates an empty editor with the cursor at the beginning.
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self::default()
     }
 
     /// Creates an editor containing `text`, with the cursor at its end.
-    pub fn with_text(text: String) -> Self {
+    pub(crate) fn with_text(text: String) -> Self {
         let cursor = text.len();
         Self { text, cursor }
     }
 
     /// Returns the current prompt text.
-    pub fn text(&self) -> &str {
+    pub(crate) fn text(&self) -> &str {
         &self.text
     }
 
     /// Returns the cursor's UTF-8 byte offset.
-    pub fn cursor(&self) -> usize {
+    pub(crate) fn cursor(&self) -> usize {
         self.cursor
     }
 
     /// Replaces the prompt and moves the cursor to its end.
-    pub fn set_text(&mut self, text: String) {
+    pub(crate) fn set_text(&mut self, text: String) {
         self.cursor = text.len();
         self.text = text;
     }
@@ -45,7 +52,7 @@ impl Editor {
     /// Inserts text at the cursor and advances past the inserted grapheme.
     ///
     /// Returns `false` when `text` is empty.
-    pub fn insert(&mut self, text: &str) -> bool {
+    pub(crate) fn insert(&mut self, text: &str) -> bool {
         if text.is_empty() {
             return false;
         }
@@ -59,7 +66,7 @@ impl Editor {
     /// Removes the grapheme immediately before the cursor.
     ///
     /// Returns `false` when the cursor is at the beginning.
-    pub fn backspace(&mut self) -> bool {
+    pub(crate) fn backspace(&mut self) -> bool {
         let Some(previous) = previous_boundary(&self.text, self.cursor) else {
             return false;
         };
@@ -72,7 +79,7 @@ impl Editor {
     /// Removes the grapheme immediately after the cursor.
     ///
     /// Returns `false` when the cursor is at the end.
-    pub fn delete(&mut self) -> bool {
+    pub(crate) fn delete(&mut self) -> bool {
         let Some(next) = next_boundary(&self.text, self.cursor) else {
             return false;
         };
@@ -85,7 +92,7 @@ impl Editor {
     /// Moves the cursor one grapheme to the left.
     ///
     /// Returns `false` when the cursor is already at the beginning.
-    pub fn move_left(&mut self) -> bool {
+    pub(crate) fn move_left(&mut self) -> bool {
         let Some(previous) = previous_boundary(&self.text, self.cursor) else {
             return false;
         };
@@ -97,7 +104,7 @@ impl Editor {
     /// Moves the cursor one grapheme to the right.
     ///
     /// Returns `false` when the cursor is already at the end.
-    pub fn move_right(&mut self) -> bool {
+    pub(crate) fn move_right(&mut self) -> bool {
         let Some(next) = next_boundary(&self.text, self.cursor) else {
             return false;
         };
@@ -109,7 +116,7 @@ impl Editor {
     /// Moves the cursor to the start of its logical line.
     ///
     /// Returns `false` when the cursor is already at that position.
-    pub fn home(&mut self) -> bool {
+    pub(crate) fn home(&mut self) -> bool {
         let line_start = self.text[..self.cursor]
             .rfind('\n')
             .map_or(0, |newline| newline + 1);
@@ -121,7 +128,7 @@ impl Editor {
     /// Moves the cursor to the end of its logical line, before its newline.
     ///
     /// Returns `false` when the cursor is already at that position.
-    pub fn end(&mut self) -> bool {
+    pub(crate) fn end(&mut self) -> bool {
         let line_end = self.text[self.cursor..]
             .find('\n')
             .map_or(self.text.len(), |newline| self.cursor + newline);
@@ -131,7 +138,7 @@ impl Editor {
     }
 
     /// Deletes from the caret to the end of its logical line (like Ctrl+K).
-    pub fn kill_to_line_end(&mut self) -> bool {
+    pub(crate) fn kill_to_line_end(&mut self) -> bool {
         let line_end = self.text[self.cursor..]
             .find('\n')
             .map_or(self.text.len(), |newline| self.cursor + newline);
@@ -144,7 +151,7 @@ impl Editor {
     }
 
     /// Deletes from the start of the caret's logical line to the caret.
-    pub fn kill_to_line_start(&mut self) -> bool {
+    pub(crate) fn kill_to_line_start(&mut self) -> bool {
         let line_start = self.text[..self.cursor]
             .rfind('\n')
             .map_or(0, |newline| newline + 1);
@@ -195,7 +202,7 @@ impl Editor {
     }
 
     /// Deletes the word before the caret (like Ctrl+W).
-    pub fn delete_word_before(&mut self) -> bool {
+    pub(crate) fn delete_word_before(&mut self) -> bool {
         let start = self.word_left();
         if start == self.cursor {
             return false;
@@ -206,7 +213,7 @@ impl Editor {
     }
 
     /// Deletes the word after the caret (like Alt+D).
-    pub fn delete_word_after(&mut self) -> bool {
+    pub(crate) fn delete_word_after(&mut self) -> bool {
         let end = self.word_right();
         if end == self.cursor {
             return false;
@@ -217,7 +224,7 @@ impl Editor {
     }
 
     /// Moves the caret to the start of the previous word.
-    pub fn move_word_left(&mut self) -> bool {
+    pub(crate) fn move_word_left(&mut self) -> bool {
         let target = self.word_left();
         let moved = target != self.cursor;
         self.cursor = target;
@@ -225,7 +232,7 @@ impl Editor {
     }
 
     /// Moves the caret to the end of the next word.
-    pub fn move_word_right(&mut self) -> bool {
+    pub(crate) fn move_word_right(&mut self) -> bool {
         let target = self.word_right();
         let moved = target != self.cursor;
         self.cursor = target;
@@ -233,14 +240,15 @@ impl Editor {
     }
 
     /// Snaps `at` to the nearest grapheme boundary at or before it.
-    pub fn set_cursor(&mut self, at: usize) {
+    pub(crate) fn set_cursor(&mut self, at: usize) {
         self.cursor = boundary_at_or_before(&self.text, at.min(self.text.len()));
     }
 
     /// Moves the caret one visual row up or down at `width`, keeping its
     /// column where the target row allows. Returns false at the first (up)
     /// or last (down) row, without moving.
-    pub fn move_vertical(&mut self, down: bool, width: usize) -> bool {
+    pub(crate) fn move_vertical(&mut self, down: VerticalStep, width: usize) -> bool {
+        let down = down == VerticalStep::Down;
         let width = width.max(1);
         let layout = composer_lines(&self.text, self.cursor, width);
         let target_row = match (down, layout.cursor_row.checked_add(1)) {
@@ -398,37 +406,43 @@ mod tests {
     fn move_vertical_walks_wrapped_and_explicit_rows() {
         // Explicit lines at a wide width.
         let mut editor = Editor::with_text("one\ntwo\nthree".to_owned());
-        assert!(editor.move_vertical(false, 80));
+        assert!(editor.move_vertical(super::VerticalStep::Up, 80));
         assert_eq!(
             editor.cursor(),
             "one\ntwo".len(),
             "column clamps to the shorter line"
         );
-        assert!(editor.move_vertical(false, 80));
+        assert!(editor.move_vertical(super::VerticalStep::Up, 80));
         assert_eq!(editor.cursor(), "one".len());
-        assert!(!editor.move_vertical(false, 80), "first row: no move");
+        assert!(
+            !editor.move_vertical(super::VerticalStep::Up, 80),
+            "first row: no move"
+        );
 
         // Wrapped line: 10 chars at width 4 -> rows of 4, 4, 2.
         let mut editor = Editor::with_text("0123456789".to_owned());
         assert_eq!(editor.cursor(), 10);
-        assert!(editor.move_vertical(false, 4));
+        assert!(editor.move_vertical(super::VerticalStep::Up, 4));
         // Caret was at column 2 of the last row; one row up keeps column 2.
         assert_eq!(editor.cursor(), 6);
-        assert!(editor.move_vertical(false, 4));
+        assert!(editor.move_vertical(super::VerticalStep::Up, 4));
         assert_eq!(editor.cursor(), 2, "column 2 of the first row");
-        assert!(!editor.move_vertical(false, 4));
+        assert!(!editor.move_vertical(super::VerticalStep::Up, 4));
 
         // Down from the first row, and caret at end of text.
         let mut editor = Editor::with_text("ab\ncd".to_owned());
         editor.set_cursor(0);
-        assert!(editor.move_vertical(true, 80));
+        assert!(editor.move_vertical(super::VerticalStep::Down, 80));
         assert_eq!(editor.cursor(), 3);
-        assert!(!editor.move_vertical(true, 80), "last row: no move");
+        assert!(
+            !editor.move_vertical(super::VerticalStep::Down, 80),
+            "last row: no move"
+        );
 
         // Single-line draft never moves vertically.
         let mut editor = Editor::with_text("only line".to_owned());
-        assert!(!editor.move_vertical(false, 80));
-        assert!(!editor.move_vertical(true, 80));
+        assert!(!editor.move_vertical(super::VerticalStep::Up, 80));
+        assert!(!editor.move_vertical(super::VerticalStep::Down, 80));
     }
 
     #[test]
@@ -436,9 +450,9 @@ mod tests {
         // Each CJK char is 2 cells; width 6 fits three per row.
         let mut editor = Editor::with_text("界界界界界界".to_owned());
         assert_eq!(editor.cursor(), "界界界界界界".len());
-        assert!(editor.move_vertical(false, 6));
+        assert!(editor.move_vertical(super::VerticalStep::Up, 6));
         assert_eq!(editor.cursor(), "界界界".len());
-        assert!(editor.move_vertical(false, 6));
+        assert!(editor.move_vertical(super::VerticalStep::Up, 6));
         assert_eq!(editor.cursor(), 0);
     }
 
