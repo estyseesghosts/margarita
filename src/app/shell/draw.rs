@@ -43,6 +43,18 @@ pub(super) enum AgentRowData {
     Overflow(usize),
 }
 
+/// What the conversation paint and its layout measure from app state,
+/// read once per frame at the width the conversation paints in.
+struct ConversationMeasure {
+    composer: ComposerLayout,
+    draft_text: String,
+    queued: Option<QueueProjection>,
+    queued_lines: Vec<Line<'static>>,
+    queued_count: usize,
+    goal_badge: Option<(String, bool)>,
+    has_notice: bool,
+}
+
 /// Which route the base paint in `render` belongs to. Named
 /// explicitly instead of swapping `App::route`, which has no
 /// `Clone` and must keep naming the foreground route.
@@ -137,19 +149,27 @@ impl App {
         agent_rows: &[AgentRowData],
         overlay_rows: Option<u16>,
     ) {
+        // Measured once per frame; the footer, the layout, and the paint
+        // all read this value.
+        let measure_width = if overlay_rows.is_some() {
+            area.width
+        } else {
+            self.conversation_body_width(area)
+        };
+        let measure = self.measure_conversation(measure_width, overlay_rows.is_some());
         if overlay_rows.is_some() && matches!(base_kind, BaseKind::Conversation) {
             // Overlay open: transcript takes the top via the pure layout,
             // the overlay pane takes the bottom; no composer/footer. The
             // overlay layout keeps the allotment it has always used.
             let agents = agent_rows_wanted(agent_rows.len(), area.height.saturating_add(1));
-            self.render_conversation(frame, area, agents, agent_rows, overlay_rows);
+            self.render_conversation(frame, area, agents, measure, agent_rows, overlay_rows);
             return;
         }
         if matches!(base_kind, BaseKind::Overview | BaseKind::Conversation) {
             // Agent list (C3-04) sits below the footer; overview has none.
             // The footer takes exactly the rows the conversation layout gives.
             let agent_wanted = if matches!(base_kind, BaseKind::Conversation) {
-                self.agent_allotment(area, agent_rows.len())
+                self.agent_allotment(area, agent_rows.len(), &measure)
             } else {
                 0
             };
@@ -159,7 +179,14 @@ impl App {
                     .areas(area);
             match base_kind {
                 BaseKind::Overview => self.render_overview(frame, body),
-                _ => self.render_session(frame, body, agent_wanted, agent_rows, overlay_rows),
+                _ => self.render_session(
+                    frame,
+                    body,
+                    agent_wanted,
+                    measure,
+                    agent_rows,
+                    overlay_rows,
+                ),
             }
             if overlay_rows.is_some() {
                 // Overlay over this base: no footer row paints.
@@ -1681,13 +1708,19 @@ impl App {
     /// rows the other does not. Found by asking the layout itself, from
     /// the largest wanted count down, so the layout's own shrink never
     /// disagrees with the footer.
-    fn agent_allotment(&self, frame: Rect, agent_count: usize) -> u16 {
+    fn agent_allotment(
+        &self,
+        frame: Rect,
+        agent_count: usize,
+        measure: &ConversationMeasure,
+    ) -> u16 {
         let wanted = agent_rows_wanted(agent_count, frame.height);
         let body_width = self.conversation_body_width(frame);
         for agents in (0..=wanted).rev() {
             let body_height = frame.height.saturating_sub(agents.saturating_add(1));
-            let (composer_rows, queued_rows, notice_row) =
-                self.conversation_measure(body_width, body_height);
+            let composer_rows = measure.composer.lines.len().min(usize::from(u16::MAX)) as u16;
+            let queued_rows = measure.queued_lines.len().min(usize::from(u16::MAX)) as u16;
+            let notice_row = self.notice_height_on(body_height) || measure.has_notice;
             let areas = super::layout::conversation_layout(
                 Rect::new(
                     frame.x,
@@ -1721,10 +1754,12 @@ impl App {
         }
     }
 
-    /// Layout inputs measured from app state at a body size: composer
-    /// rows, queued rows, and whether the notice row is reserved. Reads
-    /// only; the painting path records the same values for the frame.
-    fn conversation_measure(&self, body_width: u16, body_height: u16) -> (u16, u16, bool) {
+    /// Reads everything the conversation paint and its layout measure
+    /// from app state, once per frame, at the width the conversation
+    /// paints in. Overlay-open frames skip the queue and goal prep: the
+    /// layout ignores those facts and the composer they feed is not
+    /// painted.
+    fn measure_conversation(&self, width: u16, overlay_open: bool) -> ConversationMeasure {
         let draft = self
             .conversation
             .session
@@ -1732,16 +1767,34 @@ impl App {
             .and_then(|session| self.composer.drafts.get(session));
         let draft_text = draft.map_or("", |draft| draft.editor.text());
         let cursor = draft.map_or(0, |draft| draft.editor.cursor());
-        let width = usize::from(body_width.saturating_sub(2).max(1));
-        let composer_rows = composer_lines(draft_text, cursor, width).lines.len();
-        let queued_rows = queued_lines(&self.queued_projection()).len();
-        let goal_badge = self.goal_badge();
-        let has_notice = self.has_notice() || goal_badge.is_some();
-        (
-            composer_rows.min(usize::from(u16::MAX)) as u16,
-            queued_rows.min(usize::from(u16::MAX)) as u16,
-            self.notice_height_on(body_height) || has_notice,
-        )
+        let composer = composer_lines(
+            draft_text,
+            cursor,
+            usize::from(width.saturating_sub(2).max(1)),
+        );
+        let goal_badge = if overlay_open {
+            None
+        } else {
+            self.goal_badge()
+        };
+        let has_notice = !overlay_open && (self.has_notice() || goal_badge.is_some());
+        let (queued, queued_lines, queued_count) = if overlay_open {
+            (None, Vec::new(), 0)
+        } else {
+            let queued = self.queued_projection();
+            let queued_lines = queued_lines(&queued);
+            let queued_count = queued.as_ref().map_or(0, QueueProjection::pending_count);
+            (queued, queued_lines, queued_count)
+        };
+        ConversationMeasure {
+            composer,
+            draft_text: draft_text.to_owned(),
+            queued,
+            queued_lines,
+            queued_count,
+            goal_badge,
+            has_notice,
+        }
     }
 
     /// The notice row's height rule: on from 8 body rows, off only at 6
@@ -1755,6 +1808,7 @@ impl App {
         frame: &mut Frame<'_>,
         area: Rect,
         agents: u16,
+        measure: ConversationMeasure,
         agent_rows: &[AgentRowData],
         overlay_rows: Option<u16>,
     ) {
@@ -1769,14 +1823,21 @@ impl App {
             );
         self.screen.layout_state.changes_shown = wide;
         if !self.changes.open {
-            self.render_conversation(frame, area, agents, agent_rows, overlay_rows);
+            self.render_conversation(frame, area, agents, measure, agent_rows, overlay_rows);
         } else if wide {
             let [conversation, changes] = Layout::horizontal([
                 Constraint::Min(72),
                 Constraint::Length((area.width / 3).max(36)),
             ])
             .areas(area);
-            self.render_conversation(frame, conversation, agents, agent_rows, overlay_rows);
+            self.render_conversation(
+                frame,
+                conversation,
+                agents,
+                measure,
+                agent_rows,
+                overlay_rows,
+            );
             self.changes.panel.render(frame, changes);
         } else {
             self.conversation.transcript_area = Rect::default();
@@ -1790,49 +1851,39 @@ impl App {
         frame: &mut Frame<'_>,
         area: Rect,
         agents: u16,
+        measure: ConversationMeasure,
         agent_rows: &[AgentRowData],
         overlay_rows: Option<u16>,
     ) {
         let activity = self.activity_facts_with(agent_rows);
         // Transcript content is inset one column on each side.
         let header = self.welcome_lines(usize::from(area.width.saturating_sub(2)));
-        let draft = self
-            .conversation
-            .session
-            .as_ref()
-            .and_then(|session| self.composer.drafts.get(session));
-        let draft_text = draft.map_or("", |draft| draft.editor.text());
-        let cursor = draft.map_or(0, |draft| draft.editor.cursor());
-        let width = usize::from(area.width.saturating_sub(2).max(1));
-        let ComposerLayout {
-            lines,
-            row_starts,
-            cursor_row,
-            cursor_column: cursor_col,
-        } = composer_lines(draft_text, cursor, width);
-        // Overlay-open frames skip the queued/completion/goal prep:
-        // the layout's overlay branch ignores those facts and the
-        // composer they feed is not painted.
         let overlay_open = overlay_rows.is_some();
-        let goal_badge = if overlay_open {
-            None
+        self.screen.frame_goal_badge = Some(measure.goal_badge.clone());
+        if !overlay_open {
+            self.screen.frame_queued = measure.queued.clone();
+        }
+        let ConversationMeasure {
+            composer:
+                ComposerLayout {
+                    lines,
+                    row_starts,
+                    cursor_row,
+                    cursor_column: cursor_col,
+                },
+            draft_text,
+            queued_lines,
+            queued_count,
+            has_notice,
+            ..
+        } = measure;
+        // Overlay-open frames skip the completion prep too: the layout's
+        // overlay branch ignores those facts and the composer they feed
+        // is not painted.
+        let completions = if overlay_open {
+            Vec::new()
         } else {
-            self.goal_badge()
-        };
-        self.screen.frame_goal_badge = Some(goal_badge.clone());
-        let has_notice = !overlay_open && (self.has_notice() || goal_badge.is_some());
-        let (queued_lines, queued_count, completions) = if overlay_open {
-            (Vec::new(), 0, Vec::new())
-        } else {
-            let queued = self.queued_projection();
-            self.screen.frame_queued = queued.clone();
-            let queued_lines = queued_lines(&queued);
-            let queued_count = queued.as_ref().map_or(0, QueueProjection::pending_count);
-            (
-                queued_lines,
-                queued_count,
-                self.composer.completion_items(&self.conversation),
-            )
+            self.composer.completion_items(&self.conversation)
         };
         let completion_rows = completions.len().min(crate::completion::VISIBLE) as u16;
         // C1-04: one pure layout. `render_base` owns the footer row below
@@ -3694,8 +3745,11 @@ mod tests {
             for height in 4..=12u16 {
                 let mut terminal = Terminal::new(TestBackend::new(40, height)).expect("backend");
                 terminal.draw(|f| app.render(f)).expect("draw");
-                let allotted =
-                    app.agent_allotment(ratatui::layout::Rect::new(0, 0, 40, height), wanted);
+                let allotted = app.agent_allotment(
+                    ratatui::layout::Rect::new(0, 0, 40, height),
+                    wanted,
+                    &app.measure_conversation(40, false),
+                );
                 assert_eq!(
                 app.catalog.agent_hits.len(),
                 usize::from(allotted),
