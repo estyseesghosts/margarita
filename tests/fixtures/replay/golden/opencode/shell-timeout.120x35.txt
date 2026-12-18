@@ -5,5 +5,5 @@
     └ $ sleep 100
 
 ! sleep 100
-  ⎿  pending
+  ⎿  timed out
     timed out after 30s

@@ -185,7 +185,9 @@ fn split_label(label: &str) -> (&str, Option<&str>, Option<&str>) {
 fn dot_color(status: ItemStatus, reduced_motion: bool) -> ratatui::style::Color {
     match status {
         ItemStatus::Completed => theme::SUCCESS,
-        ItemStatus::Failed => theme::ERROR,
+        ItemStatus::Failed | ItemStatus::TimedOut => theme::ERROR,
+        // A settled state the client cannot classify: steady, never pulsing.
+        ItemStatus::Unknown => theme::DIM,
         ItemStatus::Running | ItemStatus::None | ItemStatus::Marker => {
             if reduced_motion || (margarita_ui::throbber::now_ms() / 600).is_multiple_of(2) {
                 theme::DIM
@@ -415,6 +417,8 @@ fn summary_spans(children: &[&ToolChild], running: bool, width: usize) -> Vec<Sp
 fn status_label(status: ItemStatus) -> &'static str {
     match status {
         ItemStatus::Failed => "failed",
+        ItemStatus::TimedOut => "timed out",
+        ItemStatus::Unknown => "unknown",
         ItemStatus::Completed => "done",
         ItemStatus::Running => "running",
         ItemStatus::None | ItemStatus::Marker => "pending",
@@ -1460,13 +1464,29 @@ mod tests {
 
     use margarita_ui::theme;
 
+    use super::dot_color;
     use super::fold;
     use super::pair_word_ranges;
     use super::preview;
     use super::split_label;
+    use super::status_label;
     use super::title_spans;
     use super::Mode;
     use super::Node;
+
+    #[test]
+    fn timed_out_and_unknown_are_settled_and_never_pulse() {
+        // Both motion settings: a settled status never depends on the pulse.
+        for reduced_motion in [false, true] {
+            assert_eq!(
+                dot_color(ItemStatus::TimedOut, reduced_motion),
+                theme::ERROR
+            );
+            assert_eq!(dot_color(ItemStatus::Unknown, reduced_motion), theme::DIM);
+        }
+        assert_eq!(status_label(ItemStatus::TimedOut), "timed out");
+        assert_eq!(status_label(ItemStatus::Unknown), "unknown");
+    }
 
     fn call(id: &str, name: &str) -> ToolChild {
         ToolChild {
