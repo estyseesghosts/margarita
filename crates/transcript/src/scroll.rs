@@ -2,6 +2,7 @@
 
 use super::layout::line_index_at;
 use super::Anchor;
+#[cfg(feature = "test-support")]
 use super::ScrollPosition;
 use super::TranscriptView;
 use presentation::PresentationId;
