@@ -205,7 +205,7 @@ pub struct TranscriptView {
     snapshot_rev: u64,
     /// Cached sticky-prompt row keyed by anchor identity, reading position
     /// and snapshot revision.
-    sticky_cache: RefCell<Option<(StickyCacheKey, Option<usize>)>>,
+    sticky_cache: Option<(StickyCacheKey, Option<usize>)>,
     /// How many header lines are scrolled into view above row 0.
     header_shown: usize,
     /// Message-row count when the reader left the live tail.
@@ -325,7 +325,7 @@ impl TranscriptView {
             header: Arc::from(Vec::new()),
             message_total: 0,
             snapshot_rev: 0,
-            sticky_cache: RefCell::new(None),
+            sticky_cache: None,
             header_shown: 0,
             messages_when_left: None,
             pill: None,
@@ -415,7 +415,7 @@ impl TranscriptView {
         self.items = TranscriptRows::new();
         self.message_total = 0;
         self.snapshot_rev = self.snapshot_rev.wrapping_add(1);
-        *self.sticky_cache.get_mut() = None;
+        self.sticky_cache = None;
         self.source_index.clear();
         self.session = None;
         self.anchor = None;
@@ -1300,7 +1300,7 @@ impl TranscriptView {
 
     /// The newest user prompt the reader has scrolled past, if any. Only the
     /// reading position pins it: a followed tail lets the prompt scroll away.
-    fn sticky_prompt(&self, anchor: &Anchor, top_row: usize, top_line: usize) -> Option<usize> {
+    fn sticky_prompt(&mut self, anchor: &Anchor, top_row: usize, top_line: usize) -> Option<usize> {
         let key = (
             anchor.id.clone(),
             anchor.byte_offset,
@@ -1308,7 +1308,7 @@ impl TranscriptView {
             top_line,
             self.snapshot_rev,
         );
-        if let Some((cached_key, value)) = self.sticky_cache.borrow().as_ref() {
+        if let Some((cached_key, value)) = self.sticky_cache.as_ref() {
             if *cached_key == key {
                 return *value;
             }
@@ -1329,7 +1329,7 @@ impl TranscriptView {
                     .is_some_and(|item| item.kind == ItemKind::UserText)
             })
         })();
-        *self.sticky_cache.borrow_mut() = Some((key, value));
+        self.sticky_cache = Some((key, value));
         value
     }
 
