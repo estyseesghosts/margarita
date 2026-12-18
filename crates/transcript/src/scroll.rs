@@ -1,6 +1,6 @@
 //! Scroll position, the reading anchor and follow-the-tail state.
 
-use super::line_index_at;
+use super::layout::line_index_at;
 use super::Anchor;
 use super::ScrollPosition;
 use super::TranscriptView;

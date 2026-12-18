@@ -2,7 +2,7 @@
 
 use std::collections::BTreeSet;
 
-use super::line_index_at;
+use super::layout::line_index_at;
 use super::Anchor;
 use super::FocusStep;
 use super::FocusTarget;
