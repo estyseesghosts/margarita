@@ -154,15 +154,16 @@ pub(in crate::app::shell) fn side_panel_key(
         }
         return Ok((true, Some(JobsAction::RequestChanges)));
     }
-    // Ctrl+Shift+Tab cycles the permission mode where the terminal
-    // reports it distinctly (BackTab carrying CONTROL, which the
-    // disambiguation flags in main.rs ask supporting terminals to
-    // send). Plain Shift+Tab still cycles the agent below; where
-    // the encoding cannot tell the two apart nothing changes.
+    // Alt+M, and Ctrl+Shift+Tab where the terminal reports it
+    // distinctly (BackTab carrying CONTROL, which the disambiguation
+    // flags in main.rs ask supporting terminals to send), cycle the
+    // permission mode. Plain Shift+Tab still cycles the agent below;
+    // where the encoding cannot tell the two apart nothing changes.
     if matches!(screen.route, Route::Conversation)
-        && key.modifiers.contains(KeyModifiers::CONTROL)
-        && (key.code == KeyCode::BackTab
-            || (key.code == KeyCode::Tab && key.modifiers.contains(KeyModifiers::SHIFT)))
+        && ((key.code == KeyCode::Char('m') && key.modifiers.contains(KeyModifiers::ALT))
+            || (key.modifiers.contains(KeyModifiers::CONTROL)
+                && (key.code == KeyCode::BackTab
+                    || (key.code == KeyCode::Tab && key.modifiers.contains(KeyModifiers::SHIFT)))))
     {
         return Ok((true, Some(JobsAction::CyclePermissions)));
     }
@@ -192,4 +193,43 @@ pub(in crate::app::shell) fn side_panel_key(
         return Ok((true, None));
     }
     Ok((false, None))
+}
+#[cfg(test)]
+mod tests {
+    use super::side_panel_key;
+    use super::JobsAction;
+    use crate::app::catalog::Catalog;
+    use crate::app::changes::Changes;
+    use crate::app::conversation::Conversation;
+    use crate::app::screen::Route;
+    use crate::app::screen::Screen;
+    use crossterm::event::KeyCode;
+    use crossterm::event::KeyEvent;
+    use crossterm::event::KeyModifiers;
+
+    fn key(code: KeyCode, modifiers: KeyModifiers) -> (bool, Option<JobsAction>) {
+        let mut conversation = Conversation::new();
+        let mut screen = Screen::new(false);
+        screen.route = Route::Conversation;
+        let mut changes = Changes::new();
+        let mut catalog = Catalog::new();
+        side_panel_key(
+            &mut conversation,
+            &mut screen,
+            &mut changes,
+            &mut catalog,
+            KeyEvent::new(code, modifiers),
+        )
+        .expect("the key is handled")
+    }
+
+    #[test]
+    fn alt_m_cycles_permissions_but_plain_m_does_not() {
+        let (consumed, action) = key(KeyCode::Char('m'), KeyModifiers::ALT);
+        assert!(consumed);
+        assert!(matches!(action, Some(JobsAction::CyclePermissions)));
+        let (consumed, action) = key(KeyCode::Char('m'), KeyModifiers::NONE);
+        assert!(!consumed);
+        assert!(action.is_none());
+    }
 }

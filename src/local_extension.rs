@@ -43,6 +43,12 @@ pub(crate) enum LocalExtension {
     Undo(String),
     /// `/redo`, dispatched as the server's redo command.
     Redo(String),
+    /// `/permissions <arguments>`, dispatched as the server's
+    /// permissions command with the arguments (possibly empty) that
+    /// followed the name. Forwarded verbatim so the daemon parses
+    /// `cycle`, `auto`, `readonly`, `always` and its other modes
+    /// authoritatively, even before the command catalog loads.
+    Permissions(String),
 }
 
 /// Recognizes an extension form. Anything else returns `None` and follows the
@@ -73,6 +79,7 @@ pub(crate) fn parse(input: &str) -> Option<LocalExtension> {
     match command {
         "/undo" => Some(LocalExtension::Undo(rest.to_owned())),
         "/redo" => Some(LocalExtension::Redo(rest.to_owned())),
+        "/permissions" => Some(LocalExtension::Permissions(rest.to_owned())),
         // A bare `/diff` keeps the shared path, which the server reads as its newest turn.
         "/diff" if rest == "turn" => Some(LocalExtension::DiffTurn),
         "/diff" if rest == "working" || rest == "all" => {
@@ -235,6 +242,22 @@ mod tests {
         assert_eq!(
             parse("/redo now"),
             Some(LocalExtension::Redo("now".to_owned()))
+        );
+    }
+
+    #[test]
+    fn permissions_arguments_are_forwarded_verbatim() {
+        assert_eq!(
+            parse("/permissions cycle"),
+            Some(LocalExtension::Permissions("cycle".to_owned()))
+        );
+        assert_eq!(
+            parse("  /permissions   auto "),
+            Some(LocalExtension::Permissions("auto".to_owned()))
+        );
+        assert_eq!(
+            parse("/permissions"),
+            Some(LocalExtension::Permissions(String::new()))
         );
     }
 

@@ -582,6 +582,82 @@ async fn ctrl_shift_tab_cycles_permissions_and_shift_tab_still_cycles_the_agent(
     service.shutdown().await.expect("shut down the fake client");
 }
 
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn typed_permissions_command_reaches_the_daemon_before_the_catalog_loads() {
+    use amaretto_proto::client::SESSION_COMMAND;
+
+    let directory = tempfile::tempdir().expect("temporary Amaretto directory");
+    let mut meta = fake_amaretto::session_meta(SESSION_ID);
+    meta.cwd = directory
+        .path()
+        .to_str()
+        .expect("temporary path")
+        .to_owned();
+    let scenario = Scenario::default().with_session(
+        SessionScenario::new(meta)
+            .state(idle_state())
+            .status(status_with_mode("ask")),
+    );
+    let daemon = FakeDaemon::start(scenario).await.expect("bind fake daemon");
+    let (mut service, server, session) = amaretto_service(directory.path(), daemon.socket_path());
+    service
+        .ready_snapshot(server)
+        .await
+        .expect("the Amaretto profile becomes ready");
+    let mut app = App::new(None, None);
+    app.open(&mut service, session.clone())
+        .await
+        .expect("open the conversation");
+    let mut updates = service.subscribe();
+    tokio::time::timeout(WAIT, async {
+        loop {
+            app.refresh(&mut service, server).await;
+            if app
+                .conversation
+                .snapshot
+                .as_ref()
+                .and_then(|snapshot| snapshot.active.as_ref())
+                .is_some_and(|active| active.key == session)
+            {
+                break;
+            }
+            updates.recv().await.expect("next Amaretto snapshot");
+        }
+    })
+    .await
+    .expect("the conversation becomes active");
+    assert!(
+        app.conversation
+            .snapshot
+            .as_ref()
+            .and_then(|snapshot| snapshot.catalog_for(&session))
+            .and_then(|catalog| catalog.commands.loaded())
+            .is_none(),
+        "the scenario advertises no command catalog"
+    );
+    let mut effects = Effects::new();
+    submit_text(&mut app, &mut service, &mut effects, "/permissions auto").await;
+    let done = tokio::time::timeout(WAIT, effects.join_next())
+        .await
+        .expect("the permissions command settles")
+        .expect("permissions effect")
+        .expect("permissions task");
+    app.complete(&mut service, done).await;
+    let texts: Vec<String> = daemon
+        .received_frames()
+        .iter()
+        .filter(|frame| frame.t == SESSION_COMMAND)
+        .map(|frame| frame.body["text"].as_str().unwrap_or_default().to_owned())
+        .collect();
+    assert_eq!(
+        texts,
+        vec!["/permissions auto".to_owned()],
+        "the typed argument reaches the daemon verbatim"
+    );
+    service.shutdown().await.expect("shut down the fake client");
+}
+
 /// Two completed turns on an idle session, with a checkpoint at the
 /// second turn and an empty scripted diff for the rewind preview.
 fn rewind_scenario(directory: &std::path::Path) -> SessionScenario {

@@ -35,8 +35,8 @@ const KEY_ROWS: &[(&str, &str)] = &[
     ("Ctrl+G / Ctrl+Shift+G", "Find the next or previous match"),
     ("Shift+Tab / Alt+Shift+Tab", "Next or previous agent"),
     (
-        "Ctrl+Shift+Tab",
-        "Cycle permission mode (where the terminal reports it distinctly)",
+        "Alt+M / Ctrl+Shift+Tab",
+        "Cycle permission mode (Ctrl+Shift+Tab where the terminal reports it distinctly)",
     ),
     ("Alt+P or F10", "Choose the model"),
     ("F11", "Choose the agent"),

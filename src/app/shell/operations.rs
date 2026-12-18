@@ -558,6 +558,19 @@ impl App {
                     self.notice_info("Usage: /redo");
                 }
             }
+            LocalExtension::Permissions(arguments) => {
+                // Forwarded verbatim to the daemon's own command, which
+                // parses the mode; this works before the command catalog
+                // loads because it never consults the catalog.
+                self.server_command(
+                    service,
+                    effects,
+                    session,
+                    revision,
+                    "permissions",
+                    arguments,
+                )?;
+            }
             LocalExtension::DiffTurn => {
                 let from = self.newest_user_message();
                 if from.is_none() {
