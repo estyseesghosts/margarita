@@ -24,6 +24,7 @@ use unicode_segmentation::UnicodeSegmentation;
 
 use super::Hit;
 use super::LayoutLine;
+use super::LiveSlot;
 use margarita_ui::theme;
 
 /// Preview row budgets from `previewBudgets` in the reference domain.
@@ -64,8 +65,6 @@ pub(super) struct Context<'a> {
     pub child_pages: &'a BTreeMap<TranscriptItemId, usize>,
     /// Whether the live shell call has run long enough to be backgrounded.
     pub background_hint: bool,
-    /// Whether running dots must not blink (reduced motion).
-    pub reduced_motion: bool,
     /// First-seen Running instants per child id (C2-09 tails).
     pub running_seen: &'a std::collections::HashMap<TranscriptItemId, std::time::Instant>,
     /// Retained size for this row's shell entry, when known.
@@ -82,11 +81,6 @@ pub(super) fn format_size(bytes: u64) -> String {
     } else {
         format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
     }
-}
-
-/// Elapsed label for a running shell tail, from its first-seen instant.
-fn elapsed_label(seen: Option<std::time::Instant>) -> String {
-    margarita_ui::throbber::format_elapsed(seen.map_or(0, |at| at.elapsed().as_millis()))
 }
 
 /// Live tail rows for a running tool-call shell seen for at least 2 s:
@@ -107,13 +101,17 @@ fn shell_tail_lines(lines: &mut Vec<LayoutLine>, child: &ToolChild, context: &Co
         .lines()
         .filter(|line| !line.trim().is_empty())
         .count();
-    let elapsed = elapsed_label(Some(seen));
+    let elapsed = LiveSlot::Elapsed(child.id.clone());
     if filled_count == 0 {
-        push(
+        // The elapsed label is a placeholder span; paint writes it.
+        push_live(
             lines,
-            super::clip(&format!("      Running… {elapsed}"), context.width),
-            dim,
+            vec![
+                Span::styled(super::clip("      Running… ", context.width), dim),
+                Span::styled("", dim),
+            ],
             None,
+            Some(elapsed),
         );
     } else {
         let mut tail: Vec<String> = Vec::new();
@@ -140,11 +138,19 @@ fn shell_tail_lines(lines: &mut Vec<LayoutLine>, child: &ToolChild, context: &Co
             );
         }
         let status = if child.truncated {
-            format!("      ~{filled_count} lines · {elapsed}")
+            format!("      ~{filled_count} lines · ")
         } else {
-            format!("      +{filled_count} lines · {elapsed}")
+            format!("      +{filled_count} lines · ")
         };
-        push(lines, super::clip(&status, context.width), dim, None);
+        push_live(
+            lines,
+            vec![
+                Span::styled(super::clip(&status, context.width), dim),
+                Span::styled("", dim),
+            ],
+            None,
+            Some(elapsed),
+        );
     }
     push(
         lines,
@@ -180,22 +186,6 @@ fn split_label(label: &str) -> (&str, Option<&str>, Option<&str>) {
         }
     }
     (name, Some(rest), None)
-}
-
-fn dot_color(status: ItemStatus, reduced_motion: bool) -> ratatui::style::Color {
-    match status {
-        ItemStatus::Completed => theme::SUCCESS,
-        ItemStatus::Failed | ItemStatus::TimedOut => theme::ERROR,
-        // A settled state the client cannot classify: steady, never pulsing.
-        ItemStatus::Unknown => theme::DIM,
-        ItemStatus::Running | ItemStatus::None | ItemStatus::Marker => {
-            if reduced_motion || (margarita_ui::throbber::now_ms() / 600).is_multiple_of(2) {
-                theme::DIM
-            } else {
-                theme::TEXT
-            }
-        }
-    }
 }
 
 /// One folded node of a routine burst.
@@ -435,12 +425,47 @@ fn push(lines: &mut Vec<LayoutLine>, text: String, style: Style, hit: Option<Hit
         spans: vec![Span::styled(text, style)],
         start,
         hit,
+        live: None,
     });
 }
 
 fn push_spans(lines: &mut Vec<LayoutLine>, spans: Vec<Span<'static>>, hit: Option<Hit>) {
+    push_live(lines, spans, hit, None);
+}
+
+/// Pushes a line whose clock-dependent span is left for paint to fill.
+fn push_live(
+    lines: &mut Vec<LayoutLine>,
+    spans: Vec<Span<'static>>,
+    hit: Option<Hit>,
+    live: Option<LiveSlot>,
+) {
     let start = lines.len();
-    lines.push(LayoutLine { spans, start, hit });
+    lines.push(LayoutLine {
+        spans,
+        start,
+        hit,
+        live,
+    });
+}
+
+/// The dot's colour when the status settles. `None` means the dot pulses,
+/// and paint chooses its colour from the clock.
+pub(super) fn settled_dot(status: ItemStatus) -> Option<ratatui::style::Color> {
+    match status {
+        ItemStatus::Completed => Some(theme::SUCCESS),
+        ItemStatus::Failed | ItemStatus::TimedOut => Some(theme::ERROR),
+        ItemStatus::Unknown => Some(theme::DIM),
+        ItemStatus::Running | ItemStatus::None | ItemStatus::Marker => None,
+    }
+}
+
+/// The dot's layout style and, when it pulses, the slot paint fills.
+fn dot_style(status: ItemStatus) -> (Style, Option<LiveSlot>) {
+    match settled_dot(status) {
+        Some(color) => (Style::default().fg(color), None),
+        None => (Style::default(), Some(LiveSlot::Dot(status))),
+    }
 }
 
 fn is_delegate(child: &ToolChild) -> bool {
@@ -462,12 +487,12 @@ fn agents_block(lines: &mut Vec<LayoutLine>, children: &[&ToolChild], context: &
         .iter()
         .filter(|child| child.status == ItemStatus::Failed)
         .count();
-    let dot = if failed > 0 {
-        theme::ERROR
+    let (dot, dot_live) = if failed > 0 {
+        (Style::default().fg(theme::ERROR), None)
     } else if any_running {
-        dot_color(ItemStatus::Running, context.reduced_motion)
+        dot_style(ItemStatus::Running)
     } else {
-        theme::SUCCESS
+        (Style::default().fg(theme::SUCCESS), None)
     };
     let mut label = if any_running {
         format!("{} background agents launched…", children.len())
@@ -480,20 +505,22 @@ fn agents_block(lines: &mut Vec<LayoutLine>, children: &[&ToolChild], context: &
     let bold = Style::default()
         .fg(theme::TEXT_STRONG)
         .add_modifier(Modifier::BOLD);
-    push_spans(
+    push_live(
         lines,
         vec![
-            Span::styled("● ", Style::default().fg(dot)),
+            Span::styled("● ", dot),
             Span::styled(super::clip(&label, context.width.saturating_sub(2)), bold),
         ],
         Some(Hit::Group(first.id.clone())),
+        dot_live,
     );
     if expanded {
         for child in children {
-            push_spans(
+            push_live(
                 lines,
-                title_spans(child, context.width, context.reduced_motion, "   "),
+                title_spans(child, context.width, "   "),
                 Some(Hit::Tool(child.id.clone())),
+                dot_style(child.status).1,
             );
             if child.status == ItemStatus::Completed && is_delegate(child) {
                 push(
@@ -601,10 +628,11 @@ fn group_block(lines: &mut Vec<LayoutLine>, children: &[&ToolChild], context: &C
     let mut truncated: Option<(usize, usize)> = None;
     for child in page_children {
         let open = context.tools.contains(&child.id) || child.status == ItemStatus::Failed;
-        push_spans(
+        push_live(
             lines,
-            title_spans(child, context.width, context.reduced_motion, "   "),
+            title_spans(child, context.width, "   "),
             Some(Hit::Tool(child.id.clone())),
+            dot_style(child.status).1,
         );
         if !open {
             continue;
@@ -726,12 +754,7 @@ fn live_text(child: &ToolChild) -> String {
 /// clipped against a budget that reserves the closing paren and any counts
 /// suffix; when even the suffix cannot fit, it is dropped rather than
 /// overflowing the row.
-fn title_spans(
-    child: &ToolChild,
-    width: usize,
-    reduced_motion: bool,
-    prefix: &str,
-) -> Vec<Span<'static>> {
+fn title_spans(child: &ToolChild, width: usize, prefix: &str) -> Vec<Span<'static>> {
     let bullet_text = format!("{prefix}● ");
     let bullet_width = super::display_width(&bullet_text);
     if width < bullet_width {
@@ -751,15 +774,9 @@ fn title_spans(
         if clipped.is_empty() {
             return Vec::new();
         }
-        return vec![Span::styled(
-            clipped,
-            Style::default().fg(dot_color(child.status, reduced_motion)),
-        )];
+        return vec![Span::styled(clipped, dot_style(child.status).0)];
     }
-    let bullet = Span::styled(
-        bullet_text,
-        Style::default().fg(dot_color(child.status, reduced_motion)),
-    );
+    let bullet = Span::styled(bullet_text, dot_style(child.status).0);
     // Edits with a diff keep the Write/Update title.
     if let Some(diff) = &child.diff {
         if ToolCategory::from(child.kind) == ToolCategory::Edit {
@@ -842,10 +859,11 @@ fn title_spans(
 }
 fn tool_block(lines: &mut Vec<LayoutLine>, child: &ToolChild, context: &Context<'_>) {
     blank(lines);
-    push_spans(
+    push_live(
         lines,
-        title_spans(child, context.width, context.reduced_motion, ""),
+        title_spans(child, context.width, ""),
         Some(Hit::Tool(child.id.clone())),
+        dot_style(child.status).1,
     );
     if child.status == ItemStatus::Running {
         shell_tail_lines(lines, child, context);
@@ -1107,6 +1125,7 @@ fn diff_body(
                     .collect(),
                 start,
                 hit: None,
+                live: None,
             });
             painted_rows += 1;
         }
@@ -1464,26 +1483,26 @@ mod tests {
 
     use margarita_ui::theme;
 
-    use super::dot_color;
+    use super::dot_style;
     use super::fold;
     use super::pair_word_ranges;
     use super::preview;
+    use super::settled_dot;
     use super::split_label;
     use super::status_label;
     use super::title_spans;
+    use super::LiveSlot;
     use super::Mode;
     use super::Node;
 
     #[test]
     fn timed_out_and_unknown_are_settled_and_never_pulse() {
-        // Both motion settings: a settled status never depends on the pulse.
-        for reduced_motion in [false, true] {
-            assert_eq!(
-                dot_color(ItemStatus::TimedOut, reduced_motion),
-                theme::ERROR
-            );
-            assert_eq!(dot_color(ItemStatus::Unknown, reduced_motion), theme::DIM);
-        }
+        // A settled status has a fixed colour and no live slot for paint.
+        assert_eq!(settled_dot(ItemStatus::TimedOut), Some(theme::ERROR));
+        assert_eq!(settled_dot(ItemStatus::Unknown), Some(theme::DIM));
+        assert_eq!(dot_style(ItemStatus::TimedOut).1, None);
+        assert_eq!(dot_style(ItemStatus::Unknown).1, None);
+        assert_eq!(settled_dot(ItemStatus::Running), None);
         assert_eq!(status_label(ItemStatus::TimedOut), "timed out");
         assert_eq!(status_label(ItemStatus::Unknown), "unknown");
     }
@@ -1557,7 +1576,7 @@ mod tests {
         let mut done = call("a", "read");
         done.label = "Read a.rs".to_owned();
         done.status = ItemStatus::Completed;
-        let spans = title_spans(&done, 80, true, "");
+        let spans = title_spans(&done, 80, "");
         assert_eq!(spans[0].content, "● ");
         assert_eq!(spans[0].style.fg, Some(theme::SUCCESS));
         assert_eq!(spans[1].content, "Read");
@@ -1571,20 +1590,20 @@ mod tests {
         // Failed dot is ERROR; running under reduced motion is DIM.
         let mut failed = done.clone();
         failed.status = ItemStatus::Failed;
-        assert_eq!(
-            title_spans(&failed, 80, true, "")[0].style.fg,
-            Some(theme::ERROR)
-        );
+        assert_eq!(title_spans(&failed, 80, "")[0].style.fg, Some(theme::ERROR));
+        // A pulsing dot leaves its colour to paint: layout sets no fg and
+        // hands back the live slot instead.
         let mut running = done;
         running.status = ItemStatus::Running;
+        assert_eq!(title_spans(&running, 80, "")[0].style.fg, None);
         assert_eq!(
-            title_spans(&running, 80, true, "")[0].style.fg,
-            Some(theme::DIM)
+            dot_style(running.status).1,
+            Some(LiveSlot::Dot(ItemStatus::Running))
         );
         // Counts ride after the arguments in DIM.
         let mut counted = call("c", "edit");
         counted.label = "Edit src/a.rs  +3 -1".to_owned();
-        let spans = title_spans(&counted, 80, true, "");
+        let spans = title_spans(&counted, 80, "");
         let joined: String = spans.iter().map(|s| s.content.as_ref()).collect();
         assert_eq!(joined, "● Edit(src/a.rs)  +3 -1");
         assert_eq!(spans.last().expect("counts").content, "  +3 -1");
@@ -1595,7 +1614,7 @@ mod tests {
         let mut child = call("a", "bash");
         child.label = format!("Shell {}", "x".repeat(200));
         child.status = ItemStatus::Running;
-        let spans = title_spans(&child, 40, true, "");
+        let spans = title_spans(&child, 40, "");
         let width: usize = spans
             .iter()
             .map(|span| unicode_width::UnicodeWidthStr::width(span.content.as_ref()))
@@ -1672,7 +1691,6 @@ mod tests {
             tools: &tools,
             child_pages: &child_pages,
             background_hint: false,
-            reduced_motion: true,
             running_seen: &running_seen,
             shell_size: None,
         };
@@ -1878,7 +1896,7 @@ mod tests {
         child.label = "Read a.rs".to_owned();
         for prefix in ["", "   "] {
             for width in 0..8usize {
-                let spans = title_spans(&child, width, true, prefix);
+                let spans = title_spans(&child, width, prefix);
                 let total: usize = spans
                     .iter()
                     .map(|span| super::super::display_width(span.content.as_ref()))
@@ -1890,7 +1908,7 @@ mod tests {
             }
         }
         // A one-cell budget with no prefix keeps the bullet glyph itself.
-        let spans = title_spans(&child, 1, true, "");
+        let spans = title_spans(&child, 1, "");
         assert_eq!(spans.len(), 1, "{spans:?}");
         assert_eq!(spans[0].content, "●");
     }
@@ -1901,14 +1919,14 @@ mod tests {
         child.label = format!("Edit {}  +12 -3", "x".repeat(80));
         child.status = ItemStatus::Completed;
         for width in [12usize, 18, 24, 40] {
-            let spans = title_spans(&child, width, true, "");
+            let spans = title_spans(&child, width, "");
             let total: usize = spans
                 .iter()
                 .map(|span| super::super::display_width(span.content.as_ref()))
                 .sum();
             assert!(total <= width, "width {width}: total {total} for {spans:?}");
         }
-        let spans = title_spans(&child, 40, true, "");
+        let spans = title_spans(&child, 40, "");
         let joined: String = spans.iter().map(|s| s.content.as_ref()).collect();
         assert!(
             joined.contains("+12 -3"),
@@ -1949,7 +1967,6 @@ mod tests {
             tools: &tools,
             child_pages: &child_pages,
             background_hint: false,
-            reduced_motion: true,
             running_seen: &running_seen,
             shell_size: None,
         };

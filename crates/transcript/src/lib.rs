@@ -7,6 +7,7 @@ mod markdown;
 mod test_support;
 mod text;
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::collections::HashMap;
@@ -64,6 +65,20 @@ struct LayoutLine {
     start: usize,
     /// What a click on this painted line discloses, if anything.
     hit: Option<Hit>,
+    /// A span whose text or colour depends on the clock. Layout leaves it
+    /// as a placeholder so the cached line stays time-free; paint fills it.
+    live: Option<LiveSlot>,
+}
+
+/// The clock-dependent part of a laid-out line, filled in at paint.
+#[derive(Clone, Debug, PartialEq)]
+enum LiveSlot {
+    /// The status dot, always span 0: colour pulses while the status is
+    /// running, or has no status yet.
+    Dot(ItemStatus),
+    /// The elapsed label, always the last span: its text is the time since
+    /// the call was first seen running.
+    Elapsed(TranscriptItemId),
 }
 
 /// Where the viewport top sits after the reader scrolls away from the
@@ -1278,12 +1293,42 @@ impl TranscriptView {
         }
     }
 
+    /// The spans a planned line paints, with its live slot filled from the
+    /// clock and the first-seen instants. A line without a slot borrows its
+    /// layout spans unchanged.
+    fn painted_spans<'a>(&self, line: &'a LayoutLine) -> Cow<'a, [Span<'static>]> {
+        let Some(slot) = &line.live else {
+            return Cow::Borrowed(&line.spans);
+        };
+        let mut spans = line.spans.clone();
+        match slot {
+            LiveSlot::Dot(status) => {
+                if let Some(dot) = spans.first_mut() {
+                    let color = dot_color(
+                        *status,
+                        self.reduced_motion,
+                        margarita_ui::throbber::now_ms(),
+                    );
+                    dot.style = dot.style.fg(color);
+                }
+            }
+            LiveSlot::Elapsed(id) => {
+                if let Some(elapsed) = spans.last_mut() {
+                    let seen = self.running_seen.get(id).copied();
+                    elapsed.content = elapsed_label(seen).into();
+                }
+            }
+        }
+        Cow::Owned(spans)
+    }
+
     /// Paints one planned transcript line at its row.
     fn paint_row(&self, frame: &mut Frame<'_>, area: Rect, painted: &PaintedLine) {
         let Some(row) = self.state.row(painted.row_index) else {
             return;
         };
         let (y, line, focused) = (painted.y, &painted.line, painted.focused);
+        let painted_spans = self.painted_spans(line);
         // The selected item's first painted line takes the reference focus
         // treatment: accent text, a marker in the focus slot and an (Enter)
         // hint. The hint is appended only when the whole line plus hint
@@ -1293,8 +1338,7 @@ impl TranscriptView {
         let rect = Rect::new(area.x, y, area.width, 1);
         if focused {
             let accent = Style::default().fg(margarita_ui::theme::ACCENT);
-            let mut spans: Vec<Span<'static>> = line
-                .spans
+            let mut spans: Vec<Span<'static>> = painted_spans
                 .iter()
                 .map(|span| {
                     Span::styled(span.content.as_ref().to_owned(), span.style.patch(accent))
@@ -1333,7 +1377,9 @@ impl TranscriptView {
         }
         // Block separators stay unstyled so a user prompt's background never
         // bleeds into the blank row above it.
-        let blank = line.spans.iter().all(|span| span.content.trim().is_empty());
+        let blank = painted_spans
+            .iter()
+            .all(|span| span.content.trim().is_empty());
         let style = if blank {
             Style::default()
         } else {
@@ -1344,7 +1390,7 @@ impl TranscriptView {
         frame.buffer_mut().set_style(rect, style);
         let mut x = area.x;
         let right = area.x.saturating_add(area.width);
-        for span in &line.spans {
+        for span in painted_spans.iter() {
             if x >= right {
                 break;
             }
@@ -1553,7 +1599,6 @@ impl TranscriptView {
             tools: &self.expanded_tools,
             child_pages: &self.child_pages,
             background_hint: self.background_hint(),
-            reduced_motion: self.reduced_motion,
             running_seen: &self.running_seen,
         };
         // Local disclosures and live hints change the layout without changing
@@ -1755,6 +1800,7 @@ impl TranscriptView {
             spans: vec![Span::raw(String::new())],
             start: 0,
             hit: None,
+            live: None,
         }];
         // Parse the background notice once and match on it directly, so
         // the arm neither re-checks nor re-parses what its guard proved.
@@ -1836,6 +1882,7 @@ impl TranscriptView {
                                         spans: vec![Span::raw("  ")],
                                         start: old_rendered_len + 1,
                                         hit: None,
+                                        live: None,
                                     });
                                     let mut delta_lines = wrap_text(
                                         &delta.text,
@@ -1912,6 +1959,7 @@ impl TranscriptView {
                                 spans: vec![Span::raw("  ")],
                                 start: rendered_len + 1,
                                 hit: None,
+                                live: None,
                             });
                             let tail = markdown::render(&source[split..], width_cells);
                             let mut tail_lines =
@@ -1991,6 +2039,7 @@ impl TranscriptView {
                     ],
                     start: 0,
                     hit: None,
+                    live: None,
                 });
                 let text = format!("  {}", sanitize(&item.body));
                 // Error prose stays white under the red bullet; a
@@ -2231,6 +2280,24 @@ impl TranscriptView {
             .iter()
             .position(|candidate| candidate == id)
     }
+}
+
+/// The status dot's colour at paint. Settled statuses are fixed. A pulsing
+/// status alternates every 600 ms on the clock, and holds still under
+/// reduced motion.
+fn dot_color(status: ItemStatus, reduced_motion: bool, now_ms: u128) -> Color {
+    blocks::settled_dot(status).unwrap_or({
+        if reduced_motion || (now_ms / 600).is_multiple_of(2) {
+            margarita_ui::theme::DIM
+        } else {
+            margarita_ui::theme::TEXT
+        }
+    })
+}
+
+/// Elapsed label for a running shell tail, from its first-seen instant.
+fn elapsed_label(seen: Option<Instant>) -> String {
+    margarita_ui::throbber::format_elapsed(seen.map_or(0, |at| at.elapsed().as_millis()))
 }
 
 /// Opens a closed disclosure or closes an open one.
@@ -2820,6 +2887,7 @@ fn wrap_text(
                 spans: std::mem::take(&mut spans),
                 start: line_start,
                 hit: None,
+                live: None,
             });
             line_start = offset + usize::from(newline);
             if newline {
@@ -2866,6 +2934,7 @@ fn wrap_text(
         spans,
         start: line_start,
         hit: None,
+        live: None,
     });
     lines
 }
@@ -3072,6 +3141,7 @@ mod tests {
             spans: vec![ratatui::text::Span::raw(String::new())],
             start: 0,
             hit: None,
+            live: None,
         }];
         lines.extend(super::wrap_text(
             &prose.text,
