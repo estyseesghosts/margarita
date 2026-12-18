@@ -98,7 +98,7 @@ fn shell_tail_lines(lines: &mut Vec<LayoutLine>, child: &ToolChild, context: &Co
     }
     let seen = context.running_seen.get(&child.id).copied();
     let Some(seen) = seen else { return };
-    if seen.elapsed() < std::time::Duration::from_secs(2) {
+    if seen.elapsed() < super::BACKGROUND_HINT_AFTER {
         return;
     }
     let dim = Style::default().fg(theme::DIM);
