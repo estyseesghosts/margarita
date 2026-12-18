@@ -2321,7 +2321,6 @@ line two"
             let header = margarita_ui::welcome::lines(
                 &margarita_ui::welcome::Facts {
                     greeting: "hey!",
-                    detail: "build · anthropic/claude#fast".to_owned(),
                     directory: "/work/margarita",
                 },
                 w,

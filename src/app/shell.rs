@@ -466,7 +466,7 @@ pub(crate) struct InitialPrompt {
 }
 
 pub(crate) struct WelcomeCache {
-    key: (String, String, String, usize),
+    key: (String, String, usize),
     lines: std::sync::Arc<[ratatui::text::Line<'static>]>,
 }
 

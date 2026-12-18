@@ -50,8 +50,6 @@ const ANYTIME: [&str; 7] = [
 /// What the header shows; borrowed from the caller's current state.
 pub struct Facts<'a> {
     pub greeting: &'a str,
-    /// `agent · provider/model#variant`, or a loading/unavailable word.
-    pub detail: String,
     pub directory: &'a str,
 }
 
@@ -90,10 +88,10 @@ fn local_hour() -> Option<u8> {
     time::OffsetDateTime::now_local().ok().map(|now| now.hour())
 }
 
-/// Lays the header out for `width` columns (C2-11): the cat in ACCENT in a
-/// 7-cell column, greeting and `margarita vX.Y.Z` bold TEXT_STRONG on the
-/// first two rows, then the DIM detail and directory rows, then a blank.
-/// The detail is truncated at its end and the directory keeps its end.
+/// Lays the header out for `width` columns: a blank first row, then the
+/// greeting (bold TEXT_STRONG), `margarita vX.Y.Z` (DIM, not bold) and the
+/// DIM directory beside the three cat rows, then a blank. The directory
+/// keeps its end when truncated.
 #[must_use]
 pub fn lines(facts: &Facts<'_>, width: usize) -> Vec<Line<'static>> {
     let version = format!("margarita v{}", env!("CARGO_PKG_VERSION"));
@@ -111,17 +109,14 @@ pub fn lines(facts: &Facts<'_>, width: usize) -> Vec<Line<'static>> {
         width
     };
     let rows: [(&str, Span<'static>); 4] = [
+        ("", Span::raw("")),
         (
-            "",
+            CAT[0],
             Span::styled(crate::ui::truncate_end(facts.greeting, text_width), strong),
         ),
         (
-            CAT[0],
-            Span::styled(crate::ui::truncate_end(&version, text_width), strong),
-        ),
-        (
             CAT[1],
-            Span::styled(crate::ui::truncate_end(&facts.detail, text_width), dim),
+            Span::styled(crate::ui::truncate_end(&version, text_width), dim),
         ),
         (
             CAT[2],
@@ -154,7 +149,6 @@ mod tests {
     fn header_follows_the_reference_layout() {
         let facts = Facts {
             greeting: "hey!",
-            detail: "build · anthropic/claude".to_owned(),
             directory: "C:/work/project",
         };
         let version = format!("margarita v{}", env!("CARGO_PKG_VERSION"));
@@ -163,12 +157,9 @@ mod tests {
                 .iter()
                 .map(|line| line.to_string().trim_end().to_owned())
                 .collect();
-            assert_eq!(rows[0], "         hey!", "width {width}");
-            assert_eq!(rows[1], format!(" /\\_/\\   {version}"), "width {width}");
-            assert_eq!(
-                rows[2], "( o.o )  build · anthropic/claude",
-                "width {width}"
-            );
+            assert_eq!(rows[0], "", "width {width}");
+            assert_eq!(rows[1], " /\\_/\\   hey!", "width {width}");
+            assert_eq!(rows[2], format!("( o.o )  {version}"), "width {width}");
             assert_eq!(rows[3], " > ^ <   C:/work/project", "width {width}");
             assert_eq!(rows[4], "", "width {width}");
             assert!(
@@ -176,22 +167,20 @@ mod tests {
                 "no hint column"
             );
         }
-        // Detail truncates at its end; the directory keeps its end.
+        // The version row is dim and not bold; the greeting still is bold.
+        let version_span = lines(&facts, 40)[2].spans[1].style;
+        assert!(!version_span.add_modifier.contains(Modifier::BOLD));
+        assert_eq!(version_span.fg, Some(theme::DIM));
+        // The directory keeps its end when it is cut.
         let long = Facts {
             greeting: "hey!",
-            detail: "agent · very/long/provider/model#variant-that-keeps-going".to_owned(),
             directory: "/very/long/path/to/the/project/directory/name",
         };
         let rows: Vec<String> = lines(&long, 30)
             .iter()
             .map(|line| line.to_string().trim_end().to_owned())
             .collect();
-        assert!(rows[2].ends_with('…'), "detail cut at end: {}", rows[2]);
-        assert!(
-            rows[3].contains("…"),
-            "directory keeps its end: {}",
-            rows[3]
-        );
+        assert!(rows[3].contains('…'), "directory cut: {}", rows[3]);
         assert!(rows[3].ends_with("directory/name"), "{}", rows[3]);
         for row in &rows {
             assert!(row.width() <= 30, "row fits 30: {row:?}");
@@ -202,7 +191,6 @@ mod tests {
     fn greeting_and_version_truncate_at_narrow_widths() {
         let facts = Facts {
             greeting: "a very long greeting that keeps going and going",
-            detail: "build".to_owned(),
             directory: "/work/project",
         };
         let rows: Vec<String> = lines(&facts, 24)
@@ -212,15 +200,14 @@ mod tests {
         for row in &rows {
             assert!(row.width() <= 24, "row fits 24: {row:?}");
         }
-        assert!(rows[0].ends_with('…'), "greeting truncated: {}", rows[0]);
-        assert!(rows[1].ends_with('…'), "version truncated: {}", rows[1]);
+        assert!(rows[1].ends_with('…'), "greeting truncated: {}", rows[1]);
+        assert!(rows[2].ends_with('…'), "version truncated: {}", rows[2]);
     }
 
     #[test]
     fn rows_fit_below_the_cat_prefix_width() {
         let facts = Facts {
             greeting: "a very long greeting that keeps going",
-            detail: "build · a/very/long/model/name".to_owned(),
             directory: "/very/long/path/to/the/project",
         };
         for width in 0..=12usize {

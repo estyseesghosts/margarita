@@ -811,44 +811,7 @@ impl App {
             },
             |item| item.location.as_str().to_owned(),
         );
-        let model = self
-            .conversation
-            .session
-            .as_ref()
-            .and_then(|session| self.composer.pending_models.get(session))
-            .or_else(|| summary.and_then(|item| item.pending_model.as_ref()))
-            .or_else(|| summary.and_then(|item| item.model.as_ref()))
-            .or_else(|| {
-                (summary.is_none() && self.screen.fresh)
-                    .then_some(self.catalog.new_choice.model.as_ref())
-                    .flatten()
-            })
-            .map(|model| {
-                let mut text = format!("{}/{}", model.provider_id, model.id);
-                if let Some(variant) = &model.variant {
-                    text.push('#');
-                    text.push_str(variant);
-                }
-                text
-            });
-        let agent = summary
-            .and_then(|item| item.pending_agent.clone())
-            .or_else(|| summary.and_then(|item| item.agent.clone()))
-            .or_else(|| {
-                (summary.is_none() && self.screen.fresh)
-                    .then(|| self.catalog.new_choice.agent.clone())
-                    .flatten()
-            });
-        let detail = match (agent, model) {
-            (Some(agent), Some(model)) => format!("{agent} · {model}"),
-            (Some(agent), None) => agent,
-            (None, Some(model)) => model,
-            (None, None) if self.conversation.snapshot.is_none() => "connecting…".to_owned(),
-            (None, None) => "agent unavailable".to_owned(),
-        };
-        let directory = safe_text(&directory);
-        let detail = safe_text(&detail);
-        let key = (greeting.clone(), detail.clone(), directory.clone(), width);
+        let key = (greeting.clone(), directory.clone(), width);
         if let Some(cache) = &self.catalog.welcome_cache {
             if cache.key == key {
                 return cache.lines.clone();
@@ -863,7 +826,6 @@ impl App {
             margarita_ui::welcome::lines(
                 &margarita_ui::welcome::Facts {
                     greeting: &greeting,
-                    detail: detail.clone(),
                     directory: &directory,
                 },
                 width,
@@ -3131,13 +3093,13 @@ mod tests {
             .draw(|frame| app.render(frame))
             .expect("draw conversation");
         let buffer = terminal.backend().buffer();
-        assert!(screen_row(buffer, 0).contains("hey!"));
         assert!(screen_row(buffer, 2).contains("( o.o )"));
-        // C2-11 rows: greeting, version, detail, directory.
+        // Header rows: blank, greeting, version, directory (C2-11, trimmed).
+        assert!(screen_row(buffer, 1).contains("hey!"));
         assert!(
-            screen_row(buffer, 1).contains("margarita v"),
+            screen_row(buffer, 2).contains("margarita v"),
             "version row: {}",
-            screen_row(buffer, 1)
+            screen_row(buffer, 2)
         );
         assert!(
             screen_row(buffer, 3).contains(r"C:\work\margarita"),
@@ -3203,9 +3165,9 @@ mod tests {
             .expect("draw new session");
         let buffer = terminal.backend().buffer();
         assert!(
-            screen_row(buffer, 0).contains("hey!"),
+            screen_row(buffer, 1).contains("hey!"),
             "{}",
-            screen_row(buffer, 0)
+            screen_row(buffer, 1)
         );
         assert!(
             screen_row(buffer, 3).contains("/work/margarita"),
