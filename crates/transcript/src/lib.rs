@@ -336,8 +336,8 @@ struct BackgroundNotice<'a> {
 }
 
 /// How a notice paints. `Unclassified` covers an outcome the adapter could
-/// not place and a marked row without a typed payload; it paints as the
-/// finished-success notice, as the prose parser always did for unknowns.
+/// not place and a marked row without a typed payload; it paints as a dim
+/// finished notice, never as a success.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum NoticeOutcome {
     Succeeded,
@@ -1947,12 +1947,12 @@ impl TranscriptView {
                 }
             }
             (Some(item), Some(notice)) => {
-                let bullet_color = if notice.outcome.is_failed() {
-                    margarita_ui::theme::ERROR
-                } else if notice.outcome.is_finished() {
-                    margarita_ui::theme::SUCCESS
-                } else {
-                    margarita_ui::theme::DIM
+                let bullet_color = match notice.outcome {
+                    NoticeOutcome::Failed => margarita_ui::theme::ERROR,
+                    NoticeOutcome::Succeeded => margarita_ui::theme::SUCCESS,
+                    NoticeOutcome::Running | NoticeOutcome::Unclassified => {
+                        margarita_ui::theme::DIM
+                    }
                 };
                 let verb = if notice.outcome.is_finished() {
                     "finished"
@@ -5585,7 +5585,7 @@ line two"
     }
 
     #[test]
-    fn unknown_outcome_renders_the_finished_success_fallback() {
+    fn unknown_outcome_renders_a_dim_finished_bullet() {
         let body = "Background agent error-handler (ses_child) finished (forked).";
         let outcome = harness_api::BackgroundOutcome::unknown("outcome", "forked");
         let (lines, text) = rendered_background(body, outcome, 120, true);
@@ -5594,21 +5594,26 @@ line two"
             .iter()
             .find(|line| line_text(line).contains("Agent error-handler finished"))
             .expect("bullet line");
-        assert_eq!(bullet.spans[0].style.fg, Some(margarita_ui::theme::SUCCESS));
+        assert_eq!(bullet.spans[0].style.fg, Some(margarita_ui::theme::DIM));
         let prose = lines
             .iter()
             .find(|line| line_text(line).contains("(forked)"))
             .expect("prose line");
         assert_eq!(prose.spans[0].style.fg, Some(margarita_ui::theme::DIM));
 
-        // A marked row without a typed payload paints the same fallback.
+        // A marked row without a typed payload paints the same dim bullet.
         let (lines, text) = rendered_system(body, 120, true);
         assert!(text.contains("● Agent finished"), "{text}");
         let bullet = lines
             .iter()
             .find(|line| line_text(line).contains("Agent finished"))
             .expect("bullet line");
-        assert_eq!(bullet.spans[0].style.fg, Some(margarita_ui::theme::SUCCESS));
+        assert_eq!(bullet.spans[0].style.fg, Some(margarita_ui::theme::DIM));
+        let prose = lines
+            .iter()
+            .find(|line| line_text(line).contains("(forked)"))
+            .expect("prose line");
+        assert_eq!(prose.spans[0].style.fg, Some(margarita_ui::theme::DIM));
     }
 
     #[test]
