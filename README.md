@@ -1,59 +1,67 @@
 # Margarita
 
-Margarita is a terminal client written in Rust with Ratatui. It consumes the
-OpenCode, Codex and Amaretto clients from OpenClient and is its own Cargo
-workspace. It never depends on Sandcat.
+Margarita is a terminal client for the OpenCode, Codex and Amaretto harnesses,
+written in Rust.
 
-From your working directory, attach to the registered local OpenCode service
-and start an interactive conversation with a specific model and variant.
+![Margarita's terminal interface](docs/margarita.webp)
+
+## What it is
+
+Margarita is a terminal frontend for the OpenCode, Codex and Amaretto harnesses
+through OpenClient. It makes them feel more like Claude or Codex: one terminal,
+one transcript, one set of keys. It connects to services you already run and
+leaves them alone. It is its own Cargo workspace and never depends on Sandcat.
+
+## What it does
+
+*   Conversation view with tool and diff rendering
+*   Session overview across servers and projects
+*   Searchable model and agent pickers
+*   Prompt queue, including steering into the running turn
+*   Prompt history and completion
+*   Staged rewind and revert
+*   Native goals and review, where the harness supports them
+*   Usage and status popups
+*   Background jobs and shell output
+*   Print mode for one-shot responses
+
+## What it doesn't do
+
+Margarita never starts, stops or reconfigures OpenCode, Codex or Amaretto. If
+a service is missing or signed out, it says so before the terminal opens. It
+never depends on Sandcat, though it reads profiles Sandcat saved. Print mode is
+OpenCode-only. Everything else varies by what the connected harness advertises,
+so the [parity matrix](docs/opencode-parity.md) records exactly what appears on
+each harness and why.
+
+## Using marg
+
+The installed command is `marg`. `margarita` remains available for existing
+launchers. With no arguments, Margarita finds the existing local OpenCode
+registration and opens a new session in the current directory.
 
 ```sh
-marg -m opencode/deepseek-4.1#high "my prompt here"
-marg --harness codex
-marg --harness amaretto
-marg --profile Work --cwd C:\src\project
+marg                                  # new session in this directory
+marg "fix the flaky test"             # ...starting with a prompt
+marg --continue                       # pick up the latest session here
+marg --resume ses_example             # open an exact session
+marg --harness codex                  # narrow to the Codex profile family
+marg --profile Work "my prompt here"  # open a saved profile
+marg --print --json "print this response"  # print mode, OpenCode only
 ```
+
+Use `--` before a prompt that starts with a dash. `--print` returns the
+confirmed response without opening the TUI. [BUILD.md](BUILD.md) has every
+key, command, flag and config path.
 
 ## Status
 
-In development. The conversation view, tool and diff rendering, session overview,
-searchable model and agent pickers, usage and status popups, request inbox,
-both queue authorities, native goals and review, prompt history, staged
-rewind/revert, local criteria and plan, completion, background jobs and
-clipboard support work and are covered by tests that use a fake server and
-in-memory terminal buffers. Saved profiles select an OpenCode, Codex or
-Amaretto service before the terminal opens. With `--harness amaretto` and no
-saved Amaretto profile, Margarita attaches to the Amaretto daemon that is
-already running at its default socket. It never starts that daemon.
-
-Known gaps:
-
-- Live disposable OpenCode 2.4.3 and Codex receipts were recorded for pairing,
-  prompts, an OpenCode staged rewind and a Codex history rollback. Linux
-  builds and tests were verified 2026-12-09 on Fedora with Rust 1.98.1 (see
-  [Verification](docs/opencode-verification.md)); physical-terminal checks
-  remain pending the B9 matrix. The live runs used authorized
-  scripted ConPTY input. Live performance is measured in
-  [opencode-performance.md](docs/opencode-performance.md).
-- A Codex history rollback removes turns only; it never reverts files. The
-  picker says so before confirmation.
-- `/plan propose` sends an ordinary visible prompt; it never starts work by
-  itself.
-- Amaretto advertises most of the harness surface, agents, diff, the
-  server inbox, rewind and jobs included, so those panels appear there
-  exactly as the reported capabilities allow and no harness name is
-  hard-coded anywhere. History revert and usage limits are the notable
-  absences: rewind arrives as a fork-checkpoint operation instead of
-  turn removal, and the daemon carries token totals but never a
-  rate-limit window to report. The queue follows the reported inbox
-  either way. A harness without a server inbox gets the client-side
-  durable local queue once a prompt sent while busy lands in it, and
-  the panel then appears for what is actually there. The variant
-  picker and effort keys likewise appear only for a model that
-  actually has variants, on every harness.
-- The [progress record](docs/ui-migration-progress.md) lists open migration
-  tasks, and the [regression ledger](tests/fixtures/defects.md) lists open
-  defects.
+In development. Linux builds and tests were verified on Fedora with Rust
+1.98.1 on 2026-12-09, with live receipts recorded against disposable OpenCode
+and Codex services ([verification](docs/opencode-verification.md));
+physical-terminal checks remain pending. The Windows CI job is advisory only
+for now, and the [progress record](docs/ui-migration-progress.md) lists open
+tasks.
 
 ## Documents
 
@@ -66,13 +74,8 @@ Known gaps:
 | [Verification](docs/opencode-verification.md) | Commands, evidence and unverified host limits |
 | [Performance](docs/opencode-performance.md) | Measured draw and input latency |
 | [Parity matrix](docs/opencode-parity.md) | Feature-by-feature coverage for OpenCode, Codex and Amaretto |
-| [Controller map](docs/controller-responsibilities.md) | State ownership, captured targets and dependency boundary |
-| [Migration plan](docs/marg-rs-ui-migration-plan.md) | Task plan for the UI rewrite |
-| [Implementation package](docs/margarita-implementation-package/) | Workstreams A, B and C (including C1 UI foundations) |
 | [Progress record](docs/ui-migration-progress.md) | Work done against the plan |
 | [Interface reference](docs/claudecode.md) | Terminal interface behaviour |
-| [Core and utility reference](docs/coreutil.md) | Core and utility notes |
-| [Ratatui reference](docs/ratatui.md) | Ratatui notes |
 | [Test fixtures](tests/fixtures/README.md) | Transcript corpus format |
 
 The original TypeScript implementation is a historical behavioural reference;
