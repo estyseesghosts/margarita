@@ -8,8 +8,8 @@ use crate::text::display_width_at;
 use crate::text::grapheme_width;
 use crate::text::sanitize;
 
-use super::background_notice;
-use super::is_noisy_detailed_row;
+use super::view_model::background_notice;
+use super::view_model::is_noisy_detailed_row;
 use super::Anchor;
 use super::FramePlan;
 use super::Hit;
