@@ -1038,8 +1038,18 @@ impl App {
             .snapshot
             .as_ref()
             .and_then(|snapshot| snapshot.last_error.clone());
-        if let Some(text) = self.connection.new_error(error) {
-            self.notice_error(text);
+        // While the turn runs, the throbber shows a server error in red, so no
+        // notice repeats it. An error seen during the turn is not marked as
+        // announced, so it still reaches the notice row once the turn ends and
+        // nothing else shows it.
+        let busy = matches!(
+            self.session_activity(),
+            Some(SessionActivity::Busy | SessionActivity::Retry { .. })
+        );
+        if !busy {
+            if let Some(text) = self.connection.new_error(error) {
+                self.notice_error(text);
+            }
         }
         if self.notice.retire(Instant::now()) {
             // A retired exit hint also disarms, as in the reference.
@@ -1554,6 +1564,7 @@ impl App {
             reduced_motion: self.activity.reduced_motion,
             ascii: false,
             label_override: None,
+            tone: margarita_ui::throbber::Tone::Accent,
             stall: 0,
         })
     }

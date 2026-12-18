@@ -149,6 +149,30 @@ const DECORATIVE_VERBS: [&str; 19] = [
     "chasing",
 ];
 
+/// Which colour the indicator paints in. `Accent` is the normal turn. A server
+/// error paints `Error` (red) and a compaction paints `Compaction` (blue); each
+/// replaces the accent shimmer with one solid colour.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum Tone {
+    #[default]
+    Accent,
+    Error,
+    Compaction,
+}
+
+impl Tone {
+    /// The solid colour this tone paints, or `None` for the accent shimmer.
+    /// Compaction uses the theme's goal blue: the theme has no other blue.
+    #[must_use]
+    pub fn solid(self) -> Option<ratatui::style::Color> {
+        match self {
+            Self::Accent => None,
+            Self::Error => Some(crate::theme::ERROR),
+            Self::Compaction => Some(crate::theme::GOAL),
+        }
+    }
+}
+
 /// What the indicator needs; every figure is supplied by the caller.
 #[derive(Clone, Debug)]
 pub struct Facts {
@@ -169,6 +193,8 @@ pub struct Facts {
     /// Explicit label override (C3-04 waiting line); when set, it replaces
     /// the rotating verb. `…` is appended by the caller text itself if wanted.
     pub label_override: Option<String>,
+    /// Colour family; `Accent` unless a server error or compaction owns the row.
+    pub tone: Tone,
     /// Stall weight in thousandths (0..=1000): 0 while progress is fresh,
     /// rising to full as the glyph and verb fade toward ERROR.
     pub stall: u64,
@@ -472,6 +498,7 @@ mod tests {
             reduced_motion: false,
             ascii: false,
             label_override: None,
+            tone: super::Tone::Accent,
             stall: 0,
         }
     }
@@ -663,5 +690,18 @@ mod tests {
             super::done_label(Phase::Failed, 65_000, Some(dt)),
             "Failed after 1m 5s"
         );
+    }
+}
+
+#[cfg(test)]
+mod tone_tests {
+    use super::Tone;
+
+    #[test]
+    fn only_error_and_compaction_replace_the_accent() {
+        assert_eq!(Tone::Accent.solid(), None);
+        assert_eq!(Tone::Error.solid(), Some(crate::theme::ERROR));
+        assert_eq!(Tone::Compaction.solid(), Some(crate::theme::GOAL));
+        assert_eq!(Tone::default(), Tone::Accent);
     }
 }

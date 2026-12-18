@@ -2129,6 +2129,7 @@ impl App {
             seed: started as u64 ^ 0xC3_04,
             reduced_motion: self.activity.reduced_motion,
             ascii: false,
+            tone: margarita_ui::throbber::Tone::Accent,
             label_override: Some(if child_count == 1 {
                 "Waiting for 1 background agent to finish…".to_owned()
             } else {
@@ -2212,6 +2213,7 @@ impl App {
             .and_then(|active| active.usage.current_turn)
             .map(|turn| turn.output_tokens.round().max(0.0) as u64);
         let stall = self.activity.stall_now();
+        let (label_override, tone) = self.throbber_owned_text();
         Some(margarita_ui::throbber::Facts {
             phase: margarita_ui::throbber::Phase::Running,
             started_at_ms: started,
@@ -2221,9 +2223,36 @@ impl App {
             seed: started as u64,
             reduced_motion: self.activity.reduced_motion,
             ascii: false,
-            label_override: None,
+            label_override,
+            tone,
             stall,
         })
+    }
+
+    /// The throbber's action text and colour when the server reports a
+    /// compaction or an error (M7). A compaction wins: its text and blue replace
+    /// the verb and the accent. Otherwise the snapshot's last error shows in red.
+    /// Both are the throbber's wording only, never a transcript row.
+    fn throbber_owned_text(&self) -> (Option<String>, margarita_ui::throbber::Tone) {
+        use margarita_ui::throbber::Tone;
+        let snapshot = self.conversation.snapshot.as_deref();
+        let compaction = self
+            .conversation
+            .session
+            .as_ref()
+            .and_then(|session| super::compaction::phase(snapshot, session));
+        if let Some(phase) = compaction.filter(|phase| {
+            matches!(
+                phase,
+                runtime::CompactionPhase::Requested | runtime::CompactionPhase::Running
+            )
+        }) {
+            return (super::compaction::notice(phase), Tone::Compaction);
+        }
+        match snapshot.and_then(|snapshot| snapshot.last_error.as_deref()) {
+            Some(error) => (Some(error.to_owned()), Tone::Error),
+            None => (None, Tone::Accent),
+        }
     }
 
     /// The open session's goal badge, painted on the row above the prompt.
@@ -2263,13 +2292,6 @@ impl App {
             // skip the goal-badge and notice prep entirely.
             return;
         }
-        let compaction_pending = self.conversation.session.as_ref().and_then(|session| {
-            match super::compaction::phase(self.conversation.snapshot.as_deref(), session) {
-                Some(runtime::CompactionPhase::Requested) => Some("Compaction pending"),
-                Some(runtime::CompactionPhase::Running) => Some("Compacting the context…"),
-                _ => None,
-            }
-        });
         // `agent_list_visible` comes from the caller: the
         // conversation passes the once-per-frame agent rows, the
         // overview its preview check.
@@ -2307,8 +2329,6 @@ impl App {
                 "Opening session…"
             } else if self.dispatches.creating() {
                 "Creating session…"
-            } else if let Some(compaction) = compaction_pending {
-                compaction
             } else if let Some(viewing) = &viewing {
                 viewing
             } else {

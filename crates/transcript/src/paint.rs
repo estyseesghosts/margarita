@@ -275,7 +275,11 @@ impl TranscriptView {
         let mut spans = Vec::new();
         // The reference paints a static row dim and an animated row
         // with the accent shimmer. Both keep the same glyph and text.
-        let glyph_color = if resolved.animated {
+        // A server error or compaction owns the row: one solid tone replaces
+        // the accent shimmer, and the stall fade does not apply to it.
+        let glyph_color = if let Some(solid) = facts.tone.solid() {
+            solid
+        } else if resolved.animated {
             blend(
                 blend_accent(resolved.shimmer.first().copied().unwrap_or(0)),
                 margarita_ui::theme::ERROR,
@@ -291,7 +295,9 @@ impl TranscriptView {
         if !resolved.label.is_empty() {
             spans.push(Span::raw(" "));
             for (index, grapheme) in resolved.label.graphemes(true).enumerate() {
-                let color = if resolved.animated {
+                let color = if let Some(solid) = facts.tone.solid() {
+                    solid
+                } else if resolved.animated {
                     blend(
                         blend_accent(resolved.shimmer.get(index).copied().unwrap_or(0)),
                         margarita_ui::theme::ERROR,

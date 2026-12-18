@@ -1087,6 +1087,75 @@ line two"
         );
     }
     #[test]
+    fn a_compaction_or_error_owns_the_throbber_in_its_tone_without_a_row() {
+        use margarita_ui::throbber::Tone;
+        let key = session("ses_m7");
+        let mut view = TranscriptView::new();
+        let full = conversation_items(key, vec![item("a1", "latest output")]);
+        view.apply(Some(&full), false, &[]);
+        let cases = [
+            (
+                "Compacting the context…",
+                Tone::Compaction,
+                margarita_ui::theme::GOAL,
+            ),
+            (
+                "upstream returned 500",
+                Tone::Error,
+                margarita_ui::theme::ERROR,
+            ),
+            (
+                "reading files",
+                Tone::Accent,
+                margarita_ui::theme::DEFAULT_ACCENT,
+            ),
+        ];
+        for (label, tone, solid) in cases {
+            view.set_activity(Some(margarita_ui::throbber::Facts {
+                phase: margarita_ui::throbber::Phase::Running,
+                started_at_ms: margarita_ui::throbber::now_ms().saturating_sub(3_000),
+                completed_label: None,
+                output_tokens: None,
+                activity: None,
+                seed: 1,
+                reduced_motion: true,
+                ascii: false,
+                label_override: Some(label.to_owned()),
+                tone,
+                stall: 0,
+            }));
+            let mut terminal = Terminal::new(TestBackend::new(80, 6)).expect("test backend");
+            terminal
+                .draw(|frame| view.render(frame, frame.area()))
+                .expect("draw transcript");
+            let buffer = terminal.backend().buffer();
+            let mut hits = Vec::new();
+            for row in 0..buffer.area.height {
+                let text: String = (0..buffer.area.width)
+                    .filter_map(|column| buffer.cell((column, row)))
+                    .map(|cell| cell.symbol().to_owned())
+                    .collect();
+                if let Some(at) = text.find(label) {
+                    hits.push((row, text[..at].chars().count()));
+                }
+            }
+            assert_eq!(
+                hits.len(),
+                1,
+                "{label}: one throbber row, no transcript row"
+            );
+            let (row, column) = hits[0];
+            let fg = buffer.cell((column as u16, row)).expect("cell").fg;
+            if tone == Tone::Accent {
+                assert_ne!(fg, margarita_ui::theme::ERROR, "{label}: accent, not red");
+                assert_ne!(fg, margarita_ui::theme::GOAL, "{label}: accent, not blue");
+            } else {
+                assert_eq!(fg, solid, "{label}: paints its tone");
+            }
+        }
+    }
+
+    #[test]
     fn running_turn_marker_is_painted_inside_the_transcript_viewport() {
         let key = session("ses_a");
         let mut view = TranscriptView::new();
@@ -1103,6 +1172,7 @@ line two"
             reduced_motion: true,
             ascii: false,
             label_override: None,
+            tone: margarita_ui::throbber::Tone::Accent,
             stall: 0,
         }));
         let mut terminal = Terminal::new(TestBackend::new(80, 6)).expect("test backend");
@@ -1147,6 +1217,7 @@ line two"
             reduced_motion: true,
             ascii: false,
             label_override: None,
+            tone: margarita_ui::throbber::Tone::Accent,
             stall: 0,
         }));
         let mut terminal = Terminal::new(TestBackend::new(80, 8)).expect("test backend");
@@ -2523,6 +2594,7 @@ line two"
                     reduced_motion: true,
                     ascii: false,
                     label_override: None,
+                    tone: margarita_ui::throbber::Tone::Accent,
                     stall: 0,
                 },
             ),
@@ -2538,6 +2610,7 @@ line two"
                     reduced_motion: true,
                     ascii: false,
                     label_override: None,
+                    tone: margarita_ui::throbber::Tone::Accent,
                     stall: 1000,
                 },
             ),
@@ -2553,6 +2626,7 @@ line two"
                     reduced_motion: true,
                     ascii: false,
                     label_override: None,
+                    tone: margarita_ui::throbber::Tone::Accent,
                     stall: 0,
                 },
             ),
