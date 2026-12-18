@@ -1601,20 +1601,15 @@ impl TranscriptView {
             background_hint: self.background_hint(),
             running_seen: &self.running_seen,
         };
-        // Local disclosures and live hints change the layout without changing
-        // the row's content revision, so those layouts are never cached.
-        // Any running child can paint time-varying facts (the blink dot,
-        // a shell-tail elapsed label) even when the row status itself is
-        // not Running, so no row with a running child is cacheable.
+        // Local disclosures change the layout without changing the row's
+        // content revision, so those layouts are never cached. Running rows
+        // are cacheable: the pulsing dot and the shell elapsed label are
+        // placeholders that paint fills from the clock, so the cached lines
+        // never hold a time.
         let cacheable = !row
             .first_source()
             .is_some_and(|source| self.state.is_expanded(source))
-            && !blocks::locally_expanded(row, &context)
-            && row.status != ItemStatus::Running
-            && !row
-                .children
-                .iter()
-                .any(|child| child.status == ItemStatus::Running);
+            && !blocks::locally_expanded(row, &context);
         // The complete cache key covers every Context input that can change
         // the layout. It is built only on the cacheable path so a hit stays
         // cheap; the lookup still runs before any content work (including
@@ -1630,6 +1625,21 @@ impl TranscriptView {
                         (group_id, page)
                     })
                     .collect();
+            // A running shell's tail appears once its first-seen instant is
+            // old enough: that flips with time, not with the revision.
+            let tails_due = row
+                .children
+                .iter()
+                .filter(|child| {
+                    child.status == ItemStatus::Running
+                        && ToolCategory::from(child.kind) == ToolCategory::Shell
+                        && self
+                            .running_seen
+                            .get(&child.id)
+                            .is_some_and(|seen| seen.elapsed() >= BACKGROUND_HINT_AFTER)
+                })
+                .map(|child| child.id.clone())
+                .collect();
             LayoutCacheKey {
                 id: row.id.clone(),
                 revision: row.content_rev,
@@ -1639,6 +1649,7 @@ impl TranscriptView {
                 shell_size,
                 background_hint: context.background_hint,
                 reduced_motion: self.reduced_motion,
+                tails_due,
             }
         });
         if let Some(cache_key) = &cache_key {
@@ -4274,6 +4285,7 @@ line two"
             shell_size: None,
             background_hint: false,
             reduced_motion: false,
+            tails_due: Vec::new(),
         };
         let empty = || -> Arc<[LayoutLine]> { Arc::from(Vec::<LayoutLine>::new()) };
         let mut cache = LayoutCache::default();
@@ -4561,22 +4573,81 @@ line two"
     }
 
     #[test]
-    fn a_row_with_a_running_non_shell_child_is_not_layout_cached() {
-        // The running dot blink is painted for a running child even
-        // when the row status is Completed, so caching that layout
-        // would freeze a time-varying glyph at first paint.
+    fn a_running_row_is_layout_cached_and_reused_across_frames() {
+        // The pulse and the elapsed label are placeholders that paint fills,
+        // so a running row's layout is the same on every frame.
         let key = session("ses_running_child");
         let running = child("c1", "Read a.rs", ItemStatus::Running);
         let group = group_item("g0", vec![running]);
         let conv = conversation_items(key, vec![group]);
         let mut view = TranscriptView::new();
         view.apply(Some(&conv), false, &[]);
-        let lines = view.row_lines(0, 80);
-        assert!(!lines.is_empty(), "the routine row still paints");
-        assert!(
-            view.layout_cache.map.is_empty(),
-            "no layout is cached while a child is running"
+        let mut terminal = Terminal::new(TestBackend::new(80, 8)).expect("test backend");
+        terminal
+            .draw(|frame| view.render(frame, frame.area()))
+            .expect("first frame");
+        let hits_after_first = view.layout_cache.hits;
+        terminal
+            .draw(|frame| view.render(frame, frame.area()))
+            .expect("second frame");
+        assert_eq!(
+            view.layout_cache.hits,
+            hits_after_first + 1,
+            "the running row is served from the layout cache on frame two"
         );
+    }
+
+    #[test]
+    fn painted_pulse_alternates_on_the_clock_and_holds_under_reduced_motion() {
+        use margarita_ui::theme;
+
+        use super::dot_color;
+
+        assert_eq!(dot_color(ItemStatus::Running, false, 0), theme::DIM);
+        assert_eq!(dot_color(ItemStatus::Running, false, 600), theme::TEXT);
+        assert_eq!(dot_color(ItemStatus::Running, false, 1200), theme::DIM);
+        assert_eq!(dot_color(ItemStatus::Running, true, 600), theme::DIM);
+        assert_eq!(dot_color(ItemStatus::Failed, false, 600), theme::ERROR);
+    }
+
+    #[test]
+    fn shell_elapsed_updates_in_paint_while_the_cached_row_stays() {
+        let key = session("ses_a");
+        let mut shell_child = child("sh1", "Shell cargo test", ItemStatus::Running);
+        shell_child.name = "bash".to_owned();
+        shell_child.kind = harness_api::ToolKind::Shell;
+        let full = conversation_items(key, vec![group_item("g", vec![shell_child])]);
+        let mut view = TranscriptView::new();
+        view.apply(Some(&full), false, &[]);
+        let id = TranscriptItemId::from_encoded("sh1");
+        let mut terminal = Terminal::new(TestBackend::new(80, 10)).expect("test backend");
+        let paint = |view: &mut TranscriptView, terminal: &mut Terminal<TestBackend>| -> String {
+            terminal
+                .draw(|frame| view.render(frame, frame.area()))
+                .expect("draw");
+            let buffer = terminal.backend().buffer();
+            (0..buffer.area.height)
+                .map(|row| {
+                    (0..buffer.area.width)
+                        .filter_map(|column| buffer.cell((column, row)))
+                        .map(|cell| cell.symbol().to_owned())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        view.running_seen
+            .insert(id.clone(), Instant::now() - Duration::from_secs(3));
+        let early = paint(&mut view, &mut terminal);
+        let hits = view.layout_cache.hits;
+        // Same tail state, later clock: the layout is reused, the label is not.
+        view.running_seen
+            .insert(id, Instant::now() - Duration::from_secs(42));
+        let late = paint(&mut view, &mut terminal);
+        assert_eq!(view.layout_cache.hits, hits + 1, "the tail is still due");
+        assert!(early.contains("Running…"), "{early}");
+        assert!(late.contains("Running…"), "{late}");
+        assert_ne!(early, late, "the elapsed label moves on paint");
     }
 
     #[test]
@@ -5922,6 +5993,7 @@ line two"
             shell_size: None,
             background_hint: false,
             reduced_motion: false,
+            tails_due: Vec::new(),
         };
         let explicit_zero_key = super::LayoutCacheKey {
             child_pages: vec![(group_id.clone(), Some(0))],

@@ -26,6 +26,9 @@ pub(super) struct LayoutCacheKey {
     pub(super) shell_size: Option<u64>,
     pub(super) background_hint: bool,
     pub(super) reduced_motion: bool,
+    /// Running shell calls whose tail is due (seen for the hint threshold).
+    /// The tail's lines exist only once it is due, so the key carries that.
+    pub(super) tails_due: Vec<TranscriptItemId>,
 }
 
 /// A least-recently-used cache of laid-out rows. `map` holds each entry with
@@ -38,6 +41,9 @@ pub(super) struct LayoutCache {
     pub(super) recency: BTreeMap<u64, LayoutCacheKey>,
     tick: u64,
     pub(super) bytes: usize,
+    /// Lookups that found a laid-out row, for the cache-hit tests.
+    #[cfg(test)]
+    pub(super) hits: usize,
 }
 
 fn layout_lines_bytes(lines: &[LayoutLine]) -> usize {
@@ -62,6 +68,10 @@ impl LayoutCache {
         let (lines, last_used) = self.map.get_mut(key)?;
         let previous = std::mem::replace(last_used, tick);
         let lines = Arc::clone(lines);
+        #[cfg(test)]
+        {
+            self.hits += 1;
+        }
         if let Some(moved) = self.recency.remove(&previous) {
             self.recency.insert(tick, moved);
         }
