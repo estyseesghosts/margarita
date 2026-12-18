@@ -93,7 +93,7 @@ fn elapsed_label(seen: Option<std::time::Instant>) -> String {
 /// last five non-empty body lines, a status row, and the background hint.
 /// Only the budgeted tail lines are sanitized; the count walks raw lines.
 fn shell_tail_lines(lines: &mut Vec<LayoutLine>, child: &ToolChild, context: &Context<'_>) {
-    if projection::classify(&child.name) != ToolCategory::Shell {
+    if ToolCategory::from(child.kind) != ToolCategory::Shell {
         return;
     }
     let seen = context.running_seen.get(&child.id).copied();
@@ -260,12 +260,12 @@ pub(super) fn segments(children: &[ToolChild], mode: Mode) -> Vec<Segment> {
             index += 1;
             continue;
         }
-        let edit = projection::classify(&children[index].name) == ToolCategory::Edit;
+        let edit = ToolCategory::from(children[index].kind) == ToolCategory::Edit;
         let start = index;
         while index < children.len()
             && is_foldable(&children[index])
             && !is_delegate(&children[index])
-            && (projection::classify(&children[index].name) == ToolCategory::Edit) == edit
+            && (ToolCategory::from(children[index].kind) == ToolCategory::Edit) == edit
         {
             index += 1;
         }
@@ -335,14 +335,13 @@ fn fold(children: &[ToolChild], mode: Mode) -> Vec<Node<'_>> {
 
 /// `isFoldable`: failed calls and delegations are never folded away.
 fn is_foldable(child: &ToolChild) -> bool {
-    child.status != ItemStatus::Failed
-        && projection::classify(&child.name) != ToolCategory::Delegate
+    child.status != ItemStatus::Failed && ToolCategory::from(child.kind) != ToolCategory::Delegate
 }
 
 fn phrases(children: &[&ToolChild], running: bool) -> Vec<Phrase> {
     let mut buckets: Vec<(ToolCategory, usize)> = Vec::new();
     for child in children {
-        let category = projection::classify(&child.name);
+        let category = ToolCategory::from(child.kind);
         match buckets.iter_mut().find(|(known, _)| *known == category) {
             Some((_, count)) => *count += 1,
             None => buckets.push((category, 1)),
@@ -441,7 +440,7 @@ fn push_spans(lines: &mut Vec<LayoutLine>, spans: Vec<Span<'static>>, hit: Optio
 }
 
 fn is_delegate(child: &ToolChild) -> bool {
-    projection::classify(&child.name) == ToolCategory::Delegate
+    ToolCategory::from(child.kind) == ToolCategory::Delegate
         || child.name.eq_ignore_ascii_case("delegate")
 }
 
@@ -707,7 +706,7 @@ fn default_child_page<'a>(
 /// `liveToolLine`: a shell names its command; other calls use their label.
 fn live_text(child: &ToolChild) -> String {
     let label = super::sanitize(child.label.lines().next().unwrap_or_default());
-    if projection::classify(&child.name) != ToolCategory::Shell {
+    if ToolCategory::from(child.kind) != ToolCategory::Shell {
         return label;
     }
     let command = label
@@ -759,7 +758,7 @@ fn title_spans(
     );
     // Edits with a diff keep the Write/Update title.
     if let Some(diff) = &child.diff {
-        if projection::classify(&child.name) == ToolCategory::Edit {
+        if ToolCategory::from(child.kind) == ToolCategory::Edit {
             let verb = if child.name == "write" {
                 "Write"
             } else {
@@ -887,7 +886,7 @@ fn tool_body(lines: &mut Vec<LayoutLine>, child: &ToolChild, context: &Context<'
     } else if let Some(diff) = child
         .diff
         .as_ref()
-        .filter(|_| projection::classify(&child.name) == ToolCategory::Edit)
+        .filter(|_| ToolCategory::from(child.kind) == ToolCategory::Edit)
     {
         diff_body(lines, child, diff, context);
     } else if open && !child.body.trim().is_empty() {
@@ -1473,6 +1472,7 @@ mod tests {
         ToolChild {
             id: TranscriptItemId::from_encoded(id),
             name: name.to_owned(),
+            kind: crate::test_support::tool_kind_for_name(name),
             label: String::new(),
             status: ItemStatus::Completed,
             body: String::new(),

@@ -7,6 +7,7 @@
 
 use std::sync::Arc;
 
+use harness_api::ToolKind;
 use identity::BindingRevision;
 use identity::ConnectionEpoch;
 use identity::OperationTarget;
@@ -332,6 +333,27 @@ fn build_item(spec: &Value, session: &SessionKey, position: usize) -> Transcript
     item
 }
 
+/// Test-only stand-in for the adapter's kind assignment: maps the upstream
+/// tool name of a literal fixture or test row to its typed kind. Production
+/// code never calls this; it reads `ToolCall::kind` directly.
+pub(crate) fn tool_kind_for_name(name: &str) -> ToolKind {
+    if name.eq_ignore_ascii_case("bash") || name.eq_ignore_ascii_case("shell") {
+        ToolKind::Shell
+    } else if name.eq_ignore_ascii_case("read") {
+        ToolKind::Read
+    } else if name.eq_ignore_ascii_case("edit") {
+        ToolKind::Edit
+    } else if name.eq_ignore_ascii_case("write") {
+        ToolKind::Write
+    } else if name.eq_ignore_ascii_case("grep") || name.eq_ignore_ascii_case("glob") {
+        ToolKind::Search
+    } else if name.eq_ignore_ascii_case("task") || name.eq_ignore_ascii_case("agent") {
+        ToolKind::Delegate
+    } else {
+        ToolKind::Other
+    }
+}
+
 fn build_child(spec: &Value, id: &str) -> ToolChild {
     let body = text(spec, "body");
     let status = match text(spec, "status").as_str() {
@@ -342,9 +364,11 @@ fn build_child(spec: &Value, id: &str) -> ToolChild {
         other => panic!("unknown fixture child status `{other}`"),
     };
     let diff = diff_preview(spec);
+    let name = text(spec, "name");
     ToolChild {
         id: TranscriptItemId::from_encoded(id),
-        name: text(spec, "name"),
+        kind: tool_kind_for_name(&name),
+        name,
         label: text(spec, "label"),
         status,
         body,

@@ -3215,9 +3215,11 @@ mod tests {
     }
 
     fn child(id: &str, label: &str, status: ItemStatus) -> ToolChild {
+        let name = label.split_whitespace().next().unwrap_or("tool").to_owned();
         ToolChild {
             id: TranscriptItemId::from_encoded(id),
-            name: label.split_whitespace().next().unwrap_or("tool").to_owned(),
+            kind: crate::test_support::tool_kind_for_name(&name),
+            name,
             label: label.to_owned(),
             status,
             body: String::new(),
@@ -5379,6 +5381,7 @@ line two"
         let key = session("ses_a");
         let mut shell_child = child("sh1", "Shell cargo test", ItemStatus::Running);
         shell_child.name = "bash".to_owned();
+        shell_child.kind = harness_api::ToolKind::Shell;
         shell_child.body = (1..=12)
             .map(|i| format!("out {i}"))
             .collect::<Vec<_>>()
@@ -5407,6 +5410,7 @@ line two"
         let key = session("ses_a");
         let mut shell_child = child("sh1", "Shell cargo test", ItemStatus::Running);
         shell_child.name = "bash".to_owned();
+        shell_child.kind = harness_api::ToolKind::Shell;
         let full = conversation_items(key, vec![group_item("g", vec![shell_child])]);
         let mut view = TranscriptView::new();
         view.apply(Some(&full), false, &[]);

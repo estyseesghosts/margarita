@@ -2242,7 +2242,7 @@ fn running_activity(
             if child.status != ItemStatus::Running {
                 continue;
             }
-            return Some(match projection::classify(&child.name) {
+            return Some(match ToolCategory::from(child.kind) {
                 ToolCategory::Read => margarita_ui::throbber::Activity::Read,
                 ToolCategory::Search => margarita_ui::throbber::Activity::Search,
                 ToolCategory::Edit => margarita_ui::throbber::Activity::Edit,
@@ -2811,6 +2811,14 @@ mod tests {
             children: vec![ToolChild {
                 id: TranscriptItemId::from_encoded("child"),
                 name: name.to_owned(),
+                kind: match name {
+                    "bash" => harness_api::ToolKind::Shell,
+                    "read" => harness_api::ToolKind::Read,
+                    "edit" => harness_api::ToolKind::Edit,
+                    "webfetch" => harness_api::ToolKind::Web,
+                    "task" => harness_api::ToolKind::Delegate,
+                    _ => harness_api::ToolKind::Other,
+                },
                 label: String::new(),
                 status,
                 body: String::new(),

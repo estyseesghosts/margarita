@@ -150,6 +150,7 @@ fn edit_group(id: &str, child: &str, line: &str, revision: u64) -> Arc<Transcrip
             mcp_server: None,
             id: TranscriptItemId::from_encoded(child),
             name: "edit".to_owned(),
+            kind: harness_api::ToolKind::Edit,
             label: "Edit src/a.rs".to_owned(),
             status: ItemStatus::Completed,
             body: String::new(),
