@@ -19,7 +19,7 @@ test = false
 
 [workspace]
 resolver = "2"
-members = ["crates/transcript", "crates/ui"]
+members = ["crates/transcript", "crates/ui", "xtask"]
 
 [workspace.dependencies]
 harness-api = { git = "https://github.com/estyseesghosts/openclient", rev = "b91dade34fa73c393a3fb71cbf916371df780493" }
@@ -31,6 +31,46 @@ runtime = { git = "https://github.com/estyseesghosts/openclient", rev = "b91dade
 time = { version = "0.3", features = ["local-offset"] }
 unicode-segmentation = "1"
 unicode-width = "0.2"
+
+# House lint block: every member opts in with `[lints] workspace = true`,
+# and `cargo xtask deps` enforces it. Keeps the stricter `unsafe_code = "forbid"`
+# and `clippy::all = deny` that the package-level tables used to carry.
+[workspace.lints.rust]
+unsafe_code = "forbid"
+unsafe_op_in_unsafe_fn = "deny"
+unused_must_use = "deny"
+missing_debug_implementations = "warn"
+elided_lifetimes_in_paths = "warn"
+unreachable_pub = "warn"
+let_underscore_drop = "warn"
+rust_2018_idioms = { level = "warn", priority = -1 }
+
+[workspace.lints.clippy]
+all = { level = "deny", priority = -1 }
+wildcard_imports = "warn"
+allow_attributes_without_reason = "warn"
+must_use_candidate = "warn"
+return_self_not_must_use = "warn"
+missing_errors_doc = "warn"
+missing_panics_doc = "warn"
+needless_pass_by_value = "warn"
+ptr_arg = "warn"
+borrowed_box = "warn"
+ref_option = "warn"
+items_after_statements = "warn"
+redundant_else = "warn"
+manual_let_else = "warn"
+unwrap_used = "warn"
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"
+
+[workspace.lints.rustdoc]
+broken_intra_doc_links = "deny"
+private_intra_doc_links = "deny"
+unescaped_backticks = "warn"
+bare_urls = "warn"
+missing_crate_level_docs = "warn"
 
 # OpenClient pin: the revision below is the newest one on the
 # OpenClient remote (main@origin at the last fetch). It predates
@@ -108,11 +148,8 @@ socket2 = "0.6"
 amaretto-proto = { package = "proto", path = "/home/terezi/workdir/amaretto/crates/proto" }
 fake-amaretto = { path = "/home/terezi/workdir/opencode-stuff/openclient/tools/fake-amaretto" }
 
-[lints.rust]
-unsafe_code = "forbid"
-
-[lints.clippy]
-all = "deny"
+[lints]
+workspace = true
 
 [profile.dev]
 debug = "line-tables-only"

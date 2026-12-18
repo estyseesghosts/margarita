@@ -17,7 +17,7 @@ use unicode_segmentation::UnicodeSegmentation;
 /// facts; no timer or mutable clock state lives in this module.
 ///
 /// With the `test-clock` feature the harness can pin the value through
-/// [`set_now_ms`], so a golden snapshot never depends on when it ran.
+/// `set_now_ms`, so a golden snapshot never depends on when it ran.
 #[must_use]
 pub fn now_ms() -> u128 {
     #[cfg(feature = "test-clock")]
