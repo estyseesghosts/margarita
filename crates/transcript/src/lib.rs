@@ -2137,26 +2137,38 @@ impl TranscriptView {
 
     fn restore_anchor(&mut self, mut anchor: Anchor, old_items: &TranscriptRows) {
         if self.row_index(&anchor.id).is_none() {
-            let index = anchor
-                .source
-                .as_ref()
-                .and_then(|source| self.state.row_index_for(source))
-                .or_else(|| {
-                    anchor
-                        .source
-                        .as_ref()
-                        .and_then(|source| self.nearest_row(source, old_items))
-                });
-            if let Some(index) = index {
-                if let Some(replacement) = self.anchor_at(index) {
-                    anchor = replacement;
-                }
-            } else if self.state.ids().is_empty() {
+            if self.state.ids().is_empty() {
                 self.follow_tail = true;
                 self.anchor = None;
                 return;
-            } else if let Some(replacement) = self.anchor_at(0) {
-                anchor = replacement;
+            }
+            // The anchored row is gone. Move to its nearest surviving
+            // neighbour, or, when nothing from the old list survives, to the
+            // row at its old canonical position clamped to the new bottom.
+            // Never row 0: that is a jump to the top of history.
+            let last = self.state.ids().len() - 1;
+            let index = anchor
+                .source
+                .as_ref()
+                .and_then(|source| {
+                    self.state
+                        .row_index_for(source)
+                        .or_else(|| self.nearest_row(source, old_items))
+                        .or_else(|| {
+                            let old_position = old_items
+                                .iter()
+                                .position(|item| Some(&item.id) == anchor.source.as_ref())?;
+                            Some(old_position.min(last))
+                        })
+                })
+                .unwrap_or(last);
+            if let Some(replacement) = self.anchor_at(index) {
+                // Keep the line offset: the reader's place within the part
+                // is the same even though the part's identity changed.
+                anchor = Anchor {
+                    byte_offset: anchor.byte_offset,
+                    ..replacement
+                };
             }
         }
         self.anchor = Some(anchor);
@@ -4298,6 +4310,36 @@ line two"
             "losing a row must never jump the reader to the tail"
         );
         assert!(view.anchor.is_some());
+    }
+
+    #[test]
+    fn losing_every_anchored_row_keeps_the_place_and_line_offset_not_the_top() {
+        let key = session("ses_a");
+        let mut view = TranscriptView::new();
+        let full = conversation(
+            key.clone(),
+            &[
+                ("a", "alpha"),
+                ("b", "bravo"),
+                ("c", "charlie"),
+                ("d", "delta"),
+                ("e", "echo"),
+            ],
+        );
+        view.apply(Some(&full), false, &[]);
+        view.anchor = view.anchor_at(3);
+        view.anchor.as_mut().expect("anchored").byte_offset = 4;
+
+        let replaced = conversation(key, &[("x", "xray"), ("y", "yankee")]);
+        view.apply(Some(&replaced), false, &[]);
+
+        let anchor = view.anchor.clone().expect("still reading history");
+        assert_eq!(
+            view.row_index(&anchor.id),
+            Some(1),
+            "the anchor stays at its old position, clamped to the new bottom, not row 0"
+        );
+        assert_eq!(anchor.byte_offset, 4, "the line offset survives the move");
     }
 
     #[test]
