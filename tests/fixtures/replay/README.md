@@ -27,10 +27,15 @@ companion is events only.
 history endpoint. Any other line is an `amaretto_proto::live::LiveFrame`,
 broadcast to the attached client after the history read.
 
-Live frames go through the real live translator and are then counted and
-dropped. The live region is not part of the transcript pipeline these goldens
-capture, and its fold is runtime-private, so the harness proves the adapter
-accepted them by counting them instead of painting them.
+Streamed frames become transcript content (ADR-0007). `stream.start` opens
+the in-flight message, `stream.delta` text, thinking and tool input fold into
+identified parts, and `tool.output` lands on its tool call. The committed
+`assistant-message` replaces the streamed parts in place, so a stream that
+commits paints the same buffer as its committed history alone. Only activity
+and task activity frames stay on the live snapshot, which the harness does not
+paint. The harness applies each live frame to the store in order and waits for
+a barrier frame sent after the trace's own frames, so no frame is counted and
+dropped.
 
 ## Goldens
 

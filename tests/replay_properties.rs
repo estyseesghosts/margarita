@@ -111,40 +111,41 @@ fn opencode_deltas_are_order_and_duplicate_insensitive() {
     }
 }
 
+/// Traces whose stream never commits. `attach-mid-stream` attaches to a
+/// response still in flight: its streamed text has no committed message, so
+/// its final buffer legitimately keeps that text. Its golden covers it.
+const UNCOMMITTED_STREAM_TRACES: &[&str] = &["attach-mid-stream"];
+
+/// ADR-0007: streamed content is transcript content that the committed
+/// message replaces in place by identity. After streaming and commit, the
+/// painted buffer must equal the buffer from the committed history alone,
+/// so no streamed text is left behind as a duplicate.
 #[tokio::test]
-async fn amaretto_live_frames_never_reach_the_transcript() {
+async fn amaretto_streamed_content_settles_to_the_committed_history() {
     let traces = replay::amaretto_traces();
     assert!(!traces.is_empty(), "no Amaretto replay fixtures found");
-    for trace in &traces {
-        let base = replay::replay_amaretto(trace).await;
-        let expected = replay::capture(&base.active, false, (120, 35));
-        let mut duplicated = replay::AmarettoTrace {
-            name: trace.name.clone(),
-            events: trace.events.clone(),
-            live: Vec::with_capacity(trace.live.len() * 2),
-        };
-        for frame in &trace.live {
-            duplicated.live.push(frame.clone());
-            duplicated.live.push(frame.clone());
-        }
-        let replayed = replay::replay_amaretto(&duplicated).await;
-        assert_eq!(
-            replay::capture(&replayed.active, false, (120, 35)),
-            expected,
-            "{}: duplicated live frames changed the transcript",
-            trace.name
+    let names: Vec<&str> = traces.iter().map(|trace| trace.name.as_str()).collect();
+    for excluded in UNCOMMITTED_STREAM_TRACES {
+        assert!(
+            names.contains(excluded),
+            "exclusion list names a trace that does not exist: {excluded}"
         );
-        let mut shuffled = replay::AmarettoTrace {
+    }
+    for trace in traces
+        .iter()
+        .filter(|trace| !UNCOMMITTED_STREAM_TRACES.contains(&trace.name.as_str()))
+    {
+        let streamed = replay::replay_amaretto(trace).await;
+        let committed_only = replay::AmarettoTrace {
             name: trace.name.clone(),
             events: trace.events.clone(),
-            live: trace.live.clone(),
+            live: Vec::new(),
         };
-        permute(&mut shuffled.live, 7);
-        let replayed = replay::replay_amaretto(&shuffled).await;
+        let committed = replay::replay_amaretto(&committed_only).await;
         assert_eq!(
-            replay::capture(&replayed.active, false, (120, 35)),
-            expected,
-            "{}: shuffled live frames changed the transcript",
+            replay::capture(&streamed.active, false, (120, 35)),
+            replay::capture(&committed.active, false, (120, 35)),
+            "{}: streamed content differs from the committed history",
             trace.name
         );
     }

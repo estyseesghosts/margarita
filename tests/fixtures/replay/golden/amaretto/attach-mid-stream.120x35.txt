@@ -2,3 +2,5 @@
 > explain the pipeline
 
 ● The pipeline has four stages:
+
+● decode, translate, project, paint.

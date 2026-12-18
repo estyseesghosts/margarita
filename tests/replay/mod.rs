@@ -398,28 +398,22 @@ pub fn amaretto_traces() -> Vec<AmarettoTrace> {
         .collect()
 }
 
-/// Whether a change belongs to the live region rather than the transcript.
-fn is_live_change(change: &ServerChange) -> bool {
-    matches!(
-        change,
-        ServerChange::LiveTextDelta { .. }
-            | ServerChange::LiveToolInputDelta { .. }
-            | ServerChange::LiveToolOutput { .. }
-            | ServerChange::LiveActivity { .. }
-            | ServerChange::LiveTaskActivity { .. }
-            | ServerChange::LiveStreamStarted { .. }
-            | ServerChange::LiveStreamReset { .. }
-    )
-}
+/// Activity text of the barrier frame that closes a live replay. It is never
+/// in a fixture: the harness appends it after the trace's own frames.
+const REPLAY_BARRIER: &str = "replay-barrier";
 
 /// Replays an Amaretto trace through the real fake daemon, adapter, store
 /// and projection.
 ///
-/// Live frames are driven through the real live translator, then counted
-/// and dropped: the live region is not part of the transcript pipeline the
-/// goldens capture, and its fold is runtime-private. A fixture with live
-/// frames therefore proves the adapter accepted them only if the count
-/// matches.
+/// Streamed text, thinking, tool input and tool output are transcript
+/// content (ADR-0007): they fold into the store as identified parts and
+/// paint in the transcript. Activity and task activity stay on the live
+/// snapshot. Each live frame is applied when its change is read off the
+/// event stream and applied to the store, so the painted buffer reflects
+/// it. The harness waits for a barrier frame sent after the trace's frames:
+/// the connection delivers live frames in order, so the barrier's arrival
+/// proves every earlier frame has been translated and applied, with no
+/// timing guess.
 pub async fn replay_amaretto(trace: &AmarettoTrace) -> Replayed {
     let key = session_key();
     let sid = key.session().as_str().to_owned();
@@ -464,16 +458,22 @@ pub async fn replay_amaretto(trace: &AmarettoTrace) -> Replayed {
     for frame in &trace.live {
         daemon.broadcast_live(&sid, frame);
     }
-    let mut seen_live = 0;
-    while seen_live < trace.live.len() {
+    daemon.broadcast_live(
+        &sid,
+        &amaretto_proto::live::LiveFrame::Activity {
+            text: Some(REPLAY_BARRIER.to_owned()),
+        },
+    );
+    loop {
         let event = tokio::time::timeout(std::time::Duration::from_secs(5), source.next())
             .await
-            .expect("a live frame arrives")
+            .expect("the live barrier arrives")
             .expect("the event stream stays open")
             .expect("the live frame decodes");
-        if is_live_change(&event.change) {
-            seen_live += 1;
-        }
+        let at_barrier = matches!(
+            &event.change,
+            ServerChange::LiveActivity { text: Some(text), .. } if text == REPLAY_BARRIER
+        );
         if let Some(content) = event.content {
             match content.event {
                 Ok(Some(change)) => {
@@ -482,6 +482,9 @@ pub async fn replay_amaretto(trace: &AmarettoTrace) -> Replayed {
                 Ok(None) => {}
                 Err(error) => diagnostics.push(format!("translation: {}", error.message())),
             }
+        }
+        if at_barrier {
+            break;
         }
     }
     Replayed::from_store(key, &store, diagnostics)
