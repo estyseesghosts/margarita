@@ -10,15 +10,21 @@ mod replay;
 
 use std::collections::BTreeMap;
 
+use amaretto_proto::live::LiveFrame;
 use protocol_v2::EventEnvelope;
+
+/// Advances the seeded generator that drives every permutation here.
+fn advance(state: u64) -> u64 {
+    state
+        .wrapping_mul(6_364_136_223_846_793_005)
+        .wrapping_add(1_442_695_040_888_963_407)
+}
 
 /// Deterministic Fisher-Yates, seeded per call so a failure reproduces.
 fn permute<T>(items: &mut [T], seed: u64) {
     let mut state = seed;
     for index in (1..items.len()).rev() {
-        state = state
-            .wrapping_mul(6_364_136_223_846_793_005)
-            .wrapping_add(1_442_695_040_888_963_407);
+        state = advance(state);
         let pick = ((state >> 33) as usize) % (index + 1);
         items.swap(index, pick);
     }
@@ -148,5 +154,77 @@ async fn amaretto_streamed_content_settles_to_the_committed_history() {
             "{}: streamed content differs from the committed history",
             trace.name
         );
+    }
+}
+
+/// Whether a live frame is activity text, which may arrive at any point
+/// among the other live frames without changing the transcript.
+fn is_activity(frame: &LiveFrame) -> bool {
+    matches!(
+        frame,
+        LiveFrame::Activity { .. } | LiveFrame::TaskActivity { .. }
+    )
+}
+
+/// A valid perturbation of one ordered live stream: each activity frame is
+/// moved to a seeded position among the others. Every other frame keeps its
+/// place relative to the rest.
+///
+/// Delta and tool output frames are deliberately not redelivered here.
+/// Amaretto runs one ordered socket with append-only deltas, and a reconnect
+/// yields a fresh snapshot rather than replayed deltas, so a second copy of a
+/// delta is not valid wire input. Redelivery with dedupe is OpenCode's model,
+/// covered by `opencode_deltas_are_order_and_duplicate_insensitive`.
+fn perturb_live(frames: &[LiveFrame], seed: u64) -> Vec<LiveFrame> {
+    let mut ordered = Vec::with_capacity(frames.len());
+    let mut activity = Vec::new();
+    for frame in frames {
+        if is_activity(frame) {
+            activity.push(frame.clone());
+        } else {
+            ordered.push(frame.clone());
+        }
+    }
+    let mut state = seed;
+    for frame in activity {
+        state = advance(state);
+        let position = ((state >> 33) as usize) % (ordered.len() + 1);
+        ordered.insert(position, frame);
+    }
+    ordered
+}
+
+/// A re-attach that applies the attach snapshot twice, and activity moved
+/// among live frames, must both paint the same buffer as the unperturbed
+/// trace. Committed events keep their order and are never shuffled, since
+/// the connection delivers them in sequence.
+#[tokio::test]
+async fn amaretto_live_frames_are_duplicate_and_activity_order_insensitive() {
+    let traces = replay::amaretto_traces();
+    assert!(!traces.is_empty(), "no Amaretto replay fixtures found");
+    for trace in &traces {
+        let base = replay::replay_amaretto(trace).await;
+        let expected = replay::capture(&base.active, false, (120, 35));
+        let reattached = replay::replay_amaretto_attached(trace, 2).await;
+        assert_eq!(
+            replay::capture(&reattached.active, false, (120, 35)),
+            expected,
+            "{}: applying the attach snapshot twice changed the buffer",
+            trace.name
+        );
+        for seed in [1_u64, 7, 42] {
+            let perturbed = replay::AmarettoTrace {
+                name: trace.name.clone(),
+                events: trace.events.clone(),
+                live: perturb_live(&trace.live, seed),
+            };
+            let replayed = replay::replay_amaretto(&perturbed).await;
+            assert_eq!(
+                replay::capture(&replayed.active, false, (120, 35)),
+                expected,
+                "{}: activity moved among live frames (seed {seed}) changed the buffer",
+                trace.name
+            );
+        }
     }
 }

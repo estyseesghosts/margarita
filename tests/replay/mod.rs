@@ -415,6 +415,15 @@ const REPLAY_BARRIER: &str = "replay-barrier";
 /// proves every earlier frame has been translated and applied, with no
 /// timing guess.
 pub async fn replay_amaretto(trace: &AmarettoTrace) -> Replayed {
+    replay_amaretto_attached(trace, 1).await
+}
+
+/// Replays an Amaretto trace as `attaches` attach snapshots: the history is
+/// read and applied that many times before the live frames, as a client
+/// that re-attaches after a redelivered snapshot would. A snapshot is a
+/// full replacement, so applying it twice must paint what applying it once
+/// does.
+pub async fn replay_amaretto_attached(trace: &AmarettoTrace, attaches: usize) -> Replayed {
     let key = session_key();
     let sid = key.session().as_str().to_owned();
     let mut session = fake_amaretto::SessionScenario::new(fake_amaretto::session_meta(&sid));
@@ -433,27 +442,29 @@ pub async fn replay_amaretto(trace: &AmarettoTrace) -> Replayed {
         order: Some(PageOrder::Descending),
         cursor: None,
     };
-    let page = connection
-        .history(&key, &query)
-        .await
-        .expect("read fixture history");
     let mut store = conversations::ConversationStore::new(key.clone());
     let mut diagnostics = Vec::new();
-    let mut entries = Vec::new();
-    for record in page.records {
-        match record {
-            HistoryRecord::Entry(entry) => entries.push(*entry),
-            HistoryRecord::Diagnostic(diagnostic) => {
-                diagnostics.push(format!("history: {diagnostic:?}"));
+    for _ in 0..attaches {
+        let page = connection
+            .history(&key, &query)
+            .await
+            .expect("read fixture history");
+        let mut entries = Vec::new();
+        for record in page.records {
+            match record {
+                HistoryRecord::Entry(entry) => entries.push(*entry),
+                HistoryRecord::Diagnostic(diagnostic) => {
+                    diagnostics.push(format!("history: {diagnostic:?}"));
+                }
             }
         }
+        // The tail read is descending, and the runtime reverses it into
+        // transcript order before applying it (supervisor/history.rs).
+        entries.reverse();
+        store
+            .apply_snapshot(store.snapshot_ticket(), entries)
+            .expect("fixture history applies");
     }
-    // The tail read is descending, and the runtime reverses it into
-    // transcript order before applying it (supervisor/history.rs).
-    entries.reverse();
-    store
-        .apply_snapshot(store.snapshot_ticket(), entries)
-        .expect("fixture history applies");
     let mut source = connection.events().await.expect("open event stream");
     for frame in &trace.live {
         daemon.broadcast_live(&sid, frame);
