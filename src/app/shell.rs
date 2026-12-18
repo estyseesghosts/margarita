@@ -1037,7 +1037,8 @@ impl App {
             .conversation
             .snapshot
             .as_ref()
-            .and_then(|snapshot| snapshot.last_error.clone());
+            .and_then(|snapshot| snapshot.last_error.clone())
+            .or_else(|| self.conversation.turn_error());
         // While the turn runs, the throbber shows a server error in red, so no
         // notice repeats it. An error seen during the turn is not marked as
         // announced, so it still reaches the notice row once the turn ends and

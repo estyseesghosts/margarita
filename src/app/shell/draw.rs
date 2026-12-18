@@ -2160,7 +2160,7 @@ impl App {
             self.session_activity(),
             Some(SessionActivity::Busy | SessionActivity::Retry { .. })
         );
-        if !busy {
+        if !busy && !self.compacting_now() {
             // C3-04 waiting line slot: root idle but children run -> keep the
             // orbit alive in the live-turn slot. Exact "Waiting for N..."
             // wording rides throbber::Facts.label_override.
@@ -2182,7 +2182,10 @@ impl App {
                 return self.activity.done_line.clone();
             }
         }
-        let instant = self.activity.started?;
+        let instant = *self
+            .activity
+            .started
+            .get_or_insert_with(std::time::Instant::now);
         let started = match self.activity.clock {
             Some((at, started)) if at == instant => started,
             _ => {
@@ -2229,6 +2232,22 @@ impl App {
         })
     }
 
+    /// Whether the open session is compacting now (requested or running). A
+    /// compaction brings the throbber up even when the session is not busy.
+    fn compacting_now(&self) -> bool {
+        let snapshot = self.conversation.snapshot.as_deref();
+        self.conversation
+            .session
+            .as_ref()
+            .and_then(|session| super::compaction::phase(snapshot, session))
+            .is_some_and(|phase| {
+                matches!(
+                    phase,
+                    runtime::CompactionPhase::Requested | runtime::CompactionPhase::Running
+                )
+            })
+    }
+
     /// The throbber's action text and colour when the server reports a
     /// compaction or an error (M7). A compaction wins: its text and blue replace
     /// the verb and the accent. Otherwise the snapshot's last error shows in red.
@@ -2249,8 +2268,11 @@ impl App {
         }) {
             return (super::compaction::notice(phase), Tone::Compaction);
         }
-        match snapshot.and_then(|snapshot| snapshot.last_error.as_deref()) {
-            Some(error) => (Some(error.to_owned()), Tone::Error),
+        match snapshot
+            .and_then(|snapshot| snapshot.last_error.clone())
+            .or_else(|| self.conversation.turn_error())
+        {
+            Some(error) => (Some(error), Tone::Error),
             None => (None, Tone::Accent),
         }
     }
@@ -2934,6 +2956,7 @@ mod tests {
             SessionId::try_new("ses_test").expect("session"),
         );
         Arc::new(TranscriptItem {
+            level: None,
             background: None,
             id: TranscriptItemId::from_encoded("item"),
             item: harness_api::ItemId::try_new(key.clone(), None, "row").expect("item"),
@@ -3622,6 +3645,148 @@ mod tests {
             assert!(!row.contains("▶▶"), "no play glyph at {w}: {row}");
         }
     }
+    fn active_with(
+        session: &SessionKey,
+        items: Vec<Arc<projection::TranscriptItem>>,
+    ) -> runtime::ActiveConversation {
+        runtime::ActiveConversation {
+            key: session.clone(),
+            target: identity::OperationTarget::new(
+                session.clone(),
+                identity::BindingRevision::INITIAL,
+                identity::ConnectionEpoch::INITIAL,
+            ),
+            items: items.into(),
+            older_available: false,
+            usage: Default::default(),
+            responses: Arc::default(),
+            requires_reconciliation: false,
+        }
+    }
+
+    /// The text's first cell colour on every row that paints it.
+    fn painted_fg(
+        buffer: &ratatui::buffer::Buffer,
+        text: &str,
+    ) -> Vec<(u16, ratatui::style::Color)> {
+        let mut found = Vec::new();
+        for y in 0..buffer.area.height {
+            let row = screen_row(buffer, y);
+            if let Some(at) = row.find(text) {
+                let x = row[..at].chars().count() as u16;
+                found.push((y, buffer.cell((x, y)).expect("cell").fg));
+            }
+        }
+        found
+    }
+
+    #[test]
+    fn a_compaction_alone_brings_up_the_throbber_in_its_tone() {
+        let (mut app, session) = composer_app("");
+        let mut snap = app.conversation.snapshot.clone().expect("snapshot");
+        Arc::make_mut(&mut snap).active = Some(Arc::new(active_with(&session, Vec::new())));
+        Arc::make_mut(&mut snap).compaction = Some(runtime::CompactionPhase::Running);
+        app.conversation.snapshot = Some(snap);
+        let facts = app
+            .activity_facts_with(&[])
+            .expect("a compaction shows the throbber even when the session is idle");
+        assert_eq!(
+            facts.label_override.as_deref(),
+            Some("Compacting the context…")
+        );
+        assert_eq!(facts.tone, margarita_ui::throbber::Tone::Compaction);
+        let mut terminal = Terminal::new(TestBackend::new(80, 12)).expect("backend");
+        terminal.draw(|f| app.render(f)).expect("draw");
+        let painted = painted_fg(terminal.backend().buffer(), "Compacting the context");
+        assert_eq!(painted.len(), 1, "one throbber row: {painted:?}");
+        assert_eq!(
+            painted[0].1,
+            margarita_ui::theme::GOAL,
+            "compaction paints blue"
+        );
+    }
+
+    /// A busy session with a server error, optionally with one item.
+    fn busy_app_with_error(
+        session: &SessionKey,
+        error: Option<&str>,
+        items: Vec<Arc<projection::TranscriptItem>>,
+    ) -> App {
+        let mut summary = summary_for(session, "margarita-redo");
+        summary.activity = runtime::SessionActivity::Busy;
+        let mut snap = snapshot_with(summary);
+        Arc::make_mut(&mut snap).last_error = error.map(str::to_owned);
+        Arc::make_mut(&mut snap).active = Some(Arc::new(active_with(session, items)));
+        let mut app = App::new(None, None);
+        app.screen.route = Route::Conversation;
+        app.conversation.session = Some(session.clone());
+        app.conversation.snapshot = Some(snap);
+        app
+    }
+
+    #[test]
+    fn a_server_error_paints_the_throbber_red_and_is_not_repeated_while_busy() {
+        let session = SessionKey::new(
+            ServerId::new(),
+            SessionId::try_new("ses_error_busy").expect("session"),
+        );
+        let mut app = busy_app_with_error(&session, Some("upstream returned 500"), Vec::new());
+        app.retire_notice();
+        assert!(
+            !app.notice.text.contains("upstream returned 500"),
+            "the notice row is suppressed while the throbber carries the error"
+        );
+        let mut terminal = Terminal::new(TestBackend::new(80, 12)).expect("backend");
+        terminal.draw(|f| app.render(f)).expect("draw");
+        let painted = painted_fg(terminal.backend().buffer(), "upstream returned 500");
+        assert_eq!(painted.len(), 1, "one row, the throbber: {painted:?}");
+        assert_eq!(painted[0].1, margarita_ui::theme::ERROR, "error paints red");
+
+        // After the turn ends the error is announced once in the notice row.
+        let mut idle = busy_app_with_error(&session, Some("upstream returned 500"), Vec::new());
+        Arc::make_mut(idle.conversation.snapshot.as_mut().expect("snapshot"))
+            .active
+            .take();
+        idle.conversation.snapshot = Some({
+            let mut summary = summary_for(&session, "margarita-redo");
+            summary.activity = runtime::SessionActivity::Idle;
+            let mut snap = snapshot_with(summary);
+            Arc::make_mut(&mut snap).last_error = Some("upstream returned 500".to_owned());
+            snap
+        });
+        idle.retire_notice();
+        assert!(
+            idle.notice.text.contains("upstream returned 500"),
+            "the error reaches the notice row once the turn has ended"
+        );
+    }
+
+    #[test]
+    fn a_turn_error_notice_row_is_the_throbber_text_not_a_transcript_row() {
+        let session = SessionKey::new(
+            ServerId::new(),
+            SessionId::try_new("ses_error_row").expect("session"),
+        );
+        let mut row =
+            projection::TranscriptItem::local_user_text(&session, "err-1", "provider returned 503")
+                .expect("row");
+        row.kind = projection::ItemKind::System;
+        row.level = Some(harness_api::NoticeSeverity::Error);
+        let mut app = busy_app_with_error(&session, None, vec![Arc::new(row)]);
+        let facts = app
+            .activity_facts_with(&[])
+            .expect("a busy turn shows the throbber");
+        assert_eq!(
+            facts.label_override.as_deref(),
+            Some("provider returned 503")
+        );
+        assert_eq!(facts.tone, margarita_ui::throbber::Tone::Error);
+        let mut terminal = Terminal::new(TestBackend::new(80, 12)).expect("backend");
+        terminal.draw(|f| app.render(f)).expect("draw");
+        let painted = painted_fg(terminal.backend().buffer(), "provider returned 503");
+        assert_eq!(painted.len(), 1, "one throbber row: {painted:?}");
+        assert_eq!(painted[0].1, margarita_ui::theme::ERROR);
+    }
 
     #[test]
     fn notice_truncates_before_goal_badge_and_badge_colour_follows_active() {
@@ -3996,6 +4161,7 @@ mod tests {
             text: &str,
         ) -> Arc<TranscriptItem> {
             Arc::new(TranscriptItem {
+                level: None,
                 background: None,
                 id: TranscriptItemId::from_encoded(id),
                 item: harness_api::ItemId::try_new(session.clone(), None, "row").expect("item"),

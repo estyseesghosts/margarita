@@ -21,6 +21,43 @@ use crate::selection::Selection;
 
 use super::UsageLimitView;
 
+/// Whether a row is a server error notice (the typed severity, not its text).
+fn is_error_notice(row: &projection::TranscriptItem) -> bool {
+    row.kind == projection::ItemKind::System
+        && row.level == Some(harness_api::NoticeSeverity::Error)
+}
+
+/// The rows without server error notices, or `None` when there are none.
+/// Their text reaches the throbber or the notice row instead of the transcript.
+fn strip_error_notices(items: &projection::TranscriptRows) -> Option<projection::TranscriptRows> {
+    if !items.iter().any(|row| is_error_notice(row)) {
+        return None;
+    }
+    let kept: Vec<_> = items
+        .iter()
+        .filter(|row| !is_error_notice(row))
+        .cloned()
+        .collect();
+    Some(projection::TranscriptRows::from_items(&kept))
+}
+
+/// The newest server error notice of the current turn: the rows after the
+/// latest user message. `None` when the turn has no error.
+fn turn_error_in(items: &projection::TranscriptRows) -> Option<String> {
+    for index in (0..items.len()).rev() {
+        let Some(row) = items.get(index) else {
+            continue;
+        };
+        if row.kind == projection::ItemKind::UserText {
+            return None;
+        }
+        if is_error_notice(row) {
+            return Some(row.body.clone());
+        }
+    }
+    None
+}
+
 /// A conversation the reader came from, kept while a child is displayed.
 pub(super) struct ParentConversation {
     pub(super) session: SessionKey,
@@ -179,19 +216,36 @@ impl Conversation {
             .snapshot
             .as_ref()
             .map_or(&[][..], |snapshot| &snapshot.shell_outputs);
-        // A snapshot apply rebuilds the rows from the server, so confirmed
-        // `/goal` echoes are merged back into the open conversation here.
+        // A server error notice stays out of the rows: the throbber (while the
+        // turn runs) or the notice row (after it) carries its text. A snapshot
+        // apply rebuilds the rows, so confirmed `/goal` echoes are merged back
+        // into the open conversation here.
         let echoed = active.and_then(|conversation| {
-            self.goal_echoes
-                .merge(&conversation.key, &conversation.items)
-                .map(|items| runtime::ActiveConversation {
-                    items,
-                    ..conversation.clone()
-                })
+            let stripped = strip_error_notices(&conversation.items);
+            let base = stripped.as_ref().unwrap_or(&conversation.items);
+            let items = self
+                .goal_echoes
+                .merge(&conversation.key, base)
+                .or(stripped)?;
+            Some(runtime::ActiveConversation {
+                items,
+                ..conversation.clone()
+            })
         });
         let _ = self
             .transcript
             .apply(echoed.as_ref().or(active), detailed, outputs);
+    }
+
+    /// The newest server error of the open turn, for the throbber or the
+    /// notice row. `None` when the open session has no error this turn.
+    pub(super) fn turn_error(&self) -> Option<String> {
+        let session = self.session.as_ref()?;
+        let active = self.snapshot.as_deref()?.active.as_deref()?;
+        if &active.key != session {
+            return None;
+        }
+        turn_error_in(&active.items)
     }
 
     /// The open session's summary from the latest snapshot, if both exist.
@@ -211,5 +265,71 @@ impl Conversation {
             return None;
         }
         self.summary().map(|summary| &summary.activity)
+    }
+}
+
+#[cfg(test)]
+mod turn_error_tests {
+    use std::sync::Arc;
+
+    use identity::SessionId;
+    use identity::SessionKey;
+    use projection::ItemKind;
+    use projection::TranscriptItem;
+    use projection::TranscriptRows;
+
+    use super::strip_error_notices;
+    use super::turn_error_in;
+
+    fn session() -> SessionKey {
+        SessionKey::new(
+            identity::ServerId::new(),
+            SessionId::try_new("ses_strip").expect("session"),
+        )
+    }
+
+    fn row(session: &SessionKey, key: &str, kind: ItemKind, error: bool) -> Arc<TranscriptItem> {
+        let mut item = TranscriptItem::local_user_text(session, key, key).expect("row");
+        item.kind = kind;
+        if error {
+            item.level = Some(harness_api::NoticeSeverity::Error);
+        }
+        Arc::new(item)
+    }
+
+    #[test]
+    fn error_notices_leave_the_rows_and_the_turn_error_is_the_newest_after_the_prompt() {
+        let session = session();
+        let items = TranscriptRows::from_items(&[
+            row(&session, "prompt", ItemKind::UserText, false),
+            row(&session, "first", ItemKind::System, true),
+            row(&session, "answer", ItemKind::AssistantText, false),
+            row(&session, "second", ItemKind::System, true),
+        ]);
+        assert_eq!(turn_error_in(&items).as_deref(), Some("second"));
+        let stripped = strip_error_notices(&items).expect("error rows are removed");
+        let bodies: Vec<_> = stripped.iter().map(|row| row.body.clone()).collect();
+        assert_eq!(bodies, ["prompt", "answer"]);
+    }
+
+    #[test]
+    fn an_error_before_the_latest_prompt_is_not_this_turn() {
+        let session = session();
+        let items = TranscriptRows::from_items(&[
+            row(&session, "old", ItemKind::System, true),
+            row(&session, "prompt", ItemKind::UserText, false),
+        ]);
+        assert_eq!(turn_error_in(&items), None);
+        assert!(
+            strip_error_notices(&items).is_some(),
+            "still kept out of the rows"
+        );
+    }
+
+    #[test]
+    fn rows_without_an_error_are_untouched() {
+        let session = session();
+        let items = TranscriptRows::from_items(&[row(&session, "plain", ItemKind::System, false)]);
+        assert!(strip_error_notices(&items).is_none());
     }
 }

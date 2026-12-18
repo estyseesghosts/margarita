@@ -2723,6 +2723,7 @@ mod tests {
             harness_api::MessageId::try_new(session.clone(), name).expect("message id")
         });
         Arc::new(projection::TranscriptItem {
+            level: None,
             background: None,
             id: projection::TranscriptItemId::from_encoded(name),
             item: harness_api::ItemId::try_new(session.clone(), None, name).expect("item id"),
