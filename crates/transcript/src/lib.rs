@@ -464,7 +464,7 @@ impl TranscriptView {
             self.child_pages.clear();
             self.layout_cache.get_mut().clear();
             self.anchor = None;
-            self.follow_tail = true;
+            self.set_follow_tail(true);
         } else if let Some(anchor) = old_anchor {
             self.restore_anchor(anchor, &old_items);
         }
@@ -494,7 +494,7 @@ impl TranscriptView {
         self.source_index.clear();
         self.session = None;
         self.anchor = None;
-        self.follow_tail = true;
+        self.set_follow_tail(true);
         self.older_available = false;
         self.line_hits.clear();
         self.live = None;
@@ -543,7 +543,7 @@ impl TranscriptView {
         if self.follow_tail && rows < 0 {
             return;
         }
-        self.follow_tail = false;
+        self.set_follow_tail(false);
 
         let Some(mut row_index) = self.row_index(&anchor.id) else {
             return;
@@ -571,7 +571,7 @@ impl TranscriptView {
                 lines = self.row_lines(row_index, width);
                 line_index = 0;
             } else {
-                self.follow_tail = true;
+                self.set_follow_tail(true);
                 self.anchor = None;
                 return;
             }
@@ -589,7 +589,7 @@ impl TranscriptView {
             && self.header_shown == 0
             && self.fits_below(row_index, line_index, width, height)
         {
-            self.follow_tail = true;
+            self.set_follow_tail(true);
             self.anchor = None;
             return;
         }
@@ -658,13 +658,13 @@ impl TranscriptView {
             source: self.state.canonical_for_row(index),
             byte_offset: 0,
         });
-        self.follow_tail = false;
+        self.set_follow_tail(false);
         true
     }
 
     /// Returns to following the newest visible transcript content.
     pub fn jump_to_tail(&mut self) {
-        self.follow_tail = true;
+        self.set_follow_tail(true);
         self.anchor = None;
     }
 
@@ -729,7 +729,7 @@ impl TranscriptView {
         let Some(id) = self.state.ids().get(target.row).cloned() else {
             return;
         };
-        self.follow_tail = false;
+        self.set_follow_tail(false);
         self.anchor = Some(Anchor {
             id,
             source: self.state.canonical_for_row(target.row),
@@ -738,7 +738,7 @@ impl TranscriptView {
         let lines = self.row_lines(target.row, width);
         let line_index = line_index_at(&lines, target.start);
         if self.fits_below(target.row, line_index, width, height) {
-            self.follow_tail = true;
+            self.set_follow_tail(true);
             self.anchor = None;
         }
     }
@@ -1128,14 +1128,26 @@ impl TranscriptView {
             .count()
     }
 
+    /// Moves between following the tail and reading history. Leaving the tail
+    /// records how many messages existed at that moment, so the pill counts
+    /// what arrives after the reader left, whether or not a frame was drawn in
+    /// between. Returning to the tail clears the baseline.
+    fn set_follow_tail(&mut self, follow: bool) {
+        if follow {
+            self.messages_when_left = None;
+        } else if self.follow_tail {
+            self.messages_when_left = Some(self.message_count());
+        }
+        self.follow_tail = follow;
+    }
+
     fn paint_new_pill(&mut self, frame: &mut Frame<'_>, area: Rect) {
         self.pill = None;
         if self.follow_tail {
-            self.messages_when_left = None;
             return;
         }
         let current = self.message_count();
-        let baseline = *self.messages_when_left.get_or_insert(current);
+        let baseline = self.messages_when_left.unwrap_or(current);
         let new = current.saturating_sub(baseline);
         let text = if new > 0 {
             let noun = if new == 1 { "message" } else { "messages" };
@@ -1301,7 +1313,7 @@ impl TranscriptView {
 
     fn render_anchor(&mut self, frame: &mut Frame<'_>, area: Rect) {
         let Some(anchor) = self.current_anchor(area.width, area.height) else {
-            self.follow_tail = true;
+            self.set_follow_tail(true);
             self.render_tail(frame, area);
             return;
         };
@@ -2142,7 +2154,7 @@ impl TranscriptView {
     fn restore_anchor(&mut self, mut anchor: Anchor, old_items: &TranscriptRows) {
         if self.row_index(&anchor.id).is_none() {
             if self.state.ids().is_empty() {
-                self.follow_tail = true;
+                self.set_follow_tail(true);
                 self.anchor = None;
                 return;
             }
@@ -4403,6 +4415,38 @@ line two"
             Some(&row),
             "the live shell is known from the snapshot, before any frame is drawn"
         );
+    }
+
+    #[test]
+    fn the_new_message_count_starts_when_the_reader_leaves_not_at_the_next_paint() {
+        let key = session("ses_a");
+        let mut items: Vec<_> = (0..12)
+            .map(|i| item(&format!("r{i}"), &format!("reply {i}")))
+            .collect();
+        items.push(item("a0", "answer"));
+        let mut view = TranscriptView::new();
+        view.apply(
+            Some(&conversation_items(key.clone(), items.clone())),
+            false,
+            &[],
+        );
+        view.scroll(2, 80, 6);
+
+        // The reader leaves the tail; two replies arrive before any frame.
+        items.push(item("r12", "reply 12"));
+        items.push(item("r13", "reply 13"));
+        view.apply(Some(&conversation_items(key, items)), false, &[]);
+
+        let mut terminal = Terminal::new(TestBackend::new(80, 6)).expect("terminal");
+        terminal
+            .draw(|frame| view.render(frame, frame.area()))
+            .expect("draw");
+        let buffer = terminal.backend().buffer();
+        let bottom: String = (0..80)
+            .filter_map(|column| buffer.cell((column, 5)))
+            .map(|cell| cell.symbol().to_owned())
+            .collect();
+        assert!(bottom.contains("2 new messages"), "{bottom}");
     }
 
     #[test]
