@@ -246,7 +246,7 @@ pub struct TranscriptView {
     live: Option<Arc<LiveState>>,
     live_cache: Option<LiveCache>,
     reduced_motion: bool,
-    layout_cache: RefCell<LayoutCache>,
+    layout_cache: LayoutCache,
     stream_prefix: RefCell<Option<StreamPrefix>>,
 }
 
@@ -343,7 +343,7 @@ impl TranscriptView {
             live: None,
             live_cache: None,
             reduced_motion: std::env::var_os("MARGARITA_REDUCED_MOTION").is_some(),
-            layout_cache: RefCell::new(LayoutCache::default()),
+            layout_cache: LayoutCache::default(),
             stream_prefix: RefCell::new(None),
         }
     }
@@ -366,7 +366,7 @@ impl TranscriptView {
         let old_anchor = self.anchor.clone();
         let old_items = self.items.clone();
         if self.detailed != detailed {
-            self.layout_cache.get_mut().clear();
+            self.layout_cache.clear();
         }
         self.detailed = detailed;
         self.older_available = active.is_some_and(|conversation| conversation.older_available);
@@ -387,7 +387,7 @@ impl TranscriptView {
         if old_session != self.session {
             *self.stream_prefix.get_mut() = None;
             self.child_pages.clear();
-            self.layout_cache.get_mut().clear();
+            self.layout_cache.clear();
             self.anchor = None;
             self.set_follow_tail(true);
         } else if let Some(anchor) = old_anchor {
@@ -426,7 +426,7 @@ impl TranscriptView {
         self.live_cache = None;
         self.child_pages.clear();
         *self.stream_prefix.get_mut() = None;
-        self.layout_cache.get_mut().clear();
+        self.layout_cache.clear();
     }
 
     /// Whether the reader is at the oldest loaded row with more server history.
@@ -530,7 +530,7 @@ impl TranscriptView {
 
     /// Whether every line from this position to the end fits in `height`.
     /// The count stops at `height`, so it never lays out more than a screen.
-    fn fits_below(&self, row_index: usize, line_index: usize, width: u16, height: u16) -> bool {
+    fn fits_below(&mut self, row_index: usize, line_index: usize, width: u16, height: u16) -> bool {
         let budget = usize::from(height);
         let mut count = 0usize;
         for index in row_index..self.state.ids().len() {
@@ -683,7 +683,7 @@ impl TranscriptView {
 
     /// Every disclosure target with its row and first line, in order. Prose
     /// rows carry none, so only activity rows are laid out.
-    fn collapsible(&self, width: u16) -> Vec<FocusTarget> {
+    fn collapsible(&mut self, width: u16) -> Vec<FocusTarget> {
         let mut targets: Vec<FocusTarget> = Vec::new();
         for row in 0..self.state.ids().len() {
             if self
@@ -1009,7 +1009,7 @@ impl TranscriptView {
     /// put hundreds of lines into one row.
     #[cfg(test)]
     #[must_use]
-    pub(crate) fn largest_row_line_count(&self, width: u16) -> usize {
+    pub(crate) fn largest_row_line_count(&mut self, width: u16) -> usize {
         self.row_line_counts(width).into_iter().max().unwrap_or(0)
     }
 
@@ -1020,7 +1020,7 @@ impl TranscriptView {
     /// the full history.
     #[cfg(test)]
     #[must_use]
-    pub(crate) fn row_line_counts(&self, width: u16) -> Vec<usize> {
+    pub(crate) fn row_line_counts(&mut self, width: u16) -> Vec<usize> {
         (0..self.state.ids().len())
             .map(|index| self.row_lines(index, width).len())
             .collect()
@@ -1448,7 +1448,7 @@ impl TranscriptView {
         }
     }
 
-    fn row_lines(&self, row_index: usize, width: u16) -> Arc<[LayoutLine]> {
+    fn row_lines(&mut self, row_index: usize, width: u16) -> Arc<[LayoutLine]> {
         let Some(row) = self.state.row(row_index) else {
             return Arc::from([]);
         };
@@ -1525,7 +1525,7 @@ impl TranscriptView {
             }
         });
         if let Some(cache_key) = &cache_key {
-            if let Some(lines) = self.layout_cache.borrow_mut().get(cache_key) {
+            if let Some(lines) = self.layout_cache.get(cache_key) {
                 return lines;
             }
         }
@@ -1548,15 +1548,18 @@ impl TranscriptView {
             PresentationKind::Routine | PresentationKind::Activity if !row.children.is_empty() => {
                 (blocks::routine(row, &context), 0)
             }
-            _ => self.content_lines(row, item, context.width),
+            _ => {
+                let item = (row.kind == PresentationKind::Content)
+                    .then(|| self.source_item(row))
+                    .flatten();
+                self.content_lines(row, item, context.width)
+            }
         };
         let lines = Arc::from(lines);
         // The cache itself enforces the total byte bound; a long row is
         // cached on repaint instead of being re-laid out every frame.
         if let Some(cache_key) = cache_key {
-            self.layout_cache
-                .borrow_mut()
-                .insert(cache_key, Arc::clone(&lines));
+            self.layout_cache.insert(cache_key, Arc::clone(&lines));
         }
         lines
     }
@@ -2119,7 +2122,7 @@ impl TranscriptView {
     /// anchor, so it is the line `height - 1` lines above the last one: the
     /// top of what the tail view shows. Scrolling starts from there, so a
     /// small wheel step moves the view by that step and no more.
-    fn current_anchor(&self, width: u16, height: u16) -> Option<Anchor> {
+    fn current_anchor(&mut self, width: u16, height: u16) -> Option<Anchor> {
         if let Some(anchor) = &self.anchor {
             return Some(anchor.clone());
         }
@@ -4401,11 +4404,11 @@ line two"
         let first = view.row_lines(0, 80);
         assert!(!first.is_empty());
         assert!(
-            !view.layout_cache.borrow().map.is_empty(),
+            !view.layout_cache.map.is_empty(),
             "a long finished row enters the layout cache"
         );
         assert!(
-            view.layout_cache.borrow().bytes > 16_384,
+            view.layout_cache.bytes > 16_384,
             "the cached entry covers the long row"
         );
     }
@@ -4424,7 +4427,7 @@ line two"
         let lines = view.row_lines(0, 80);
         assert!(!lines.is_empty(), "the routine row still paints");
         assert!(
-            view.layout_cache.borrow().map.is_empty(),
+            view.layout_cache.map.is_empty(),
             "no layout is cached while a child is running"
         );
     }
@@ -4459,14 +4462,14 @@ line two"
         for index in 0..1_000 {
             assert!(!view.row_lines(index, 80).is_empty());
         }
-        assert!(view.layout_cache.borrow().map.len() <= super::cache::LAYOUT_CACHE_ROWS);
-        assert!(!view.layout_cache.borrow().map.is_empty());
-        let cached = view.layout_cache.borrow().map.len();
+        assert!(view.layout_cache.map.len() <= super::cache::LAYOUT_CACHE_ROWS);
+        assert!(!view.layout_cache.map.is_empty());
+        let cached = view.layout_cache.map.len();
         for index in 0..1_000 {
             let _ = view.row_lines(index, 80);
         }
         assert_eq!(
-            view.layout_cache.borrow().map.len(),
+            view.layout_cache.map.len(),
             cached,
             "re-measuring the same rows cannot grow the cache"
         );
@@ -5186,7 +5189,7 @@ line two"
             .collect();
         let mut long = item("p2", &body);
         Arc::get_mut(&mut long).expect("fresh item").kind = ItemKind::UserText;
-        let long_view = {
+        let mut long_view = {
             let mut v = TranscriptView::new();
             v.apply(Some(&conversation_items(key, vec![long])), false, &[]);
             v
