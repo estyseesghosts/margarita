@@ -639,7 +639,7 @@ fn session_row(session: &OverviewSession) -> SessionRow {
         freshness: session.freshness,
         needs_input: session.needs_input(),
         has_pending_input: session.pending_input.total() > 0,
-        working: session.is_active(),
+        working: session.is_working(),
     }
 }
 

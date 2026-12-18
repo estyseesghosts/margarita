@@ -5590,6 +5590,7 @@ fn pending_summary(
     last: Option<runtime::ExecutionResult>,
 ) -> runtime::SessionSummary {
     runtime::SessionSummary {
+        permission_mode: None,
         revert: None,
         key: key.clone(),
         title: "fixture".to_owned(),
@@ -6905,6 +6906,7 @@ async fn history_retry_without_a_resolvable_target_says_why() {
     let snapshot = std::sync::Arc::make_mut(app.conversation.snapshot.as_mut().expect("snapshot"));
     let mut resources = snapshot.resources.to_vec();
     resources.push(runtime::SessionResource {
+        running_jobs: None,
         key: bogus.clone(),
         binding: identity::BindingRevision::INITIAL,
         activity: runtime::SessionActivity::Idle,

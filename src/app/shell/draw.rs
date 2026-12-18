@@ -3231,6 +3231,7 @@ mod tests {
     fn a_retained_history_error_stays_visible_in_the_conversation() {
         let (mut app, session) = composer_app("");
         let resource = runtime::SessionResource {
+            running_jobs: None,
             key: session.clone(),
             binding: identity::BindingRevision::INITIAL,
             activity: SessionActivity::Idle,
@@ -3474,6 +3475,7 @@ mod tests {
 
     fn summary_for(key: &SessionKey, title: &str) -> SessionSummary {
         SessionSummary {
+            permission_mode: None,
             revert: None,
             key: key.clone(),
             title: title.to_owned(),
