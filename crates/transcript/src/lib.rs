@@ -191,12 +191,14 @@ struct LayoutCacheKey {
     reduced_motion: bool,
 }
 
+/// A least-recently-used cache of laid-out rows. `map` holds each entry with
+/// the tick of its last use; `recency` indexes the same keys by tick, so a hit
+/// re-keys its entry and eviction pops the oldest tick, both in O(log n)
+/// instead of a scan over every entry.
 #[derive(Debug, Default)]
 struct LayoutCache {
-    /// Lines plus the tick of last use. Hits promote an entry by
-    /// restamping its tick; eviction removes the smallest tick, so
-    /// the hit path stays a plain hash lookup.
     map: HashMap<LayoutCacheKey, (Arc<[LayoutLine]>, u64)>,
+    recency: BTreeMap<u64, LayoutCacheKey>,
     tick: u64,
     bytes: usize,
 }
@@ -212,6 +214,7 @@ fn layout_lines_bytes(lines: &[LayoutLine]) -> usize {
 impl LayoutCache {
     fn clear(&mut self) {
         self.map.clear();
+        self.recency.clear();
         self.tick = 0;
         self.bytes = 0;
     }
@@ -219,18 +222,22 @@ impl LayoutCache {
     fn get(&mut self, key: &LayoutCacheKey) -> Option<Arc<[LayoutLine]>> {
         self.tick = self.tick.saturating_add(1);
         let tick = self.tick;
-        self.map.get_mut(key).map(|(lines, last_used)| {
-            *last_used = tick;
-            Arc::clone(lines)
-        })
+        let (lines, last_used) = self.map.get_mut(key)?;
+        let previous = std::mem::replace(last_used, tick);
+        let lines = Arc::clone(lines);
+        if let Some(moved) = self.recency.remove(&previous) {
+            self.recency.insert(tick, moved);
+        }
+        Some(lines)
     }
 
     fn insert(&mut self, key: LayoutCacheKey, lines: Arc<[LayoutLine]>) {
         self.tick = self.tick.saturating_add(1);
         let tick = self.tick;
         let entry_bytes = layout_lines_bytes(&lines);
-        if let Some((existing, _)) = self.map.remove(&key) {
+        if let Some((existing, last_used)) = self.map.remove(&key) {
             self.bytes = self.bytes.saturating_sub(layout_lines_bytes(&existing));
+            self.recency.remove(&last_used);
         }
         if entry_bytes > MAX_LAYOUT_CACHE_BYTES {
             return;
@@ -239,18 +246,15 @@ impl LayoutCache {
             && (self.map.len() >= LAYOUT_CACHE_ROWS
                 || self.bytes + entry_bytes > MAX_LAYOUT_CACHE_BYTES)
         {
-            let Some(oldest) = self
-                .map
-                .iter()
-                .min_by_key(|(_, (_, last_used))| *last_used)
-                .map(|entry| (entry.0.clone(), layout_lines_bytes(&entry.1 .0)))
-            else {
+            let Some((_, oldest_key)) = self.recency.pop_first() else {
                 break;
             };
-            self.map.remove(&oldest.0);
-            self.bytes = self.bytes.saturating_sub(oldest.1);
+            if let Some((oldest_lines, _)) = self.map.remove(&oldest_key) {
+                self.bytes = self.bytes.saturating_sub(layout_lines_bytes(&oldest_lines));
+            }
         }
         self.bytes += entry_bytes;
+        self.recency.insert(tick, key.clone());
         self.map.insert(key, (lines, tick));
     }
 }
@@ -3067,8 +3071,11 @@ mod tests {
 
     use super::is_noisy_detailed_row;
     use super::live_lines;
+    use super::LayoutCache;
+    use super::LayoutCacheKey;
     use super::LayoutLine;
     use super::TranscriptView;
+    use super::LAYOUT_CACHE_ROWS;
 
     fn session(name: &str) -> SessionKey {
         SessionKey::new(
@@ -4340,6 +4347,43 @@ line two"
             "the anchor stays at its old position, clamped to the new bottom, not row 0"
         );
         assert_eq!(anchor.byte_offset, 4, "the line offset survives the move");
+    }
+
+    #[test]
+    fn layout_cache_evicts_the_least_recently_used_entry() {
+        let mut view = TranscriptView::new();
+        view.apply(
+            Some(&conversation(session("ses_a"), &[("a", "alpha")])),
+            false,
+            &[],
+        );
+        let id = view.state.ids()[0].clone();
+        let key = |width: u16| LayoutCacheKey {
+            id: id.clone(),
+            revision: 0,
+            width,
+            detailed: false,
+            child_pages: Vec::new(),
+            shell_size: None,
+            background_hint: false,
+            reduced_motion: false,
+        };
+        let empty = || -> Arc<[LayoutLine]> { Arc::from(Vec::<LayoutLine>::new()) };
+        let mut cache = LayoutCache::default();
+        for width in 0..u16::try_from(LAYOUT_CACHE_ROWS).expect("the row bound fits in u16") {
+            cache.insert(key(width), empty());
+        }
+
+        assert!(cache.get(&key(0)).is_some(), "width 0 is now most recent");
+        cache.insert(key(999), empty());
+
+        assert!(
+            cache.get(&key(1)).is_none(),
+            "the oldest untouched entry is the one evicted"
+        );
+        assert!(cache.get(&key(0)).is_some(), "a hit keeps its entry");
+        assert_eq!(cache.map.len(), LAYOUT_CACHE_ROWS);
+        assert_eq!(cache.recency.len(), LAYOUT_CACHE_ROWS);
     }
 
     #[test]
