@@ -1,11 +1,11 @@
 //! Terminal rendering for Sandcat's semantic transcript rows.
 
 mod blocks;
-mod markdown;
 mod cache;
-mod text;
+mod markdown;
 #[cfg(test)]
 mod test_support;
+mod text;
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -13,16 +13,16 @@ use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use cache::LayoutCache;
+use cache::LayoutCacheKey;
+use std::time::Duration;
+use std::time::Instant;
 use text::clip;
 use text::display_width;
 use text::display_width_at;
 use text::fit_spans;
 use text::grapheme_width;
 use text::sanitize;
-use cache::LayoutCache;
-use cache::LayoutCacheKey;
-use std::time::Duration;
-use std::time::Instant;
 
 use identity::SessionKey;
 use presentation::ListPlan;
@@ -183,7 +183,6 @@ struct LiveCache {
 }
 
 type StickyCacheKey = (PresentationId, usize, usize, usize, u64);
-
 
 /// Semantic transcript state plus a terminal-local reading position.
 #[derive(Debug)]
@@ -2213,7 +2212,6 @@ fn byte_of_char(source: &str, index: usize) -> usize {
         .map_or(source.len(), |(offset, _)| offset)
 }
 
-
 /// Continuation prefix for one logical line: the base gutter, plus any
 /// blockquote markers and list hanging indent the line itself carries, so
 /// wrapped sublines keep the quote gutter and align under the item text.
@@ -2828,13 +2826,13 @@ mod tests {
     use ratatui::Terminal;
     use runtime::ActiveConversation;
 
+    use super::cache::LAYOUT_CACHE_ROWS;
     use super::is_noisy_detailed_row;
     use super::live_lines;
     use super::LayoutCache;
     use super::LayoutCacheKey;
     use super::LayoutLine;
     use super::TranscriptView;
-    use super::cache::LAYOUT_CACHE_ROWS;
 
     fn session(name: &str) -> SessionKey {
         SessionKey::new(
