@@ -103,7 +103,6 @@ fn edit_with_files_trace() -> replay::OpencodeTrace {
 }
 
 #[test]
-#[ignore = "A5: an opencode edit carrying metadata.files renders a line-numbered diff"]
 fn an_edit_with_files_metadata_renders_a_numbered_diff() {
     let replayed = replay::replay_opencode(&edit_with_files_trace());
     let text = replay::capture(&replayed.active, false, (120, 35));
