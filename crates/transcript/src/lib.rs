@@ -456,6 +456,7 @@ impl TranscriptView {
         self.reindex();
         self.snapshot_rev = self.snapshot_rev.wrapping_add(1);
         self.message_total = self.compute_message_total();
+        self.track_live_shell();
         self.session = active.map(|conversation| conversation.key.clone());
 
         if old_session != self.session {
@@ -1067,7 +1068,6 @@ impl TranscriptView {
             return;
         }
         self.line_hits.clear();
-        self.track_live_shell();
 
         if self.follow_tail {
             self.render_tail(frame, inner);
@@ -4384,6 +4384,25 @@ line two"
         assert!(cache.get(&key(0)).is_some(), "a hit keeps its entry");
         assert_eq!(cache.map.len(), LAYOUT_CACHE_ROWS);
         assert_eq!(cache.recency.len(), LAYOUT_CACHE_ROWS);
+    }
+
+    #[test]
+    fn a_running_shell_is_tracked_when_the_snapshot_applies_without_a_paint() {
+        let key = session("ses_a");
+        let mut shell_child = child("sh1", "Shell cargo test", ItemStatus::Running);
+        shell_child.name = "bash".to_owned();
+        shell_child.kind = harness_api::ToolKind::Shell;
+        let full = conversation_items(key, vec![group_item("g", vec![shell_child])]);
+        let mut view = TranscriptView::new();
+
+        view.apply(Some(&full), false, &[]);
+
+        let row = view.state.ids()[0].clone();
+        assert_eq!(
+            view.running_since.as_ref().map(|(id, _)| id),
+            Some(&row),
+            "the live shell is known from the snapshot, before any frame is drawn"
+        );
     }
 
     #[test]
