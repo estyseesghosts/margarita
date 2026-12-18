@@ -10,6 +10,7 @@ mod replay;
 
 use std::collections::BTreeMap;
 
+#[cfg(unix)]
 use amaretto_proto::live::LiveFrame;
 use protocol_v2::EventEnvelope;
 
@@ -120,12 +121,14 @@ fn opencode_deltas_are_order_and_duplicate_insensitive() {
 /// Traces whose stream never commits. `attach-mid-stream` attaches to a
 /// response still in flight: its streamed text has no committed message, so
 /// its final buffer legitimately keeps that text. Its golden covers it.
+#[cfg(unix)]
 const UNCOMMITTED_STREAM_TRACES: &[&str] = &["attach-mid-stream"];
 
 /// ADR-0007: streamed content is transcript content that the committed
 /// message replaces in place by identity. After streaming and commit, the
 /// painted buffer must equal the buffer from the committed history alone,
 /// so no streamed text is left behind as a duplicate.
+#[cfg(unix)]
 #[tokio::test]
 async fn amaretto_streamed_content_settles_to_the_committed_history() {
     let traces = replay::amaretto_traces();
@@ -159,6 +162,7 @@ async fn amaretto_streamed_content_settles_to_the_committed_history() {
 
 /// Whether a live frame is activity text, which may arrive at any point
 /// among the other live frames without changing the transcript.
+#[cfg(unix)]
 fn is_activity(frame: &LiveFrame) -> bool {
     matches!(
         frame,
@@ -175,6 +179,7 @@ fn is_activity(frame: &LiveFrame) -> bool {
 /// yields a fresh snapshot rather than replayed deltas, so a second copy of a
 /// delta is not valid wire input. Redelivery with dedupe is OpenCode's model,
 /// covered by `opencode_deltas_are_order_and_duplicate_insensitive`.
+#[cfg(unix)]
 fn perturb_live(frames: &[LiveFrame], seed: u64) -> Vec<LiveFrame> {
     let mut ordered = Vec::with_capacity(frames.len());
     let mut activity = Vec::new();
@@ -198,6 +203,7 @@ fn perturb_live(frames: &[LiveFrame], seed: u64) -> Vec<LiveFrame> {
 /// among live frames, must both paint the same buffer as the unperturbed
 /// trace. Committed events keep their order and are never shuffled, since
 /// the connection delivers them in sequence.
+#[cfg(unix)]
 #[tokio::test]
 async fn amaretto_live_frames_are_duplicate_and_activity_order_insensitive() {
     let traces = replay::amaretto_traces();

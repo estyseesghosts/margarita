@@ -21,10 +21,15 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+#[cfg(unix)]
 use harness_api::Connector;
+#[cfg(unix)]
 use harness_api::HistoryQuery;
+#[cfg(unix)]
 use harness_api::HistoryRecord;
+#[cfg(unix)]
 use harness_api::PageOrder;
+#[cfg(unix)]
 use harness_api::ServerChange;
 use identity::BindingRevision;
 use identity::ConnectionEpoch;
@@ -357,6 +362,7 @@ pub(crate) fn replay_opencode_events(
 /// [`amaretto_proto::live::LiveFrame`] broadcast to the attached client after
 /// the history read, which is how a mid-stream attach delivers content with
 /// no `stream.start`.
+#[cfg(unix)]
 pub(crate) struct AmarettoTrace {
     /// Case name, from the fixture file name.
     pub name: String,
@@ -368,6 +374,7 @@ pub(crate) struct AmarettoTrace {
 
 /// Loads every Amaretto trace in the fixture directory, sorted by name.
 #[must_use]
+#[cfg(unix)]
 pub(crate) fn amaretto_traces() -> Vec<AmarettoTrace> {
     let directory = fixture_root().join("amaretto");
     let mut paths: Vec<PathBuf> = fs::read_dir(&directory)
@@ -411,6 +418,7 @@ pub(crate) fn amaretto_traces() -> Vec<AmarettoTrace> {
 
 /// Activity text of the barrier frame that closes a live replay. It is never
 /// in a fixture: the harness appends it after the trace's own frames.
+#[cfg(unix)]
 const REPLAY_BARRIER: &str = "replay-barrier";
 
 /// Replays an Amaretto trace through the real fake daemon, adapter, store
@@ -425,6 +433,7 @@ const REPLAY_BARRIER: &str = "replay-barrier";
 /// the connection delivers live frames in order, so the barrier's arrival
 /// proves every earlier frame has been translated and applied, with no
 /// timing guess.
+#[cfg(unix)]
 pub(crate) async fn replay_amaretto(trace: &AmarettoTrace) -> Replayed {
     replay_amaretto_attached(trace, 1).await
 }
@@ -434,6 +443,7 @@ pub(crate) async fn replay_amaretto(trace: &AmarettoTrace) -> Replayed {
 /// that re-attaches after a redelivered snapshot would. A snapshot is a
 /// full replacement, so applying it twice must paint what applying it once
 /// does.
+#[cfg(unix)]
 pub(crate) async fn replay_amaretto_attached(trace: &AmarettoTrace, attaches: usize) -> Replayed {
     let key = session_key();
     let sid = key.session().as_str().to_owned();

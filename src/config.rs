@@ -235,7 +235,10 @@ fn set_private_dir(_dir: &Path) -> io::Result<()> {
 }
 
 fn private_options() -> fs::OpenOptions {
+    #[cfg(unix)]
     let mut options = fs::OpenOptions::new();
+    #[cfg(not(unix))]
+    let options = fs::OpenOptions::new();
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;

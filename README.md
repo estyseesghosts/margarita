@@ -62,6 +62,7 @@ Known gaps:
 | [BUILD.md](BUILD.md) | Build, run, keys and commands |
 | [CODE-STYLE.md](CODE-STYLE.md) | Rust, terminal and test conventions |
 | [PROJECT-RULES.md](PROJECT-RULES.md) | Runtime and persistence invariants |
+| [Dependency wiring](docs/dependency-development.md) | OpenClient pin, vendored amaretto proto and CI geometry |
 | [Verification](docs/opencode-verification.md) | Commands, evidence and unverified host limits |
 | [Performance](docs/opencode-performance.md) | Measured draw and input latency |
 | [Parity matrix](docs/opencode-parity.md) | Feature-by-feature coverage for OpenCode, Codex and Amaretto |

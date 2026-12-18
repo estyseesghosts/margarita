@@ -27,6 +27,7 @@ fn opencode_traces_paint_their_goldens() {
     }
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn amaretto_traces_paint_their_goldens() {
     let traces = replay::amaretto_traces();

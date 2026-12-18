@@ -1,0 +1,214 @@
+name: CI
+
+# Checkout geometry: Cargo.toml wires OpenClient and Amaretto's proto crate
+# by absolute local path (dev-dependencies plus the [patch] table below the
+# pin), so every job must recreate this layout on the runner:
+#
+#   /home/terezi/workdir/opencode-stuff/openclient  (OpenClient at the pin)
+#   /home/terezi/workdir/amaretto/crates/proto      (Amaretto proto crate)
+#
+# The proto crate has no git remote and no published release, so it ships
+# vendored at vendor/amaretto-proto and gets copied into place. See
+# docs/dependency-development.md.
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  linux:
+    name: Linux (fmt, clippy, test)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      # rustup is preinstalled on ubuntu-latest and rust-toolchain.toml pins
+      # channel 1.98.1 with the clippy and rustfmt components, so `rustup
+      # show` installs exactly the pinned toolchain. Deliberately NOT
+      # dtolnay/rust-toolchain@stable or a versioned setup action: those
+      # would ignore the pin or duplicate it, and the pin is the contract.
+      - name: Install pinned toolchain
+        run: rustup show
+
+      # OpenClient at the exact pin the Cargo.lock records, cloned
+      # anonymously into $RUNNER_TEMP and moved into the absolute path
+      # Cargo.toml names once the parent directories exist. A plain clone,
+      # not actions/checkout: OpenClient is public, so no token is needed,
+      # and the checkout action would default to this repo's GITHUB_TOKEN,
+      # which is scoped to this repo and cannot reliably read another one.
+      # The explicit checkout of the pin keeps the [patch] table on the
+      # revision Cargo.lock records.
+      - name: Check out OpenClient at the pin
+        run: |
+          git clone --filter=blob:none https://github.com/estyseesghosts/openclient "$RUNNER_TEMP/openclient-pinned"
+          git -C "$RUNNER_TEMP/openclient-pinned" checkout 56773d7b5ee68e48a47276d69ee3abb8c76b6884
+
+      - name: Place OpenClient at the absolute path
+        run: |
+          sudo mkdir -p /home/terezi/workdir/opencode-stuff
+          sudo chown "$(id -u):$(id -g)" /home/terezi/workdir /home/terezi/workdir/opencode-stuff
+          mv "$RUNNER_TEMP/openclient-pinned" /home/terezi/workdir/opencode-stuff/openclient
+
+      # The vendored proto copy stands alone (its own [workspace] table), so
+      # dropping it at the path Cargo.toml expects is enough.
+      - name: Place the vendored Amaretto proto crate
+        run: |
+          sudo mkdir -p /home/terezi/workdir/amaretto/crates
+          sudo chown "$(id -u):$(id -g)" /home/terezi/workdir /home/terezi/workdir/amaretto /home/terezi/workdir/amaretto/crates
+          cp -r vendor/amaretto-proto /home/terezi/workdir/amaretto/crates/proto
+
+      - name: Cache cargo registry and target dir
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
+      # No --locked anywhere below: the [patch] table and path dev-dependencies
+      # resolve against this runner's checkout geometry, and a path-sourced
+      # package can make the committed Cargo.lock not match a fresh
+      # resolution, so forcing --locked would fail on any machine that is not
+      # this exact layout. The lockfile still gates dependency versions.
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Test
+        run: cargo test --workspace
+
+  windows:
+    name: Windows (advisory check)
+    # Advisory until OpenClient's backend-amaretto is cfg(unix)-gated on
+    # Windows: it imports tokio::net::UnixStream ungated in connection.rs and
+    # transport.rs, and the profiles crate depends on it unconditionally, so
+    # a Windows compile fails inside the OpenClient checkout, not in this
+    # repo. Remove this key once backend-amaretto compiles for
+    # x86_64-pc-windows-gnu.
+    continue-on-error: true
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      # Same reasoning as the Linux job: rust-toolchain.toml wins.
+      - name: Install pinned toolchain
+        run: rustup show
+
+      # Same anonymous-clone reasoning as the Linux job: OpenClient is
+      # public, so no token is needed, and the pin is checked out exactly.
+      - name: Check out OpenClient at the pin
+        shell: bash
+        run: |
+          git clone --filter=blob:none https://github.com/estyseesghosts/openclient "$RUNNER_TEMP/openclient-pinned"
+          git -C "$RUNNER_TEMP/openclient-pinned" checkout 56773d7b5ee68e48a47276d69ee3abb8c76b6884
+
+      # Cargo.toml's paths are absolute /home/terezi/... On Windows those
+      # resolve drive-relatively to C:\home\terezi\..., which Git Bash
+      # (C: mapped to /c/) shows as /c/home/terezi/..., so the geometry has
+      # to land there, not at C:\workdir.
+      - name: Place OpenClient at the absolute path
+        shell: bash
+        run: |
+          mkdir -p /c/home/terezi/workdir/opencode-stuff
+          mv "$RUNNER_TEMP/openclient-pinned" /c/home/terezi/workdir/opencode-stuff/openclient
+
+      - name: Place the vendored Amaretto proto crate
+        shell: bash
+        run: |
+          mkdir -p /c/home/terezi/workdir/amaretto/crates
+          cp -r vendor/amaretto-proto /c/home/terezi/workdir/amaretto/crates/proto
+
+      - name: Cache cargo registry and target dir
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
+      # Compile-only proxy: check, no test run. Same no---locked reasoning as
+      # the Linux job.
+      - name: Check
+        run: cargo check --workspace --all-targets
+
+  release:
+    name: Release build (tag v*)
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    # Builds the release binaries and uploads them as workflow artifacts.
+    # Deliberately does NOT create a GitHub release: publishing stays manual.
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install pinned toolchain
+        run: rustup show
+
+      # Same anonymous-clone reasoning as the Linux job: OpenClient is
+      # public, so no token is needed, and the pin is checked out exactly.
+      - name: Check out OpenClient at the pin
+        run: |
+          git clone --filter=blob:none https://github.com/estyseesghosts/openclient "$RUNNER_TEMP/openclient-pinned"
+          git -C "$RUNNER_TEMP/openclient-pinned" checkout 56773d7b5ee68e48a47276d69ee3abb8c76b6884
+
+      - name: Place OpenClient at the absolute path
+        run: |
+          sudo mkdir -p /home/terezi/workdir/opencode-stuff
+          sudo chown "$(id -u):$(id -g)" /home/terezi/workdir /home/terezi/workdir/opencode-stuff
+          mv "$RUNNER_TEMP/openclient-pinned" /home/terezi/workdir/opencode-stuff/openclient
+
+      - name: Place the vendored Amaretto proto crate
+        run: |
+          sudo mkdir -p /home/terezi/workdir/amaretto/crates
+          sudo chown "$(id -u):$(id -g)" /home/terezi/workdir /home/terezi/workdir/amaretto /home/terezi/workdir/amaretto/crates
+          cp -r vendor/amaretto-proto /home/terezi/workdir/amaretto/crates/proto
+
+      - name: Cache cargo registry and target dir
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-release-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-release-
+            ${{ runner.os }}-cargo-
+
+      # No --locked: same path-sourcing reasoning as the Linux job.
+      - name: Build release binaries
+        run: cargo build --release
+
+      # marg and margarita are two separate bin targets (src/main.rs and
+      # src/bin/margarita.rs) with near-identical content; upload both so
+      # either naming works downstream.
+      - name: Upload marg
+        uses: actions/upload-artifact@v4
+        with:
+          name: marg-x86_64-unknown-linux-gnu
+          path: target/release/marg
+
+      - name: Upload margarita
+        uses: actions/upload-artifact@v4
+        with:
+          name: margarita-x86_64-unknown-linux-gnu
+          path: target/release/margarita

@@ -20,6 +20,7 @@ test = false
 [workspace]
 resolver = "2"
 members = ["crates/transcript", "crates/ui", "xtask"]
+exclude = ["vendor/amaretto-proto"]
 
 [workspace.dependencies]
 harness-api = { git = "https://github.com/estyseesghosts/openclient", rev = "56773d7b5ee68e48a47276d69ee3abb8c76b6884" }
@@ -114,9 +115,6 @@ uuid = { version = "1", features = ["v5"] }
 backend-codex = { git = "https://github.com/estyseesghosts/openclient", rev = "56773d7b5ee68e48a47276d69ee3abb8c76b6884" }
 protocol-v2 = { git = "https://github.com/estyseesghosts/openclient", rev = "56773d7b5ee68e48a47276d69ee3abb8c76b6884" }
 backend-opencode = { git = "https://github.com/estyseesghosts/openclient", rev = "56773d7b5ee68e48a47276d69ee3abb8c76b6884" }
-# Like fake-amaretto below: absent from the pinned revision, so a direct
-# path to the same OpenClient checkout the [patch] table names.
-backend-amaretto = { path = "/home/terezi/workdir/opencode-stuff/openclient/crates/backend-amaretto" }
 fake-opencode = { git = "https://github.com/estyseesghosts/openclient", rev = "56773d7b5ee68e48a47276d69ee3abb8c76b6884" }
 # The replay harness applies adapter output to the real conversation store.
 # Not in the [patch] table because it is not otherwise a workspace dependency;
@@ -129,20 +127,21 @@ margarita-transcript = { path = "crates/transcript", features = ["test-support"]
 margarita-ui = { path = "crates/ui", features = ["test-clock"] }
 
 # The Amaretto daemon double and the wire types it scripts with. FakeDaemon
-# binds a Unix socket, so these stay Unix-only. Direct absolute paths,
-# not the pinned OpenClient revision: the pin was b91dade3 when this
-# was wired, which predates tools/fake-amaretto, and Amaretto's proto crate has no git remote
-# and no published crate to pin (see OpenClient's
-# docs/dependency-wiring.md). These paths build only in this
-# checkout geometry and must become git dependencies on the same
-# pushed OpenClient revision as the pin above before a standalone
-# release. See docs/dependency-development.md.
+# binds a Unix socket, so these stay Unix-only. fake-amaretto and
+# backend-amaretto exist at the pin; they stay paths for the [patch] table
+# and the local checkout geometry. amaretto-proto alone has no pinnable
+# source: Amaretto has no git remote and proto is unpublished.
 [target.'cfg(unix)'.dependencies]
 socket2 = "0.6"
 
 [target.'cfg(unix)'.dev-dependencies]
 amaretto-proto = { package = "proto", path = "/home/terezi/workdir/amaretto/crates/proto" }
 fake-amaretto = { path = "/home/terezi/workdir/opencode-stuff/openclient/tools/fake-amaretto" }
+# The Amaretto connector speaks over a Unix socket and the only user is the
+# Unix-gated Amaretto replay harness in tests/replay/mod.rs, so this stays
+# Unix-only like the fake daemon above. It exists at the pinned revision;
+# the path stays for the [patch] table and the local checkout geometry.
+backend-amaretto = { path = "/home/terezi/workdir/opencode-stuff/openclient/crates/backend-amaretto" }
 
 [lints]
 workspace = true
@@ -150,15 +149,11 @@ workspace = true
 [profile.dev]
 debug = "line-tables-only"
 
-# Required local wiring, not an optional override: build against the
-# local OpenClient checkout at /home/terezi/workdir/opencode-stuff/openclient
-# (local main, which carries Amaretto) instead of the pinned git
-# revision, because no published revision contains backend-amaretto
-# or the APIs this crate uses. Remove this table only when the pin
-# above names a pushed OpenClient revision that contains Amaretto,
-# and verify a clean-clone build after removing it. Note this table
-# cannot redirect fake-amaretto or amaretto-proto: the pinned
-# revision has no such crates, so those two stay direct paths above.
+# Required local wiring, not an optional override: the pin carries
+# backend-amaretto, but OpenClient's workspace manifest resolves
+# amaretto-proto by absolute path to the Amaretto checkout, so a runner
+# without that checkout cannot build. Keep the table until amaretto-proto
+# has a pinnable source. See docs/dependency-development.md.
 [patch."https://github.com/estyseesghosts/openclient"]
 client-core = { path = "/home/terezi/workdir/opencode-stuff/openclient/crates/client-core" }
 harness-api = { path = "/home/terezi/workdir/opencode-stuff/openclient/crates/harness-api" }
