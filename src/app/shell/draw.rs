@@ -138,14 +138,17 @@ impl App {
     ) {
         if overlay_rows.is_some() && matches!(base_kind, BaseKind::Conversation) {
             // Overlay open: transcript takes the top via the pure layout,
-            // the overlay pane takes the bottom; no composer/footer.
-            self.render_conversation(frame, area, agent_rows, overlay_rows);
+            // the overlay pane takes the bottom; no composer/footer. The
+            // overlay layout keeps the allotment it has always used.
+            let agents = agent_rows_wanted(agent_rows.len(), area.height.saturating_add(1));
+            self.render_conversation(frame, area, agents, agent_rows, overlay_rows);
             return;
         }
         if matches!(base_kind, BaseKind::Overview | BaseKind::Conversation) {
             // Agent list (C3-04) sits below the footer; overview has none.
+            // The footer takes exactly the rows the conversation layout gives.
             let agent_wanted = if matches!(base_kind, BaseKind::Conversation) {
-                agent_rows_wanted(agent_rows.len(), area.height)
+                self.agent_allotment(area, agent_rows.len())
             } else {
                 0
             };
@@ -155,7 +158,7 @@ impl App {
                     .areas(area);
             match base_kind {
                 BaseKind::Overview => self.render_overview(frame, body),
-                _ => self.render_session(frame, body, agent_rows, overlay_rows),
+                _ => self.render_session(frame, body, agent_wanted, agent_rows, overlay_rows),
             }
             if overlay_rows.is_some() {
                 // Overlay over this base: no footer row paints.
@@ -1672,22 +1675,90 @@ impl App {
         }
     }
 
+    /// Agent-list rows the conversation layout gives for `frame`: the
+    /// footer and the layout both take this value, so neither reserves
+    /// rows the other does not. Found by asking the layout itself, from
+    /// the largest wanted count down, so the layout's own shrink never
+    /// disagrees with the footer.
+    fn agent_allotment(&self, frame: Rect, agent_count: usize) -> u16 {
+        let wanted = agent_rows_wanted(agent_count, frame.height);
+        let body_width = self.conversation_body_width(frame);
+        for agents in (0..=wanted).rev() {
+            let body_height = frame.height.saturating_sub(agents.saturating_add(1));
+            let (composer_rows, queued_rows, notice_row) =
+                self.conversation_measure(body_width, body_height);
+            let areas = super::layout::conversation_layout(
+                Rect::new(
+                    frame.x,
+                    frame.y,
+                    body_width,
+                    body_height.saturating_add(1).saturating_add(agents),
+                ),
+                &super::layout::ScreenFacts {
+                    composer_rows,
+                    queued_rows,
+                    notice_row,
+                    agent_rows: agents,
+                    overlay_rows: None,
+                },
+            );
+            if areas.agents.height == agents {
+                return agents;
+            }
+        }
+        0
+    }
+
+    /// Width the conversation keeps beside the changes panel; the
+    /// panel's split is the same one `render_session` paints.
+    fn conversation_body_width(&self, frame: Rect) -> u16 {
+        if self.changes.open && frame.width >= 112 {
+            frame.width.saturating_sub((frame.width / 3).max(36))
+        } else {
+            frame.width
+        }
+    }
+
+    /// Layout inputs measured from app state at a body size: composer
+    /// rows, queued rows, and whether the notice row is reserved. Reads
+    /// only; the painting path records the same values for the frame.
+    fn conversation_measure(&self, body_width: u16, body_height: u16) -> (u16, u16, bool) {
+        let draft = self
+            .conversation
+            .session
+            .as_ref()
+            .and_then(|session| self.composer.drafts.get(session));
+        let draft_text = draft.map_or("", |draft| draft.editor.text());
+        let cursor = draft.map_or(0, |draft| draft.editor.cursor());
+        let width = usize::from(body_width.saturating_sub(2).max(1));
+        let composer_rows = composer_lines(draft_text, cursor, width).lines.len();
+        let queued_rows = queued_lines(&self.queued_projection()).len();
+        let goal_badge = self.goal_badge();
+        let has_notice = self.has_notice() || goal_badge.is_some();
+        (
+            composer_rows.min(usize::from(u16::MAX)) as u16,
+            queued_rows.min(usize::from(u16::MAX)) as u16,
+            body_height >= 8 || has_notice,
+        )
+    }
+
     fn render_session(
         &mut self,
         frame: &mut Frame<'_>,
         area: Rect,
+        agents: u16,
         agent_rows: &[AgentRowData],
         overlay_rows: Option<u16>,
     ) {
         if !self.changes.open {
-            self.render_conversation(frame, area, agent_rows, overlay_rows);
+            self.render_conversation(frame, area, agents, agent_rows, overlay_rows);
         } else if area.width >= 112 {
             let [conversation, changes] = Layout::horizontal([
                 Constraint::Min(72),
                 Constraint::Length((area.width / 3).max(36)),
             ])
             .areas(area);
-            self.render_conversation(frame, conversation, agent_rows, overlay_rows);
+            self.render_conversation(frame, conversation, agents, agent_rows, overlay_rows);
             self.changes.panel.render(frame, changes);
         } else {
             self.conversation.transcript_area = Rect::default();
@@ -1700,6 +1771,7 @@ impl App {
         &mut self,
         frame: &mut Frame<'_>,
         area: Rect,
+        agents: u16,
         agent_rows: &[AgentRowData],
         overlay_rows: Option<u16>,
     ) {
@@ -1750,12 +1822,11 @@ impl App {
         // plus that footer row); its footer rect is painted by
         // `render_base`, everything else is painted here. The B18 notice
         // rule is evaluated on the body height, exactly as before.
-        let agent_wanted = agent_rows_wanted(agent_rows.len(), area.height.saturating_add(1));
         let layout_area = Rect::new(
             area.x,
             area.y,
             area.width,
-            area.height.saturating_add(1).saturating_add(agent_wanted),
+            area.height.saturating_add(1).saturating_add(agents),
         );
         let areas = super::layout::conversation_layout(
             layout_area,
@@ -1763,7 +1834,7 @@ impl App {
                 composer_rows: lines.len().min(u16::MAX as usize) as u16,
                 queued_rows: queued_lines.len().min(u16::MAX as usize) as u16,
                 notice_row: area.height >= 8 || has_notice,
-                agent_rows: agent_wanted,
+                agent_rows: agents,
                 // C1-05: when an overlay is open (height computed in
                 // `render` before this paint) the base route only
                 // paints the transcript into the shrunken rect.
@@ -3574,6 +3645,42 @@ mod tests {
             app.catalog.agent_hits[1].1,
             crate::app::AgentTarget::Child(child1.session().clone())
         );
+    }
+
+    #[test]
+    fn footer_and_layout_agree_on_agent_rows_at_small_heights() {
+        // Regression: the footer sized its agent rows from the frame
+        // height while the layout sized them from the body height, so a
+        // footer could paint rows the layout never reserved.
+        let (mut app, root, _c1, _c2) = app_with_children();
+        app.conversation.session = Some(root.clone());
+        let wanted = super::agent_rows(&app.conversation).len();
+        // A large draft is the case where the layout's own shrink would
+        // otherwise drop agent rows the footer still painted.
+        for draft_lines in [0usize, 20] {
+            let text = (0..draft_lines)
+                .map(|n| format!("line {n}"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            app.composer.drafts.insert(
+                root.clone(),
+                Draft {
+                    editor: Editor::with_text(text),
+                    ..Draft::default()
+                },
+            );
+            for height in 4..=12u16 {
+                let mut terminal = Terminal::new(TestBackend::new(40, height)).expect("backend");
+                terminal.draw(|f| app.render(f)).expect("draw");
+                let allotted =
+                    app.agent_allotment(ratatui::layout::Rect::new(0, 0, 40, height), wanted);
+                assert_eq!(
+                app.catalog.agent_hits.len(),
+                usize::from(allotted),
+                "draft {draft_lines} lines, height {height}: painted agent rows against the layout allotment"
+            );
+            }
+        }
     }
 
     #[test]
