@@ -1,5 +1,6 @@
 //! Focus, disclosure and paging of the transcript's rows and child pages.
 
+use presentation::RowNode;
 use std::collections::BTreeSet;
 
 use super::layout::line_index_at;
@@ -173,10 +174,13 @@ impl TranscriptView {
             let Some(row) = self.state.row(row_index) else {
                 continue;
             };
-            for segment in blocks::segments(&row.children, blocks::Mode::Compact) {
-                let group_id = row.children[segment.range.start].id.clone();
+            for node in row.nodes(false) {
+                let RowNode::Group { range, edit } = node else {
+                    continue;
+                };
+                let group_id = row.children[range.start].id.clone();
                 known_groups.insert(group_id.clone());
-                if segment.edit {
+                if edit {
                     if group_id == id {
                         target_edit = true;
                     }
@@ -243,21 +247,17 @@ impl TranscriptView {
     ) -> Option<(usize, TranscriptItemId, std::ops::Range<usize>)> {
         let expanded_in = |row_index: usize| {
             let row = self.state.row(row_index)?;
-            blocks::segments(&row.children, blocks::Mode::Compact)
+            row.nodes(false)
                 .into_iter()
-                .find(|segment| {
-                    segment.range.len() > CHILD_PAGE_SIZE
-                        && self
-                            .expanded_groups
-                            .contains(&row.children[segment.range.start].id)
+                .filter_map(|node| match node {
+                    RowNode::Group { range, .. } => Some(range),
+                    _ => None,
                 })
-                .map(|segment| {
-                    (
-                        row_index,
-                        row.children[segment.range.start].id.clone(),
-                        segment.range,
-                    )
+                .find(|range| {
+                    range.len() > CHILD_PAGE_SIZE
+                        && self.expanded_groups.contains(&row.children[range.start].id)
                 })
+                .map(|range| (row_index, row.children[range.start].id.clone(), range))
         };
         for row_index in anchor_index..self.state.ids().len() {
             if let Some(target) = expanded_in(row_index) {

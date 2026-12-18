@@ -323,15 +323,19 @@ impl TranscriptView {
         // sanitize). One Context serves every segment on the row, so the
         // key carries each painted segment's page, in segment order.
         let cache_key = cacheable.then(|| {
-            let child_pages: Vec<(TranscriptItemId, Option<usize>)> =
-                blocks::segments(&row.children, context.mode)
-                    .iter()
-                    .map(|segment| {
-                        let group_id = row.children[segment.range.start].id.clone();
-                        let page = self.child_pages.get(&group_id).copied();
-                        (group_id, page)
-                    })
-                    .collect();
+            let child_pages: Vec<(TranscriptItemId, Option<usize>)> = row
+                .nodes(context.mode == blocks::Mode::Detailed)
+                .into_iter()
+                .filter_map(|node| match node {
+                    presentation::RowNode::Group { range, .. } => Some(range),
+                    _ => None,
+                })
+                .map(|range| {
+                    let group_id = row.children[range.start].id.clone();
+                    let page = self.child_pages.get(&group_id).copied();
+                    (group_id, page)
+                })
+                .collect();
             // A running shell's tail appears once its first-seen instant is
             // old enough: that flips with time, not with the revision.
             let tails_due = row

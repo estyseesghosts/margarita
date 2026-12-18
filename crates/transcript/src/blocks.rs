@@ -11,6 +11,7 @@ use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 
 use presentation::PresentationRow;
+use presentation::RowNode;
 use projection::DiffLineKind;
 use projection::DiffPreview;
 use projection::ItemStatus;
@@ -61,7 +62,7 @@ pub(super) struct Context<'a> {
     /// first call, when the user paged explicitly with `[`/`]`. A group
     /// with no entry keeps its default page: the first page holding a
     /// running call, else page 0. Failed calls never reach a group page
-    /// — `is_foldable` excludes them and they paint standalone.
+    /// — the row builder excludes them and they paint standalone.
     pub child_pages: &'a BTreeMap<TranscriptItemId, usize>,
     /// Whether the live shell call has run long enough to be backgrounded.
     pub background_hint: bool,
@@ -188,22 +189,21 @@ fn split_label(label: &str) -> (&str, Option<&str>, Option<&str>) {
     (name, Some(rest), None)
 }
 
-/// One folded node of a routine burst.
-enum Node<'a> {
-    Tool(&'a ToolChild),
-    Group(Vec<&'a ToolChild>),
-    Agents(Vec<&'a ToolChild>),
-}
-
 /// Lays out a routine burst (or a single activity call) as reference nodes.
 #[must_use]
 pub(super) fn routine(row: &PresentationRow, context: &Context<'_>) -> Vec<LayoutLine> {
     let mut lines = Vec::new();
-    for node in fold(&row.children, context.mode) {
+    for node in row.nodes(context.mode == Mode::Detailed) {
         match node {
-            Node::Tool(child) => tool_block(&mut lines, child, context),
-            Node::Group(children) => group_block(&mut lines, &children, context),
-            Node::Agents(children) => agents_block(&mut lines, &children, context),
+            RowNode::Call(index) => tool_block(&mut lines, &row.children[index], context),
+            RowNode::Group { range, .. } => {
+                let children: Vec<&ToolChild> = row.children[range].iter().collect();
+                group_block(&mut lines, &children, context);
+            }
+            RowNode::Agents(range) => {
+                let children: Vec<&ToolChild> = row.children[range].iter().collect();
+                agents_block(&mut lines, &children, context);
+            }
         }
     }
     lines
@@ -216,118 +216,6 @@ pub(super) fn locally_expanded(row: &PresentationRow, context: &Context<'_>) -> 
     row.children
         .iter()
         .any(|child| context.groups.contains(&child.id) || context.tools.contains(&child.id))
-}
-
-/// One painted folded group: consecutive children in `range` that
-/// `fold` emits as a single `Group` node. `edit` is the edit flag of
-/// the first constituent run; a group whose first run is an edit run is
-/// a diff group for accordion purposes. Segments are the one definition
-/// of group boundaries shared by the painter (`fold`) and the nested
-/// pager, so the two cannot disagree about what a group is.
-#[derive(Clone, Debug)]
-pub(super) struct Segment {
-    pub range: std::ops::Range<usize>,
-    /// Edit flag of the first constituent run. A merged group takes its
-    /// first run's class, so a read-first group that also contains edits
-    /// is ordinary for the accordion; only a group whose first run is an
-    /// edit run counts as a diff group.
-    pub edit: bool,
-}
-
-/// The painted group boundaries of one routine burst, in order. A lone
-/// edit keeps its own row and is no group; neighbouring groups with
-/// nothing between them merge into one segment. Detailed mode paints
-/// no groups.
-#[must_use]
-pub(super) fn segments(children: &[ToolChild], mode: Mode) -> Vec<Segment> {
-    if mode == Mode::Detailed {
-        return Vec::new();
-    }
-    // Raw foldable runs, split where the edit flag flips and interrupted
-    // by delegations and failures.
-    let mut runs: Vec<Segment> = Vec::new();
-    let mut index = 0usize;
-    while index < children.len() {
-        if !is_foldable(&children[index]) || is_delegate(&children[index]) {
-            index += 1;
-            continue;
-        }
-        let edit = ToolCategory::from(children[index].kind) == ToolCategory::Edit;
-        let start = index;
-        while index < children.len()
-            && is_foldable(&children[index])
-            && !is_delegate(&children[index])
-            && (ToolCategory::from(children[index].kind) == ToolCategory::Edit) == edit
-        {
-            index += 1;
-        }
-        runs.push(Segment {
-            range: start..index,
-            edit,
-        });
-    }
-    let mut grouped: Vec<Segment> = Vec::new();
-    for run in runs {
-        if run.edit && run.range.end - run.range.start == 1 {
-            continue;
-        }
-        match grouped.last_mut() {
-            Some(previous) if previous.range.end == run.range.start => {
-                previous.range.end = run.range.end;
-            }
-            _ => grouped.push(run),
-        }
-    }
-    grouped
-}
-
-fn fold(children: &[ToolChild], mode: Mode) -> Vec<Node<'_>> {
-    let mut nodes = Vec::new();
-    if mode == Mode::Detailed {
-        for child in children {
-            nodes.push(Node::Tool(child));
-        }
-        return nodes;
-    }
-    let grouped = segments(children, Mode::Compact);
-    let mut segment = 0usize;
-    let mut index = 0usize;
-    while index < children.len() {
-        if let Some(group) = grouped
-            .get(segment)
-            .filter(|group| group.range.start == index)
-        {
-            nodes.push(Node::Group(children[group.range.clone()].iter().collect()));
-            index = group.range.end;
-            segment += 1;
-            continue;
-        }
-        let child = &children[index];
-        if is_delegate(child) {
-            let start = index;
-            while index < children.len() && is_delegate(&children[index]) {
-                index += 1;
-            }
-            let run = &children[start..index];
-            if run.len() == 1 {
-                nodes.push(Node::Tool(&run[0]));
-            } else {
-                nodes.push(Node::Agents(run.iter().collect()));
-            }
-            continue;
-        }
-        nodes.push(Node::Tool(child));
-        index += 1;
-    }
-    // No merge pass follows: `segments` already merges neighbouring
-    // runs, and `fold` emits a Tool or Agents node for everything
-    // between segments, so two Group nodes can never be adjacent here.
-    nodes
-}
-
-/// `isFoldable`: failed calls and delegations are never folded away.
-fn is_foldable(child: &ToolChild) -> bool {
-    child.status != ItemStatus::Failed && ToolCategory::from(child.kind) != ToolCategory::Delegate
 }
 
 fn phrases(children: &[&ToolChild], running: bool) -> Vec<Phrase> {
@@ -722,7 +610,7 @@ pub(super) fn displayed_child_page<'a>(
 
 /// Default page when the user has not paged explicitly: the first page
 /// holding a running call, else page 0. There is no failure branch:
-/// `is_foldable` excludes `Failed` children from a fold segment and
+/// the row builder excludes `Failed` children from a folded group and
 /// `fold` emits them as standalone tool rows, so a failure is visible
 /// on every page and never needs paging priority inside a group.
 fn default_child_page<'a>(
@@ -1494,6 +1382,7 @@ pub(super) fn shell(
 
 #[cfg(test)]
 mod tests {
+    use presentation::RowNode;
     use projection::ItemStatus;
     use projection::ToolChild;
     use projection::TranscriptItemId;
@@ -1503,7 +1392,6 @@ mod tests {
     use margarita_ui::theme;
 
     use super::dot_style;
-    use super::fold;
     use super::pair_word_ranges;
     use super::preview;
     use super::settled_dot;
@@ -1512,7 +1400,6 @@ mod tests {
     use super::title_spans;
     use super::LiveSlot;
     use super::Mode;
-    use super::Node;
 
     #[test]
     fn timed_out_and_unknown_are_settled_and_never_pulse() {
@@ -1549,12 +1436,13 @@ mod tests {
             call("d", "edit"),
             call("e", "bash"),
         ];
-        let nodes = fold(&calls, Mode::Compact);
+        let nodes = presentation::row_nodes(&calls, false);
         assert_eq!(nodes.len(), 1, "mergeAdjacentGroups leaves one group");
-        let Node::Group(group) = &nodes[0] else {
+        let RowNode::Group { range, .. } = &nodes[0] else {
             panic!("expected a group");
         };
-        let summary_text: String = super::summary_spans(group, false, 200)
+        let group: Vec<&ToolChild> = calls[range.clone()].iter().collect();
+        let summary_text: String = super::summary_spans(&group, false, 200)
             .iter()
             .map(|span| span.content.as_ref())
             .collect();
@@ -2012,7 +1900,7 @@ mod tests {
 
     #[test]
     fn nested_children_page_running_first_and_report_true_totals() {
-        // No failure branch exists to cover here: `is_foldable` excludes
+        // No failure branch exists to cover here: the row builder excludes
         // Failed children from a fold segment and `fold` paints them as
         // standalone rows (pinned at view level), so a group page only
         // prioritizes the running call.

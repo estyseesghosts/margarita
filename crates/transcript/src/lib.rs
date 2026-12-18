@@ -3412,7 +3412,7 @@ line two"
 
     #[test]
     fn failed_child_paints_standalone_on_every_group_page() {
-        // `is_foldable` keeps Failed children out of the folded group and
+        // the row builder keeps Failed children out of the folded group and
         // the fold splits the read run around it (21 reads before, 5
         // after), so the failure paints as its own row between the two
         // segments no matter which page of the first segment is shown.
