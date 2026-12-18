@@ -1415,6 +1415,7 @@ mod tests {
 
     fn call(id: &str, name: &str) -> ToolChild {
         ToolChild {
+            mcp_server: None,
             id: TranscriptItemId::from_encoded(id),
             name: name.to_owned(),
             kind: crate::test_support::tool_kind_for_name(name),

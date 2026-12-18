@@ -409,6 +409,7 @@ mod tests {
     fn child(id: &str, label: &str, status: ItemStatus) -> ToolChild {
         let name = label.split_whitespace().next().unwrap_or("tool").to_owned();
         ToolChild {
+            mcp_server: None,
             id: TranscriptItemId::from_encoded(id),
             kind: crate::test_support::tool_kind_for_name(&name),
             name,

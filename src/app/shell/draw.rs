@@ -2903,6 +2903,7 @@ mod tests {
             shell_id: None,
             model: None,
             children: vec![ToolChild {
+                mcp_server: None,
                 id: TranscriptItemId::from_encoded("child"),
                 name: name.to_owned(),
                 kind: match name {
