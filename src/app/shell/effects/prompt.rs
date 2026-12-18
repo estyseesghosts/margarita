@@ -9,6 +9,7 @@ use super::super::Completion;
 use super::super::NewModelSource;
 use super::super::Notice;
 use crate::service::ClientService;
+use client_core::ComposerContent;
 use runtime::CreateSessionOutcome;
 use runtime::SubmissionOutcome;
 
@@ -44,7 +45,7 @@ impl App {
                 let _ = service.coordinator_mut().settle_prompt(
                     *result,
                     self.conversation.session.as_ref(),
-                    false,
+                    ComposerContent::HasText,
                 );
                 if current {
                     self.notice = notice;

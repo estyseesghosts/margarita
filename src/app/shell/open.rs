@@ -11,6 +11,7 @@ use anyhow::Result;
 use client_core::draft_recovery;
 use client_core::draft_recovery::ComposerCapture;
 use client_core::draft_recovery::Recovery;
+use client_core::ComposerContent;
 use identity::SessionKey;
 
 use crate::app::activity::Activity;
@@ -221,7 +222,11 @@ pub(super) async fn complete_opened(
         stored,
         &captured,
         &now,
-        current.is_empty(),
+        if current.is_empty() {
+            ComposerContent::Empty
+        } else {
+            ComposerContent::HasText
+        },
         &awaiting,
         |sent| {
             items

@@ -397,6 +397,7 @@ mod tests {
     use std::time::Duration;
 
     use client_core::ComposerAction;
+    use client_core::ComposerContent;
     use client_core::PromptSettlement;
     use client_core::ServerLocality;
     use fake_opencode::server::FakeConfig;
@@ -843,9 +844,11 @@ mod tests {
             "fake server should acknowledge prompt admission: {outcome:?}"
         );
         assert!(matches!(
-            service
-                .coordinator_mut()
-                .settle_prompt(outcome, Some(&second_session), true),
+            service.coordinator_mut().settle_prompt(
+                outcome,
+                Some(&second_session),
+                ComposerContent::Empty
+            ),
             PromptSettlement::Finished(_)
         ));
         let admitted =
@@ -1218,9 +1221,11 @@ mod tests {
             "the fake daemon should acknowledge prompt admission: {outcome:?}"
         );
         assert!(matches!(
-            service
-                .coordinator_mut()
-                .settle_prompt(outcome, Some(&session), true),
+            service.coordinator_mut().settle_prompt(
+                outcome,
+                Some(&session),
+                ComposerContent::Empty
+            ),
             PromptSettlement::Finished(_)
         ));
         let echo = format!("echo: {prompt_text}");
@@ -1326,7 +1331,7 @@ mod tests {
         // A question pushed live becomes a one-field form; a free-text
         // answer goes back as the daemon's __text choice.
         let question = question_prompt();
-        daemon.set_prompt(AMARETTO_SID, question.clone());
+        daemon.set_prompt(AMARETTO_SID, &question);
         let pending_form =
             wait_for_amaretto_snapshot(&service, server, "the live question form", |snapshot| {
                 snapshot

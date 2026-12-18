@@ -72,6 +72,7 @@ mod tests {
     use client_core::draft_recovery::DraftOrigin;
     use client_core::draft_recovery::Recovery;
     use client_core::draft_recovery::StoredComposer;
+    use client_core::ComposerContent;
     use identity::ServerId;
     use identity::SessionId;
     use identity::SessionKey;
@@ -129,7 +130,10 @@ mod tests {
             draft: Some(draft_record("unsent", 5)),
             submissions: vec![],
         };
-        let recovery = decide_recovery(stored, &captured, &now, true, &[], |_| false);
+        let recovery =
+            decide_recovery(stored, &captured, &now, ComposerContent::Empty, &[], |_| {
+                false
+            });
         match recovery {
             Recovery::Restore(record) => {
                 assert_eq!(record.text, "unsent");
@@ -142,7 +146,14 @@ mod tests {
             draft: None,
             submissions: vec![submission_record("sent once", 7, 9)],
         };
-        let review = decide_recovery(orphan.clone(), &captured, &now, true, &[], |_| false);
+        let review = decide_recovery(
+            orphan.clone(),
+            &captured,
+            &now,
+            ComposerContent::Empty,
+            &[],
+            |_| false,
+        );
         match review {
             Recovery::RequiresReview(record) => {
                 assert_eq!(record.text, "sent once");
@@ -152,12 +163,26 @@ mod tests {
                 panic!("an unconfirmed send must come back for review, not be resent: {other:?}")
             }
         }
-        let confirmed = decide_recovery(orphan.clone(), &captured, &now, true, &[], |_| true);
+        let confirmed = decide_recovery(
+            orphan.clone(),
+            &captured,
+            &now,
+            ComposerContent::Empty,
+            &[],
+            |_| true,
+        );
         assert!(
             matches!(confirmed, Recovery::AlreadyConfirmed(_)),
             "a send already in the transcript must be settled, not restored"
         );
-        let awaiting = decide_recovery(orphan, &captured, &now, true, &[7], |_| false);
+        let awaiting = decide_recovery(
+            orphan,
+            &captured,
+            &now,
+            ComposerContent::Empty,
+            &[7],
+            |_| false,
+        );
         assert_eq!(
             awaiting,
             Recovery::Nothing,
@@ -176,7 +201,14 @@ mod tests {
             draft: Some(draft_record("unsent", 5)),
             submissions: vec![],
         };
-        let recovery = decide_recovery(stored, &captured, &now, false, &[], |_| false);
+        let recovery = decide_recovery(
+            stored,
+            &captured,
+            &now,
+            ComposerContent::HasText,
+            &[],
+            |_| false,
+        );
         assert_eq!(
             recovery,
             Recovery::KeepCurrent,

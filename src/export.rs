@@ -8,6 +8,7 @@ use std::path::PathBuf;
 use anyhow::Context;
 use anyhow::Result;
 use identity::OperationTarget;
+use runtime::export::ReasoningInclusion;
 use runtime::ExportOutcome;
 use runtime::ServerHandle;
 use tempfile::NamedTempFile;
@@ -66,7 +67,12 @@ pub async fn export(
         .with_context(|| format!("create staging file in {}", parent.display()))?;
     let outcome = match tokio::time::timeout(
         EXPORT_TIMEOUT,
-        handle.export_session(target, core_destination.clone(), format, false),
+        handle.export_session(
+            target,
+            core_destination.clone(),
+            format,
+            ReasoningInclusion::Omit,
+        ),
     )
     .await
     {

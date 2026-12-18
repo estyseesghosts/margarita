@@ -12,6 +12,7 @@ use super::BackgroundNotice;
 use super::NoticeOutcome;
 use super::TranscriptView;
 use super::BACKGROUND_HINT_AFTER;
+use presentation::CallDetail;
 use presentation::ListPlan;
 use presentation::PresentationKind;
 use presentation::PresentationRow;
@@ -91,7 +92,9 @@ impl TranscriptView {
         for view in shell_outputs {
             self.shell_sizes.insert(view.shell_id.clone(), view.size);
         }
-        let plan = self.state.apply(active, detailed, shell_outputs);
+        let plan = self
+            .state
+            .apply(active, call_detail(detailed), shell_outputs);
         self.prune_running_seen();
         self.items = active.map_or_else(TranscriptRows::new, |conversation| {
             conversation.items.clone()
@@ -125,7 +128,7 @@ impl TranscriptView {
     /// Clears reading state when the application navigates to another session.
     pub fn reset(&mut self) {
         let detailed = self.detailed;
-        let _ = self.state.apply(None, detailed, &[]);
+        let _ = self.state.apply(None, call_detail(detailed), &[]);
         self.items = TranscriptRows::new();
         self.message_total = 0;
         self.snapshot_rev = self.snapshot_rev.wrapping_add(1);
@@ -316,6 +319,16 @@ pub(super) fn background_notice(item: &TranscriptItem) -> Option<BackgroundNotic
         name: Some(result.agent.as_str()).filter(|agent| !agent.is_empty()),
         outcome,
     })
+}
+
+/// Maps Margarita's detailed-view flag onto the presentation layer's call
+/// detail: the detailed view paints every call on its own row.
+const fn call_detail(detailed: bool) -> CallDetail {
+    if detailed {
+        CallDetail::Itemized
+    } else {
+        CallDetail::Grouped
+    }
 }
 
 /// Protocol scaffolding that the detailed view would otherwise dump verbatim.

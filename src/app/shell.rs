@@ -70,6 +70,7 @@ use identity::MessageId;
 use identity::ServerId;
 use identity::SessionId;
 use identity::SessionKey;
+use runtime::supervisor::ChildWatching;
 use runtime::CommandOutcome;
 use runtime::CreateSessionOutcome;
 use runtime::DiffOutcome;
@@ -1828,7 +1829,7 @@ impl App {
                 .cloned()
             {
                 Some(handle) => handle
-                    .watch_children(old_root.clone(), false)
+                    .watch_children(old_root.clone(), ChildWatching::Unwatch)
                     .await
                     .map_err(|error| error.to_string()),
                 // No attached handle: nothing is watching server-side.
@@ -1856,7 +1857,7 @@ impl App {
             }
             let result = match service.coordinator().servers().handle(server).cloned() {
                 Some(handle) => handle
-                    .watch_children(root.clone(), true)
+                    .watch_children(root.clone(), ChildWatching::Watch)
                     .await
                     .map_err(|error| error.to_string()),
                 None => Err("no attached server handle".to_owned()),

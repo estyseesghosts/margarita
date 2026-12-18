@@ -7,7 +7,9 @@ use anyhow::Result;
 use client_core::ComposerIntent;
 use client_core::LocalInvocation;
 use client_core::OperationOutcome;
+use client_core::SessionActivity;
 use client_core::SessionMutation;
+use client_core::SteerOverride;
 use client_core::{CommandCatalog, IntentContext};
 use harness_api::ModelRef;
 use harness_api::PromptDraft;
@@ -178,7 +180,17 @@ impl App {
                     && summary.activity.is_working()
             })
         });
-        client_core::resolve_composer_action(busy, steer)
+        let activity = if busy {
+            SessionActivity::Busy
+        } else {
+            SessionActivity::Idle
+        };
+        let steer_override = if steer {
+            SteerOverride::Requested
+        } else {
+            SteerOverride::Absent
+        };
+        client_core::resolve_composer_action(activity, steer_override)
     }
 
     pub(super) async fn submit(

@@ -1382,6 +1382,7 @@ pub(super) fn shell(
 
 #[cfg(test)]
 mod tests {
+    use presentation::CallDetail;
     use presentation::RowNode;
     use projection::ItemStatus;
     use projection::ToolChild;
@@ -1438,7 +1439,7 @@ mod tests {
             call("d", "edit"),
             call("e", "bash"),
         ];
-        let nodes = presentation::row_nodes(&calls, false);
+        let nodes = presentation::row_nodes(&calls, CallDetail::Grouped);
         assert_eq!(nodes.len(), 1, "mergeAdjacentGroups leaves one group");
         let RowNode::Group { range, .. } = &nodes[0] else {
             panic!("expected a group");
