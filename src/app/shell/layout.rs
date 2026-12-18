@@ -48,6 +48,25 @@ pub(super) struct ScreenAreas {
     pub overlay: Rect,
 }
 
+/// Desired agent-list rows for `count` computed rows at a frame
+/// height (0 when hidden). Pure count arithmetic over the rows
+/// computed once per frame in `render`; it never recomputes them.
+pub(super) fn agent_rows_wanted(count: usize, height: u16) -> u16 {
+    if count == 0 {
+        return 0;
+    }
+    let capped = u16::try_from(count)
+        .unwrap_or(u16::MAX)
+        .min((height / 4).max(1))
+        .min(7);
+    // Keep transcript>=2, composer>=3, footer 1: shrink like layout shrink order.
+    let mut agents = capped;
+    while agents > 0 && height < 2 + 1 + 3 + 1 + agents {
+        agents -= 1;
+    }
+    agents
+}
+
 fn rect(x: u16, y: u16, width: u16, height: u16) -> Rect {
     Rect::new(x, y, width, height)
 }

@@ -16,6 +16,7 @@ use runtime::SessionActivity;
 use unicode_width::UnicodeWidthStr;
 
 use super::conversation::Conversation;
+use super::layout::agent_rows_wanted;
 use super::App;
 use super::PermissionScreen;
 use super::Route;
@@ -40,25 +41,6 @@ pub(super) enum AgentRowData {
         tokens_output: f64,
     },
     Overflow(usize),
-}
-
-/// Desired agent-list rows for `count` computed rows at a frame
-/// height (0 when hidden). Pure count arithmetic over the rows
-/// computed once per frame in `render`; it never recomputes them.
-fn agent_rows_wanted(count: usize, height: u16) -> u16 {
-    if count == 0 {
-        return 0;
-    }
-    let capped = u16::try_from(count)
-        .unwrap_or(u16::MAX)
-        .min((height / 4).max(1))
-        .min(7);
-    // Keep transcript>=2, composer>=3, footer 1: shrink like layout shrink order.
-    let mut agents = capped;
-    while agents > 0 && height < 2 + 1 + 3 + 1 + agents {
-        agents -= 1;
-    }
-    agents
 }
 
 /// Which route the base paint in `render` belongs to. Named
