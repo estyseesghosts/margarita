@@ -121,34 +121,34 @@ fn painted(app: &mut App) -> String {
         .join("\n")
 }
 
-fn cell_fg_after(app: &mut App, needle: &str) -> Option<ratatui::style::Color> {
-    let mut terminal = Terminal::new(TestBackend::new(100, 30)).expect("test backend");
-    terminal
-        .draw(|frame| app.render(frame))
-        .expect("draw conversation");
-    let buffer = terminal.backend().buffer();
-    for row in 0..buffer.area.height {
-        let text: String = (0..buffer.area.width)
-            .filter_map(|column| buffer.cell((column, row)))
-            .map(|cell| cell.symbol().to_owned())
-            .collect();
-        if let Some(start) = text.find(needle) {
-            let column = u16::try_from(
-                text[..start]
-                    .chars()
-                    .map(|c| unicode_width::UnicodeWidthChar::width(c).unwrap_or(0))
-                    .sum::<usize>(),
-            )
-            .ok()?;
-            return buffer.cell((column, row)).map(|cell| cell.fg);
+async fn wait_until_painted<F>(
+    app: &mut App,
+    service: &mut ClientService,
+    server: ServerId,
+    updates: &mut tokio::sync::broadcast::Receiver<std::sync::Arc<runtime::ServerSnapshot>>,
+    what: &str,
+    found: F,
+) -> String
+where
+    F: Fn(&str) -> bool,
+{
+    let outcome = tokio::time::timeout(WAIT, async {
+        loop {
+            app.refresh(service, server).await;
+            let shown = painted(app);
+            if found(&shown) {
+                break shown;
+            }
+            updates.recv().await.expect("next Amaretto snapshot");
         }
-    }
-    None
+    })
+    .await;
+    outcome.unwrap_or_else(|_| panic!("timed out waiting for {what}; painted: {}", painted(app)))
 }
 
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn streamed_text_tool_tail_and_tasks_paint_then_clear_at_turn_end() {
+async fn streamed_amaretto_content_lands_in_the_transcript() {
     let directory = tempfile::tempdir().expect("temporary Amaretto directory");
     let mut meta = fake_amaretto::session_meta(SESSION_ID);
     meta.cwd = directory
@@ -182,6 +182,8 @@ async fn streamed_text_tool_tail_and_tasks_paint_then_clear_at_turn_end() {
     )
     .await;
 
+    // Streamed deltas are transcript content keyed by the stream's message
+    // id. The tool input carries its call id; text and thinking do not.
     daemon.broadcast_live(
         SESSION_ID,
         &LiveFrame::StreamStart {
@@ -195,6 +197,7 @@ async fn streamed_text_tool_tail_and_tasks_paint_then_clear_at_turn_end() {
             block_type: "thinking".to_owned(),
             text: "thi".to_owned(),
             tool_name: None,
+            tool_call_id: None,
         },
     );
     daemon.broadcast_live(
@@ -204,6 +207,7 @@ async fn streamed_text_tool_tail_and_tasks_paint_then_clear_at_turn_end() {
             block_type: "text".to_owned(),
             text: "hel".to_owned(),
             tool_name: None,
+            tool_call_id: None,
         },
     );
     daemon.broadcast_live(
@@ -213,6 +217,7 @@ async fn streamed_text_tool_tail_and_tasks_paint_then_clear_at_turn_end() {
             block_type: "text".to_owned(),
             text: "lo".to_owned(),
             tool_name: None,
+            tool_call_id: None,
         },
     );
     daemon.broadcast_live(
@@ -220,15 +225,9 @@ async fn streamed_text_tool_tail_and_tasks_paint_then_clear_at_turn_end() {
         &LiveFrame::StreamDelta {
             block_index: 2,
             block_type: "tool_use".to_owned(),
-            text: "{\"path\": ".to_owned(),
-            tool_name: Some("read_file".to_owned()),
-        },
-    );
-    daemon.broadcast_live(
-        SESSION_ID,
-        &LiveFrame::ToolOutput {
-            tool_call_id: "call_1".to_owned(),
-            data: "compiling margarita".to_owned(),
+            text: "{\"command\": \"cargo test\"}".to_owned(),
+            tool_name: Some("shell".to_owned()),
+            tool_call_id: Some("call_1".to_owned()),
         },
     );
     daemon.broadcast_live(
@@ -244,85 +243,132 @@ async fn streamed_text_tool_tail_and_tasks_paint_then_clear_at_turn_end() {
             text: Some("reading files".to_owned()),
         },
     );
+    // Wait on the asserted state: the streamed answer is one transcript row,
+    // and the activity and task lines are on the live snapshot.
     wait_until(
         &mut app,
         &mut service,
         server,
         &mut updates,
-        "the streamed blocks to fold",
+        "the streamed answer to land in the transcript and the live lines to appear",
         |s| {
-            s.live.as_ref().is_some_and(|live| {
-                live.blocks.iter().any(|b| b.text == "hello")
-                    && live
-                        .blocks
-                        .iter()
-                        .any(|b| b.tool_name.as_deref() == Some("read_file"))
-                    && live.tool_tails.iter().any(|t| t.tail.contains("compiling"))
+            s.active.as_ref().is_some_and(|a| {
+                a.items
+                    .iter()
+                    .filter(|item| item.body.contains("hello"))
+                    .count()
+                    == 1
+            }) && s.live.as_ref().is_some_and(|live| {
+                live.activity.as_deref() == Some("reading files")
                     && live
                         .task_activities
                         .iter()
                         .any(|t| t.text == "running tests")
-                    && live.activity.as_deref() == Some("reading files")
+            })
+        },
+    )
+    .await;
+    let shown = painted(&mut app);
+    assert_eq!(
+        shown.matches("hello").count(),
+        1,
+        "streamed text paints once before commit: {shown}"
+    );
+
+    // The commit replaces the streamed parts in place by message id, so the
+    // answer stays once and the tool call appears as a committed row.
+    daemon
+        .append_event(
+            SESSION_ID,
+            "assistant-message",
+            serde_json::json!({
+                "provider": "fake",
+                "model": "test-model",
+                "message_id": "m-1",
+                "content": [
+                    {
+                        "type": "reasoning",
+                        "text": "thi",
+                        "opaque": {"provider": "fake", "data": {}}
+                    },
+                    {"type": "text", "text": "hello"},
+                    {
+                        "type": "tool_call",
+                        "id": "call_1",
+                        "name": "shell",
+                        "input": {"command": "cargo test"}
+                    }
+                ],
+                "stop_reason": "tool_use",
+                "usage": {},
+                "interrupted": false
+            }),
+        )
+        .expect("the fake session exists");
+    daemon
+        .append_event(
+            SESSION_ID,
+            "tool-started",
+            serde_json::json!({
+                "tool_call_id": "call_1",
+                "name": "shell",
+                "ui": {"title": "Shell", "summary": "cargo test"}
+            }),
+        )
+        .expect("the fake session exists");
+    let committed = wait_until_painted(
+        &mut app,
+        &mut service,
+        server,
+        &mut updates,
+        "the committed tool row to paint",
+        |shown| shown.contains("cargo test"),
+    )
+    .await;
+    assert_eq!(
+        committed.matches("hello").count(),
+        1,
+        "commit keeps the answer once: {committed}"
+    );
+
+    // Running output lands on the committed tool once both the commit and
+    // tool-started have been applied.
+    daemon.broadcast_live(
+        SESSION_ID,
+        &LiveFrame::ToolOutput {
+            tool_call_id: "call_1".to_owned(),
+            data: "compiling margarita".to_owned(),
+        },
+    );
+    // Painting running shell output inline is Phase 3 (H1). This asserts the
+    // published transcript row carries the typed output.
+    wait_until(
+        &mut app,
+        &mut service,
+        server,
+        &mut updates,
+        "the tool output to land on the committed tool",
+        |s| {
+            s.active.as_ref().is_some_and(|a| {
+                a.items.iter().any(|item| {
+                    item.children
+                        .iter()
+                        .any(|child| child.body.contains("compiling margarita"))
+                })
             })
         },
     )
     .await;
 
-    let live = app
-        .conversation
-        .snapshot
-        .as_ref()
-        .and_then(|s| s.live.clone())
-        .expect("live state");
-    let answer = live
-        .blocks
-        .iter()
-        .find(|b| b.kind == runtime::LiveBlockKind::Text(harness_api::TextKind::Answer))
-        .expect("answer block");
-    assert_eq!(answer.text, "hello", "deltas accumulate in arrival order");
-    let committed: Vec<String> = app
-        .conversation
-        .snapshot
-        .as_ref()
-        .and_then(|s| s.active.as_ref())
-        .map(|a| a.items.iter().map(|item| item.body.clone()).collect())
-        .unwrap_or_default();
-    assert!(
-        !committed.iter().any(|body| body.contains("hello")),
-        "streamed text is never a transcript row: {committed:?}"
-    );
-
-    let shown = painted(&mut app);
-    assert!(shown.contains("hello"), "streamed answer paints: {shown}");
-    assert!(shown.contains("thi"), "streamed reasoning paints: {shown}");
-    assert!(
-        shown.contains("read_file"),
-        "tool input names its tool: {shown}"
-    );
-    assert!(
-        shown.contains("compiling margarita"),
-        "tool tail paints: {shown}"
-    );
-    assert!(shown.contains("running tests"), "task line paints: {shown}");
-    assert!(
-        shown.contains("reading files"),
-        "activity line paints: {shown}"
-    );
-    assert_eq!(
-        cell_fg_after(&mut app, "hello"),
-        Some(margarita_ui::theme::TEXT),
-        "answer paints in body text"
-    );
-    assert_eq!(
-        cell_fg_after(&mut app, "thi"),
-        Some(margarita_ui::theme::DIM),
-        "reasoning paints dim, unlike the answer"
-    );
-
-    daemon.broadcast_event(
-        SESSION_ID,
-        &fake_amaretto::turn_ended_event(2, "t-1", "end_turn"),
-    );
+    // Turn end clears the live snapshot whole, and the transcript keeps the
+    // committed answer exactly once.
+    daemon
+        .append_event(
+            SESSION_ID,
+            "turn-ended",
+            serde_json::json!({"turn_id": "t-1", "reason": "end_turn"}),
+        )
+        .expect("the fake session exists");
     daemon.broadcast_state(SESSION_ID, state(TurnState::Idle));
     wait_until(
         &mut app,
@@ -335,12 +381,17 @@ async fn streamed_text_tool_tail_and_tasks_paint_then_clear_at_turn_end() {
     .await;
     let cleared = painted(&mut app);
     assert!(
-        !cleared.contains("hello"),
-        "turn end clears the streamed answer: {cleared}"
+        !cleared.contains("reading files"),
+        "turn end clears the activity line: {cleared}"
     );
     assert!(
-        !cleared.contains("compiling margarita"),
-        "turn end clears tool tails: {cleared}"
+        !cleared.contains("running tests"),
+        "turn end clears the task line: {cleared}"
+    );
+    assert_eq!(
+        cleared.matches("hello").count(),
+        1,
+        "the answer survives turn end exactly once: {cleared}"
     );
     service.shutdown().await.expect("shut down the fake client");
 }
