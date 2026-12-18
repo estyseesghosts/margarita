@@ -494,6 +494,30 @@ mod tests {
     }
 
     #[test]
+    fn one_delegate_tree_with_a_failed_launch_reads_as_one_agent_block() {
+        let key = session("ses_a");
+        let mut view = TranscriptView::new();
+        let launch = |id: &str, status: ItemStatus| {
+            let mut launch = child(id, &format!("Delegate {id}"), status);
+            launch.name = "task".to_owned();
+            launch.kind = harness_api::ToolKind::Delegate;
+            launch
+        };
+        let tree = group_item(
+            "tree",
+            vec![
+                launch("a", ItemStatus::Completed),
+                launch("b", ItemStatus::Failed),
+                launch("c", ItemStatus::Completed),
+            ],
+        );
+        let full = conversation_items(key, vec![tree]);
+        view.apply(Some(&full), false, &[]);
+        let text = rendered(&view.row_lines(0, 80));
+        assert!(text.contains("3 agents finished · 1 failed"), "{text}");
+    }
+
+    #[test]
     fn a_three_file_edit_renders_three_cards_in_report_order() {
         let key = session("ses_a");
         let mut view = TranscriptView::new();
