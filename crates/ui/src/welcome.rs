@@ -129,7 +129,7 @@ pub fn lines(facts: &Facts<'_>, width: usize) -> Vec<Line<'static>> {
             out.push(Line::from(vec![
                 Span::styled(
                     format!("{cat:<CAT_WIDTH$}  "),
-                    Style::default().fg(theme::ACCENT),
+                    Style::default().fg(theme::accent()),
                 ),
                 text,
             ]));

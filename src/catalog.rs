@@ -617,7 +617,7 @@ impl CatalogPicker {
         let query = safe_text(self.query.text());
         let query_line = if query.is_empty() {
             Line::from(vec![
-                Span::styled("❯ ", Style::default().fg(margarita_ui::theme::ACCENT)),
+                Span::styled("❯ ", Style::default().fg(margarita_ui::theme::accent())),
                 Span::styled(
                     "type to filter",
                     Style::default().fg(margarita_ui::theme::DIM),
@@ -625,7 +625,7 @@ impl CatalogPicker {
             ])
         } else {
             Line::from(vec![
-                Span::styled("❯ ", Style::default().fg(margarita_ui::theme::ACCENT)),
+                Span::styled("❯ ", Style::default().fg(margarita_ui::theme::accent())),
                 Span::raw(query),
             ])
         };

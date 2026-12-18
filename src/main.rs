@@ -4,6 +4,7 @@ mod changes;
 mod cli;
 mod clipboard;
 mod completion;
+mod config;
 mod draft_store;
 mod editor;
 mod export;
@@ -167,6 +168,11 @@ async fn main() -> Result<()> {
     };
 
     let mut startup_notice = None;
+    // The config file heals itself; what it reports goes to the startup notice.
+    let loaded =
+        config::config_file().map_or_else(config::Loaded::defaults, |path| config::load(&path));
+    margarita_ui::theme::set_accent(loaded.accent);
+    let config_notice = (!loaded.notices.is_empty()).then(|| loaded.notices.join(" "));
     let selection = if launch.uses_saved_profiles() {
         // Resolving probes Amaretto sockets with blocking I/O; run it on
         // a blocking thread so a dead socket cannot park a Tokio worker
@@ -311,7 +317,7 @@ async fn main() -> Result<()> {
             model,
             prompt,
             overview,
-            notice: startup_notice,
+            notice: startup_notice.or(config_notice),
         };
         match launch_mode {
             cli::Mode::Interactive => {

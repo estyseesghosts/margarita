@@ -14,8 +14,8 @@ pub const SUBTLE: Color = Color::Rgb(0x59, 0x59, 0x59);
 /// Text on a light selection background.
 #[allow(dead_code)] // spec role; C3 restyles consume it
 pub const INVERSE_TEXT: Color = Color::Rgb(0x00, 0x00, 0x00);
-/// Throbber glyph and verb, focus marker.
-pub const ACCENT: Color = Color::Rgb(0xe8, 0xa2, 0x5a);
+/// The default accent: throbber glyph and verb, focus marker, welcome cat.
+pub const DEFAULT_ACCENT: Color = Color::Rgb(0xe4, 0x67, 0x7e);
 /// Throbber shimmer peak.
 pub const ACCENT_LIGHT: Color = Color::Rgb(0xff, 0xd3, 0xa8);
 /// Selected row text, matched text, links.
@@ -62,6 +62,35 @@ pub const DIFF_ADDED_MARK: Color = Color::Rgb(0x56, 0xb6, 0xc2);
 pub const DIFF_REMOVED_MARK: Color = Color::Rgb(0xf0, 0x7a, 0xa8);
 /// Fenced code text.
 pub const CODE: Color = Color::Rgb(0xff, 0xd3, 0xa8);
+
+static ACCENT: std::sync::OnceLock<Color> = std::sync::OnceLock::new();
+
+/// The accent colour for this process: the configured one once [`set_accent`]
+/// has run, otherwise [`DEFAULT_ACCENT`].
+#[must_use]
+pub fn accent() -> Color {
+    ACCENT.get().copied().unwrap_or(DEFAULT_ACCENT)
+}
+
+/// Sets the accent for this process. Only the first call takes effect.
+pub fn set_accent(color: Color) {
+    let _ = ACCENT.set(color);
+}
+
+/// Parses an accent written as `#RRGGBB` (either letter case).
+#[must_use]
+pub fn parse_accent(text: &str) -> Option<Color> {
+    let digits = text.strip_prefix('#')?;
+    if digits.len() != 6 || !digits.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    let value = u32::from_str_radix(digits, 16).ok()?;
+    Some(Color::Rgb(
+        (value >> 16) as u8,
+        (value >> 8) as u8,
+        value as u8,
+    ))
+}
 
 /// RGB components of a role colour, for the throbber shimmer blend.
 pub const fn components(color: Color) -> Option<(u8, u8, u8)> {
@@ -300,5 +329,38 @@ mod tests {
             ColorMode::Indexed256,
             "the opt-in alone is not a truecolour hint"
         );
+    }
+}
+
+#[cfg(test)]
+mod accent_tests {
+    use super::{accent, parse_accent, DEFAULT_ACCENT};
+    use ratatui::style::Color;
+
+    #[test]
+    fn default_accent_is_e4677e() {
+        assert_eq!(DEFAULT_ACCENT, Color::Rgb(0xe4, 0x67, 0x7e));
+        assert_eq!(accent(), DEFAULT_ACCENT, "unconfigured process");
+    }
+
+    #[test]
+    fn configured_accent_parses() {
+        assert_eq!(parse_accent("#00FF7f"), Some(Color::Rgb(0x00, 0xff, 0x7f)));
+        assert_eq!(parse_accent("#e4677e"), Some(DEFAULT_ACCENT));
+    }
+
+    #[test]
+    fn invalid_accent_is_rejected() {
+        for bad in [
+            "E4677E",
+            "#E4677",
+            "#E4677EFF",
+            "#GG0000",
+            "orange",
+            "",
+            "#e4677e;",
+        ] {
+            assert_eq!(parse_accent(bad), None, "{bad:?}");
+        }
     }
 }

@@ -11,7 +11,6 @@ use super::LayoutLine;
 use super::LiveSlot;
 use super::PaintedLine;
 use super::TranscriptView;
-use super::ACCENT;
 use super::ACCENT_LIGHT;
 use crate::blocks;
 use projection::ItemStatus;
@@ -197,7 +196,7 @@ impl TranscriptView {
         let width_limit = usize::from(area.width);
         let rect = Rect::new(area.x, y, area.width, 1);
         if focused {
-            let accent = Style::default().fg(margarita_ui::theme::ACCENT);
+            let accent = Style::default().fg(margarita_ui::theme::accent());
             let mut spans: Vec<Span<'static>> = painted_spans
                 .iter()
                 .map(|span| {
@@ -348,7 +347,7 @@ pub(super) fn blend(from: Color, to: Color, weight: u64) -> Color {
 }
 
 pub(super) fn blend_accent(weight: u64) -> Color {
-    blend(ACCENT, ACCENT_LIGHT, weight)
+    blend(margarita_ui::theme::accent(), ACCENT_LIGHT, weight)
 }
 
 /// The status dot's colour at paint. Settled statuses are fixed. A pulsing

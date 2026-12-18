@@ -112,6 +112,20 @@ under `%LOCALAPPDATA%\margarita` on Windows or under
 `${XDG_STATE_HOME:-$HOME/.local/state}/margarita` on other platforms.
 `MARGARITA_STATE_DIR` overrides that path. Drafts are keyed by connection endpoint
 and session ID. Set `MARGARITA_REDUCED_MOTION=1` for a static activity marker.
+Settings live in `config.json` in `$XDG_CONFIG_HOME/margarita`, or
+`~/.config/margarita` when that variable is unset or relative. That is the
+sibling of amaretto's `config.json` in its own directory, and the file is
+created with defaults on first run. The only key so far is `accent`, a
+`#RRGGBB` colour (default `#E4677E`) for the throbber, focus marker and
+welcome cat. Margarita heals the file rather than refusing to start: a missing
+key is filled with its default, an invalid value is replaced with the default,
+and keys it does not know are kept. Unparseable JSON is moved to
+`config.json.bak-<unix milliseconds>` beside it, and a fresh default file is
+written. Each healed problem is shown as a notice at startup. After loading,
+the file is rewritten pretty-printed (sorted keys, two-space indent, trailing
+newline) only when its bytes differ from that form. The rewrite goes through a
+temporary file and a rename, and the file is kept private (0600, directory
+0700 on Unix).
 Diagnostics go to `margarita.log` in the same directory (capped at 1 MB with
 one rotated generation); it records panics, failed background operations and
 why the event loop ended — never prompt or draft text.

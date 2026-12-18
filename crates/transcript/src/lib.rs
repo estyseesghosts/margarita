@@ -122,9 +122,8 @@ enum Hit {
 const BACKGROUND_HINT_AFTER: Duration = Duration::from_secs(2);
 /// Reference compact budget caps a nested-child page at ten calls.
 const CHILD_PAGE_SIZE: usize = 10;
-/// Reference accent pair used by the throbber's per-grapheme shimmer.
-const ACCENT: Color = margarita_ui::theme::ACCENT;
-/// `accentLight` in the reference theme: the shine's peak.
+/// `accentLight` in the reference theme: the shine's peak, paired with the
+/// configured accent for the throbber's per-grapheme shimmer.
 const ACCENT_LIGHT: Color = margarita_ui::theme::ACCENT_LIGHT;
 
 /// Stable prefix of a streaming assistant message, reused across deltas
