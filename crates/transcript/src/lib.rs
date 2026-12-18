@@ -345,7 +345,7 @@ mod tests {
             shell_id: None,
             model: None,
             children: Vec::new(),
-            diff: None,
+            diffs: Vec::new(),
             created_ms: None,
             duration_ms: None,
             exit_code: None,
@@ -415,7 +415,7 @@ mod tests {
             label: label.to_owned(),
             status,
             body: String::new(),
-            diff: None,
+            diffs: Vec::new(),
             has_full_content: true,
             truncated: false,
         }
@@ -493,6 +493,48 @@ mod tests {
         lines
     }
 
+    #[test]
+    fn a_three_file_edit_renders_three_cards_in_report_order() {
+        let key = session("ses_a");
+        let mut view = TranscriptView::new();
+        let mut edit = child("edit-many", "Edit a.rs", ItemStatus::Completed);
+        edit.name = "edit".to_owned();
+        edit.diffs = ["a.rs", "b.rs", "c.rs"]
+            .into_iter()
+            .map(|path| DiffPreview {
+                path: Some(path.to_owned()),
+                lines: vec![DiffLine {
+                    kind: DiffLineKind::Add,
+                    text: format!("+{path}"),
+                    old_line: None,
+                    new_line: Some(1),
+                }],
+                additions: 1,
+                deletions: 0,
+                hidden: 0,
+                numbered: true,
+            })
+            .collect();
+        let group = group_item("group-many", vec![edit]);
+        let full = conversation_items(key, vec![group]);
+        view.apply(Some(&full), false, &[]);
+        let text = rendered(&view.row_lines(0, 80));
+        let titles: Vec<&str> = text
+            .lines()
+            .filter(|line| line.starts_with("● Update("))
+            .collect();
+        assert_eq!(
+            titles,
+            ["● Update(a.rs)", "● Update(b.rs)", "● Update(c.rs)"],
+            "{text}"
+        );
+        let added = text.find("+ b.rs").expect("second card paints its lines");
+        assert!(
+            added < text.find("+ c.rs").expect("third card paints"),
+            "{text}"
+        );
+    }
+
     fn rendered(lines: &[LayoutLine]) -> String {
         lines.iter().map(line_text).collect::<Vec<_>>().join("\n")
     }
@@ -503,7 +545,7 @@ mod tests {
         let mut view = TranscriptView::new();
         let mut edit = child("edit-a", "Edit a.rs", ItemStatus::Completed);
         edit.name = "edit".to_owned();
-        edit.diff = Some(DiffPreview {
+        edit.diffs = vec![DiffPreview {
             path: Some("a.rs".to_owned()),
             lines: (0..20)
                 .map(|index| DiffLine {
@@ -517,7 +559,7 @@ mod tests {
             deletions: 0,
             hidden: 0,
             numbered: false,
-        });
+        }];
         let mut failed = child("make", "Shell make", ItemStatus::Failed);
         failed.name = "bash".to_owned();
         failed.body = "error: no target".to_owned();
@@ -2585,7 +2627,7 @@ line two"
             for w in [40u16, 80, 120] {
                 let mut e = child("e0", "Edit src/a.rs", ItemStatus::Completed);
                 e.name = "edit".to_owned();
-                e.diff = Some(make_diff(numbered));
+                e.diffs = vec![make_diff(numbered)];
                 let conv = conversation_items(key.clone(), vec![group_item("g6", vec![e])]);
                 let mut v = TranscriptView::new();
                 v.apply(Some(&conv), true, &[]);

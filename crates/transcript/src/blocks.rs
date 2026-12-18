@@ -641,7 +641,7 @@ fn group_block(lines: &mut Vec<LayoutLine>, children: &[&ToolChild], context: &C
         // painted, but a body that would cross the budget is truncated and
         // the rest are omitted with a single notice below.
         let mut body: Vec<LayoutLine> = Vec::new();
-        tool_body(&mut body, child, context, true);
+        tool_body(&mut body, child, context, true, "   ");
         if body.is_empty() {
             continue;
         }
@@ -778,7 +778,7 @@ fn title_spans(child: &ToolChild, width: usize, prefix: &str) -> Vec<Span<'stati
     }
     let bullet = Span::styled(bullet_text, dot_style(child.status).0);
     // Edits with a diff keep the Write/Update title.
-    if let Some(diff) = &child.diff {
+    if let Some(diff) = child.diffs.first() {
         if ToolCategory::from(child.kind) == ToolCategory::Edit {
             let verb = if child.name == "write" {
                 "Write"
@@ -879,11 +879,17 @@ fn tool_block(lines: &mut Vec<LayoutLine>, child: &ToolChild, context: &Context<
     let open = context.mode == Mode::Detailed
         || context.tools.contains(&child.id)
         || child.status == ItemStatus::Failed;
-    tool_body(lines, child, context, open);
+    tool_body(lines, child, context, open, "");
 }
 
 /// The `ToolView` body: failure tail, edit diff, or opened output.
-fn tool_body(lines: &mut Vec<LayoutLine>, child: &ToolChild, context: &Context<'_>, open: bool) {
+fn tool_body(
+    lines: &mut Vec<LayoutLine>,
+    child: &ToolChild,
+    context: &Context<'_>,
+    open: bool,
+    prefix: &str,
+) {
     let user_expanded = context.tools.contains(&child.id);
     let output_rows = if user_expanded {
         EXPANDED_ROWS
@@ -905,12 +911,25 @@ fn tool_body(lines: &mut Vec<LayoutLine>, child: &ToolChild, context: &Context<'
                 context.mode,
             );
         }
-    } else if let Some(diff) = child
-        .diff
-        .as_ref()
-        .filter(|_| ToolCategory::from(child.kind) == ToolCategory::Edit)
-    {
-        diff_body(lines, child, diff, context);
+    } else if !child.diffs.is_empty() && ToolCategory::from(child.kind) == ToolCategory::Edit {
+        // One card per changed file. The row header already titles the
+        // first card; every later file gets its own title line first.
+        for (index, diff) in child.diffs.iter().enumerate() {
+            if index > 0 {
+                blank(lines);
+                let single = ToolChild {
+                    mcp_server: None,
+                    diffs: vec![diff.clone()],
+                    ..child.clone()
+                };
+                push_spans(
+                    lines,
+                    title_spans(&single, context.width, prefix),
+                    Some(Hit::Tool(child.id.clone())),
+                );
+            }
+            diff_body(lines, child, diff, context);
+        }
     } else if open && !child.body.trim().is_empty() {
         preview(
             lines,
@@ -1515,7 +1534,7 @@ mod tests {
             label: String::new(),
             status: ItemStatus::Completed,
             body: String::new(),
-            diff: None,
+            diffs: Vec::new(),
             has_full_content: false,
             truncated: false,
         }

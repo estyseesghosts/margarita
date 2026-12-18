@@ -596,7 +596,7 @@ mod tests {
             shell_id: None,
             model: None,
             children: Vec::new(),
-            diff: None,
+            diffs: Vec::new(),
             created_ms: None,
             duration_ms: None,
             exit_code: None,

@@ -1235,8 +1235,12 @@ impl App {
             .iter()
             .map(|r| safe_text(r))
             .collect();
-        for item in active.items.iter().rev() {
-            let Some(diff) = &item.diff else { continue };
+        for diff in active
+            .items
+            .iter()
+            .rev()
+            .flat_map(|item| item.diffs.iter().rev())
+        {
             // Exact path equality, or a whole-path suffix in either
             // direction (an absolute resource vs a relative diff path).
             // A pathless diff never matches: guessing would preview
@@ -2912,11 +2916,11 @@ mod tests {
                 label: String::new(),
                 status,
                 body: String::new(),
-                diff: None,
+                diffs: Vec::new(),
                 has_full_content: false,
                 truncated: false,
             }],
-            diff: None,
+            diffs: Vec::new(),
             created_ms: None,
             duration_ms: None,
             exit_code: None,
@@ -3915,7 +3919,7 @@ mod tests {
                 shell_id: None,
                 model: None,
                 children: Vec::new(),
-                diff: Some(projection::DiffPreview {
+                diffs: vec![projection::DiffPreview {
                     path: path.map(str::to_owned),
                     lines: vec![projection::DiffLine {
                         kind: projection::DiffLineKind::Add,
@@ -3927,7 +3931,7 @@ mod tests {
                     deletions: 0,
                     hidden: 0,
                     numbered: false,
-                }),
+                }],
                 created_ms: None,
                 duration_ms: None,
                 exit_code: None,

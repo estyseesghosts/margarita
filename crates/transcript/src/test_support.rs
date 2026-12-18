@@ -273,7 +273,7 @@ fn build_item(spec: &Value, session: &SessionKey, position: usize) -> Transcript
                 .collect()
         })
         .unwrap_or_default();
-    let diff = diff_preview(spec);
+    let diffs: Vec<DiffPreview> = diff_preview(spec).into_iter().collect();
     // A spec naming a `server` keeps the shared upstream session id but
     // qualifies it under that server, so equal raw ids on two servers
     // stay distinct operations instead of collapsing into one key.
@@ -300,7 +300,7 @@ fn build_item(spec: &Value, session: &SessionKey, position: usize) -> Transcript
         shell_id: None,
         model: None,
         children,
-        diff,
+        diffs,
         created_ms: None,
         duration_ms: None,
         exit_code: spec["exit_code"]
@@ -364,7 +364,7 @@ fn build_child(spec: &Value, id: &str) -> ToolChild {
         "Completed" => ItemStatus::Completed,
         other => panic!("unknown fixture child status `{other}`"),
     };
-    let diff = diff_preview(spec);
+    let diffs: Vec<DiffPreview> = diff_preview(spec).into_iter().collect();
     let name = text(spec, "name");
     ToolChild {
         id: TranscriptItemId::from_encoded(id),
@@ -373,7 +373,7 @@ fn build_child(spec: &Value, id: &str) -> ToolChild {
         label: text(spec, "label"),
         status,
         body,
-        diff,
+        diffs,
         has_full_content: false,
         truncated: false,
     }
