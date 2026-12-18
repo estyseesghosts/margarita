@@ -1010,7 +1010,14 @@ impl App {
                     });
                 let target_session = session.clone();
                 let settling_restore = typed.clone();
-                let task = effects.goal_change(handle, target, action, target_session, typed);
+                let previous_goal = self
+                    .conversation
+                    .snapshot
+                    .as_deref()
+                    .map(|snapshot| snapshot.goal.clone())
+                    .unwrap_or_default();
+                let echo = crate::goal_echo::echo_text(&action, &previous_goal);
+                let task = effects.goal_change(handle, target, action, target_session, typed, echo);
                 self.dispatches.track(
                     task.id(),
                     Settling {

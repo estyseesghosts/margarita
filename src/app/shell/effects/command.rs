@@ -81,7 +81,20 @@ impl App {
                 session,
                 text,
                 restore,
+                echo,
             } => {
+                if let Some(echo) = echo {
+                    // The echo follows the newest row the session shows now.
+                    let after = self
+                        .conversation
+                        .snapshot
+                        .as_deref()
+                        .and_then(|snapshot| snapshot.active.as_deref())
+                        .filter(|active| active.key == session)
+                        .and_then(|active| active.items.last())
+                        .map(|item| item.id.as_str().to_owned());
+                    self.conversation.goal_echoes.record(&session, &echo, after);
+                }
                 if let Some(restore) = restore {
                     self.composer.edit_session(
                         service,

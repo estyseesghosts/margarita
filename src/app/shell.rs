@@ -145,6 +145,8 @@ enum Completion {
         session: SessionKey,
         text: Notice,
         restore: Option<String>,
+        /// The transcript confirmation for a change the server accepted.
+        echo: Option<String>,
     },
     /// An Esc/Ctrl+C interrupt dispatch finished. Ok means
     /// only that the daemon accepted the request: no notice

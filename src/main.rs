@@ -10,6 +10,7 @@ mod editor;
 mod export;
 mod footer;
 mod goal;
+mod goal_echo;
 mod help;
 mod history;
 mod jobs;

@@ -1,0 +1,228 @@
+//! Client-side echoes of successful `/goal` set and clear commands (M6).
+//!
+//! The server confirms a goal change but does not persist a transcript row
+//! for it, and a snapshot apply rebuilds every row from the server. Each echo
+//! is therefore kept here, outside the server store, and merged back into the
+//! conversation after every apply. Only a change the server confirmed is ever
+//! recorded, so a failed `/goal` leaves nothing behind.
+
+use std::sync::Arc;
+
+use harness_api::NativeGoalAction;
+use identity::SessionKey;
+use projection::TranscriptItem;
+use projection::TranscriptRows;
+use runtime::NativeGoalState;
+
+/// Most echoes kept at once. The oldest falls away first, so a long session
+/// cannot grow this list without bound.
+const MAX_ECHOES: usize = 32;
+
+/// The transcript text for a confirmed change, or `None` when the change
+/// does not echo. A clear names the objective it removed, so it needs the
+/// goal the snapshot held before the change; without one there is no text.
+#[must_use]
+pub fn echo_text(action: &NativeGoalAction, previous: &NativeGoalState) -> Option<String> {
+    match action {
+        NativeGoalAction::Set { objective, .. } => Some(format!("Goal set: {objective}")),
+        NativeGoalAction::Clear => match previous {
+            NativeGoalState::Verified(goal) => Some(format!("Goal cleared: {}", goal.objective)),
+            _ => None,
+        },
+        // Pause and resume change the goal's status, not its presence, so
+        // they echo nothing (the M6 spec names set and clear only).
+        _ => None,
+    }
+}
+
+#[derive(Debug)]
+struct Echo {
+    session: SessionKey,
+    /// Id of the server row the echo followed when it was recorded, if any.
+    after: Option<String>,
+    item: Arc<TranscriptItem>,
+}
+
+/// The echoes of one app, in recording order.
+#[derive(Debug, Default)]
+pub struct GoalEchoes {
+    next: u64,
+    echoes: Vec<Echo>,
+}
+
+impl GoalEchoes {
+    /// Records one confirmed change's text for `session`, placed after the
+    /// server row named by `after`. An identity the item model refuses is
+    /// dropped rather than shown with a guessed identity.
+    pub fn record(&mut self, session: &SessionKey, text: &str, after: Option<String>) {
+        let key = format!("goal-echo-{}", self.next);
+        self.next = self.next.wrapping_add(1);
+        let Ok(item) = TranscriptItem::local_user_text(session, &key, text) else {
+            return;
+        };
+        self.echoes.push(Echo {
+            session: session.clone(),
+            after,
+            item: Arc::new(item),
+        });
+        if self.echoes.len() > MAX_ECHOES {
+            self.echoes.remove(0);
+        }
+    }
+
+    /// Returns `items` with this session's echoes placed back in order, or
+    /// `None` when the session has no echo and the rows need no change.
+    /// Each echo sits right after its anchor row, after any echoes already
+    /// placed there. An anchor the server no longer lists sends the echo to
+    /// the end.
+    #[must_use]
+    pub fn merge(&self, session: &SessionKey, items: &TranscriptRows) -> Option<TranscriptRows> {
+        let mut rows = items.to_vec();
+        let mut merged = false;
+        for echo in self.echoes.iter().filter(|echo| &echo.session == session) {
+            merged = true;
+            let anchor = echo.after.as_deref().and_then(|after| {
+                rows.iter()
+                    .position(|row| row.id.as_str() == after && !self.is_echo(row))
+            });
+            let mut at = anchor.map_or(rows.len(), |index| index + 1);
+            while rows.get(at).is_some_and(|row| self.is_echo(row)) {
+                at += 1;
+            }
+            rows.insert(at, Arc::clone(&echo.item));
+        }
+        merged.then(|| TranscriptRows::from_items(&rows))
+    }
+
+    fn is_echo(&self, row: &Arc<TranscriptItem>) -> bool {
+        self.echoes.iter().any(|echo| Arc::ptr_eq(&echo.item, row))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use harness_api::NativeGoalAction;
+    use identity::SessionId;
+    use identity::SessionKey;
+    use projection::TranscriptItem;
+    use projection::TranscriptRows;
+    use runtime::NativeGoalState;
+
+    use super::echo_text;
+    use super::GoalEchoes;
+
+    fn session() -> SessionKey {
+        SessionKey::new(
+            identity::ServerId::new(),
+            SessionId::try_new("ses_echo").expect("session id"),
+        )
+    }
+
+    fn server_row(session: &SessionKey, key: &str) -> Arc<TranscriptItem> {
+        Arc::new(TranscriptItem::local_user_text(session, key, key).expect("row"))
+    }
+
+    fn goal_named(objective: &str) -> harness_api::GoalState {
+        serde_json::from_value(serde_json::json!({
+            "id": "g",
+            "objective": objective,
+            "status": "active",
+            "rounds": 1,
+            "maxRounds": 50,
+        }))
+        .expect("goal")
+    }
+
+    fn ids(rows: &TranscriptRows) -> Vec<String> {
+        rows.iter().map(|row| row.body.clone()).collect()
+    }
+
+    #[test]
+    fn set_and_clear_echo_their_contents_and_pause_or_resume_do_not() {
+        let set = NativeGoalAction::Set {
+            objective: "ship it".to_owned(),
+            token_budget: None,
+        };
+        assert_eq!(
+            echo_text(&set, &NativeGoalState::None).as_deref(),
+            Some("Goal set: ship it")
+        );
+        assert_eq!(
+            echo_text(&NativeGoalAction::Pause, &NativeGoalState::None),
+            None
+        );
+        assert_eq!(
+            echo_text(&NativeGoalAction::Resume, &NativeGoalState::None),
+            None
+        );
+        let cleared = NativeGoalState::Verified(goal_named("old goal"));
+        assert_eq!(
+            echo_text(&NativeGoalAction::Clear, &cleared).as_deref(),
+            Some("Goal cleared: old goal")
+        );
+        assert_eq!(
+            echo_text(&NativeGoalAction::Clear, &NativeGoalState::None),
+            None,
+            "a clear with no known goal has no contents to name"
+        );
+    }
+
+    #[test]
+    fn an_echo_follows_its_anchor_and_survives_every_apply() {
+        let session = session();
+        let server =
+            TranscriptRows::from_items(&[server_row(&session, "one"), server_row(&session, "two")]);
+        let mut echoes = GoalEchoes::default();
+        echoes.record(
+            &session,
+            "Goal set: ship it",
+            Some("@local/two-anchor".to_owned()),
+        );
+        // The anchor is not listed, so the echo goes to the end.
+        let merged = echoes.merge(&session, &server).expect("one echo");
+        assert_eq!(ids(&merged), ["one", "two", "Goal set: ship it"]);
+
+        // A later apply rebuilds the server rows; the echo is merged back.
+        let rebuilt = TranscriptRows::from_items(&[
+            server_row(&session, "one"),
+            server_row(&session, "two"),
+            server_row(&session, "three"),
+        ]);
+        let again = echoes.merge(&session, &rebuilt).expect("still echoed");
+        assert_eq!(ids(&again), ["one", "two", "three", "Goal set: ship it"]);
+    }
+
+    #[test]
+    fn an_echo_sits_after_its_anchor_row() {
+        let session = session();
+        let one = server_row(&session, "one");
+        let anchor = one.id.as_str().to_owned();
+        let server = TranscriptRows::from_items(&[one, server_row(&session, "two")]);
+        let mut echoes = GoalEchoes::default();
+        echoes.record(&session, "Goal cleared: old", Some(anchor));
+        let merged = echoes.merge(&session, &server).expect("one echo");
+        assert_eq!(ids(&merged), ["one", "Goal cleared: old", "two"]);
+    }
+
+    #[test]
+    fn no_echo_means_no_change_to_the_rows() {
+        let session = session();
+        let server = TranscriptRows::from_items(&[server_row(&session, "one")]);
+        assert!(GoalEchoes::default().merge(&session, &server).is_none());
+    }
+
+    #[test]
+    fn an_echo_is_scoped_to_its_session() {
+        let session = session();
+        let other = SessionKey::new(
+            identity::ServerId::new(),
+            SessionId::try_new("ses_other").expect("session id"),
+        );
+        let server = TranscriptRows::from_items(&[server_row(&other, "one")]);
+        let mut echoes = GoalEchoes::default();
+        echoes.record(&session, "Goal set: ship it", None);
+        assert!(echoes.merge(&other, &server).is_none());
+    }
+}

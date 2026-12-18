@@ -391,14 +391,14 @@ impl Effects {
         action: harness_api::NativeGoalAction,
         session: SessionKey,
         typed: Option<String>,
+        echo: Option<String>,
     ) -> tokio::task::AbortHandle {
         self.spawn(async move {
             let outcome = handle.change_native_goal(target, action).await;
-            let restore = if matches!(outcome, Ok(runtime::CommandOutcome::Succeeded)) {
-                None
-            } else {
-                typed
-            };
+            let succeeded = matches!(outcome, Ok(runtime::CommandOutcome::Succeeded));
+            let restore = if succeeded { None } else { typed };
+            // Only a confirmed change is echoed; a failure leaves no row.
+            let echo = if succeeded { echo } else { None };
             let text = match outcome {
                 Ok(runtime::CommandOutcome::Succeeded) => Notice::info("Goal updated".to_owned()),
                 Ok(
@@ -417,6 +417,7 @@ impl Effects {
                 session,
                 text,
                 restore,
+                echo,
             }
         })
     }

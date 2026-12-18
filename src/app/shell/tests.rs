@@ -1968,6 +1968,7 @@ async fn a_refused_goal_change_puts_the_typed_command_back() {
             session: session.clone(),
             text: super::Notice::error("Goal not changed · rejected".to_owned()),
             restore: Some("/goal ship it".to_owned()),
+            echo: None,
         },
     )
     .await;
@@ -1982,6 +1983,67 @@ async fn a_refused_goal_change_puts_the_typed_command_back() {
         "the refused command is back in the composer"
     );
     assert!(app.notice.text.contains("Goal not changed"));
+    service.shutdown().await.expect("shut down fixture client");
+}
+
+#[tokio::test]
+async fn a_confirmed_goal_change_echoes_and_a_refused_one_does_not() {
+    let state = tempfile::tempdir().expect("isolated state");
+    let mut service = ClientService::try_new(
+        state.path().join("margarita.redb"),
+        storage_redb::StorageConfig::default(),
+        tokio::runtime::Handle::current(),
+    )
+    .expect("create Margarita service");
+    let session = SessionKey::new(
+        ServerId::new(),
+        SessionId::try_new("ses_echo_app").expect("session"),
+    );
+    let mut app = App::new(None, None);
+    app.conversation.session = Some(session.clone());
+    app.complete(
+        &mut service,
+        super::Completion::GoalChange {
+            session: session.clone(),
+            text: super::Notice::info("Goal updated".to_owned()),
+            restore: None,
+            echo: Some("Goal set: ship it".to_owned()),
+        },
+    )
+    .await;
+    let echoed = app
+        .conversation
+        .goal_echoes
+        .merge(&session, &projection::TranscriptRows::new())
+        .expect("a confirmed change is echoed");
+    assert_eq!(echoed.len(), 1);
+    assert_eq!(
+        echoed.first().expect("row").body,
+        "Goal set: ship it",
+        "the echo is the user-message row"
+    );
+
+    let mut refused = App::new(None, None);
+    refused.conversation.session = Some(session.clone());
+    refused
+        .complete(
+            &mut service,
+            super::Completion::GoalChange {
+                session: session.clone(),
+                text: super::Notice::error("Goal not changed · rejected".to_owned()),
+                restore: Some("/goal ship it".to_owned()),
+                echo: None,
+            },
+        )
+        .await;
+    assert!(
+        refused
+            .conversation
+            .goal_echoes
+            .merge(&session, &projection::TranscriptRows::new())
+            .is_none(),
+        "a refused change leaves no row"
+    );
     service.shutdown().await.expect("shut down fixture client");
 }
 

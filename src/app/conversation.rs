@@ -47,6 +47,8 @@ pub(crate) struct Conversation {
     pub(super) transcript: TranscriptView,
     pub(super) parent: Option<ParentConversation>,
     pub(super) restoring_parent: Option<ParentConversation>,
+    /// Confirmed `/goal` echoes, merged back into the rows after every apply.
+    pub(super) goal_echoes: crate::goal_echo::GoalEchoes,
     pub(super) loading_older: bool,
     /// The current drag selection and the last painted frame it reads from.
     pub(super) selection: Option<Selection>,
@@ -70,6 +72,7 @@ impl Conversation {
             snapshot: None,
             detail: None,
             transcript: TranscriptView::new(),
+            goal_echoes: crate::goal_echo::GoalEchoes::default(),
             parent: None,
             restoring_parent: None,
             loading_older: false,
@@ -176,7 +179,19 @@ impl Conversation {
             .snapshot
             .as_ref()
             .map_or(&[][..], |snapshot| &snapshot.shell_outputs);
-        let _ = self.transcript.apply(active, detailed, outputs);
+        // A snapshot apply rebuilds the rows from the server, so confirmed
+        // `/goal` echoes are merged back into the open conversation here.
+        let echoed = active.and_then(|conversation| {
+            self.goal_echoes
+                .merge(&conversation.key, &conversation.items)
+                .map(|items| runtime::ActiveConversation {
+                    items,
+                    ..conversation.clone()
+                })
+        });
+        let _ = self
+            .transcript
+            .apply(echoed.as_ref().or(active), detailed, outputs);
     }
 
     /// The open session's summary from the latest snapshot, if both exist.
