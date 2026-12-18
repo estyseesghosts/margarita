@@ -94,6 +94,7 @@ impl App {
                     notice_row: false,
                     agent_rows: 0,
                     overlay_rows: Some(rows),
+                    previous: self.screen.layout_state,
                 },
             );
             self.screen.overlay_area = areas.overlay;
@@ -1700,6 +1701,7 @@ impl App {
                     notice_row,
                     agent_rows: agents,
                     overlay_rows: None,
+                    previous: self.screen.layout_state,
                 },
             );
             if areas.agents.height == agents {
@@ -1738,8 +1740,14 @@ impl App {
         (
             composer_rows.min(usize::from(u16::MAX)) as u16,
             queued_rows.min(usize::from(u16::MAX)) as u16,
-            body_height >= 8 || has_notice,
+            self.notice_height_on(body_height) || has_notice,
         )
+    }
+
+    /// The notice row's height rule: on from 8 body rows, off only at 6
+    /// or fewer, so a height that oscillates across 8 keeps the row.
+    fn notice_height_on(&self, body_height: u16) -> bool {
+        super::layout::hysteresis(body_height, self.screen.layout_state.notice_shown, 8, 6)
     }
 
     fn render_session(
@@ -1750,9 +1758,19 @@ impl App {
         agent_rows: &[AgentRowData],
         overlay_rows: Option<u16>,
     ) {
+        // Panel beside the conversation: on from 112 columns, off only
+        // below 108 (4 columns past the threshold).
+        let wide = self.changes.open
+            && super::layout::hysteresis(
+                area.width,
+                self.screen.layout_state.changes_shown,
+                112,
+                107,
+            );
+        self.screen.layout_state.changes_shown = wide;
         if !self.changes.open {
             self.render_conversation(frame, area, agents, agent_rows, overlay_rows);
-        } else if area.width >= 112 {
+        } else if wide {
             let [conversation, changes] = Layout::horizontal([
                 Constraint::Min(72),
                 Constraint::Length((area.width / 3).max(36)),
@@ -1833,7 +1851,8 @@ impl App {
             &super::layout::ScreenFacts {
                 composer_rows: lines.len().min(u16::MAX as usize) as u16,
                 queued_rows: queued_lines.len().min(u16::MAX as usize) as u16,
-                notice_row: area.height >= 8 || has_notice,
+                notice_row: self.notice_height_on(area.height) || has_notice,
+                previous: self.screen.layout_state,
                 agent_rows: agents,
                 // C1-05: when an overlay is open (height computed in
                 // `render` before this paint) the base route only
@@ -1841,6 +1860,9 @@ impl App {
                 overlay_rows,
             },
         );
+        // Record what this frame showed for the next frame's thresholds.
+        self.screen.layout_state.notice_shown = self.notice_height_on(area.height);
+        self.screen.layout_state.queued_shown = areas.queued_on;
         let document = areas.transcript;
         let notice = areas.notice;
         let queued_area = areas.queued;

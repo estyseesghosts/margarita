@@ -4,7 +4,7 @@ mod compaction;
 pub(crate) mod draw;
 mod effects;
 mod input;
-mod layout;
+pub(super) mod layout;
 #[cfg(test)]
 mod live_tests;
 mod open;

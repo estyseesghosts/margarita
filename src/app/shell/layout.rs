@@ -13,9 +13,35 @@
 
 use ratatui::layout::Rect;
 
+/// What the previous frame showed. Thresholds with hysteresis read it,
+/// so a size that oscillates across a threshold does not flip the screen.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(in crate::app) struct LayoutState {
+    /// The notice row was reserved last frame.
+    pub notice_shown: bool,
+    /// The queued preview was shown last frame.
+    pub queued_shown: bool,
+    /// The changes panel sat beside the conversation last frame.
+    pub changes_shown: bool,
+}
+
+/// A threshold with hysteresis: turns on at `enter_at` or above, and
+/// stays on until the value falls to `leave_at` or below. A value that
+/// oscillates between the two never flips the state.
+#[must_use]
+pub(super) fn hysteresis(value: u16, was_on: bool, enter_at: u16, leave_at: u16) -> bool {
+    if was_on {
+        value > leave_at
+    } else {
+        value >= enter_at
+    }
+}
+
 /// What the screen needs, measured by the caller.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(super) struct ScreenFacts {
+    /// What the previous frame showed; the queue threshold reads it.
+    pub previous: LayoutState,
     /// Wrapped draft rows, at least 1.
     pub composer_rows: u16,
     /// Rows the queued preview wants.
@@ -46,6 +72,9 @@ pub(super) struct ScreenAreas {
     pub agents: Rect,
     /// Bottom overlay slot (C1-05), or zero height.
     pub overlay: Rect,
+    /// Whether the queue threshold is on this frame; the next frame's
+    /// `ScreenFacts::previous` reads it.
+    pub queued_on: bool,
 }
 
 /// Desired agent-list rows for `count` computed rows at a frame
@@ -98,6 +127,7 @@ pub(super) fn conversation_layout(area: Rect, facts: &ScreenFacts) -> ScreenArea
             footer: empty(0),
             agents: empty(0),
             overlay: rect(x, overlay_y, width, overlay_height),
+            queued_on: false,
         };
     }
 
@@ -109,10 +139,12 @@ pub(super) fn conversation_layout(area: Rect, facts: &ScreenFacts) -> ScreenArea
         .composer_rows
         .max(1)
         .min(u16::try_from(cap).unwrap_or(u16::MAX));
-    let mut queued = if height <= 6 {
-        0
-    } else {
+    // Queue: on from 7 rows, off only at 4 or fewer (2 rows past 6).
+    let queued_on = hysteresis(height, facts.previous.queued_shown, 7, 4);
+    let mut queued = if queued_on {
         facts.queued_rows.min(height / 4)
+    } else {
+        0
     };
     let mut notice: u16 = u16::from(facts.notice_row);
     let mut agents = facts.agent_rows.min(height / 4);
@@ -173,6 +205,7 @@ pub(super) fn conversation_layout(area: Rect, facts: &ScreenFacts) -> ScreenArea
         footer,
         agents: agents_rect,
         overlay: rect(x, bottom, width, 0),
+        queued_on,
     }
 }
 
@@ -181,6 +214,8 @@ mod tests {
     use ratatui::layout::Rect;
 
     use super::conversation_layout;
+    use super::hysteresis;
+    use super::LayoutState;
     use super::ScreenFacts;
 
     fn facts(
@@ -195,7 +230,49 @@ mod tests {
             notice_row,
             agent_rows: 0,
             overlay_rows,
+            previous: LayoutState::default(),
         }
+    }
+
+    #[test]
+    fn notice_threshold_holds_while_the_height_oscillates() {
+        // Enter at 8, leave only at 6 or below: 7/8/7/8 keeps the row on.
+        let mut on = false;
+        let mut seen = Vec::new();
+        for height in [7u16, 8, 7, 8, 7, 6, 7] {
+            on = hysteresis(height, on, 8, 6);
+            seen.push(on);
+        }
+        assert_eq!(seen, [false, true, true, true, true, false, false]);
+    }
+
+    #[test]
+    fn changes_panel_threshold_enters_at_112_and_leaves_below_108() {
+        let mut on = false;
+        let mut seen = Vec::new();
+        for width in [111u16, 112, 111, 108, 107, 108, 112] {
+            on = hysteresis(width, on, 112, 107);
+            seen.push(on);
+        }
+        assert_eq!(seen, [false, true, true, true, false, false, true]);
+    }
+
+    #[test]
+    fn queue_keeps_showing_while_the_height_oscillates_across_seven() {
+        // Regression: the queue flipped on the single row at height 6/7,
+        // moving the transcript edge every time the terminal rocked.
+        let mut state = LayoutState::default();
+        let mut seen = Vec::new();
+        for height in [8u16, 7, 6, 7, 5, 4, 7] {
+            let f = ScreenFacts {
+                previous: state,
+                ..facts(1, 4, false, None)
+            };
+            let a = conversation_layout(Rect::new(0, 0, 40, height), &f);
+            state.queued_shown = a.queued_on;
+            seen.push(a.queued_on);
+        }
+        assert_eq!(seen, [true, true, true, true, true, false, true]);
     }
 
     fn areas(width: u16, height: u16, f: &ScreenFacts) -> super::ScreenAreas {
@@ -413,6 +490,7 @@ mod tests {
                     notice_row: true,
                     agent_rows: 9,
                     overlay_rows: None,
+                    previous: LayoutState::default(),
                 },
                 ScreenFacts {
                     composer_rows: 20,
@@ -420,6 +498,7 @@ mod tests {
                     notice_row: true,
                     agent_rows: 9,
                     overlay_rows: Some(100),
+                    previous: LayoutState::default(),
                 },
             ] {
                 let a = conversation_layout(area, &facts);

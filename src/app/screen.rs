@@ -86,6 +86,9 @@ pub(crate) struct Screen {
     /// Per-frame goal badge computed by the conversation paint, reused
     /// by the notice row in the same frame.
     pub(super) frame_goal_badge: Option<Option<(String, bool)>>,
+    /// What the last conversation frame showed; the layout's thresholds
+    /// with hysteresis read it.
+    pub(super) layout_state: super::shell::layout::LayoutState,
 }
 
 impl Screen {
@@ -113,6 +116,7 @@ impl Screen {
             footer_hits: Vec::new(),
             frame_queued: None,
             frame_goal_badge: None,
+            layout_state: super::shell::layout::LayoutState::default(),
         }
     }
 
