@@ -182,7 +182,12 @@ async fn streamed_text_tool_tail_and_tasks_paint_then_clear_at_turn_end() {
     )
     .await;
 
-    daemon.broadcast_live(SESSION_ID, &LiveFrame::StreamStart);
+    daemon.broadcast_live(
+        SESSION_ID,
+        &LiveFrame::StreamStart {
+            message_id: Some("m-1".to_owned()),
+        },
+    );
     daemon.broadcast_live(
         SESSION_ID,
         &LiveFrame::StreamDelta {
