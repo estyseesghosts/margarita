@@ -327,131 +327,59 @@ impl Default for TranscriptView {
     }
 }
 
-/// A background-agent completion notice: the typed identity is
-/// `MarkerKind::BackgroundResult` on the source item (the projector
-/// sets it from the "background result" description). Name and failure
-/// are display details read from the structured header only.
-struct BackgroundNotice {
-    name: Option<String>,
-    failed: bool,
-    /// False only for an interim `running` notice, which must not
-    /// paint as finished.
-    finished: bool,
+/// Display facts for a background-agent completion notice, read from the
+/// typed `item.background` payload only. The prose body is never scanned
+/// for a name or an outcome.
+struct BackgroundNotice<'a> {
+    name: Option<&'a str>,
+    outcome: NoticeOutcome,
 }
 
-fn background_notice(item: &TranscriptItem) -> Option<BackgroundNotice> {
+/// How a notice paints. `Unclassified` covers an outcome the adapter could
+/// not place and a marked row without a typed payload; it paints as the
+/// finished-success notice, as the prose parser always did for unknowns.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NoticeOutcome {
+    Succeeded,
+    Failed,
+    Running,
+    Unclassified,
+}
+
+impl NoticeOutcome {
+    /// Failed notices paint a red bullet and white prose.
+    fn is_failed(self) -> bool {
+        self == Self::Failed
+    }
+
+    /// Running is a progress report, so it is not finished.
+    fn is_finished(self) -> bool {
+        self != Self::Running
+    }
+}
+
+fn background_notice(item: &TranscriptItem) -> Option<BackgroundNotice<'_>> {
     if item.marker != Some(projection::MarkerKind::BackgroundResult) {
         return None;
     }
-    let (name, failed, finished) = notice_header(&item.body);
-    Some(BackgroundNotice {
-        name,
-        failed,
-        finished,
-    })
-}
-
-/// The display facts carried by a notice's structured header only: the
-/// agent name and whether the header outcome failed. The prose body is
-/// never scanned for either — a successful agent whose answer mentions
-/// an "error" stays green, and a header outcome is the only failure
-/// signal. A header with no recognizable outcome defaults to success.
-///
-/// OpenCode: the `<background-result ...>` opening tag, whose
-/// `description="..."` attribute names the agent and whose
-/// `state="error|cancelled|completed|running"` attribute carries the
-/// outcome: error and cancelled failed, running is not finished.
-/// Amaretto: "Background agent <name> (<sid>) <outcome> ...", where the
-/// outcome word right after the name pattern decides.
-fn notice_header(body: &str) -> (Option<String>, bool, bool) {
-    let trimmed = body.trim_start();
-    if trimmed.starts_with("<background-result") {
-        let tag_end = trimmed.find('>').unwrap_or(trimmed.len());
-        let tag = &trimmed[..tag_end];
-        let name = tag_attr(tag, "description");
-        let (failed, finished) = match tag_attr(tag, "state")
-            .map(|value| value.to_ascii_lowercase())
-            .as_deref()
-        {
-            Some("error" | "cancelled" | "canceled") => (true, true),
-            Some("running") => (false, false),
-            // Completed, absent, or unrecognized states keep the
-            // finished-success default this notice has always had.
-            _ => (false, true),
-        };
-        return (name, failed, finished);
-    }
-    let Some(rest) = trimmed.strip_prefix("Background agent ") else {
-        return (None, false, true);
+    let Some(result) = item.background.as_ref() else {
+        return Some(BackgroundNotice {
+            name: None,
+            outcome: NoticeOutcome::Unclassified,
+        });
     };
-    let Some((name, after)) = rest.split_once(" (") else {
-        return (None, false, true);
-    };
-    let Some((_, tail)) = after.split_once(") ") else {
-        return (None, false, true);
-    };
-    if name.is_empty() || name.contains('\n') {
-        return (None, false, true);
-    }
-    let mut words = tail.split_whitespace();
-    let first = words
-        .next()
-        .map_or("", |word| word.trim_end_matches(['.', ',']));
-    let failed = match first {
-        // Amaretto always writes "finished (<reason>)", even when the
-        // child turn ended on an error, so the verb alone proves nothing:
-        // the parenthesized reason decides.
-        "finished" => words
-            .next()
-            .is_some_and(|word| failed_outcome(&outcome_word(word))),
-        "failed" | "error" | "cancelled" | "canceled" => true,
-        "timed"
-            if words
-                .next()
-                .is_some_and(|word| word.trim_end_matches(['.', ',']) == "out") =>
-        {
-            true
+    let outcome = match result.outcome {
+        harness_api::BackgroundOutcome::Succeeded => NoticeOutcome::Succeeded,
+        harness_api::BackgroundOutcome::Failed | harness_api::BackgroundOutcome::Cancelled => {
+            NoticeOutcome::Failed
         }
-        _ => return (None, false, true),
+        harness_api::BackgroundOutcome::Running => NoticeOutcome::Running,
+        harness_api::BackgroundOutcome::Unknown(_) => NoticeOutcome::Unclassified,
     };
-    (Some(name.to_owned()), failed, true)
-}
-
-/// One outcome word stripped of punctuation and lowercased, so
-/// "(error)." reads as "error".
-fn outcome_word(word: &str) -> String {
-    word.trim_matches(|character: char| {
-        !character.is_ascii_alphanumeric() && character != '-' && character != '_'
+    Some(BackgroundNotice {
+        name: Some(result.agent.as_str()).filter(|agent| !agent.is_empty()),
+        outcome,
     })
-    .to_ascii_lowercase()
-}
-
-/// Whether an outcome word reports a turn that did not finish cleanly.
-/// Amaretto itself treats error, max_steps and refusal as failures, and
-/// an interrupted, cancelled or timed-out turn is no success either.
-fn failed_outcome(word: &str) -> bool {
-    matches!(
-        word,
-        "error"
-            | "failed"
-            | "failure"
-            | "cancelled"
-            | "canceled"
-            | "interrupted"
-            | "max_steps"
-            | "refusal"
-            | "timeout"
-            | "killed"
-    )
-}
-
-/// One quoted attribute value from an opening tag, when present.
-fn tag_attr(tag: &str, attr: &str) -> Option<String> {
-    tag.split(&format!("{attr}=\""))
-        .nth(1)
-        .and_then(|rest| rest.split('"').next())
-        .filter(|value| !value.is_empty())
-        .map(str::to_owned)
 }
 
 impl TranscriptView {
@@ -2019,14 +1947,14 @@ impl TranscriptView {
                 }
             }
             (Some(item), Some(notice)) => {
-                let bullet_color = if notice.failed {
+                let bullet_color = if notice.outcome.is_failed() {
                     margarita_ui::theme::ERROR
-                } else if notice.finished {
+                } else if notice.outcome.is_finished() {
                     margarita_ui::theme::SUCCESS
                 } else {
                     margarita_ui::theme::DIM
                 };
-                let verb = if notice.finished {
+                let verb = if notice.outcome.is_finished() {
                     "finished"
                 } else {
                     "running"
@@ -2046,7 +1974,7 @@ impl TranscriptView {
                 let text = format!("  {}", sanitize(&item.body));
                 // Error prose stays white under the red bullet; a
                 // successful notice's prose keeps the DIM tone.
-                let prose_color = if notice.failed {
+                let prose_color = if notice.outcome.is_failed() {
                     margarita_ui::theme::TEXT
                 } else {
                     margarita_ui::theme::DIM
@@ -5585,72 +5513,59 @@ line two"
         (lines, text)
     }
 
+    /// A marked background-notice row that carries a typed payload.
+    fn background_system(
+        body: &str,
+        outcome: harness_api::BackgroundOutcome,
+    ) -> Arc<TranscriptItem> {
+        let mut value = Arc::try_unwrap(system_item("s1", body)).expect("single owner");
+        value.background = Some(harness_api::BackgroundResult {
+            agent: "error-handler".to_owned(),
+            session: Some("ses_child".to_owned()),
+            outcome,
+            summary: Some(body.to_owned()),
+        });
+        Arc::new(value)
+    }
+
+    fn rendered_background(
+        body: &str,
+        outcome: harness_api::BackgroundOutcome,
+        width: u16,
+        detailed: bool,
+    ) -> (Vec<LayoutLine>, String) {
+        let key = session("ses_a");
+        let full = conversation_items(key, vec![background_system(body, outcome)]);
+        let mut view = TranscriptView::new();
+        view.apply(Some(&full), detailed, &[]);
+        let lines: Vec<LayoutLine> = view.row_lines(0, width).iter().cloned().collect();
+        let text = rendered(&lines);
+        (lines, text)
+    }
+
     #[test]
-    fn opencode_background_result_renders_bullet_and_dim_prose_intact() {
-        let body =
-            "<background-result kind=\"subagent\" id=\"b1\">agent answer text</background-result>";
-        let (lines, text) = rendered_system(body, 100, true);
-        assert!(text.contains("● Agent finished"), "{text}");
-        assert!(text.contains(body), "prose intact: {text}");
+    fn error_handler_succeeded_renders_as_success() {
+        let body = "Background agent error-handler (ses_child) finished (end_turn). Patched it.";
+        let (lines, text) =
+            rendered_background(body, harness_api::BackgroundOutcome::Succeeded, 120, true);
+        assert!(text.contains("● Agent error-handler finished"), "{text}");
         let bullet = lines
             .iter()
-            .find(|line| line_text(line).contains("Agent finished"))
+            .find(|line| line_text(line).contains("Agent error-handler finished"))
             .expect("bullet line");
-        assert_eq!(bullet.spans[0].content, "● ");
         assert_eq!(bullet.spans[0].style.fg, Some(margarita_ui::theme::SUCCESS));
         assert_eq!(bullet.spans[1].style.fg, Some(margarita_ui::theme::TEXT));
-        let prose = lines
-            .iter()
-            .find(|line| line_text(line).contains("<background-result"))
-            .expect("prose line");
-        assert_eq!(prose.spans[0].style.fg, Some(margarita_ui::theme::DIM));
-    }
-
-    #[test]
-    fn amaretto_wake_note_names_the_agent() {
-        let body = "Background agent Explore (child-9) finished (done). \
-                    Read its answer with agent_result id child-9.";
-        let (lines, text) = rendered_system(body, 160, true);
-        assert!(text.contains("● Agent Explore finished"), "{text}");
-        assert!(text.contains("agent_result id child-9"), "{text}");
-        let bullet = lines
-            .iter()
-            .find(|line| line_text(line).contains("Agent Explore finished"))
-            .expect("bullet line");
-        assert_eq!(bullet.spans[0].style.fg, Some(margarita_ui::theme::SUCCESS));
-    }
-
-    #[test]
-    fn amaretto_wake_note_with_an_error_reason_paints_a_failed_bullet() {
-        // Amaretto writes "finished (<reason>)" for every ending, so an
-        // errored child still says "finished": the reason must decide.
-        for reason in ["error", "max_steps", "refusal", "interrupted"] {
-            let body = format!(
-                "Background agent Explore (child-9) finished ({reason}). \
-                 Read its answer with agent_result id child-9."
-            );
-            let (lines, text) = rendered_system(&body, 160, true);
-            assert!(text.contains("● Agent Explore finished"), "{text}");
-            let bullet = lines
-                .iter()
-                .find(|line| line_text(line).contains("Agent Explore finished"))
-                .expect("bullet line");
-            assert_eq!(
-                bullet.spans[0].style.fg,
-                Some(margarita_ui::theme::ERROR),
-                "reason {reason} must paint a failed bullet"
-            );
-        }
     }
 
     #[test]
     fn failure_notice_paints_a_red_bullet_with_white_text() {
-        let body = "Background agent Explore (child-9) failed. error: boom";
-        let (lines, text) = rendered_system(body, 120, true);
-        assert!(text.contains("● Agent Explore finished"), "{text}");
+        let body = "Background agent error-handler (ses_child) failed. error: boom";
+        let (lines, text) =
+            rendered_background(body, harness_api::BackgroundOutcome::Failed, 120, true);
+        assert!(text.contains("● Agent error-handler finished"), "{text}");
         let bullet = lines
             .iter()
-            .find(|line| line_text(line).contains("Agent Explore finished"))
+            .find(|line| line_text(line).contains("Agent error-handler finished"))
             .expect("bullet line");
         assert_eq!(bullet.spans[0].style.fg, Some(margarita_ui::theme::ERROR));
         assert_eq!(
@@ -5658,7 +5573,6 @@ line two"
             Some(margarita_ui::theme::TEXT),
             "title text never takes the error color: {text}"
         );
-        assert!(text.contains("error: boom"), "{text}");
         let prose = lines
             .iter()
             .find(|line| line_text(line).contains("error: boom"))
@@ -5671,34 +5585,87 @@ line two"
     }
 
     #[test]
-    fn background_notice_paints_in_compact_mode() {
-        let body = "Background agent Explore (child-9) finished (done). \
-                    Read its answer with agent_result id child-9.";
-        let (lines, text) = rendered_system(body, 160, false);
-        assert!(text.contains("● Agent Explore finished"), "{text}");
-        assert!(text.contains("agent_result id child-9"), "{text}");
+    fn unknown_outcome_renders_the_finished_success_fallback() {
+        let body = "Background agent error-handler (ses_child) finished (forked).";
+        let outcome = harness_api::BackgroundOutcome::unknown("outcome", "forked");
+        let (lines, text) = rendered_background(body, outcome, 120, true);
+        assert!(text.contains("● Agent error-handler finished"), "{text}");
         let bullet = lines
             .iter()
-            .find(|line| line_text(line).contains("Agent Explore finished"))
+            .find(|line| line_text(line).contains("Agent error-handler finished"))
+            .expect("bullet line");
+        assert_eq!(bullet.spans[0].style.fg, Some(margarita_ui::theme::SUCCESS));
+        let prose = lines
+            .iter()
+            .find(|line| line_text(line).contains("(forked)"))
+            .expect("prose line");
+        assert_eq!(prose.spans[0].style.fg, Some(margarita_ui::theme::DIM));
+
+        // A marked row without a typed payload paints the same fallback.
+        let (lines, text) = rendered_system(body, 120, true);
+        assert!(text.contains("● Agent finished"), "{text}");
+        let bullet = lines
+            .iter()
+            .find(|line| line_text(line).contains("Agent finished"))
+            .expect("bullet line");
+        assert_eq!(bullet.spans[0].style.fg, Some(margarita_ui::theme::SUCCESS));
+    }
+
+    #[test]
+    fn running_notice_is_dim_and_not_finished() {
+        let body = "Background agent error-handler (ses_child) running. partial answer";
+        let (lines, text) =
+            rendered_background(body, harness_api::BackgroundOutcome::Running, 120, true);
+        assert!(text.contains("● Agent error-handler running"), "{text}");
+        assert!(!text.contains("error-handler finished"), "{text}");
+        let bullet = lines
+            .iter()
+            .find(|line| line_text(line).contains("Agent error-handler running"))
+            .expect("bullet line");
+        assert_eq!(bullet.spans[0].style.fg, Some(margarita_ui::theme::DIM));
+    }
+
+    #[test]
+    fn cancelled_notice_paints_a_red_bullet() {
+        let body = "Background agent error-handler (ses_child) cancelled.";
+        let (lines, text) =
+            rendered_background(body, harness_api::BackgroundOutcome::Cancelled, 120, true);
+        assert!(text.contains("● Agent error-handler finished"), "{text}");
+        let bullet = lines
+            .iter()
+            .find(|line| line_text(line).contains("Agent error-handler finished"))
+            .expect("bullet line");
+        assert_eq!(bullet.spans[0].style.fg, Some(margarita_ui::theme::ERROR));
+    }
+
+    #[test]
+    fn background_notice_paints_in_compact_mode() {
+        let body =
+            "Background agent error-handler (ses_child) finished (end_turn). Read its answer.";
+        let (lines, text) =
+            rendered_background(body, harness_api::BackgroundOutcome::Succeeded, 160, false);
+        assert!(text.contains("● Agent error-handler finished"), "{text}");
+        let bullet = lines
+            .iter()
+            .find(|line| line_text(line).contains("Agent error-handler finished"))
             .expect("bullet line");
         assert_eq!(bullet.spans[0].style.fg, Some(margarita_ui::theme::SUCCESS));
         assert_eq!(bullet.spans[1].style.fg, Some(margarita_ui::theme::TEXT));
         let prose = lines
             .iter()
-            .find(|line| line_text(line).contains("Background agent Explore"))
+            .find(|line| line_text(line).contains("Read its answer."))
             .expect("prose line");
         assert_eq!(prose.spans[0].style.fg, Some(margarita_ui::theme::DIM));
     }
 
     #[test]
     fn success_notice_stays_green_when_the_answer_mentions_an_error() {
-        let body = "Background agent Explore (child-9) finished (done). \
-                    Fixed the parser error and shipped it.";
-        let (lines, text) = rendered_system(body, 160, true);
-        assert!(text.contains("● Agent Explore finished"), "{text}");
+        let body = "Background agent error-handler (ses_child) finished (end_turn). Fixed the parser error and shipped it.";
+        let (lines, text) =
+            rendered_background(body, harness_api::BackgroundOutcome::Succeeded, 160, true);
         let bullet = lines
             .iter()
-            .find(|line| line_text(line).contains("Agent Explore finished"))
+            .find(|line| line_text(line).contains("Agent error-handler finished"))
             .expect("bullet line");
         assert_eq!(
             bullet.spans[0].style.fg,
@@ -5710,82 +5677,6 @@ line two"
             .find(|line| line_text(line).contains("parser error"))
             .expect("prose line");
         assert_eq!(prose.spans[0].style.fg, Some(margarita_ui::theme::DIM));
-    }
-
-    #[test]
-    fn timed_out_header_turns_red_without_any_failure_keywords() {
-        let body = "Background agent Explore (child-9) timed out. \
-                    The agent stopped responding.";
-        let (lines, text) = rendered_system(body, 160, true);
-        assert!(text.contains("● Agent Explore finished"), "{text}");
-        let bullet = lines
-            .iter()
-            .find(|line| line_text(line).contains("Agent Explore finished"))
-            .expect("bullet line");
-        assert_eq!(bullet.spans[0].style.fg, Some(margarita_ui::theme::ERROR));
-        let prose = lines
-            .iter()
-            .find(|line| line_text(line).contains("stopped responding"))
-            .expect("prose line");
-        assert_eq!(prose.spans[0].style.fg, Some(margarita_ui::theme::TEXT));
-    }
-
-    #[test]
-    fn opencode_outcome_attribute_turns_the_bullet_red() {
-        let body = "<background-result kind=\"subagent\" sessionID=\"ses_child\" state=\"error\" description=\"Explore\">some answer</background-result>";
-        let (lines, text) = rendered_system(body, 120, true);
-        assert!(text.contains("● Agent Explore finished"), "{text}");
-        let bullet = lines
-            .iter()
-            .find(|line| line_text(line).contains("Agent Explore finished"))
-            .expect("bullet line");
-        assert_eq!(bullet.spans[0].style.fg, Some(margarita_ui::theme::ERROR));
-        assert_eq!(bullet.spans[1].style.fg, Some(margarita_ui::theme::TEXT));
-    }
-
-    #[test]
-    fn opencode_cancelled_state_turns_the_bullet_red_and_completed_stays_green() {
-        let cancelled = "<background-result kind=\"subagent\" sessionID=\"ses_c\" state=\"cancelled\" description=\"Explore\">answer</background-result>";
-        let (lines, text) = rendered_system(cancelled, 120, true);
-        assert!(text.contains("Agent Explore finished"), "{text}");
-        let bullet = lines
-            .iter()
-            .find(|line| line_text(line).contains("Agent Explore finished"))
-            .expect("bullet line");
-        assert_eq!(
-            bullet.spans[0].style.fg,
-            Some(margarita_ui::theme::ERROR),
-            "{text}"
-        );
-
-        let completed = "<background-result kind=\"subagent\" sessionID=\"ses_c\" state=\"completed\" description=\"Explore\">answer</background-result>";
-        let (lines, text) = rendered_system(completed, 120, true);
-        let bullet = lines
-            .iter()
-            .find(|line| line_text(line).contains("Agent Explore finished"))
-            .expect("bullet line");
-        assert_eq!(
-            bullet.spans[0].style.fg,
-            Some(margarita_ui::theme::SUCCESS),
-            "{text}"
-        );
-    }
-
-    #[test]
-    fn opencode_running_state_is_not_finished_and_not_a_success() {
-        let body = "<background-result kind=\"subagent\" sessionID=\"ses_r\" state=\"running\" description=\"Explore\">partial answer</background-result>";
-        let (lines, text) = rendered_system(body, 120, true);
-        assert!(text.contains("Agent Explore running"), "{text}");
-        assert!(!text.contains("Agent Explore finished"), "{text}");
-        let bullet = lines
-            .iter()
-            .find(|line| line_text(line).contains("Agent Explore running"))
-            .expect("bullet line");
-        assert_eq!(
-            bullet.spans[0].style.fg,
-            Some(margarita_ui::theme::DIM),
-            "{text}"
-        );
     }
 
     #[test]
