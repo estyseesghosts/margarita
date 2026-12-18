@@ -6108,6 +6108,59 @@ async fn notice_and_idle_grace_do_not_move_the_transcript() {
     service.shutdown().await.expect("shut down fixture client");
 }
 
+/// Regression: `busy_ms` is the epoch-ms start of the turn. A server clock
+/// reading that says the turn began 60 s ago must give a 60 s elapsed turn
+/// in both the throbber and the Done line, not hours since 1970.
+#[tokio::test]
+async fn turn_start_is_read_as_a_timestamp_against_the_server_clock() {
+    let fake = FakeServer::start(FakeConfig::long(1))
+        .await
+        .expect("fake OpenCode");
+    let (_state, mut service, session) = connect_fake(&fake);
+    let server = session.server();
+    service
+        .ready_snapshot(server)
+        .await
+        .expect("fake server ready");
+    let mut app = App::new(None, None);
+    app.open(&mut service, session.clone())
+        .await
+        .expect("open fixture conversation");
+    let now = margarita_ui::throbber::now_ms() as i64;
+    let mut snapshot = (*app
+        .conversation
+        .snapshot
+        .clone()
+        .expect("opened conversation has a snapshot"))
+    .clone();
+    snapshot.server_now_ms = now;
+    let mut sessions: Vec<runtime::SessionSummary> = snapshot.sessions.to_vec();
+    for summary in &mut sessions {
+        if summary.key == session {
+            summary.busy_ms = Some((now - 60_000) as f64);
+            summary.activity = SessionActivity::Busy;
+        }
+    }
+    snapshot.sessions = Arc::from(sessions);
+    app.conversation.snapshot = Some(Arc::new(snapshot));
+    app.activity.server_clock = Some((now, Instant::now()));
+    app.activity.started = Some(Instant::now());
+
+    let facts = app.activity_facts().expect("a busy turn has a throbber");
+    let elapsed = margarita_ui::throbber::now_ms().saturating_sub(facts.started_at_ms);
+    assert!(
+        (60_000..61_000).contains(&elapsed),
+        "throbber shows a 60 s turn, got {elapsed} ms"
+    );
+
+    let done = app
+        .make_done_line()
+        .expect("a started turn has a done line");
+    let label = done.completed_label.expect("done line is labelled");
+    assert!(label.starts_with("Done in 1m 0s"), "{label}");
+    service.shutdown().await.expect("shut down fixture client");
+}
+
 #[tokio::test]
 async fn typing_does_not_wait_for_storage() {
     let fake = FakeServer::start(FakeConfig::long(1))

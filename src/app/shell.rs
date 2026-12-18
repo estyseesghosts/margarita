@@ -1565,10 +1565,11 @@ impl App {
             .and_then(|summary| summary.busy_ms)
             .filter(|value| value.is_finite() && *value >= 0.0);
         if let (Some(busy), Some((server_now, at))) = (busy_ms, self.activity.server_clock) {
+            // busy is the epoch-ms start of the turn, so the server-side
+            // elapsed time is estimate - busy (as jobs::elapsed_label does).
             let server_estimate = server_now as f64 + at.elapsed().as_millis() as f64;
-            let started_server = server_estimate - busy;
+            let elapsed_since_start = (server_estimate - busy).max(0.0);
             let local_now = margarita_ui::throbber::now_ms() as f64;
-            let elapsed_since_start = (server_estimate - started_server).max(0.0);
             return (local_now - elapsed_since_start).max(0.0) as u128;
         }
         margarita_ui::throbber::now_ms().saturating_sub(instant.elapsed().as_millis())
