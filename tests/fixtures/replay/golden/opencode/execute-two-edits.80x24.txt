@@ -2,4 +2,4 @@
 > apply both renames
 
    Editing 2 files…
-    └ Edit src/a.rs  +1 −1
+    └ Edit src/a.rs

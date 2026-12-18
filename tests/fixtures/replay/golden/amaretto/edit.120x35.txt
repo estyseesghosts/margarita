@@ -3,5 +3,6 @@
 
 ● Update(src/parser.rs)
   ⎿  Added 1 line, removed 1 line
-  - let x = 1;
-  + let x = 2;
+10    let y = 0;
+11  - let x = 1;
+11  + let x = 2;

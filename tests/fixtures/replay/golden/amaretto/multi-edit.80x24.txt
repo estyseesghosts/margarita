@@ -2,6 +2,11 @@
 > rename beta and epsilon
 
 ● Update(src/parser.rs)
-  ⎿  Added 1 line, removed 1 line
-  - beta
-  + gamma
+  ⎿  Added 2 lines, removed 2 lines
+ 3    alpha
+ 4  - beta
+ 4  + gamma
+   ...
+20    delta
+21  - epsilon
+21  + zeta
