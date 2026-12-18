@@ -40,7 +40,6 @@ pub(super) enum AgentRowData {
         elapsed: Option<String>,
         tokens_output: f64,
     },
-    Overflow(usize),
 }
 
 /// What the conversation paint and its layout measure from app state,
@@ -471,8 +470,45 @@ impl App {
         }
         let viewing_root = self.conversation.parent.is_none();
         let width = usize::from(area.width);
-        for (index, row) in rows.iter().enumerate().take(usize::from(area.height)) {
-            let y = area.y + index as u16;
+        // A window over the rows the area can show, the same mechanism as the
+        // completion list: centred on the focused row, with ↑/↓ more rows
+        // taking slots when clipped.
+        let total = rows.len();
+        let height = usize::from(area.height);
+        let clipped = total > height;
+        let content_rows = if clipped {
+            height.saturating_sub(2).max(1)
+        } else {
+            height
+        };
+        let selected = self
+            .catalog
+            .agent_focus
+            .unwrap_or(0)
+            .min(total.saturating_sub(1));
+        let start = margarita_ui::ui::centred_window(selected, total, content_rows);
+        let end = (start + content_rows).min(total);
+        let top = usize::from(clipped && start > 0);
+        if top == 1 {
+            frame.render_widget(
+                Line::from(format!("  ↑ {start} more")).fg(margarita_ui::theme::DIM),
+                Rect::new(area.x, area.y, area.width, 1),
+            );
+        }
+        if clipped && end < total {
+            frame.render_widget(
+                Line::from(format!("  ↓ {} more", total - end)).fg(margarita_ui::theme::DIM),
+                Rect::new(area.x, area.y + (top + end - start) as u16, area.width, 1),
+            );
+        }
+        for (slot, (index, row)) in rows
+            .iter()
+            .enumerate()
+            .skip(start)
+            .take(content_rows)
+            .enumerate()
+        {
+            let y = area.y + (top + slot) as u16;
             let rect = Rect::new(area.x, y, area.width, 1);
             let focused = self.catalog.agent_focus == Some(index);
             let prefix = if focused { "❯" } else { " " };
@@ -511,13 +547,6 @@ impl App {
                     self.catalog
                         .agent_hits
                         .push((rect, crate::app::AgentTarget::Main));
-                }
-                AgentRowData::Overflow(extra) => {
-                    frame.render_widget(
-                        Line::from(format!("{prefix}  … {extra} more"))
-                            .fg(margarita_ui::theme::DIM),
-                        rect,
-                    );
                 }
                 AgentRowData::Child {
                     child_key,
@@ -2799,8 +2828,7 @@ pub(super) fn agent_rows(conversation: &Conversation) -> Vec<AgentRowData> {
         .copied()
         .collect();
     child_jobs.sort_by(|a, b| a.id.cmp(&b.id));
-    let total = child_jobs.len();
-    for job in child_jobs.iter().take(5) {
+    for job in child_jobs.iter() {
         let Some(child_id_str) = &job.child_session_id else {
             continue;
         };
@@ -2826,9 +2854,6 @@ pub(super) fn agent_rows(conversation: &Conversation) -> Vec<AgentRowData> {
             elapsed,
             tokens_output,
         });
-    }
-    if total > 5 {
-        rows.push(AgentRowData::Overflow(total - 5));
     }
     if rows.len() <= 1 {
         Vec::new()
@@ -2870,6 +2895,7 @@ mod tests {
     use super::queued_lines;
     use super::running_activity;
     use super::safe_text;
+    use super::AgentRowData;
     use super::ComposerLayout;
     use crate::app::screen::Route;
     use crate::app::shell::App;
@@ -2903,6 +2929,7 @@ mod tests {
             shell_id: None,
             model: None,
             children: vec![ToolChild {
+                delegate: None,
                 mcp_server: None,
                 id: TranscriptItemId::from_encoded("child"),
                 name: name.to_owned(),
@@ -3251,6 +3278,48 @@ mod tests {
             assert!(
                 !screen_row(buffer, height - 1).trim().is_empty(),
                 "the footer must occupy exactly the last row at {width}x{height}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_long_agent_list_scrolls_the_focused_row_into_view() {
+        let server = ServerId::new();
+        let mut rows = vec![AgentRowData::Main];
+        for index in 0..30 {
+            rows.push(AgentRowData::Child {
+                child_key: SessionKey::new(
+                    server,
+                    SessionId::try_new(format!("ses_child_{index:02}")).expect("session"),
+                ),
+                job_id: format!("job-{index:02}"),
+                title: format!("agent {index:02}"),
+                activity_label: None,
+                elapsed: None,
+                tokens_output: 0.0,
+            });
+        }
+        let mut app = App::new(None, None);
+        // Five rows of agent list: more rows than fit, so the window moves.
+        let area = ratatui::layout::Rect::new(0, 0, 100, 5);
+        let mut terminal = Terminal::new(TestBackend::new(100, 5)).expect("test backend");
+        for focus in 0..rows.len() {
+            app.catalog.agent_focus = Some(focus);
+            terminal
+                .draw(|frame| app.render_agent_list(frame, area, &rows))
+                .expect("draw agent list");
+            let buffer = terminal.backend().buffer();
+            let text: String = (0..5)
+                .map(|y| screen_row(buffer, y))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let expected = match &rows[focus] {
+                AgentRowData::Main => "main".to_owned(),
+                AgentRowData::Child { title, .. } => title.clone(),
+            };
+            assert!(
+                text.contains(&expected),
+                "focused row {focus} ({expected}) must be on screen:\n{text}"
             );
         }
     }
@@ -3718,11 +3787,13 @@ mod tests {
                     wanted,
                     &app.measure_conversation(40, false),
                 );
-                assert_eq!(
-                app.catalog.agent_hits.len(),
-                usize::from(allotted),
-                "draft {draft_lines} lines, height {height}: painted agent rows against the layout allotment"
-            );
+                // A clipped list gives up to two of its allotted slots to the
+                // ↑/↓ more markers, which record no hit.
+                let hits = app.catalog.agent_hits.len();
+                assert!(
+                    hits <= usize::from(allotted) && hits + 2 >= usize::from(allotted),
+                    "draft {draft_lines} lines, height {height}: painted {hits} agent rows against the layout allotment {allotted}"
+                );
             }
         }
     }
