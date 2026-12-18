@@ -1914,6 +1914,7 @@ impl App {
         // Record what this frame showed for the next frame's thresholds.
         self.screen.layout_state.notice_shown = self.notice_height_on(area.height);
         self.screen.layout_state.queued_shown = areas.queued_on;
+        self.screen.layout_state.composer_rows = areas.composer_draft;
         let document = areas.transcript;
         let notice = areas.notice;
         let queued_area = areas.queued;

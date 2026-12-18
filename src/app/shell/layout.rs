@@ -23,6 +23,8 @@ pub(in crate::app) struct LayoutState {
     pub queued_shown: bool,
     /// The changes panel sat beside the conversation last frame.
     pub changes_shown: bool,
+    /// Draft rows the composer showed last frame.
+    pub composer_rows: u16,
 }
 
 /// A threshold with hysteresis: turns on at `enter_at` or above, and
@@ -75,6 +77,24 @@ pub(super) struct ScreenAreas {
     /// Whether the queue threshold is on this frame; the next frame's
     /// `ScreenFacts::previous` reads it.
     pub queued_on: bool,
+    /// Draft rows shown this frame (after steps and the cap); the next
+    /// frame's `ScreenFacts::previous` reads it.
+    pub composer_draft: u16,
+}
+
+/// Draft rows the composer shows for `wanted` rows, given the rows it
+/// showed last frame. Steps are one row for a single-line draft, then
+/// two rows. The composer grows to the step that fits the draft once the
+/// draft passes the shown step, and gives a step back only once the draft
+/// is more than two rows short of it, so a draft that wobbles by a row
+/// does not move the transcript edge.
+fn composer_rows_shown(wanted: u16, previous: u16) -> u16 {
+    let step_for = |rows: u16| if rows <= 1 { 1 } else { rows + rows % 2 };
+    if previous == 0 || wanted > previous || wanted.saturating_add(2) < previous {
+        step_for(wanted)
+    } else {
+        previous
+    }
 }
 
 /// Desired agent-list rows for `count` computed rows at a frame
@@ -128,6 +148,7 @@ pub(super) fn conversation_layout(area: Rect, facts: &ScreenFacts) -> ScreenArea
             agents: empty(0),
             overlay: rect(x, overlay_y, width, overlay_height),
             queued_on: false,
+            composer_draft: facts.previous.composer_rows,
         };
     }
 
@@ -135,10 +156,9 @@ pub(super) fn conversation_layout(area: Rect, facts: &ScreenFacts) -> ScreenArea
     // for heights >= 16; the formula yields its 3-row floor below that.
     // h/2 - 5 underflows for h < 10, so compute in i32 and clamp.
     let cap = (i32::from(height) / 2 - 5).max(3);
-    let mut composer_draft = facts
-        .composer_rows
-        .max(1)
-        .min(u16::try_from(cap).unwrap_or(u16::MAX));
+    let mut composer_draft =
+        composer_rows_shown(facts.composer_rows.max(1), facts.previous.composer_rows)
+            .min(u16::try_from(cap).unwrap_or(u16::MAX));
     // Queue: on from 7 rows, off only at 4 or fewer (2 rows past 6).
     let queued_on = hysteresis(height, facts.previous.queued_shown, 7, 4);
     let mut queued = if queued_on {
@@ -206,6 +226,7 @@ pub(super) fn conversation_layout(area: Rect, facts: &ScreenFacts) -> ScreenArea
         agents: agents_rect,
         overlay: rect(x, bottom, width, 0),
         queued_on,
+        composer_draft,
     }
 }
 
@@ -244,6 +265,33 @@ mod tests {
             seen.push(on);
         }
         assert_eq!(seen, [false, true, true, true, true, false, false]);
+    }
+
+    #[test]
+    fn composer_grows_in_steps_and_holds_while_the_draft_wobbles() {
+        // Regression: the composer grew with every wrapped line, so each
+        // keystroke at a step boundary moved the transcript edge. Showing
+        // 4 rows holds across 3/4 wobble; 5 steps to 6; 4 holds at 6;
+        // only 3 (more than two rows short of 6) gives a step back.
+        let mut state = LayoutState::default();
+        let mut shown = Vec::new();
+        for wanted in [3u16, 4, 3, 4, 5, 4, 3] {
+            let f = ScreenFacts {
+                composer_rows: wanted,
+                previous: state,
+                ..facts(1, 0, false, None)
+            };
+            let a = conversation_layout(Rect::new(0, 0, 40, 40), &f);
+            state.composer_rows = a.composer_draft;
+            shown.push(a.composer_draft);
+        }
+        assert_eq!(shown, [4, 4, 4, 4, 6, 6, 4]);
+    }
+
+    #[test]
+    fn single_line_draft_stays_one_row() {
+        let a = areas(40, 40, &facts(1, 0, false, None));
+        assert_eq!(a.composer_draft, 1);
     }
 
     #[test]
