@@ -2795,6 +2795,7 @@ mod tests {
             SessionId::try_new("ses_test").expect("session"),
         );
         Arc::new(TranscriptItem {
+            background: None,
             id: TranscriptItemId::from_encoded("item"),
             item: harness_api::ItemId::try_new(key.clone(), None, "row").expect("item"),
             session: key,
@@ -3771,6 +3772,7 @@ mod tests {
             text: &str,
         ) -> Arc<TranscriptItem> {
             Arc::new(TranscriptItem {
+                background: None,
                 id: TranscriptItemId::from_encoded(id),
                 item: harness_api::ItemId::try_new(session.clone(), None, "row").expect("item"),
                 session: session.clone(),

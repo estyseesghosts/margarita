@@ -285,6 +285,7 @@ fn build_item(spec: &Value, session: &SessionKey, position: usize) -> Transcript
         None => session.clone(),
     };
     let mut item = TranscriptItem {
+        background: None,
         id: TranscriptItemId::from_encoded(id),
         item: harness_api::ItemId::try_new(item_session.clone(), None, "row").expect("item"),
         session: item_session,

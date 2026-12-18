@@ -132,6 +132,7 @@ fn diff_line(text: &str) -> DiffLine {
 fn edit_group(id: &str, child: &str, line: &str, revision: u64) -> Arc<TranscriptItem> {
     let session = session();
     Arc::new(TranscriptItem {
+        background: None,
         id: TranscriptItemId::from_encoded(id),
         item: harness_api::ItemId::try_new(session.clone(), None, id).expect("item id"),
         session: session.clone(),
@@ -176,6 +177,7 @@ fn edit_group(id: &str, child: &str, line: &str, revision: u64) -> Arc<Transcrip
 fn marker_item() -> Arc<TranscriptItem> {
     let session = session();
     Arc::new(TranscriptItem {
+        background: None,
         id: TranscriptItemId::from_encoded("item-marker"),
         item: harness_api::ItemId::try_new(session.clone(), None, "row-marker").expect("item id"),
         session,

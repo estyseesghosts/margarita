@@ -3139,6 +3139,7 @@ mod tests {
 
     fn item(id: &str, body: &str) -> std::sync::Arc<TranscriptItem> {
         std::sync::Arc::new(TranscriptItem {
+            background: None,
             id: TranscriptItemId::from_encoded(id),
             item: harness_api::ItemId::try_new(session("ses_a"), None, "row").expect("item"),
             session: session("ses_a"),
