@@ -931,6 +931,7 @@ version = "0.2.3"
 dependencies = [
  "identity",
  "serde",
+ "serde_json",
 ]
 
 [[package]]
