@@ -97,7 +97,9 @@ impl Effects {
     ) {
         self.spawn(async move {
             let scope = crate::draft_store::scope(&session);
-            let result: Result<(), String> = if text.is_empty() {
+            // An attachment keeps the entry alive even when no text
+            // accompanies it; only a draft with neither is removed.
+            let result: Result<(), String> = if text.is_empty() && pending.is_empty() {
                 let cleared = attachments.as_ref().map_or(Ok(()), |store| {
                     store
                         .persist(&scope, revision, &[], crate::draft_store::now_ms())

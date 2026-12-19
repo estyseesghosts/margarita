@@ -7,6 +7,7 @@
 //! dropped instance would take the copied text with it.
 
 use std::io::Write;
+use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::OnceLock;
 
@@ -109,6 +110,41 @@ pub(crate) fn paste() -> Option<String> {
     guard.as_mut()?.get_text().ok()
 }
 
+/// Reads the file list from the desktop clipboard, empty when it names none.
+///
+/// Desktops publish copied files as `text/uri-list`, which arboard reads on
+/// X11 and Wayland. A clipboard that only carries text returns nothing here,
+/// and the caller falls back to the text. Image payloads are not readable:
+/// this build disables arboard's image support.
+#[must_use]
+pub(crate) fn files() -> Vec<PathBuf> {
+    if !desktop_available_now() {
+        return Vec::new();
+    }
+    let Ok(mut guard) = clipboard().lock() else {
+        return Vec::new();
+    };
+    let Some(instance) = guard.as_mut() else {
+        return Vec::new();
+    };
+    instance.get().file_list().unwrap_or_default()
+}
+
+/// The one existing local file a clipboard text line names, if any.
+///
+/// Some terminals and file managers copy a path as text instead of a file
+/// list. Only a single non-empty line that resolves to an existing file
+/// counts; anything else is ordinary text and pastes as text.
+#[must_use]
+pub(crate) fn existing_file(text: &str) -> Option<PathBuf> {
+    let line = text.trim_end_matches(['\r', '\n']);
+    if line.is_empty() || line.contains(['\n', '\r']) {
+        return None;
+    }
+    let path = PathBuf::from(line);
+    path.is_file().then_some(path)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -123,6 +159,23 @@ mod tests {
             "{wrapped:?}"
         );
         assert!(wrapped.ends_with("\x1b\\"), "{wrapped:?}");
+    }
+
+    #[test]
+    fn existing_file_recognizes_one_real_path_line() {
+        let directory = tempfile::tempdir().expect("scratch directory");
+        let path = directory.path().join("pixel.png");
+        std::fs::write(&path, b"png").expect("write the fixture file");
+        let shown = path.to_string_lossy().into_owned();
+        assert_eq!(existing_file(&shown), Some(path.clone()));
+        assert_eq!(existing_file(&format!("{shown}\n")), Some(path));
+        assert_eq!(existing_file("not a path"), None);
+        assert_eq!(existing_file(""), None);
+        assert_eq!(
+            existing_file(&format!("{shown}\n{shown}")),
+            None,
+            "a multi-line paste is text, never a path"
+        );
     }
 
     #[test]

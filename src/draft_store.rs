@@ -112,10 +112,6 @@ pub(crate) struct AdmittedAttachment {
     payload: Vec<u8>,
 }
 
-#[allow(
-    dead_code,
-    reason = "no composer key adds attachments yet; admission is exercised by tests"
-)]
 impl AdmittedAttachment {
     /// Display name, never a local path by itself.
     #[must_use]
@@ -135,30 +131,40 @@ impl AdmittedAttachment {
         u64::try_from(self.payload.len()).unwrap_or(u64::MAX)
     }
 
+    /// The prompt file reference this attachment sends as.
+    ///
+    /// The payload is already admitted, so the reference carries the exact
+    /// bytes as a data URI under the sniffed MIME type; it never depends on
+    /// the source path still existing at send time.
+    #[must_use]
+    pub(crate) fn prompt_file(&self) -> PromptFileAttachment {
+        PromptFileAttachment {
+            uri: format!(
+                "data:{};base64,{}",
+                self.mime,
+                crate::base64::encode(&self.payload)
+            ),
+            name: Some(self.name.clone()),
+            ..PromptFileAttachment::default()
+        }
+    }
+
     /// The descriptor the draft record keeps.
     fn descriptor(&self) -> AttachmentDescriptor {
         AttachmentDescriptor {
-            name: self.name.clone(),
-            mime: self.mime.clone(),
+            name: self.name().to_owned(),
+            mime: self.mime().to_owned(),
             bytes: self.bytes(),
         }
     }
 }
 
 /// What one admission accepted, with the kinds it actually saw.
-#[allow(
-    dead_code,
-    reason = "no composer key adds attachments yet; admission is exercised by tests"
-)]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct AttachmentAdmission {
     attachments: Vec<AdmittedAttachment>,
 }
 
-#[allow(
-    dead_code,
-    reason = "no composer key adds attachments yet; admission is exercised by tests"
-)]
 impl AttachmentAdmission {
     /// The admitted attachments, in input order.
     #[must_use]
@@ -191,10 +197,6 @@ impl AttachmentAdmission {
 }
 
 /// Why a chosen file was refused before it became a draft attachment.
-#[allow(
-    dead_code,
-    reason = "no composer key adds attachments yet; admission is exercised by tests"
-)]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum AttachmentRefusal {
     /// The payload could not be read from its URI.
@@ -237,10 +239,6 @@ impl std::error::Error for AttachmentRefusal {}
 /// Returns [`AttachmentRefusal::Unreadable`] for a URI this build cannot read
 /// and [`AttachmentRefusal::Refused`] for an empty, oversize, mismatched or
 /// unadmitted payload. The reason's own text names the limit when oversize.
-#[allow(
-    dead_code,
-    reason = "no composer key adds attachments yet; admission is exercised by tests"
-)]
 pub(crate) fn admit(
     files: &[PromptFileAttachment],
     policy: PromptPolicy,
@@ -269,10 +267,6 @@ pub(crate) fn admit(
 }
 
 /// Reads one attachment's bytes and display name from its URI.
-#[allow(
-    dead_code,
-    reason = "no composer key adds attachments yet; admission is exercised by tests"
-)]
 fn read_attachment(file: &PromptFileAttachment) -> Result<(String, Vec<u8>), AttachmentRefusal> {
     if file.uri.starts_with("data:") {
         return match data_uri_payload(&file.uri) {
@@ -314,10 +308,6 @@ fn local_path(uri: &str) -> String {
 }
 
 /// A display name: the attachment's own, else the path's last component.
-#[allow(
-    dead_code,
-    reason = "no composer key adds attachments yet; admission is exercised by tests"
-)]
 fn attachment_name(file: &PromptFileAttachment, fallback: &str) -> String {
     if let Some(name) = file.name.as_ref().filter(|name| !name.is_empty()) {
         return name.clone();

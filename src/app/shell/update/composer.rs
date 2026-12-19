@@ -4,6 +4,7 @@
 use crate::app::shell::update::session::FindDirection;
 use crate::app::shell::update::session::Page;
 use crate::editor::VerticalStep;
+use std::path::PathBuf;
 use std::time::Duration;
 use std::time::Instant;
 
@@ -13,6 +14,8 @@ use crossterm::event::KeyCode;
 use crossterm::event::KeyEvent;
 use crossterm::event::KeyEventKind;
 use crossterm::event::KeyModifiers;
+use harness_api::PromptFileAttachment;
+use identity::SessionKey;
 use margarita_transcript::FocusStep;
 use runtime::SessionActivity;
 
@@ -27,9 +30,11 @@ use crate::app::persistence::Persistence;
 use crate::app::screen::Route;
 use crate::app::screen::Screen;
 use crate::catalog::CatalogKind;
+use crate::draft_store;
 use crate::editor::Editor;
 use crate::service::ClientService;
 
+use super::super::operations::target_prompt_policy;
 use super::super::paste_placeholder;
 #[cfg(test)]
 use super::super::App;
@@ -194,29 +199,7 @@ pub(in crate::app::shell) async fn paste(
         Route::Catalog(picker) => picker.insert_query(&text),
         Route::History(view) => view.insert_query(&text),
         Route::Conversation if !changes.focused => {
-            let chars = text.chars().count();
-            if chars > PASTE_COLLAPSE_CHARS {
-                let session = conversation.session.clone();
-                if let Some(session) = session {
-                    let placeholder = {
-                        let draft = composer.drafts.entry(session.clone()).or_default();
-                        let number = draft.next_paste.max(1);
-                        draft.next_paste = number.saturating_add(1);
-                        draft.pastes.insert(number, text.clone());
-                        paste_placeholder(number, chars)
-                    };
-                    composer.edit_session(service, persistence, &session, |editor| {
-                        editor.insert(&placeholder)
-                    });
-                    return;
-                }
-            }
-            composer.edit(
-                conversation.session.as_ref(),
-                service,
-                persistence,
-                |editor| editor.insert(&text),
-            );
+            insert_pasted_text(composer, conversation, persistence, service, &text);
         }
         Route::Overview if !dispatches.creating() => {
             if overview.searching {
@@ -232,6 +215,127 @@ pub(in crate::app::shell) async fn paste(
             question.insert_text(&text);
         }
         _ => {}
+    }
+}
+
+/// Inserts pasted text into the open draft, collapsing a very large paste
+/// into a placeholder that submits with its full text.
+fn insert_pasted_text(
+    composer: &mut Composer,
+    conversation: &Conversation,
+    persistence: &mut Persistence,
+    service: &mut ClientService,
+    text: &str,
+) {
+    let chars = text.chars().count();
+    if chars > PASTE_COLLAPSE_CHARS {
+        let Some(session) = conversation.session.clone() else {
+            return;
+        };
+        let placeholder = {
+            let draft = composer.drafts.entry(session.clone()).or_default();
+            let number = draft.next_paste.max(1);
+            draft.next_paste = number.saturating_add(1);
+            draft.pastes.insert(number, text.to_owned());
+            paste_placeholder(number, chars)
+        };
+        composer.edit_session(service, persistence, &session, |editor| {
+            editor.insert(&placeholder)
+        });
+        return;
+    }
+    composer.edit(
+        conversation.session.as_ref(),
+        service,
+        persistence,
+        |editor| editor.insert(text),
+    );
+}
+
+/// Reads the clipboard for Ctrl+V and Alt+V and pastes it.
+fn paste_clipboard(
+    composer: &mut Composer,
+    conversation: &Conversation,
+    notice: &mut Notice,
+    persistence: &mut Persistence,
+    service: &mut ClientService,
+) {
+    paste_clipboard_content(
+        composer,
+        conversation,
+        notice,
+        persistence,
+        service,
+        crate::clipboard::files(),
+        crate::clipboard::paste(),
+    );
+}
+
+/// The testable half of the clipboard paste: file references become draft
+/// attachments, anything else becomes text.
+///
+/// A refused attachment reports the admission error and pastes nothing; a
+/// file is never silently downgraded to its path text. An unreadable
+/// clipboard reports an error instead of pretending something was pasted.
+fn paste_clipboard_content(
+    composer: &mut Composer,
+    conversation: &Conversation,
+    notice: &mut Notice,
+    persistence: &mut Persistence,
+    service: &mut ClientService,
+    files: Vec<PathBuf>,
+    text: Option<String>,
+) {
+    let Some(session) = conversation.session.clone() else {
+        return;
+    };
+    let mut files = files;
+    if files.is_empty() {
+        if let Some(path) = text.as_deref().and_then(crate::clipboard::existing_file) {
+            files.push(path);
+        }
+    }
+    if !files.is_empty() {
+        attach_files(composer, notice, persistence, service, &session, &files);
+        return;
+    }
+    match text {
+        Some(text) => insert_pasted_text(composer, conversation, persistence, service, &text),
+        None => notice.set_error("The clipboard holds nothing this build can read"),
+    }
+}
+
+/// Admits clipboard files against the target harness's policy and parks
+/// them on the draft, scheduling its save.
+fn attach_files(
+    composer: &mut Composer,
+    notice: &mut Notice,
+    persistence: &mut Persistence,
+    service: &ClientService,
+    session: &SessionKey,
+    files: &[PathBuf],
+) {
+    let queued: Vec<PromptFileAttachment> = files
+        .iter()
+        .map(|path| PromptFileAttachment {
+            uri: path.to_string_lossy().into_owned(),
+            name: path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned()),
+            ..PromptFileAttachment::default()
+        })
+        .collect();
+    match draft_store::admit(&queued, target_prompt_policy(service, session)) {
+        Ok(admission) => {
+            let summary = admission.summary();
+            let draft = composer.drafts.entry(session.clone()).or_default();
+            draft
+                .attachments
+                .extend(admission.attachments().iter().cloned());
+            persistence.schedule(session.clone());
+            notice.set_info(format!("Attached {summary}"));
+        }
+        Err(refusal) => notice.set_error(refusal.to_string()),
     }
 }
 
@@ -251,6 +355,24 @@ impl App {
             text,
         )
         .await
+    }
+
+    /// Test shim for the clipboard paste, used by the app test modules.
+    pub(in crate::app::shell) fn paste_clipboard_content(
+        &mut self,
+        service: &mut ClientService,
+        files: Vec<PathBuf>,
+        text: Option<String>,
+    ) {
+        paste_clipboard_content(
+            &mut self.composer,
+            &self.conversation,
+            &mut self.notice,
+            &mut self.persistence,
+            service,
+            files,
+            text,
+        );
     }
 
     /// Test shim for the mention lookup, used by the app test modules.
@@ -290,6 +412,14 @@ pub(in crate::app::shell) async fn composer_key(
                 persistence,
                 |editor| editor.insert("\n"),
             );
+        }
+        // The terminal's own paste gesture arrives as Event::Paste;
+        // Ctrl+V and Alt+V read the desktop clipboard when the terminal
+        // forwards them as keys instead.
+        KeyCode::Char('v')
+            if modifiers == KeyModifiers::CONTROL || modifiers == KeyModifiers::ALT =>
+        {
+            paste_clipboard(composer, conversation, notice, persistence, service);
         }
         // Ctrl+J is the LF key most terminals send distinctly on every
         // platform, including where Shift+Enter is indistinguishable.

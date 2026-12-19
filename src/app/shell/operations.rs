@@ -288,6 +288,10 @@ impl App {
         let Some(draft) = self.composer.drafts.get(&session) else {
             return Ok(());
         };
+        // The transport refuses empty prompt text, so an attachment alone
+        // does not make the draft sendable; it does change how the text is
+        // classified (a command is refused when an attachment rides along).
+        let has_attachments = !draft.attachments.is_empty();
         if draft.pending || draft.editor.text().trim().is_empty() {
             return Ok(());
         }
@@ -340,7 +344,7 @@ impl App {
                 IntentContext {
                     has_session: true,
                     connected: ready.is_some(),
-                    has_attachments: false,
+                    has_attachments,
                     catalog: commands.map_or(CommandCatalog::Unavailable, CommandCatalog::Current),
                     capabilities: ready.map(|snapshot| snapshot.capabilities),
                 },
@@ -1002,12 +1006,14 @@ impl App {
         if !steer {
             self.apply_pending_model(service, session).await?;
         }
-        let revision = self
-            .composer
-            .drafts
-            .get(session)
-            .context("draft is missing")?
-            .revision;
+        let (revision, attachments) = {
+            let draft = self
+                .composer
+                .drafts
+                .get(session)
+                .context("draft is missing")?;
+            (draft.revision, draft.attachments.clone())
+        };
         let action = self.action(steer);
         // `@` references become the server's file and agent attachments,
         // resolved against this session's location, as Sandcat desktop
@@ -1033,9 +1039,17 @@ impl App {
                 anyhow::anyhow!("{} can't be sent: {}", refused.mention.text, refused.error)
             })?
         };
+        // Attachments the reader pasted in travel with the prompt as
+        // self-contained data URIs, beside the @ references.
+        let mut files = references.files;
+        files.extend(
+            attachments
+                .iter()
+                .map(draft_store::AdmittedAttachment::prompt_file),
+        );
         let draft = PromptDraft {
             text,
-            files: references.files,
+            files,
             agents: references.agents,
             delivery: Some(action.delivery()),
             ..PromptDraft::default()
@@ -1203,6 +1217,7 @@ impl App {
         outcome: &OperationOutcome<SubmissionOutcome>,
     ) -> Result<()> {
         let accepted = matches!(&outcome.result, Ok(SubmissionOutcome::Accepted { .. }));
+        let mut attachments_cleared = false;
         let unchanged = self.composer.drafts.get_mut(session).is_some_and(|draft| {
             draft.pending = false;
             let unchanged = draft.revision == revision;
@@ -1211,9 +1226,16 @@ impl App {
                 draft.history = None;
                 draft.pastes.clear();
                 draft.next_paste = 1;
+                attachments_cleared = !draft.attachments.is_empty();
+                draft.attachments.clear();
             }
             unchanged
         });
+        if attachments_cleared {
+            // The next save writes the now-empty draft, which also
+            // removes the cached attachment payloads it no longer needs.
+            self.persistence.schedule(session.clone());
+        }
         let Some(pending) = self.dispatches.take_submission(&outcome.operation) else {
             return Ok(());
         };

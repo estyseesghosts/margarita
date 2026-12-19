@@ -4438,7 +4438,11 @@ async fn shift_letter_types_uppercase_without_disturbing_other_shift_keys() {
     )
     .await
     .expect("shift+a");
-    assert_eq!(text(&app), "A", "Shift+letter inserts the uppercase character");
+    assert_eq!(
+        text(&app),
+        "A",
+        "Shift+letter inserts the uppercase character"
+    );
     // Caps Lock already delivers the uppercase character.
     app.key(
         &mut service,
@@ -4480,7 +4484,11 @@ async fn shift_letter_types_uppercase_without_disturbing_other_shift_keys() {
     )
     .await
     .expect("shift+z");
-    assert_eq!(text(&app), "ZAB!", "Ctrl+A moved the caret, then Shift+Z typed");
+    assert_eq!(
+        text(&app),
+        "ZAB!",
+        "Ctrl+A moved the caret, then Shift+Z typed"
+    );
     // Shift+Enter still inserts a newline instead of a capital 'N'.
     app.key(
         &mut service,
@@ -6735,6 +6743,195 @@ async fn an_unsent_attachment_survives_a_restart_exactly_once() {
             .is_empty(),
         "the cache hands a set over exactly once"
     );
+    service.shutdown().await.expect("shut down fixture client");
+}
+
+#[tokio::test]
+async fn an_attachment_without_text_survives_a_restart() {
+    let fake = FakeServer::start(FakeConfig::long(1))
+        .await
+        .expect("fake OpenCode");
+    let (_state, mut service, session) = connect_fake(&fake);
+    service
+        .ready_snapshot(session.server())
+        .await
+        .expect("fake server ready");
+    let cache = tempfile::tempdir().expect("attachment cache");
+    let directory = tempfile::tempdir().expect("attachment directory");
+    let path = directory.path().join("pixel.png");
+    std::fs::write(&path, PIXEL_PNG).expect("write the fixture PNG");
+    {
+        let mut app = App::new(None, Some(service.storage()));
+        app.persistence.attachments = Some(draft_store::AttachmentStore::open(cache.path()));
+        app.open(&mut service, session.clone())
+            .await
+            .expect("open fixture conversation");
+        app.paste_clipboard_content(&mut service, vec![path], None);
+        assert_eq!(
+            app.composer
+                .drafts
+                .get(&session)
+                .expect("draft")
+                .attachments
+                .len(),
+            1
+        );
+        let mut effects = Effects::new();
+        super::persist::flush_due(
+            &mut app.persistence,
+            &mut app.composer,
+            &mut effects,
+            Flush::All,
+        );
+        while let Some(done) = tokio::time::timeout(Duration::from_secs(5), effects.join_next())
+            .await
+            .expect("draft save settles")
+        {
+            app.complete(&mut service, done.expect("draft save effect"))
+                .await;
+        }
+        // Dropping the app is the restart: nothing else is flushed.
+    }
+    let mut app = App::new(None, Some(service.storage()));
+    app.persistence.attachments = Some(draft_store::AttachmentStore::open(cache.path()));
+    app.open(&mut service, session.clone())
+        .await
+        .expect("reopen after the restart");
+    assert_eq!(
+        app.composer
+            .drafts
+            .get(&session)
+            .expect("restored draft")
+            .attachments
+            .len(),
+        1,
+        "an attachment with no text still comes back with its draft"
+    );
+    service.shutdown().await.expect("shut down fixture client");
+}
+
+#[tokio::test]
+async fn clipboard_text_pastes_as_text_and_a_clipboard_path_as_an_attachment() {
+    let fake = FakeServer::start(FakeConfig::long(1))
+        .await
+        .expect("fake OpenCode");
+    let (_state, mut service, session) = connect_fake(&fake);
+    service
+        .ready_snapshot(session.server())
+        .await
+        .expect("fake server ready");
+    let mut app = App::new(None, None);
+    app.open(&mut service, session.clone())
+        .await
+        .expect("open fixture conversation");
+
+    // Ordinary text reaches the draft through the terminal paste path.
+    app.paste(&mut service, "ordinary text").await;
+    // Clipboard text with no file behind it pastes as text too.
+    app.paste_clipboard_content(
+        &mut service,
+        Vec::new(),
+        Some(" from the clipboard".to_owned()),
+    );
+    assert_eq!(
+        app.composer
+            .drafts
+            .get(&session)
+            .expect("draft")
+            .editor
+            .text(),
+        "ordinary text from the clipboard"
+    );
+
+    // A clipboard line naming a real file attaches the file instead.
+    let directory = tempfile::tempdir().expect("attachment directory");
+    let path = directory.path().join("pixel.png");
+    std::fs::write(&path, PIXEL_PNG).expect("write the fixture PNG");
+    app.paste_clipboard_content(
+        &mut service,
+        Vec::new(),
+        Some(format!("{}\n", path.display())),
+    );
+    let draft = app.composer.drafts.get(&session).expect("draft");
+    assert_eq!(
+        draft.attachments.len(),
+        1,
+        "the path is admitted as one attachment"
+    );
+    assert_eq!(draft.attachments[0].name(), "pixel.png");
+    assert_eq!(draft.attachments[0].mime(), "image/png");
+    assert_eq!(
+        draft.editor.text(),
+        "ordinary text from the clipboard",
+        "the path is not typed as text"
+    );
+    assert!(
+        app.notice.text.contains("Attached 1 file: image/png"),
+        "{}",
+        app.notice.text
+    );
+    service.shutdown().await.expect("shut down fixture client");
+}
+
+#[tokio::test]
+async fn a_clipboard_attachment_is_sent_with_enter() {
+    let fake = FakeServer::start(FakeConfig::long(1))
+        .await
+        .expect("fake OpenCode");
+    let (_state, mut service, session) = connect_fake(&fake);
+    let server = session.server();
+    service
+        .ready_snapshot(server)
+        .await
+        .expect("fake server ready");
+    let mut app = App::new(None, None);
+    app.open(&mut service, session.clone())
+        .await
+        .expect("open fixture conversation");
+    let location = LocationKey::try_new("/srv/long").expect("fixture directory");
+    let directory = tempfile::tempdir().expect("attachment directory");
+    let path = directory.path().join("pixel.png");
+    std::fs::write(&path, PIXEL_PNG).expect("write the fixture PNG");
+    app.paste_clipboard_content(&mut service, vec![path], None);
+    // The OpenCode transport refuses empty prompt text, so the message
+    // carries a line of text beside the attachment.
+    app.paste(&mut service, "look at this").await;
+    let mut effects = Effects::new();
+    app.key(
+        &mut service,
+        &mut effects,
+        server,
+        &location,
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+    )
+    .await
+    .expect("Enter sends the attachment");
+    while let Some(done) = tokio::time::timeout(Duration::from_secs(5), effects.join_next())
+        .await
+        .expect("prompt settles")
+    {
+        app.complete(&mut service, done.expect("prompt effect"))
+            .await;
+    }
+    {
+        let state = fake.state();
+        let state = state.lock().await;
+        assert_eq!(state.admitted_prompts.len(), 1, "the prompt is admitted");
+        assert_eq!(state.admitted_prompts[0]["payload"]["text"], "look at this");
+        let files = state.admitted_prompts[0]["payload"]["files"]
+            .as_array()
+            .expect("the prompt carries a files array");
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0]["name"], "pixel.png");
+        assert!(
+            files[0]["uri"]
+                .as_str()
+                .expect("file uri")
+                .starts_with("data:image/png;base64,"),
+            "{}",
+            files[0]
+        );
+    }
     service.shutdown().await.expect("shut down fixture client");
 }
 
