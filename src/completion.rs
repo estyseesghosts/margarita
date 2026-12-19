@@ -216,9 +216,16 @@ pub(crate) fn mention_items(
             is_path,
         })
     };
-    let mut items: Vec<Item> = Vec::new();
-    // A breadcrumb row goes up one directory. It is the same rewrite as a
-    // row: the active token is replaced with the parent's.
+    let mut items: Vec<Item> = client_core::mentionable_agents(agents, &mention.path)
+        .into_iter()
+        .filter_map(|agent| row(&agent.id, '*', false, false))
+        .collect();
+    items.extend(files.iter().filter_map(|entry| {
+        let is_folder = entry.kind == "directory";
+        row(&entry.path, '+', is_folder, true)
+    }));
+    // The breadcrumb goes up one directory and sits last, so the first row
+    // stays the best match: Enter on a directory row descends.
     let trimmed = mention.path.trim_end_matches('/');
     let parent = trimmed.rsplit_once('/').map_or("", |(parent, _)| parent);
     let parent_token = if parent.is_empty() {
@@ -243,15 +250,6 @@ pub(crate) fn mention_items(
             is_path: false,
         });
     }
-    items.extend(
-        client_core::mentionable_agents(agents, &mention.path)
-            .into_iter()
-            .filter_map(|agent| row(&agent.id, '*', false, false)),
-    );
-    items.extend(files.iter().filter_map(|entry| {
-        let is_folder = entry.kind == "directory";
-        row(&entry.path, '+', is_folder, true)
-    }));
     if items.len() == 1 && items[0].insert.trim_end() == text.trim_end() {
         return Vec::new();
     }
@@ -410,16 +408,18 @@ mod tests {
         let text = "look at @src/ap";
         let cursor = text.len();
         let items = mention_items(text, cursor, &[], &[]);
-        assert_eq!(items[0].label, "↑ up to src/");
-        assert_eq!(items[0].insert, "look at @src/ ");
-        assert_eq!(items[0].cursor, "look at @src/ ".len());
-        assert!(items[0].selectable);
+        let up = items.last().expect("the breadcrumb");
+        assert_eq!(up.label, "↑ up to src/");
+        assert_eq!(up.insert, "look at @src/ ");
+        assert_eq!(up.cursor, "look at @src/ ".len());
+        assert!(up.selectable);
 
         // Inside a directory the row still goes up exactly one level.
         let text = "look at @src/";
         let items = mention_items(text, text.len(), &[], &[]);
-        assert_eq!(items[0].label, "↑ up to the root");
-        assert_eq!(items[0].insert, "look at @ ");
+        let up = items.last().expect("the breadcrumb");
+        assert_eq!(up.label, "↑ up to the root");
+        assert_eq!(up.insert, "look at @ ");
 
         // At the root there is nowhere to go.
         let root = mention_items("look at @", 9, &[], &[]);

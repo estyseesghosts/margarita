@@ -36,6 +36,18 @@ pub(crate) struct ChangesPanel {
     hunk_offset: usize,
     patch_file_index: Option<usize>,
     patch_line_count: usize,
+    vcs: VcsView,
+}
+
+/// The location's repository reads shown above the file list.
+///
+/// Each read is kept apart: one failing never hides another, and an absent
+/// read is nothing shown rather than a fabricated clean repository.
+#[derive(Debug, Default)]
+pub(crate) struct VcsView {
+    pub(crate) branch: Option<Result<harness_api::VcsBranch, String>>,
+    pub(crate) base: Option<Result<Option<harness_api::VcsBase>, String>>,
+    pub(crate) status: Option<Result<Vec<harness_api::VcsStatus>, String>>,
 }
 
 impl ChangesPanel {
@@ -102,6 +114,70 @@ impl ChangesPanel {
         true
     }
 
+    /// Applies one VCS read for the location the request was made in.
+    pub(crate) fn apply_vcs(
+        &mut self,
+        request: &runtime::VcsReadRequest,
+        result: Result<runtime::VcsReadOutcome, String>,
+    ) {
+        match (request, result) {
+            (runtime::VcsReadRequest::Info, Ok(runtime::VcsReadOutcome::Info(info))) => {
+                self.vcs.branch = Some(Ok(info.branch));
+            }
+            (runtime::VcsReadRequest::Info, Err(reason)) => {
+                self.vcs.branch = Some(Err(reason));
+            }
+            (runtime::VcsReadRequest::Base, Ok(runtime::VcsReadOutcome::Base(base))) => {
+                self.vcs.base = Some(Ok(base));
+            }
+            (runtime::VcsReadRequest::Base, Err(reason)) => {
+                self.vcs.base = Some(Err(reason));
+            }
+            (runtime::VcsReadRequest::Status, Ok(runtime::VcsReadOutcome::Status(status))) => {
+                self.vcs.status = Some(Ok(status));
+            }
+            (runtime::VcsReadRequest::Status, Err(reason)) => {
+                self.vcs.status = Some(Err(reason));
+            }
+            // A reply of another kind is not this request's; drop it.
+            _ => {}
+        }
+    }
+
+    /// The one header line: branch, comparison base and working-tree state
+    /// that were actually reported. Nothing when none were.
+    fn vcs_line(&self) -> Option<Line<'static>> {
+        let mut parts: Vec<String> = Vec::new();
+        match &self.vcs.branch {
+            Some(Ok(branch)) => {
+                let current = branch.current.as_deref().unwrap_or("detached");
+                parts.push(format!("branch {current}"));
+                if let Some(default) = branch
+                    .default
+                    .as_deref()
+                    .filter(|default| Some(*default) != branch.current.as_deref())
+                {
+                    parts.push(format!("default {default}"));
+                }
+            }
+            Some(Err(reason)) => parts.push(format!("branch unavailable · {reason}")),
+            None => {}
+        }
+        match &self.vcs.base {
+            Some(Ok(Some(base))) => parts.push(format!("base {}", base.name)),
+            Some(Ok(None)) => {}
+            Some(Err(reason)) => parts.push(format!("base unavailable · {reason}")),
+            None => {}
+        }
+        match &self.vcs.status {
+            Some(Ok(status)) if status.is_empty() => parts.push("clean".to_owned()),
+            Some(Ok(status)) => parts.push(format!("{} changed files", status.len())),
+            Some(Err(reason)) => parts.push(format!("status unavailable · {reason}")),
+            None => {}
+        }
+        (!parts.is_empty()).then(|| Line::from(parts.join(" · ")))
+    }
+
     /// Moves the selected file by a relative number of rows.
     pub(crate) fn move_file(&mut self, delta: i32) {
         if self.files.is_empty() {
@@ -146,6 +222,7 @@ impl ChangesPanel {
         self.hunk_offset = 0;
         self.patch_file_index = None;
         self.patch_line_count = 0;
+        self.vcs = VcsView::default();
     }
 
     /// Renders a split file list and patch body, stacking them at narrow widths.
@@ -158,6 +235,25 @@ impl ChangesPanel {
         let outer = Block::default().title(title).borders(Borders::ALL);
         let inner = outer.inner(area);
         frame.render_widget(outer, area);
+        if inner.width == 0 || inner.height == 0 {
+            return;
+        }
+
+        // The repository facts sit above the list, one row, only when the
+        // location actually reported them.
+        let inner = if let Some(header) = self.vcs_line() {
+            let regions = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([Constraint::Length(1), Constraint::Min(0)])
+                .split(inner);
+            frame.render_widget(
+                Paragraph::new(header).style(Style::default().fg(margarita_ui::theme::DIM)),
+                regions[0],
+            );
+            regions[1]
+        } else {
+            inner
+        };
         if inner.width == 0 || inner.height == 0 {
             return;
         }
@@ -564,5 +660,114 @@ mod tests {
             "Changes · latest turn",
             "a /diff turn boundary is the latest turn, not a selected range"
         );
+    }
+}
+
+#[cfg(test)]
+mod vcs_tests {
+    use super::ChangesPanel;
+    use runtime::VcsReadOutcome;
+    use runtime::VcsReadRequest;
+
+    fn text(line: &ratatui::text::Line<'_>) -> String {
+        line.spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect::<Vec<_>>()
+            .join("")
+    }
+
+    fn info(current: Option<&str>, default: Option<&str>) -> harness_api::VcsInfo {
+        harness_api::VcsInfo {
+            provider: Some("git".to_owned()),
+            branch: harness_api::VcsBranch {
+                current: current.map(str::to_owned),
+                default: default.map(str::to_owned),
+                extra: std::collections::BTreeMap::new(),
+            },
+            extra: std::collections::BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn no_reads_means_no_header_line() {
+        assert!(ChangesPanel::new().vcs_line().is_none());
+    }
+
+    #[test]
+    fn each_read_lands_on_its_own_and_a_mismatched_reply_is_dropped() {
+        let mut panel = ChangesPanel::new();
+        panel.apply_vcs(
+            &VcsReadRequest::Info,
+            Ok(VcsReadOutcome::Info(info(Some("main"), Some("trunk")))),
+        );
+        assert_eq!(
+            text(&panel.vcs_line().expect("line")),
+            "branch main · default trunk"
+        );
+        // A Base outcome answering an Info request is not this request's.
+        panel.apply_vcs(&VcsReadRequest::Info, Ok(VcsReadOutcome::Base(None)));
+        assert_eq!(
+            text(&panel.vcs_line().expect("line")),
+            "branch main · default trunk"
+        );
+        panel.apply_vcs(
+            &VcsReadRequest::Status,
+            Ok(VcsReadOutcome::Status(Vec::new())),
+        );
+        assert_eq!(
+            text(&panel.vcs_line().expect("line")),
+            "branch main · default trunk · clean"
+        );
+    }
+
+    #[test]
+    fn a_detached_head_and_an_equal_default_are_not_guessed() {
+        let mut panel = ChangesPanel::new();
+        panel.apply_vcs(
+            &VcsReadRequest::Info,
+            Ok(VcsReadOutcome::Info(info(None, Some("main")))),
+        );
+        let line = text(&panel.vcs_line().expect("line"));
+        assert!(line.contains("branch detached"), "{line}");
+        assert!(line.contains("default main"), "{line}");
+
+        let mut same = ChangesPanel::new();
+        same.apply_vcs(
+            &VcsReadRequest::Info,
+            Ok(VcsReadOutcome::Info(info(Some("main"), Some("main")))),
+        );
+        assert_eq!(text(&same.vcs_line().expect("line")), "branch main");
+    }
+
+    #[test]
+    fn a_failed_read_keeps_its_reason_and_other_reads_stay() {
+        let mut panel = ChangesPanel::new();
+        panel.apply_vcs(
+            &VcsReadRequest::Info,
+            Ok(VcsReadOutcome::Info(info(Some("main"), None))),
+        );
+        panel.apply_vcs(&VcsReadRequest::Status, Err("no status route".to_owned()));
+        let line = text(&panel.vcs_line().expect("line"));
+        assert!(line.contains("branch main"), "{line}");
+        assert!(line.contains("status unavailable"), "{line}");
+        assert!(line.contains("no status route"), "{line}");
+    }
+
+    #[test]
+    fn a_reported_base_is_named_and_an_absent_one_adds_nothing() {
+        let mut panel = ChangesPanel::new();
+        panel.apply_vcs(&VcsReadRequest::Base, Ok(VcsReadOutcome::Base(None)));
+        assert!(panel.vcs_line().is_none(), "an absent base is not a row");
+        panel.apply_vcs(
+            &VcsReadRequest::Base,
+            Ok(VcsReadOutcome::Base(Some(harness_api::VcsBase {
+                name: "main".to_owned(),
+                reference: "refs/heads/main".to_owned(),
+                source: harness_api::VcsBaseSource::Default,
+                extra: std::collections::BTreeMap::new(),
+            }))),
+        );
+        assert_eq!(text(&panel.vcs_line().expect("line")), "base main");
     }
 }

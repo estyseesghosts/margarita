@@ -24,6 +24,8 @@ pub(in crate::app::shell) enum JobsAction {
     OpenChildSession(identity::SessionKey),
     StopChild,
     KillShell(runtime::JobInfo),
+    /// Read one shell's authoritative record for its detail view.
+    ReadShell(runtime::JobInfo),
     RequestChanges,
     CyclePermissions {
         half: super::super::operations::PolicyHalf,
@@ -107,7 +109,14 @@ pub(in crate::app::shell) fn jobs_key(
             {
                 return Some(JobsAction::OpenChild);
             }
+            // A shell's detail asks the server for its authoritative record;
+            // the tail alone cannot say whether the process ended.
+            let selected = jobs.selected_job().cloned();
             jobs.set_detail_open(true);
+            if let Some(job) = selected.filter(|job| job.kind == "shell" && job.shell_id.is_some())
+            {
+                return Some(JobsAction::ReadShell(job));
+            }
         }
         KeyCode::Enter => {
             if jobs

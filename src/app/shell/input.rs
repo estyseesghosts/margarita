@@ -235,6 +235,11 @@ impl App {
                     self.notice_error(error.to_string());
                 }
             }
+            JobsAction::ReadShell(job) => {
+                if let Err(error) = self.read_shell(service, effects, &job) {
+                    self.notice_error(error.to_string());
+                }
+            }
             JobsAction::RequestChanges => self.request_changes(service, effects, None)?,
             JobsAction::CyclePermissions { half } => {
                 self.cycle_permissions(service, effects, half)?;
@@ -293,7 +298,7 @@ impl App {
                 self.catalog.agent_focus = Some(0);
             }
             ComposerAction::RefreshJobs => self.refresh_jobs(),
-            ComposerAction::OpenJobs => self.open_jobs(),
+            ComposerAction::OpenJobs => self.open_jobs(service, effects),
             ComposerAction::OpenRequests => self.open_requests(),
             ComposerAction::BackgroundTools => self.background_tools(service, effects)?,
             ComposerAction::LoadOlder => self.load_older_now(service, effects)?,

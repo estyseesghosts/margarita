@@ -20,6 +20,7 @@ use margarita_transcript::TranscriptView;
 use crate::jobs::JobsView;
 use crate::selection::Selection;
 
+use super::StatsView;
 use super::UsageLimitView;
 
 /// Whether a row is a server error notice (the typed severity, not its text).
@@ -93,6 +94,8 @@ pub(crate) struct Conversation {
     pub(super) last_frame: Option<Buffer>,
     /// The open session's last authoritative account usage-window read.
     pub(super) usage_limits: Option<UsageLimitView>,
+    /// The last aggregate activity read for the /usage overlay.
+    pub(super) stats: Option<StatsView>,
     pub(super) transcript_area: Rect,
     /// The displayed session's job list.
     pub(super) jobs: JobsView,
@@ -120,6 +123,7 @@ impl Conversation {
             selection: None,
             last_frame: None,
             usage_limits: None,
+            stats: None,
             transcript_area: Rect::default(),
             jobs: JobsView::new(),
             view_receipt: None,

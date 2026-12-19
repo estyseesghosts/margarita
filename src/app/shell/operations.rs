@@ -72,21 +72,24 @@ enum FileUndoStep {
 /// Decides a file-undo request. The capability wins over the arguments: a
 /// harness without file undo gets its reason even for malformed input.
 fn file_undo_step(undo: bool, arguments: &str, unavailable: Option<&str>) -> FileUndoStep {
+    // The local syntax is checked first: it is actionable whether or not the
+    // harness offers the action, and nothing is dispatched either way.
+    if undo {
+        if !crate::local_extension::undo_arguments_valid(arguments) {
+            return FileUndoStep::Line("Usage: /undo [count]".to_owned());
+        }
+    } else if !crate::local_extension::redo_arguments_valid(arguments) {
+        return FileUndoStep::Line("Usage: /redo".to_owned());
+    }
     if let Some(reason) = unavailable {
         return FileUndoStep::Line(format!(
             "File undo is not available on this harness · {reason}"
         ));
     }
     if undo {
-        if !crate::local_extension::undo_arguments_valid(arguments) {
-            return FileUndoStep::Line("Usage: /undo [count]".to_owned());
-        }
         let turns = arguments.trim().parse::<u32>().unwrap_or(1);
         FileUndoStep::Dispatch(runtime::SessionAction::UndoFileChanges { turns })
     } else {
-        if !crate::local_extension::redo_arguments_valid(arguments) {
-            return FileUndoStep::Line("Usage: /redo".to_owned());
-        }
         FileUndoStep::Dispatch(runtime::SessionAction::RedoFileChanges)
     }
 }
@@ -823,6 +826,16 @@ impl App {
             }
             LocalExtension::Btw(question) => {
                 self.side_question(service, effects, session, &question)?;
+            }
+            LocalExtension::Import(_) => {
+                // The runtime imports a SessionExport, and nothing in the
+                // neutral layer can read one from a document: SessionExport
+                // and SessionRecord implement no Deserialize, and the
+                // transfer wire type is not a frontend contract. Named here
+                // so a path is never sent to the model as prose.
+                self.notice_info(
+                    "Import is unavailable · the runtime exposes no reader for a session export document",
+                );
             }
             LocalExtension::DiffTurn => {
                 let from = self.newest_user_message();
@@ -1614,10 +1627,33 @@ impl App {
             .handle(session.server())
             .context("the session's server is detached")?
             .clone();
-        let ticket = self.changes.panel.begin_turn(session, from.clone());
+        let directory = service.snapshot(session.server()).and_then(|snapshot| {
+            snapshot
+                .sessions
+                .iter()
+                .find(|summary| summary.key == session)
+                .map(|summary| summary.location.clone())
+        });
+        let vcs_supported = self
+            .conversation
+            .feature_reason(harness_api::Feature::VcsRead)
+            .is_none();
+        let ticket = self.changes.panel.begin_turn(session.clone(), from.clone());
         self.changes.open = true;
         self.changes.focused = true;
-        effects.diff(handle, target, from, ticket);
+        effects.diff(handle.clone(), target, from, ticket);
+        // Repository facts for the same location, when the harness reports
+        // them. Each read settles on its own; one refusal never blanks the
+        // diff.
+        if let (Some(directory), true) = (directory, vcs_supported) {
+            for request in [
+                runtime::VcsReadRequest::Info,
+                runtime::VcsReadRequest::Base,
+                runtime::VcsReadRequest::Status,
+            ] {
+                effects.vcs_read(handle.clone(), directory.clone(), request, session.clone());
+            }
+        }
         Ok(())
     }
 
@@ -1789,43 +1825,43 @@ impl App {
         {
             return self.set_permission_policy(service, effects, &session, &snapshot, half);
         }
-        // The neutral permission-mode action, when the harness reports it:
-        // the daemon's named command is the fallback, not the first path.
-        if snapshot
-            .capabilities
-            .state(harness_api::Feature::PermissionMode)
-            .reason()
-            .is_none()
-        {
-            let current = snapshot
-                .sessions
-                .iter()
-                .find(|summary| summary.key == session)
-                .and_then(|summary| summary.permission_mode);
-            let Some(mode) = current.and_then(next_permission_mode) else {
-                anyhow::bail!("the current permission mode is unknown; it cannot be cycled");
-            };
-            let prepared = service.coordinator_mut().prepare_session_action(
-                &session,
-                runtime::SessionAction::SetPermissionMode(mode),
-            )?;
-            effects.session_action(
-                prepared,
-                session.clone(),
-                format!("Permission mode {}", mode.wire()),
-            );
-            return Ok(());
-        }
         // Gate on the reported command catalog: a loaded catalog with
         // no `permissions` command means this harness cannot answer
-        // the cycle, so refuse before dispatching anything.
+        // the cycle through its own command.
         let commands = snapshot
             .catalog_for(&session)
             .and_then(|catalog| catalog.commands.loaded());
-        anyhow::ensure!(
-            crate::help::permissions_cycle_offered(commands),
-            "the selected harness does not offer permission cycling"
-        );
+        if !crate::help::permissions_cycle_offered(commands) {
+            // The neutral permission-mode action can still advance it when
+            // the harness reports one; otherwise refuse before dispatching
+            // anything.
+            if snapshot
+                .capabilities
+                .state(harness_api::Feature::PermissionMode)
+                .reason()
+                .is_none()
+            {
+                let current = snapshot
+                    .sessions
+                    .iter()
+                    .find(|summary| summary.key == session)
+                    .and_then(|summary| summary.permission_mode);
+                let Some(mode) = current.and_then(next_permission_mode) else {
+                    anyhow::bail!("the current permission mode is unknown; it cannot be cycled");
+                };
+                let prepared = service.coordinator_mut().prepare_session_action(
+                    &session,
+                    runtime::SessionAction::SetPermissionMode(mode),
+                )?;
+                effects.session_action(
+                    prepared,
+                    session.clone(),
+                    format!("Permission mode {}", mode.wire()),
+                );
+                return Ok(());
+            }
+            anyhow::bail!("the selected harness does not offer permission cycling");
+        }
         let prepared = service.coordinator_mut().prepare_named_command(
             &session,
             "permissions".to_owned(),
@@ -2363,7 +2399,7 @@ impl App {
             crate::footer::FooterAction::QueueInspect => self.open_queue(),
             crate::footer::FooterAction::Status => self.open_status(service, effects)?,
             crate::footer::FooterAction::Usage => self.open_usage(service, effects)?,
-            crate::footer::FooterAction::Jobs => self.open_jobs(),
+            crate::footer::FooterAction::Jobs => self.open_jobs(service, effects),
         }
         Ok(())
     }
@@ -2380,7 +2416,7 @@ impl App {
     /// Opens the jobs panel, or explains in one line why it is hidden.
     /// A harness that advertises no jobs gets no panel and no fake
     /// empty list behind F12 or the footer.
-    pub(super) fn open_jobs(&mut self) {
+    pub(super) fn open_jobs(&mut self, service: &ClientService, effects: &mut Effects) {
         if self.conversation.snapshot.is_none() {
             return;
         }
@@ -2391,6 +2427,87 @@ impl App {
         self.refresh_jobs();
         self.screen.base_for_overlay();
         self.screen.route = Route::Jobs;
+        self.read_shells(service, effects);
+    }
+
+    /// Reads the location's shell list for the jobs overlay, when the harness
+    /// reports it. An unsupported harness keeps its reason on the overlay
+    /// instead of an empty list pretending to be authoritative.
+    fn read_shells(&mut self, service: &ClientService, effects: &mut Effects) {
+        let Some(session) = self.conversation.session.clone() else {
+            return;
+        };
+        if let Some(reason) = self
+            .conversation
+            .feature_reason(harness_api::Feature::ShellInventory)
+        {
+            self.conversation
+                .jobs
+                .set_inventory_unavailable(reason.to_owned());
+            return;
+        }
+        let directory = self.conversation.snapshot.as_ref().and_then(|snapshot| {
+            snapshot
+                .sessions
+                .iter()
+                .find(|summary| summary.key == session)
+                .map(|summary| summary.location.clone())
+        });
+        let Some(directory) = directory else {
+            return;
+        };
+        let Some(handle) = service
+            .coordinator()
+            .servers()
+            .handle(session.server())
+            .cloned()
+        else {
+            return;
+        };
+        effects.list_shells(handle, directory, session);
+    }
+
+    /// Reads one shell's authoritative record when its detail opens.
+    pub(super) fn read_shell(
+        &mut self,
+        service: &ClientService,
+        effects: &mut Effects,
+        job: &runtime::JobInfo,
+    ) -> Result<()> {
+        let Some(session) = self.conversation.session.clone() else {
+            return Ok(());
+        };
+        if let Some(reason) = self
+            .conversation
+            .feature_reason(harness_api::Feature::ShellInventory)
+        {
+            self.notice_info(format!(
+                "Shell details are not available on this harness · {reason}"
+            ));
+            return Ok(());
+        }
+        let Some(shell_id) = job.shell_id.clone() else {
+            return Ok(());
+        };
+        let Some(directory) = self.conversation.snapshot.as_ref().and_then(|snapshot| {
+            snapshot
+                .sessions
+                .iter()
+                .find(|summary| summary.key == session)
+                .map(|summary| summary.location.clone())
+        }) else {
+            return Ok(());
+        };
+        let Some(handle) = service
+            .coordinator()
+            .servers()
+            .handle(session.server())
+            .cloned()
+        else {
+            return Ok(());
+        };
+        effects.read_shell(handle, directory, shell_id, session);
+        Ok(())
     }
 
     /// Opens the request inbox (F4, `/requests`), or explains in one
@@ -2515,6 +2632,17 @@ impl App {
         })
     }
 
+    /// Aggregate activity, only while it describes the open session.
+    #[must_use]
+    pub(super) fn stats_now(&self) -> Option<&Result<harness_api::SessionStats, String>> {
+        let session = self.conversation.session.as_ref()?;
+        self.conversation
+            .stats
+            .as_ref()
+            .filter(|view| &view.session == session)
+            .map(|view| &view.result)
+    }
+
     /// The account usage windows, only while they describe the open session.
     #[must_use]
     pub(super) fn usage_limits_now(&self) -> Option<&Result<harness_api::UsageReport, String>> {
@@ -2635,6 +2763,14 @@ impl App {
         else {
             return Ok(());
         };
+        if snapshot
+            .capabilities
+            .state(harness_api::Feature::PermissionRules)
+            .reason()
+            .is_none()
+        {
+            effects.permission_rules(handle.clone(), location.clone(), session.clone());
+        }
         effects.permission_policy(handle, location, session);
         Ok(())
     }
@@ -2685,47 +2821,84 @@ impl App {
         self.screen.overlay_base = Some(super::OverlayBase::Conversation);
         self.screen.route = Route::Usage;
         self.conversation.usage_limits = None;
-        if let Some(reason) = self
-            .conversation
-            .feature_reason(harness_api::Feature::UsageLimits)
-        {
-            self.conversation.usage_limits = Some(super::UsageLimitView {
-                session,
-                result: Err(reason.to_owned()),
-            });
-            return Ok(());
-        }
-        let Some(handle) = service
+        self.conversation.stats = None;
+        let summary = self.conversation.snapshot.as_ref().and_then(|snapshot| {
+            snapshot
+                .sessions
+                .iter()
+                .find(|summary| summary.key == session)
+        });
+        let location = summary.map(|summary| summary.location.clone());
+        let project = summary.map(|summary| summary.project_id.clone());
+        let handle = service
             .coordinator()
             .servers()
             .handle(session.server())
-            .cloned()
-        else {
-            self.conversation.usage_limits = Some(super::UsageLimitView {
-                session,
-                result: Err("the harness is not attached".to_owned()),
-            });
-            return Ok(());
-        };
-        let location = self
-            .conversation
-            .snapshot
-            .as_ref()
-            .and_then(|snapshot| {
-                snapshot
-                    .sessions
-                    .iter()
-                    .find(|summary| summary.key == session)
-            })
-            .map(|summary| summary.location.clone());
+            .cloned();
         let Some(location) = location else {
             self.conversation.usage_limits = Some(super::UsageLimitView {
+                session: session.clone(),
+                result: Err("the session is not in the snapshot".to_owned()),
+            });
+            self.conversation.stats = Some(super::StatsView {
                 session,
                 result: Err("the session is not in the snapshot".to_owned()),
             });
             return Ok(());
         };
-        effects.usage_limits(handle, location, session);
+        // Account usage windows and aggregate activity are two reads with
+        // two capabilities; one being unsupported never hides the other.
+        match self
+            .conversation
+            .feature_reason(harness_api::Feature::UsageLimits)
+        {
+            Some(reason) => {
+                self.conversation.usage_limits = Some(super::UsageLimitView {
+                    session: session.clone(),
+                    result: Err(reason.to_owned()),
+                });
+            }
+            None => match &handle {
+                Some(handle) => {
+                    effects.usage_limits(handle.clone(), location, session.clone());
+                }
+                None => {
+                    self.conversation.usage_limits = Some(super::UsageLimitView {
+                        session: session.clone(),
+                        result: Err("the harness is not attached".to_owned()),
+                    });
+                }
+            },
+        }
+        match self
+            .conversation
+            .feature_reason(harness_api::Feature::SessionStats)
+        {
+            Some(reason) => {
+                self.conversation.stats = Some(super::StatsView {
+                    session,
+                    result: Err(reason.to_owned()),
+                });
+            }
+            None => match handle {
+                Some(handle) => {
+                    effects.session_stats(
+                        handle,
+                        harness_api::StatsQuery {
+                            project,
+                            ..harness_api::StatsQuery::default()
+                        },
+                        session,
+                    );
+                }
+                None => {
+                    self.conversation.stats = Some(super::StatsView {
+                        session,
+                        result: Err("the harness is not attached".to_owned()),
+                    });
+                }
+            },
+        }
         Ok(())
     }
 
@@ -3724,7 +3897,7 @@ mod file_undo_tests {
     }
 
     #[test]
-    fn the_capability_reason_wins_and_is_not_hidden() {
+    fn the_capability_reason_is_shown_for_a_valid_request() {
         let step = file_undo_step(true, "", Some("the server has no checkpoints"));
         let FileUndoStep::Line(text) = step else {
             panic!("an unsupported harness must not dispatch");

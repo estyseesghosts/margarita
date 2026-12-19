@@ -82,6 +82,8 @@ pub(crate) use app::PendingUnknownCreate;
 pub(crate) use app::PermissionScreen;
 pub(crate) use app::PolicyView;
 use app::RevertStep;
+pub(crate) use app::RulesView;
+pub(crate) use app::StatsView;
 pub(crate) use app::UsageLimitView;
 pub(crate) use app::WelcomeCache;
 use app::PASTE_COLLAPSE_CHARS;

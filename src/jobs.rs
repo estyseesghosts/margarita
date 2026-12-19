@@ -56,6 +56,10 @@ pub(crate) struct JobsView {
     detail_open: bool,
     output_offset: usize,
     output_height: usize,
+    /// The server's authoritative shell list for this location, when read.
+    inventory: Option<Result<Vec<harness_api::ShellRecord>, String>>,
+    /// One shell's authoritative record, keyed by server shell id.
+    shell_records: std::collections::BTreeMap<String, Result<harness_api::ShellRecord, String>>,
 }
 
 impl JobsView {
@@ -77,6 +81,8 @@ impl JobsView {
             self.selected = 0;
             self.selected_id = None;
             self.output_offset = 0;
+            self.inventory = None;
+            self.shell_records.clear();
         }
         self.session = Some(session.clone());
 
@@ -186,6 +192,76 @@ impl JobsView {
             .min(self.jobs.len().saturating_sub(1));
         self.selected_id = self.selected_job().map(|job| job.id.clone());
         true
+    }
+
+    /// Applies the location's authoritative shell list. A held shell job the
+    /// server now reports as ended stops claiming to run; a failed read keeps
+    /// its reason and changes nothing.
+    pub(crate) fn apply_inventory(
+        &mut self,
+        session: &SessionKey,
+        result: Result<Vec<harness_api::ShellRecord>, String>,
+    ) {
+        if self.session.as_ref() != Some(session) {
+            return;
+        }
+        if let Ok(records) = &result {
+            for job in &mut self.jobs {
+                let Some(shell_id) = job.shell_id.as_deref() else {
+                    continue;
+                };
+                let Some(record) = records.iter().find(|record| record.id == shell_id) else {
+                    continue;
+                };
+                let ended = matches!(
+                    record.status,
+                    harness_api::ShellStatus::Exited
+                        | harness_api::ShellStatus::Timeout
+                        | harness_api::ShellStatus::Killed
+                );
+                if ended && job.status == "running" {
+                    job.status = "completed".to_owned();
+                }
+            }
+        }
+        self.inventory = Some(result);
+    }
+
+    /// Records why the shell list cannot be read, without pretending it is
+    /// an empty list.
+    pub(crate) fn set_inventory_unavailable(&mut self, reason: String) {
+        self.inventory = Some(Err(reason));
+    }
+
+    /// Applies one shell's authoritative record.
+    pub(crate) fn apply_shell_record(
+        &mut self,
+        session: &SessionKey,
+        shell_id: &str,
+        result: Result<harness_api::ShellRecord, String>,
+    ) {
+        if self.session.as_ref() != Some(session) {
+            return;
+        }
+        self.shell_records.insert(shell_id.to_owned(), result);
+    }
+
+    /// The shell list's one-line state, for the overlay subtitle. Empty
+    /// before a read, so an unread list is not shown as empty.
+    pub(crate) fn inventory_label(&self) -> String {
+        match &self.inventory {
+            None => String::new(),
+            Some(Ok(records)) => format!(" · {} shells", records.len()),
+            Some(Err(reason)) => format!(" · shell list unavailable · {reason}"),
+        }
+    }
+
+    /// One shell's read, when one was made.
+    pub(crate) fn shell_record(
+        &self,
+        shell_id: &str,
+    ) -> Option<&Result<harness_api::ShellRecord, String>> {
+        self.shell_records.get(shell_id)
     }
 
     /// Moves focus among the current session's jobs without wrapping.
@@ -417,6 +493,17 @@ pub(crate) fn job_title(job: &JobInfo) -> String {
             .title
             .clone()
             .unwrap_or_else(|| "Background task".to_owned()),
+    }
+}
+
+/// The server's own lifecycle word for one shell record.
+pub(crate) fn shell_status_word(status: harness_api::ShellStatus) -> &'static str {
+    match status {
+        harness_api::ShellStatus::Running => "running",
+        harness_api::ShellStatus::Exited => "exited",
+        harness_api::ShellStatus::Timeout => "timed out",
+        harness_api::ShellStatus::Killed => "killed",
+        harness_api::ShellStatus::Unknown => "unknown",
     }
 }
 
@@ -849,5 +936,130 @@ mod tests {
 
         assert_eq!(view.shell_outputs.len(), 1);
         assert_eq!(view.shell_outputs[0].tail, "right owner");
+    }
+}
+
+#[cfg(test)]
+mod inventory_tests {
+    use super::JobsView;
+    use identity::ServerId;
+    use identity::SessionId;
+    use identity::SessionKey;
+    use runtime::JobInfo;
+    use runtime::JobsState;
+
+    fn session(id: &str) -> SessionKey {
+        SessionKey::new(ServerId::new(), SessionId::try_new(id).expect("session id"))
+    }
+
+    fn shell_job(id: &str, shell_id: &str) -> JobInfo {
+        JobInfo {
+            id: id.to_owned(),
+            session_id: None,
+            kind: "shell".to_owned(),
+            status: "running".to_owned(),
+            title: None,
+            description: None,
+            shell_id: Some(shell_id.to_owned()),
+            command: Some("cargo test".to_owned()),
+            child_session_id: None,
+        }
+    }
+
+    fn record(
+        shell_id: &str,
+        status: harness_api::ShellStatus,
+        exit: Option<f64>,
+    ) -> harness_api::ShellRecord {
+        harness_api::ShellRecord {
+            id: shell_id.to_owned(),
+            status,
+            command: "cargo test".to_owned(),
+            cwd: None,
+            exit,
+        }
+    }
+
+    #[test]
+    fn an_ended_shell_stops_claiming_to_run_and_a_running_one_stays() {
+        let session = session("ses_jobs");
+        let mut view = JobsView::new();
+        view.update(
+            &session,
+            &JobsState::Confirmed(vec![shell_job("done", "sh_1"), shell_job("live", "sh_2")]),
+            &[],
+        );
+        view.apply_inventory(
+            &session,
+            Ok(vec![
+                record("sh_1", harness_api::ShellStatus::Exited, Some(0.0)),
+                record("sh_2", harness_api::ShellStatus::Running, None),
+            ]),
+        );
+        let status_of = |id: &str| {
+            view.jobs
+                .iter()
+                .find(|job| job.id == id)
+                .map(|job| job.status.clone())
+        };
+        assert_eq!(status_of("done").as_deref(), Some("completed"));
+        assert_eq!(status_of("live").as_deref(), Some("running"));
+    }
+
+    #[test]
+    fn a_failed_list_keeps_its_reason_and_changes_no_job() {
+        let session = session("ses_jobs");
+        let mut view = JobsView::new();
+        view.update(
+            &session,
+            &JobsState::Confirmed(vec![shell_job("job", "sh_1")]),
+            &[],
+        );
+        view.apply_inventory(&session, Err("offline".to_owned()));
+        assert_eq!(view.jobs[0].status, "running");
+        let label = view.inventory_label();
+        assert!(label.contains("unavailable"), "{label}");
+        assert!(label.contains("offline"), "{label}");
+    }
+
+    #[test]
+    fn an_empty_authoritative_list_is_zero_shells_not_an_error() {
+        let session = session("ses_jobs");
+        let mut view = JobsView::new();
+        view.update(&session, &JobsState::Confirmed(Vec::new()), &[]);
+        assert_eq!(view.inventory_label(), "", "an unread list adds nothing");
+        view.apply_inventory(&session, Ok(Vec::new()));
+        assert_eq!(view.inventory_label(), " · 0 shells");
+    }
+
+    #[test]
+    fn a_record_from_another_session_is_dropped() {
+        let owner = session("ses_owner");
+        let other = session("ses_other");
+        let mut view = JobsView::new();
+        view.update(&owner, &JobsState::Confirmed(Vec::new()), &[]);
+        view.apply_shell_record(
+            &other,
+            "sh_1",
+            Ok(record("sh_1", harness_api::ShellStatus::Exited, Some(1.0))),
+        );
+        assert!(view.shell_record("sh_1").is_none());
+        view.apply_shell_record(
+            &owner,
+            "sh_1",
+            Ok(record("sh_1", harness_api::ShellStatus::Exited, Some(1.0))),
+        );
+        assert!(view.shell_record("sh_1").is_some());
+    }
+
+    #[test]
+    fn a_session_switch_forgets_the_old_inventory() {
+        let first = session("ses_first");
+        let second = session("ses_second");
+        let mut view = JobsView::new();
+        view.update(&first, &JobsState::Confirmed(Vec::new()), &[]);
+        view.apply_inventory(&first, Ok(Vec::new()));
+        view.update(&second, &JobsState::Confirmed(Vec::new()), &[]);
+        assert_eq!(view.inventory_label(), "");
     }
 }

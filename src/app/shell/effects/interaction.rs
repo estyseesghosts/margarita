@@ -17,6 +17,11 @@ impl App {
         completion: Completion,
     ) {
         match completion {
+            Completion::PermissionRules { session, result } => {
+                if self.conversation.session.as_ref() == Some(&session) {
+                    self.permissions.rules = Some(super::super::RulesView { session, result });
+                }
+            }
             Completion::PermissionPolicy {
                 session,
                 location,

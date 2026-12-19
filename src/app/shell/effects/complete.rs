@@ -34,6 +34,7 @@ impl Family {
             | Completion::Mutation { .. }
             | Completion::Interrupt { .. } => Self::Queue,
             Completion::Interaction { .. }
+            | Completion::PermissionRules { .. }
             | Completion::PermissionPolicy { .. }
             | Completion::PermissionCycle { .. }
             | Completion::PermissionSet { .. } => Self::Interaction,
@@ -50,6 +51,10 @@ impl Family {
             | Completion::GoalChange { .. }
             | Completion::SessionAction { .. }
             | Completion::SideQuestion { .. }
+            | Completion::SessionStats { .. }
+            | Completion::VcsRead { .. }
+            | Completion::ShellInventory { .. }
+            | Completion::ShellRecord { .. }
             | Completion::Notice { .. } => Self::Command,
             Completion::McpMutation { .. }
             | Completion::McpResources { .. }

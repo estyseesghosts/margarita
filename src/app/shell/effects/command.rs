@@ -135,6 +135,36 @@ impl App {
                     self.notice = text;
                 }
             }
+            Completion::ShellInventory { session, result } => {
+                if self.conversation.session.as_ref() == Some(&session) {
+                    self.conversation.jobs.apply_inventory(&session, result);
+                }
+            }
+            Completion::ShellRecord {
+                session,
+                shell_id,
+                result,
+            } => {
+                if self.conversation.session.as_ref() == Some(&session) {
+                    self.conversation
+                        .jobs
+                        .apply_shell_record(&session, &shell_id, result);
+                }
+            }
+            Completion::VcsRead {
+                session,
+                request,
+                result,
+            } => {
+                if self.conversation.session.as_ref() == Some(&session) {
+                    self.changes.panel.apply_vcs(&request, result);
+                }
+            }
+            Completion::SessionStats { session, result } => {
+                if self.conversation.session.as_ref() == Some(&session) {
+                    self.conversation.stats = Some(super::super::StatsView { session, result });
+                }
+            }
             Completion::SideQuestion { session, result } => {
                 if self.conversation.session.as_ref() == Some(&session) {
                     self.notice = match result.result {

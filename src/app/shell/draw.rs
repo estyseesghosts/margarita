@@ -977,7 +977,7 @@ impl App {
                 ))
             }
             Route::Usage => {
-                let lines = match self.usage_now() {
+                let mut lines = match self.usage_now() {
                     Some(usage) => {
                         let mut lines = margarita_ui::usage::lines(&usage);
                         lines.extend(margarita_ui::usage::limit_lines(self.usage_limits_now()));
@@ -988,6 +988,7 @@ impl App {
                         Line::from("Waiting for this session's loaded history and connection."),
                     ],
                 };
+                lines.extend(session_stats_lines(self.stats_now()));
                 let subtitle = self.conversation.summary().map(|s| safe_text(&s.title));
                 Some(make(
                     "Usage",
@@ -1380,6 +1381,25 @@ impl App {
                     )
                 };
                 lines.push(Line::from(detail_text).fg(margarita_ui::theme::DIM));
+                if job.kind == "shell" {
+                    if let Some(record) = job
+                        .shell_id
+                        .as_deref()
+                        .and_then(|id| self.conversation.jobs.shell_record(id))
+                    {
+                        let text = match record {
+                            Ok(record) => format!(
+                                "Server · {}{}",
+                                crate::jobs::shell_status_word(record.status),
+                                record
+                                    .exit
+                                    .map_or(String::new(), |exit| { format!(" · exit {exit}") })
+                            ),
+                            Err(reason) => format!("Server record unavailable · {reason}"),
+                        };
+                        lines.push(Line::from(text).fg(margarita_ui::theme::DIM));
+                    }
+                }
                 lines.push(Line::from(""));
                 if job.kind == "shell" {
                     // Exactly 12 rows: last 10 lines padded with blanks, offset by output_offset.
@@ -1491,8 +1511,9 @@ impl App {
         LinesContent {
             title: "Background work".to_owned(),
             subtitle: Some(format!(
-                "{subtitle} · {}",
-                self.conversation.jobs.freshness_label()
+                "{subtitle} · {}{}",
+                self.conversation.jobs.freshness_label(),
+                self.conversation.jobs.inventory_label()
             )),
             hints,
             lines,
@@ -1620,6 +1641,10 @@ impl App {
                 safe_text(&format!("{text} · {}", policy.location)),
             ));
         }
+        rows.extend(permission_rules_rows(
+            &summary.key,
+            self.permissions.rules.as_ref(),
+        ));
         let key_width = rows
             .iter()
             .map(|(k, _)| unicode_width::UnicodeWidthStr::width(k.as_str()))
@@ -2891,6 +2916,76 @@ fn directory_name(directory: &str) -> String {
     let directory = directory.trim_end_matches(['/', '\\']);
     let name = directory.rsplit(['/', '\\']).next().unwrap_or(directory);
     safe_text(if name.is_empty() { "." } else { name })
+}
+
+/// Activity rows for the /usage overlay.
+///
+/// A zero-count answer is a real, empty range and renders as zeros. A failed
+/// or unsupported read keeps its own reason. No read yet renders nothing.
+fn session_stats_lines(
+    stats: Option<&Result<harness_api::SessionStats, String>>,
+) -> Vec<Line<'static>> {
+    let Some(stats) = stats else {
+        return Vec::new();
+    };
+    match stats {
+        Err(reason) => {
+            vec![Line::from(format!("Activity unavailable · {reason}")).fg(margarita_ui::theme::DIM)]
+        }
+        Ok(stats) => {
+            let tokens = stats.tokens.input + stats.tokens.output + stats.tokens.reasoning;
+            vec![
+                Line::from(""),
+                Line::from("Activity")
+                    .fg(margarita_ui::theme::TEXT_STRONG)
+                    .add_modifier(ratatui::style::Modifier::BOLD),
+                Line::from(format!(
+                    "{} sessions · {} prompts · {} steps",
+                    stats.sessions, stats.prompts, stats.steps
+                )),
+                Line::from(format!(
+                    "{} tokens · ${:.2} · {} active days · best streak {}",
+                    margarita_ui::throbber::compact_tokens(tokens as u64),
+                    stats.cost,
+                    stats.active_days,
+                    stats.streak
+                )),
+                Line::from(format!("{} subagent sessions", stats.subagents)),
+            ]
+        }
+    }
+}
+
+/// Status rows for the permission rules beside the policy display.
+///
+/// A rule for another session is not this session's and is ignored. An empty
+/// ruleset is a real answer, and a failed read keeps its own reason.
+fn permission_rules_rows(
+    session: &identity::SessionKey,
+    rules: Option<&super::RulesView>,
+) -> Vec<(String, String)> {
+    let Some(rules) = rules.filter(|rules| &rules.session == session) else {
+        return Vec::new();
+    };
+    match &rules.result {
+        Ok(ruleset) if ruleset.is_empty() => vec![("Rules".to_owned(), "none".to_owned())],
+        Ok(ruleset) => ruleset
+            .rules()
+            .iter()
+            .map(|rule| {
+                (
+                    "Rule".to_owned(),
+                    safe_text(&format!(
+                        "{} {} {}",
+                        rule.effect.as_str(),
+                        rule.action,
+                        rule.resource
+                    )),
+                )
+            })
+            .collect(),
+        Err(reason) => vec![("Rules".to_owned(), format!("unavailable · {reason}"))],
+    }
 }
 
 /// The reported approval and sandbox words, exactly as the harness
@@ -4514,5 +4609,172 @@ mod tests {
                 .text(),
             "draft retained"
         );
+    }
+}
+
+#[cfg(test)]
+mod permission_rules_tests {
+    use super::permission_rules_rows;
+    use crate::app::shell::RulesView;
+    use harness_api::PermissionEffect;
+    use harness_api::PermissionRule;
+    use harness_api::PermissionRuleset;
+    use identity::ServerId;
+    use identity::SessionId;
+    use identity::SessionKey;
+
+    fn session() -> SessionKey {
+        SessionKey::new(
+            ServerId::new(),
+            SessionId::try_new("ses_r").expect("session id"),
+        )
+    }
+
+    #[test]
+    fn no_read_is_no_row_and_another_sessions_read_is_ignored() {
+        assert!(permission_rules_rows(&session(), None).is_empty());
+        let other = RulesView {
+            session: SessionKey::new(
+                ServerId::new(),
+                SessionId::try_new("ses_other").expect("session id"),
+            ),
+            result: Ok(PermissionRuleset::default()),
+        };
+        assert!(permission_rules_rows(&session(), Some(&other)).is_empty());
+    }
+
+    #[test]
+    fn an_empty_ruleset_is_named_none() {
+        let session = session();
+        let read = RulesView {
+            session: session.clone(),
+            result: Ok(PermissionRuleset::default()),
+        };
+        assert_eq!(
+            permission_rules_rows(&session, Some(&read)),
+            [("Rules".to_owned(), "none".to_owned())]
+        );
+    }
+
+    #[test]
+    fn rules_keep_harness_order_and_spell_effect_action_resource() {
+        let ruleset = PermissionRuleset::new(vec![
+            PermissionRule::new("read", "src/*", PermissionEffect::Allow),
+            PermissionRule::new("bash", "rm", PermissionEffect::Deny),
+        ]);
+        let session = session();
+        let read = RulesView {
+            session: session.clone(),
+            result: Ok(ruleset),
+        };
+        assert_eq!(
+            permission_rules_rows(&session, Some(&read)),
+            [
+                ("Rule".to_owned(), "allow read src/*".to_owned()),
+                ("Rule".to_owned(), "deny bash rm".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_failed_read_keeps_its_reason() {
+        let session = session();
+        let read = RulesView {
+            session: session.clone(),
+            result: Err("no rules route".to_owned()),
+        };
+        let rows = permission_rules_rows(&session, Some(&read));
+        assert!(rows[0].1.contains("unavailable"), "{rows:?}");
+        assert!(rows[0].1.contains("no rules route"), "{rows:?}");
+    }
+}
+
+#[cfg(test)]
+mod session_stats_tests {
+    use super::session_stats_lines;
+    use harness_api::SessionStats;
+    use harness_api::StatsRange;
+    use harness_api::StatsTools;
+    use harness_api::Usage;
+
+    fn text(line: &ratatui::text::Line<'_>) -> String {
+        line.spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect::<Vec<_>>()
+            .join("")
+    }
+
+    fn stats(sessions: u64, prompts: u64) -> SessionStats {
+        SessionStats {
+            range: StatsRange {
+                from_ms: 0.0,
+                to_ms: 1.0,
+            },
+            sessions,
+            subagents: 2,
+            prompts,
+            steps: 7,
+            tokens: Usage {
+                input: 100.0,
+                output: 20.0,
+                reasoning: 3.0,
+                cache_read: 0.0,
+                cache_write: 0.0,
+            },
+            cost: 1.5,
+            tools: StatsTools::None,
+            active_days: 4,
+            streak: 2,
+            activity: Vec::new(),
+            models: Vec::new(),
+            extra: std::collections::BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn no_read_renders_nothing() {
+        assert!(session_stats_lines(None).is_empty());
+    }
+
+    #[test]
+    fn a_zero_count_answer_is_zeros_not_a_failure() {
+        let rows: Vec<String> = session_stats_lines(Some(&Ok(stats(0, 0))))
+            .iter()
+            .map(text)
+            .collect();
+        assert!(
+            rows.iter().any(|row| row.contains("0 sessions")),
+            "{rows:?}"
+        );
+        assert!(
+            !rows.iter().any(|row| row.contains("unavailable")),
+            "{rows:?}"
+        );
+    }
+
+    #[test]
+    fn reported_counts_and_cost_are_shown() {
+        let rows: Vec<String> = session_stats_lines(Some(&Ok(stats(3, 9))))
+            .iter()
+            .map(text)
+            .collect();
+        assert!(
+            rows.iter().any(|row| row.contains("3 sessions")),
+            "{rows:?}"
+        );
+        assert!(rows.iter().any(|row| row.contains("9 prompts")), "{rows:?}");
+        assert!(rows.iter().any(|row| row.contains("$1.50")), "{rows:?}");
+        assert!(
+            rows.iter().any(|row| row.contains("4 active days")),
+            "{rows:?}"
+        );
+    }
+
+    #[test]
+    fn a_failed_read_keeps_its_reason() {
+        let rows = session_stats_lines(Some(&Err("no stats route".to_owned())));
+        assert!(text(&rows[0]).contains("unavailable"), "{rows:?}");
+        assert!(text(&rows[0]).contains("no stats route"), "{rows:?}");
     }
 }

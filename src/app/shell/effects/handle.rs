@@ -774,6 +774,22 @@ impl Effects {
         })
     }
 
+    /// Reads one location's permission rules and reports them for its session.
+    pub(in crate::app::shell) fn permission_rules(
+        &mut self,
+        handle: runtime::ServerHandle,
+        location: String,
+        session: SessionKey,
+    ) -> tokio::task::AbortHandle {
+        self.spawn(async move {
+            let result = match handle.permission_rules(location).await {
+                Ok(result) => result,
+                Err(error) => Err(error.to_string()),
+            };
+            Completion::PermissionRules { session, result }
+        })
+    }
+
     /// Reads one location's permission policy and reports it for its session.
     pub(in crate::app::shell) fn permission_policy(
         &mut self,
@@ -791,6 +807,80 @@ impl Effects {
                 location,
                 result,
             }
+        })
+    }
+
+    /// Lists the location's shells and reports them to the jobs overlay.
+    pub(in crate::app::shell) fn list_shells(
+        &mut self,
+        handle: runtime::ServerHandle,
+        directory: String,
+        session: SessionKey,
+    ) -> tokio::task::AbortHandle {
+        self.spawn(async move {
+            let result = match handle.list_shells(directory).await {
+                Ok(result) => result,
+                Err(error) => Err(error.to_string()),
+            };
+            Completion::ShellInventory { session, result }
+        })
+    }
+
+    /// Reads one shell's record and reports it to the jobs overlay.
+    pub(in crate::app::shell) fn read_shell(
+        &mut self,
+        handle: runtime::ServerHandle,
+        directory: String,
+        shell_id: String,
+        session: SessionKey,
+    ) -> tokio::task::AbortHandle {
+        self.spawn(async move {
+            let result = match handle.read_shell(directory, shell_id.clone()).await {
+                Ok(result) => result,
+                Err(error) => Err(error.to_string()),
+            };
+            Completion::ShellRecord {
+                session,
+                shell_id,
+                result,
+            }
+        })
+    }
+
+    /// Performs one repository read and reports it to the changes panel.
+    pub(in crate::app::shell) fn vcs_read(
+        &mut self,
+        handle: runtime::ServerHandle,
+        directory: String,
+        request: runtime::VcsReadRequest,
+        session: SessionKey,
+    ) -> tokio::task::AbortHandle {
+        self.spawn(async move {
+            let result = match handle.vcs_read(directory, request.clone()).await {
+                Ok(result) => result,
+                Err(error) => Err(error.to_string()),
+            };
+            Completion::VcsRead {
+                session,
+                request,
+                result,
+            }
+        })
+    }
+
+    /// Reads aggregate activity and reports it for the /usage overlay.
+    pub(in crate::app::shell) fn session_stats(
+        &mut self,
+        handle: runtime::ServerHandle,
+        query: harness_api::StatsQuery,
+        session: SessionKey,
+    ) -> tokio::task::AbortHandle {
+        self.spawn(async move {
+            let result = match handle.session_stats(query).await {
+                Ok(result) => result,
+                Err(error) => Err(error.to_string()),
+            };
+            Completion::SessionStats { session, result }
         })
     }
 

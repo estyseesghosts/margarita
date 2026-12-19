@@ -32,5 +32,7 @@ pub(crate) use shell::PendingForkLanding;
 pub(crate) use shell::PendingUnknownCreate;
 pub(crate) use shell::PermissionScreen;
 pub(crate) use shell::PolicyView;
+pub(crate) use shell::RulesView;
+pub(crate) use shell::StatsView;
 pub(crate) use shell::UsageLimitView;
 pub(crate) use shell::WelcomeCache;

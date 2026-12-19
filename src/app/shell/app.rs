@@ -249,6 +249,11 @@ pub(super) enum Completion {
         session: SessionKey,
         result: Result<runtime::SessionMutationOutcome, String>,
     },
+    /// The harness-reported permission rules for the open location.
+    PermissionRules {
+        session: SessionKey,
+        result: Result<harness_api::PermissionRuleset, String>,
+    },
     /// The harness-reported permission policy for the open location.
     PermissionPolicy {
         session: SessionKey,
@@ -279,6 +284,28 @@ pub(super) enum Completion {
         session: SessionKey,
         label: String,
         result: OperationOutcome<Result<(), String>>,
+    },
+    /// The location's authoritative shell list settled.
+    ShellInventory {
+        session: SessionKey,
+        result: Result<Vec<harness_api::ShellRecord>, String>,
+    },
+    /// One shell's authoritative record settled.
+    ShellRecord {
+        session: SessionKey,
+        shell_id: String,
+        result: Result<harness_api::ShellRecord, String>,
+    },
+    /// One repository read settled for the changes panel.
+    VcsRead {
+        session: SessionKey,
+        request: runtime::VcsReadRequest,
+        result: Result<runtime::VcsReadOutcome, String>,
+    },
+    /// Aggregate activity for the /usage overlay settled.
+    SessionStats {
+        session: SessionKey,
+        result: Result<harness_api::SessionStats, String>,
     },
     /// The account usage windows for the open session.
     UsageLimits {
@@ -363,11 +390,24 @@ pub(crate) struct PolicyView {
     pub(crate) result: Result<harness_api::PermissionPolicy, String>,
 }
 
+/// One location's last-read permission rules, for the status overlay.
+pub(crate) struct RulesView {
+    pub(crate) session: SessionKey,
+    pub(crate) result: Result<harness_api::PermissionRuleset, String>,
+}
+
 /// One authoritative account usage-window read for the open session.
 #[derive(Debug)]
 pub(crate) struct UsageLimitView {
     pub(crate) session: SessionKey,
     pub(crate) result: Result<harness_api::UsageReport, String>,
+}
+
+/// One aggregate activity read for the /usage overlay.
+#[derive(Debug)]
+pub(crate) struct StatsView {
+    pub(crate) session: SessionKey,
+    pub(crate) result: Result<harness_api::SessionStats, String>,
 }
 
 /// Which staged-rewind request a completion answers.

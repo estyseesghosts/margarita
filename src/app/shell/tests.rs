@@ -4946,9 +4946,10 @@ async fn a_failed_mention_lookup_shows_a_failure_row() {
             .any(|item| item.label.contains("File search failed: boom")),
         "failure row: {items:?}"
     );
-    assert!(items
-        .iter()
-        .all(|item| !item.selectable || item.label.starts_with('@')));
+    // Selectable rows are mention tokens or the breadcrumb that goes up.
+    assert!(items.iter().all(|item| !item.selectable
+        || item.label.starts_with('@')
+        || item.label.starts_with('↑')));
     service.shutdown().await.expect("shut down fixture client");
 }
 
@@ -8654,7 +8655,7 @@ fn conflict_parser_reads_the_real_backend_message_shape() {
 }
 
 #[tokio::test]
-async fn undo_and_redo_dispatch_as_server_commands() {
+async fn undo_and_redo_require_the_file_undo_capability() {
     let fake = FakeServer::start(FakeConfig::long(1))
         .await
         .expect("fake OpenCode");
@@ -8698,8 +8699,18 @@ async fn undo_and_redo_dispatch_as_server_commands() {
     }
     submit_text(&mut app, &mut service, &mut effects, "/undo 2").await;
     drain_effects(&mut app, &mut service, &mut effects).await;
+    assert!(
+        app.notice.text.contains("File undo is not available"),
+        "a harness without file undo gets its reason: {:?}",
+        app.notice.text
+    );
     submit_text(&mut app, &mut service, &mut effects, "/redo").await;
     drain_effects(&mut app, &mut service, &mut effects).await;
+    assert!(
+        app.notice.text.contains("File undo is not available"),
+        "redo is gated the same way: {:?}",
+        app.notice.text
+    );
     let state = fake.state();
     let state = state.lock().await;
     assert!(state.admitted_prompts.is_empty());
@@ -8708,10 +8719,9 @@ async fn undo_and_redo_dispatch_as_server_commands() {
         .iter()
         .filter_map(|run| run["name"].as_str())
         .collect();
-    assert_eq!(
-        names,
-        ["undo", "redo"],
-        "each command dispatched once, as a server command"
+    assert!(
+        names.is_empty(),
+        "without the capability nothing runs the unverified named command: {names:?}"
     );
     drop(state);
     service.shutdown().await.expect("shut down fixture client");
@@ -9531,7 +9541,7 @@ async fn unsupported_queue_jobs_and_rewind_stay_hidden_with_a_reason() {
         app.notice.text
     );
 
-    app.open_jobs();
+    app.open_jobs(&service, &mut effects);
     assert!(
         !matches!(app.screen.route, Route::Jobs),
         "no jobs panel without the jobs feature"
@@ -9791,7 +9801,7 @@ async fn supported_queue_and_jobs_panels_open() {
     );
     app.screen.close_overlay();
 
-    app.open_jobs();
+    app.open_jobs(&service, &mut Effects::new());
     assert!(
         matches!(app.screen.route, Route::Jobs),
         "the jobs feature keeps the jobs panel: {:?}",

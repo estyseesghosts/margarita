@@ -70,6 +70,9 @@ pub(crate) enum LocalExtension {
     Permissions(String),
     /// `/btw <question>`: a transient side question that is not a turn.
     Btw(String),
+    /// `/import <path>`: recognized so a path is never sent to the model as
+    /// prose, though this build has no document reader to import with.
+    Import(String),
     /// `/mcp`: manage this location's MCP servers from the overlay.
     Mcp,
     /// `/skills`: list skills, read their files and activate one.
@@ -154,6 +157,7 @@ pub(crate) fn parse(input: &str) -> Option<LocalExtension> {
     let rest = trimmed[command.len()..].trim();
     match command {
         "/btw" => Some(LocalExtension::Btw(rest.to_owned())),
+        "/import" => Some(LocalExtension::Import(rest.to_owned())),
         "/undo" => Some(LocalExtension::Undo(rest.to_owned())),
         "/redo" => Some(LocalExtension::Redo(rest.to_owned())),
         "/permissions" => Some(LocalExtension::Permissions(rest.to_owned())),
@@ -287,6 +291,15 @@ mod tests {
         );
         assert_eq!(parse(" /btw "), Some(LocalExtension::Btw(String::new())));
         assert_eq!(parse("/btwfoo"), None, "a prefix is not the command");
+        assert_eq!(
+            parse("/import /tmp/session.json"),
+            Some(LocalExtension::Import("/tmp/session.json".to_owned()))
+        );
+        assert_eq!(
+            parse("/import"),
+            Some(LocalExtension::Import(String::new()))
+        );
+        assert_eq!(parse("/imported"), None, "a prefix is not the command");
         assert_eq!(parse("/children"), Some(LocalExtension::Children));
         assert_eq!(parse("/parent"), Some(LocalExtension::Parent));
         assert_eq!(parse("/info"), Some(LocalExtension::Info));
