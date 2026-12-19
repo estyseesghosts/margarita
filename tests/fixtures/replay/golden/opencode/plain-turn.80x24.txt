@@ -1,4 +1,4 @@
 
-> say hello
+❯ say hello
 
 ● Hello! How can I help?

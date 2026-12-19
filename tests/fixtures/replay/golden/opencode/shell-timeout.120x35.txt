@@ -1,5 +1,5 @@
 
-> run the long job
+❯ run the long job
 
    Running 1 shell command…
     └ $ sleep 100

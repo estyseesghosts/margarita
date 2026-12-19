@@ -1,5 +1,5 @@
 
-> add a helper module
+❯ add a helper module
 
 ● Write(src/new_module.rs)
   ⎿  Added 3 lines, removed 0 lines

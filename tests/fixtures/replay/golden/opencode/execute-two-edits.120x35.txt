@@ -1,5 +1,5 @@
 
-> apply both renames
+❯ apply both renames
 
    Editing 2 files…
     └ Edit src/a.rs

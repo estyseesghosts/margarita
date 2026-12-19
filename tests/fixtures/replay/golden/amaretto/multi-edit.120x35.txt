@@ -1,5 +1,5 @@
 
-> rename beta and epsilon
+❯ rename beta and epsilon
 
 ● Update(src/parser.rs)
   ⎿  Added 2 lines, removed 2 lines

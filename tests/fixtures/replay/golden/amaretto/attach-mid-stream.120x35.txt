@@ -1,5 +1,5 @@
 
-> explain the pipeline
+❯ explain the pipeline
 
 ● The pipeline has four stages:
 

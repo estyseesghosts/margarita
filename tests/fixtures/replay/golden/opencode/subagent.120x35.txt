@@ -1,4 +1,4 @@
 
-> investigate the parser bug
+❯ investigate the parser bug
 
    Called 1 external tool

@@ -1,5 +1,5 @@
 
-> fix the off-by-one
+❯ fix the off-by-one
 
 ● Update(src/parser.rs)
   ⎿  Added 1 line, removed 1 line

@@ -1,5 +1,5 @@
 
-> run the failing command
+❯ run the failing command
 
 ● Shell(false)
   ⎿  command failed with status 1

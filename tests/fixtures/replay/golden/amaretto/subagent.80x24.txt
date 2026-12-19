@@ -1,5 +1,5 @@
 
-> investigate the parser bug
+❯ investigate the parser bug
 
 ● Delegate(look into the parser bug)
   ⎿  Done

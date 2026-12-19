@@ -60,13 +60,20 @@ Every task here must be checked in Compact and in Detailed (Ctrl+O) mode, at
 ## C2-01. User prompt strip
 
 **Why.** The reference shows each user prompt as a full-width strip with a
-`> ` chevron, white text on a grey background (spec 01 §6.2). Margarita uses
-`❯ ` (`content_lines`, `src/transcript.rs:1070-1074`) on `#3a3a3a`.
+subdued leading chevron, near-white text on a grey band. The chevron is `❯`
+(U+276F): `docs/claudecode.md` prints it at line 62 (`❯ implement the next
+task`, bytes `e2 9d af 20`), calls it a "subdued leading chevron" at line
+131, and notes at line 158 that a wrapped prompt keeps the chevron only on
+its first line. An earlier draft claimed the reference used `> ` and told
+this task to swap the marker to `> `; that claim was wrong and is retracted
+(owner ruling, 2026-12-19: the reference capture outranks the spec text).
+Margarita uses `❯ ` (`content_lines`) on `#3a3a3a`.
 
 **Instructions.**
 
-1. In `content_lines`, change the user marker from `"❯ "` to `"> "`.
-   Keep `"● "` for assistant text.
+1. Keep the user marker as `"❯ "` in `content_lines`, mirroring the reference
+   chevron. Keep `"● "` for assistant text. (The earlier `"❯ "` -> `"> "`
+   instruction is retracted; the capture shows `❯`.)
 2. `row_style` already returns `USER_FG` on `USER_BG` for user rows (after C1-01
    renamed them). `paint_line` paints that style over the full row width
    because it renders a `Paragraph` with `.style(style)` into a rect of the
@@ -81,17 +88,18 @@ Every task here must be checked in Compact and in Detailed (Ctrl+O) mode, at
 5. The sticky prompt (`sticky_prompt`, `:863-878`) reads line index 1 as "the
    `❯` line". Update the comment; the logic is unchanged.
 
-**Deliverables.** The change; tests: a user row's line 1 starts with `> `;
+**Deliverables.** The change; tests: a user row's line 1 starts with `❯ `;
 every cell of that row has `bg == theme::USER_BG`; the blank line above has
 no background; a 20,000-character prompt paints the cut marker.
 
 **Avoid.** Do not add padding rows inside the strip. Do not apply the
 background to the blank separator.
 
-**Regression traps.** Tests that look for `❯` in transcript rows: grep the
-test modules in `src/transcript.rs`, `src/app.rs`, `src/app/draw.rs` and
-`tests/corpus.rs` for `"❯ "` and update only those that mean the user
-prompt. The composer still uses `❯` (C3-01); do not change those.
+**Regression traps.** The user prompt and the composer both use `❯`; this
+task changes neither. Tests that pin the user strip's first line expect
+`❯ `, not `> `. (Earlier drafts pointed at `src/transcript.rs`, `src/app.rs`,
+`src/app/draw.rs` and `tests/corpus.rs`; the marker lives in
+`crates/transcript`.)
 
 **Verify.** Tests; dumps.
 

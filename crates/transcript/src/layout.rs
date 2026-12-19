@@ -736,7 +736,7 @@ impl TranscriptView {
                         &prose.text,
                         &prose.styles,
                         width_cells,
-                        Some("> "),
+                        Some("❯ "),
                     ));
                     prose.text.len()
                 }

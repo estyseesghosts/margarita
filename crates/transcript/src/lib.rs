@@ -1060,7 +1060,7 @@ line two"
         terminal
             .draw(|frame| view.render(frame, frame.area()))
             .expect("draw history");
-        assert_eq!(top(&terminal), "> what changed?", "pinned once passed");
+        assert_eq!(top(&terminal), "❯ what changed?", "pinned once passed");
 
         view.scroll(1000, 40, 8);
         terminal
@@ -2159,7 +2159,7 @@ line two"
         let lines = view.row_lines(0, 80);
         // Line 0 is the blank separator; line 1 is the prompt itself.
         assert!(
-            line_text(&lines[1]).starts_with("> a user prompt"),
+            line_text(&lines[1]).starts_with("❯ a user prompt"),
             "{lines:?}"
         );
         let mut terminal = Terminal::new(TestBackend::new(80, 24)).expect("terminal");
@@ -2186,7 +2186,7 @@ line two"
         }
         // Same strip at the narrow size.
         let narrow = view.row_lines(0, 40);
-        assert!(line_text(&narrow[1]).starts_with("> a user prompt"));
+        assert!(line_text(&narrow[1]).starts_with("❯ a user prompt"));
     }
 
     #[test]
@@ -3108,7 +3108,7 @@ line two"
         let mut view = TranscriptView::new();
         view.apply(Some(&full), presentation::CallDetail::Grouped, &[]);
         let text = rendered(&view.row_lines(0, 80));
-        assert!(text.contains("> hello there"), "{text}");
+        assert!(text.contains("❯ hello there"), "{text}");
         assert!(!text.contains("Agent finished"), "{text}");
     }
 
@@ -3766,7 +3766,7 @@ line two"
     #[test]
     fn wrap_breaks_at_word_boundaries_for_every_marker() {
         let text = "alpha beta gamma delta epsilon";
-        for marker in [Some("> "), Some("● "), Some("  "), None] {
+        for marker in [Some("❯ "), Some("● "), Some("  "), None] {
             let lines = super::layout::wrap_text(text, &[], 14, marker);
             let joined: Vec<String> = lines.iter().map(line_text).collect();
             for line in &joined {
