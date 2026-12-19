@@ -12,6 +12,7 @@ mod selection;
 #[cfg(test)]
 mod test_support;
 mod text;
+mod todo;
 mod view_model;
 
 #[cfg(test)]
@@ -174,6 +175,7 @@ mod tests {
             status,
             body: String::new(),
             diffs: Vec::new(),
+            todos: None,
             has_full_content: true,
             truncated: false,
         }

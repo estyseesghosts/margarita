@@ -378,6 +378,7 @@ fn build_child(spec: &Value, id: &str) -> ToolChild {
         status,
         body,
         diffs,
+        todos: None,
         has_full_content: false,
         truncated: false,
     }

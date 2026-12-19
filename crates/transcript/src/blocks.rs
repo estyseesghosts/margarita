@@ -778,6 +778,15 @@ fn tool_body(
     open: bool,
     prefix: &str,
 ) {
+    // A typed todo list paints checklist rows; the list is read from the
+    // call's input, not its output text, so the body preview would only
+    // repeat it. A failed call keeps its error body below the checklist.
+    if let Some(todos) = child.todos.as_deref() {
+        crate::todo::todo_checklist(lines, context.width, todos);
+        if child.status != ItemStatus::Failed {
+            return;
+        }
+    }
     let user_expanded = context.tools.contains(&child.id);
     let output_rows = if user_expanded {
         EXPANDED_ROWS
@@ -1432,6 +1441,7 @@ mod tests {
             status: ItemStatus::Completed,
             body: String::new(),
             diffs: Vec::new(),
+            todos: None,
             has_full_content: false,
             truncated: false,
         }
@@ -2059,5 +2069,107 @@ mod tests {
         );
         assert!(!text.contains("bodies omitted"), "{text}");
         assert!(!text.contains("showing"), "no footer on one page: {text}");
+    }
+
+    #[test]
+    fn a_typed_todo_list_paints_checklist_rows_and_drops_the_body_preview() {
+        use std::collections::BTreeMap;
+        use std::collections::BTreeSet;
+        use std::collections::HashMap;
+
+        let mut child = call("todo", "todowrite");
+        child.kind = harness_api::ToolKind::Todo;
+        // The raw input body would only repeat the typed list, so a child
+        // that carries one never paints it as a body preview.
+        child.body = "raw todo input body".to_owned();
+        child.todos = Some(vec![
+            projection::TodoItem {
+                text: "write the parser".to_owned(),
+                status: projection::TodoStatus::Completed,
+            },
+            projection::TodoItem {
+                text: "wire the REPL".to_owned(),
+                status: projection::TodoStatus::Pending,
+            },
+        ]);
+        let groups: BTreeSet<TranscriptItemId> = BTreeSet::new();
+        let tools: BTreeSet<TranscriptItemId> = BTreeSet::new();
+        let child_pages: BTreeMap<TranscriptItemId, usize> = BTreeMap::new();
+        let running_seen: HashMap<TranscriptItemId, std::time::Instant> = HashMap::new();
+        let context = super::Context {
+            width: 80,
+            mode: Mode::Compact,
+            groups: &groups,
+            tools: &tools,
+            child_pages: &child_pages,
+            background_hint: false,
+            running_seen: &running_seen,
+            shell_size: None,
+        };
+        let mut lines = Vec::new();
+        super::tool_block(&mut lines, &child, &context);
+        let text: String = lines
+            .iter()
+            .map(|line| {
+                line.spans
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("[x] write the parser"), "{text}");
+        assert!(text.contains("[ ] wire the REPL"), "{text}");
+        assert!(
+            !text.contains("raw todo input body"),
+            "the checklist replaces the body preview: {text}"
+        );
+    }
+
+    #[test]
+    fn a_failed_todo_call_keeps_its_error_body_below_the_checklist() {
+        use std::collections::BTreeMap;
+        use std::collections::BTreeSet;
+        use std::collections::HashMap;
+
+        let mut child = call("todo", "todowrite");
+        child.kind = harness_api::ToolKind::Todo;
+        child.status = ItemStatus::Failed;
+        child.body = "todo write failed".to_owned();
+        child.todos = Some(vec![projection::TodoItem {
+            text: "write the parser".to_owned(),
+            status: projection::TodoStatus::Pending,
+        }]);
+        let groups: BTreeSet<TranscriptItemId> = BTreeSet::new();
+        let tools: BTreeSet<TranscriptItemId> = BTreeSet::new();
+        let child_pages: BTreeMap<TranscriptItemId, usize> = BTreeMap::new();
+        let running_seen: HashMap<TranscriptItemId, std::time::Instant> = HashMap::new();
+        let context = super::Context {
+            width: 80,
+            mode: Mode::Compact,
+            groups: &groups,
+            tools: &tools,
+            child_pages: &child_pages,
+            background_hint: false,
+            running_seen: &running_seen,
+            shell_size: None,
+        };
+        let mut lines = Vec::new();
+        super::tool_block(&mut lines, &child, &context);
+        let text: String = lines
+            .iter()
+            .map(|line| {
+                line.spans
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("[ ] write the parser"), "{text}");
+        assert!(
+            text.contains("todo write failed"),
+            "a failed call keeps its error body: {text}"
+        );
     }
 }

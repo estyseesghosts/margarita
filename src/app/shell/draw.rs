@@ -3034,6 +3034,7 @@ mod tests {
                 status,
                 body: String::new(),
                 diffs: Vec::new(),
+                todos: None,
                 has_full_content: false,
                 truncated: false,
             }],

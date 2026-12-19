@@ -164,6 +164,7 @@ fn edit_group(id: &str, child: &str, line: &str, revision: u64) -> Arc<Transcrip
                 hidden: 0,
                 numbered: false,
             }],
+            todos: None,
             has_full_content: false,
             truncated: false,
         }],
