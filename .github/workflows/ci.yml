@@ -47,11 +47,13 @@ jobs:
       # and the checkout action would default to this repo's GITHUB_TOKEN,
       # which is scoped to this repo and cannot reliably read another one.
       # The explicit checkout of the pin keeps the [patch] table on the
-      # revision Cargo.lock records.
+      # revision Cargo.lock records. The pin is read from Cargo.toml at
+      # checkout time, so CI and development never drift apart.
       - name: Check out OpenClient at the pin
         run: |
+          PIN=$(grep -oP 'rev = "\K[0-9a-f]{40}' Cargo.toml | head -n 1)
           git clone --filter=blob:none https://github.com/estyseesghosts/openclient "$RUNNER_TEMP/openclient-pinned"
-          git -C "$RUNNER_TEMP/openclient-pinned" checkout 56773d7b5ee68e48a47276d69ee3abb8c76b6884
+          git -C "$RUNNER_TEMP/openclient-pinned" checkout "$PIN"
 
       - name: Place OpenClient at the absolute path
         run: |
@@ -115,8 +117,9 @@ jobs:
       - name: Check out OpenClient at the pin
         shell: bash
         run: |
+          PIN=$(grep -oP 'rev = "\K[0-9a-f]{40}' Cargo.toml | head -n 1)
           git clone --filter=blob:none https://github.com/estyseesghosts/openclient "$RUNNER_TEMP/openclient-pinned"
-          git -C "$RUNNER_TEMP/openclient-pinned" checkout 56773d7b5ee68e48a47276d69ee3abb8c76b6884
+          git -C "$RUNNER_TEMP/openclient-pinned" checkout "$PIN"
 
       # Cargo.toml's paths are absolute /home/terezi/... On Windows those
       # resolve drive-relatively to C:\home\terezi\..., which Git Bash
@@ -167,8 +170,9 @@ jobs:
       # public, so no token is needed, and the pin is checked out exactly.
       - name: Check out OpenClient at the pin
         run: |
+          PIN=$(grep -oP 'rev = "\K[0-9a-f]{40}' Cargo.toml | head -n 1)
           git clone --filter=blob:none https://github.com/estyseesghosts/openclient "$RUNNER_TEMP/openclient-pinned"
-          git -C "$RUNNER_TEMP/openclient-pinned" checkout 56773d7b5ee68e48a47276d69ee3abb8c76b6884
+          git -C "$RUNNER_TEMP/openclient-pinned" checkout "$PIN"
 
       - name: Place OpenClient at the absolute path
         run: |
