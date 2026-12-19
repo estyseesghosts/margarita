@@ -161,6 +161,22 @@ impl App {
                     self.notice = text;
                 }
             }
+            Completion::MarkViewed { session, result } => {
+                // A receipt is bookkeeping: Recorded and Stale are both
+                // ordinary, and nothing here reaches the screen.
+                let described = match &result.result {
+                    Ok(
+                        runtime::MarkViewedOutcome::Recorded | runtime::MarkViewedOutcome::Stale,
+                    ) => None,
+                    Ok(outcome) => Some(format!("{outcome:?}")),
+                    Err(error) => Some(error.to_string()),
+                };
+                if let Some(described) = described {
+                    crate::log::append(&format!(
+                        "read receipt for {session:?} not recorded: {described}"
+                    ));
+                }
+            }
             _ => {}
         }
     }

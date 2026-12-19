@@ -39,7 +39,8 @@ impl Family {
             Completion::Revert { .. }
             | Completion::RewindPreview { .. }
             | Completion::HistoryRevert { .. }
-            | Completion::AgentSwitch { .. } => Self::Session,
+            | Completion::AgentSwitch { .. }
+            | Completion::MarkViewed { .. } => Self::Session,
             Completion::Command { .. }
             | Completion::Plan { .. }
             | Completion::UsageLimits { .. }

@@ -141,6 +141,12 @@ pub(super) enum Completion {
         press: u64,
         result: Result<(), String>,
     },
+    /// A read receipt settled. Receipts paint nothing; the session
+    /// family logs only an outcome that is not routine.
+    MarkViewed {
+        session: SessionKey,
+        result: OperationOutcome<runtime::MarkViewedOutcome>,
+    },
     /// Server files for an `@reference` query. The session names the
     /// request's owner: results resolved against another session's
     /// server or directory are dropped, never accepted here.

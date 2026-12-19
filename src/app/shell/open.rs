@@ -13,6 +13,7 @@ use client_core::draft_recovery;
 use client_core::draft_recovery::ComposerCapture;
 use client_core::draft_recovery::Recovery;
 use client_core::ComposerContent;
+use client_core::ViewCandidate;
 use identity::SessionKey;
 
 use crate::app::activity::Activity;
@@ -114,6 +115,7 @@ pub(super) async fn begin_open(
     conversation.project(screen.detailed);
     notice.clear();
     persistence.opening = None;
+    note_view_receipt(conversation, service, effects);
 
     let Some(storage) = persistence.storage.clone() else {
         // Without storage there are no reads, but the detail
@@ -159,6 +161,43 @@ pub(super) async fn begin_open(
         },
     );
     Ok(())
+}
+
+/// Sends at most one read receipt for the idle transition this open
+/// presents. A receipt names exactly one transition and is dispatched
+/// once; refusals (already viewed, no idle transition, a session that
+/// cannot be captured) are ordinary and stay silent.
+fn note_view_receipt(
+    conversation: &mut Conversation,
+    service: &mut ClientService,
+    effects: &mut Effects,
+) {
+    let Some(session) = conversation.session.clone() else {
+        return;
+    };
+    let Some(summary) = conversation.summary() else {
+        return;
+    };
+    let candidate = ViewCandidate {
+        session: session.clone(),
+        idle_ms: summary.idle_ms,
+        viewed: summary.viewed,
+    };
+    let Ok(idle) = client_core::view_eligibility(&candidate) else {
+        return;
+    };
+    let already_sent = matches!(
+        &conversation.view_receipt,
+        Some((sent_session, sent_idle)) if sent_session == &session && *sent_idle == idle
+    );
+    if already_sent {
+        return;
+    }
+    let Ok(prepared) = service.coordinator_mut().prepare_mark_view(candidate) else {
+        return;
+    };
+    conversation.view_receipt = Some((session.clone(), idle));
+    effects.mark_view(prepared, session);
 }
 
 /// Applies a finished open: recovery rules unchanged, with the

@@ -4059,6 +4059,126 @@ async fn opening_a_then_b_quickly_ignores_the_late_completion() {
     service.shutdown().await.expect("shut down fixture client");
 }
 
+/// The idle transition the fixture's summary names, once it is ready.
+fn idle_of(service: &ClientService, session: &SessionKey) -> Option<f64> {
+    service.snapshot(session.server()).and_then(|snapshot| {
+        snapshot
+            .sessions
+            .iter()
+            .find(|summary| &summary.key == session)
+            .and_then(|summary| summary.idle_ms)
+    })
+}
+
+#[tokio::test]
+async fn opening_an_idle_session_sends_one_read_receipt() {
+    let mut config = FakeConfig::long(1);
+    config.sessions[0]["time"]["idle"] = serde_json::json!(60.0);
+    let fake = FakeServer::start(config).await.expect("fake OpenCode");
+    let (_state, mut service, session) = connect_fake(&fake);
+    let server = session.server();
+    service
+        .ready_snapshot(server)
+        .await
+        .expect("fake server ready");
+    let mut app = App::new(None, Some(service.storage()));
+    let idle = idle_of(&service, &session).expect("the fixture reports an idle transition");
+    app.open(&mut service, session.clone())
+        .await
+        .expect("open fixture conversation");
+    assert_eq!(
+        fake.state().lock().await.last_view_idle,
+        Some(idle),
+        "the open presents exactly the idle transition the summary named"
+    );
+    service.shutdown().await.expect("shut down fixture client");
+}
+
+#[tokio::test]
+async fn the_same_idle_transition_is_never_marked_twice() {
+    let mut config = FakeConfig::long(1);
+    config.sessions[0]["time"]["idle"] = serde_json::json!(60.0);
+    let fake = FakeServer::start(config).await.expect("fake OpenCode");
+    let (_state, mut service, session) = connect_fake(&fake);
+    let server = session.server();
+    service
+        .ready_snapshot(server)
+        .await
+        .expect("fake server ready");
+    let mut app = App::new(None, Some(service.storage()));
+    app.open(&mut service, session.clone())
+        .await
+        .expect("open fixture conversation");
+    // Clear the observed receipt so a second dispatch would show again.
+    fake.state().lock().await.last_view_idle = None;
+    // Repainting reads the snapshot again; it must not send anything.
+    app.refresh(&mut service, server).await;
+    app.refresh(&mut service, server).await;
+    assert_eq!(
+        fake.state().lock().await.last_view_idle,
+        None,
+        "re-renders send no receipt"
+    );
+    // Reopening the same idle transition is another view of the same
+    // transition, not a new one.
+    app.open(&mut service, session.clone())
+        .await
+        .expect("reopen fixture conversation");
+    assert_eq!(
+        fake.state().lock().await.last_view_idle,
+        None,
+        "one receipt per idle transition"
+    );
+    service.shutdown().await.expect("shut down fixture client");
+}
+
+#[tokio::test]
+async fn opening_a_session_without_an_idle_transition_sends_no_receipt() {
+    let fake = FakeServer::start(FakeConfig::long(1))
+        .await
+        .expect("fake OpenCode");
+    let (_state, mut service, session) = connect_fake(&fake);
+    let server = session.server();
+    service
+        .ready_snapshot(server)
+        .await
+        .expect("fake server ready");
+    let mut app = App::new(None, Some(service.storage()));
+    app.open(&mut service, session.clone())
+        .await
+        .expect("open fixture conversation");
+    assert_eq!(
+        fake.state().lock().await.last_view_idle,
+        None,
+        "a session with no idle transition cannot produce a receipt"
+    );
+    service.shutdown().await.expect("shut down fixture client");
+}
+
+#[tokio::test]
+async fn an_already_viewed_session_sends_no_receipt() {
+    let mut config = FakeConfig::long(1);
+    config.sessions[0]["time"]["idle"] = serde_json::json!(60.0);
+    config.sessions[0]["time"]["viewed"] = serde_json::json!(3.0);
+    let fake = FakeServer::start(config).await.expect("fake OpenCode");
+    let (_state, mut service, session) = connect_fake(&fake);
+    let server = session.server();
+    service
+        .ready_snapshot(server)
+        .await
+        .expect("fake server ready");
+    let mut app = App::new(None, Some(service.storage()));
+    app.open(&mut service, session.clone())
+        .await
+        .expect("open fixture conversation");
+    assert_eq!(
+        fake.state().lock().await.last_view_idle,
+        None,
+        "an already viewed session is refused locally"
+    );
+    service.shutdown().await.expect("shut down fixture client");
+}
+
 #[tokio::test]
 async fn up_moves_within_the_draft_before_recalling_history() {
     let fake = FakeServer::start(FakeConfig::long(1))

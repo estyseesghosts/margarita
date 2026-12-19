@@ -96,6 +96,9 @@ pub(crate) struct Conversation {
     pub(super) transcript_area: Rect,
     /// The displayed session's job list.
     pub(super) jobs: JobsView,
+    /// The last read receipt sent, as `(session, idle transition)`. A
+    /// receipt is never retried for the same transition.
+    pub(super) view_receipt: Option<(SessionKey, f64)>,
     /// How many times the snapshot was applied to the transcript view; the
     /// performance tests assert a path did not over-project.
     #[cfg(test)]
@@ -119,6 +122,7 @@ impl Conversation {
             usage_limits: None,
             transcript_area: Rect::default(),
             jobs: JobsView::new(),
+            view_receipt: None,
             #[cfg(test)]
             projections: 0,
         }

@@ -780,6 +780,21 @@ impl Effects {
         })
     }
 
+    /// Dispatches one prepared read receipt. It paints nothing: the
+    /// session family logs only an outcome that is not routine.
+    pub(in crate::app::shell) fn mark_view(
+        &mut self,
+        prepared: client_core::PreparedMarkView,
+        session: SessionKey,
+    ) -> tokio::task::AbortHandle {
+        self.spawn(async move {
+            Completion::MarkViewed {
+                session,
+                result: prepared.dispatch().await,
+            }
+        })
+    }
+
     /// Dispatches one prepared command and reports its outcome at `revision`.
     pub(in crate::app::shell) fn command<F>(
         &mut self,
