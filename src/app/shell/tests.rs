@@ -6627,6 +6627,150 @@ async fn an_unsent_attachment_survives_a_restart_exactly_once() {
     );
     service.shutdown().await.expect("shut down fixture client");
 }
+
+#[tokio::test]
+async fn clear_starts_a_new_session_and_keeps_the_old_one() {
+    let mut config = FakeConfig::long(1);
+    config.models = vec![serde_json::json!({
+        "modelID": "claude-sonnet", "providerID": "anthropic", "name": "Sonnet",
+        "type": "chat", "enabled": true
+    })];
+    let fake = FakeServer::start(config).await.expect("fake OpenCode");
+    let (_state, mut service, session) = connect_fake(&fake);
+    let server = session.server();
+    service
+        .ready_snapshot(server)
+        .await
+        .expect("fake server ready");
+    let location = LocationKey::try_new("/srv/long").expect("fixture directory");
+    let mut updates = service.subscribe();
+    service
+        .load_catalogs(server, location.clone())
+        .await
+        .expect("load the fixture catalogs");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if service.snapshot(server).is_some_and(|snapshot| {
+                snapshot
+                    .catalog_for_location(&location)
+                    .and_then(|catalog| catalog.models.loaded())
+                    .is_some()
+            }) {
+                break;
+            }
+            updates.recv().await.expect("catalog update");
+        }
+    })
+    .await
+    .expect("the model catalog loads");
+    let mut app = App::new(None, None);
+    app.open(&mut service, session.clone())
+        .await
+        .expect("open the source conversation");
+    let mut effects = Effects::new();
+    submit_text(&mut app, &mut service, &mut effects, "/clear").await;
+    while let Some(done) = tokio::time::timeout(Duration::from_secs(5), effects.join_next())
+        .await
+        .expect("clear settles")
+    {
+        app.complete(&mut service, done.expect("clear effect"))
+            .await;
+    }
+    // The landing waits for the refreshed listing, like a fork's.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            app.refresh(&mut service, server).await;
+            if app.conversation.session.as_ref() != Some(&session) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the new session lands");
+    let opened = app
+        .conversation
+        .session
+        .clone()
+        .expect("a session stays open");
+    assert_ne!(opened, session, "clear opens a new session");
+    assert!(
+        opened.session().as_str().starts_with("ses_created_"),
+        "the opened session is the one the server created: {opened}"
+    );
+    // The old transcript is untouched and still listed: reachable, not deleted.
+    let snapshot = service.snapshot(server).expect("server snapshot");
+    assert!(
+        snapshot
+            .sessions
+            .iter()
+            .any(|summary| summary.key == session),
+        "the previous session stays in the listing"
+    );
+    // The model is the one setting the create contract can carry, and the
+    // fake records what was requested.
+    let state = fake.state();
+    let state = state.lock().await;
+    let created_id = serde_json::json!(opened.session().as_str());
+    let created = state
+        .config
+        .sessions
+        .iter()
+        .find(|item| item["id"] == created_id)
+        .expect("the created session is recorded");
+    assert_eq!(
+        created["model"]["id"],
+        serde_json::json!("claude-sonnet"),
+        "the source session's model is copied"
+    );
+}
+
+#[tokio::test]
+async fn reconnect_replaces_the_connection_under_the_same_identity() {
+    let fake = FakeServer::start(FakeConfig::long(1))
+        .await
+        .expect("fake OpenCode");
+    let (_state, mut service, session) = connect_fake(&fake);
+    let server = session.server();
+    let mut updates = service.subscribe();
+    service
+        .ready_snapshot(server)
+        .await
+        .expect("fake server ready");
+    let before = service.snapshot(server).expect("snapshot").epoch;
+    let mut app = App::new(None, None);
+    app.open(&mut service, session.clone())
+        .await
+        .expect("open the conversation");
+    let mut effects = Effects::new();
+    submit_text(&mut app, &mut service, &mut effects, "/reconnect").await;
+    while let Some(done) = tokio::time::timeout(Duration::from_secs(5), effects.join_next())
+        .await
+        .expect("reconnect settles")
+    {
+        app.complete(&mut service, done.expect("reconnect effect"))
+            .await;
+    }
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            app.refresh(&mut service, server).await;
+            if service.snapshot(server).is_some_and(|snapshot| {
+                snapshot.epoch != before && snapshot.status == runtime::ConnectionStatus::Ready
+            }) {
+                break;
+            }
+            updates.recv().await.expect("reconnect update");
+        }
+    })
+    .await
+    .expect("the connection is replaced and ready again");
+    assert_eq!(
+        app.conversation.session,
+        Some(session),
+        "reconnect keeps the open session"
+    );
+    service.shutdown().await.expect("shut down fixture client");
+}
 #[tokio::test]
 #[ignore = "manual performance measurement on this machine"]
 async fn measure_key_latency_with_storage() {

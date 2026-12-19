@@ -78,6 +78,7 @@ pub(super) enum Completion {
         result: OperationOutcome<CreateSessionOutcome>,
         intent: client_core::NavigationIntent,
         draft: Option<NewDraft>,
+        follow: CreateFollow,
     },
     Command {
         result: OperationOutcome<CommandOutcome>,
@@ -413,6 +414,26 @@ pub(crate) struct Draft {
     pub(in super::super) history: Option<client_core::PromptHistory>,
 }
 
+/// What a creation carries past its dispatch, for the completion.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct CreateFollow {
+    /// The command that asked for the session.
+    pub(super) purpose: CreatePurpose,
+    /// A permission mode the source reported. Creation cannot carry it, so
+    /// the completion tells the reader how to set it again.
+    pub(super) permission: Option<harness_api::PermissionMode>,
+}
+
+/// Which command asked for a new session.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum CreatePurpose {
+    /// A new session from the overview.
+    #[default]
+    New,
+    /// `/clear`: a new session beside the open one.
+    Clear,
+}
+
 pub(super) struct NewDraft {
     pub(super) target: (LocationKey, ServerId),
     pub(super) text: String,
@@ -426,6 +447,11 @@ pub(super) struct NewDraft {
 pub(crate) struct PendingForkLanding {
     pub(super) session: SessionKey,
     pub(super) checks: u8,
+    /// Which command asked for the landing, so its notice is right.
+    pub(super) purpose: CreatePurpose,
+    /// A permission mode the source reported. Creation cannot copy it, so
+    /// a successful `/clear` landing names how to set it again.
+    pub(super) permission: Option<harness_api::PermissionMode>,
 }
 
 /// Sessions already listed at `location` in `snapshot`, for the

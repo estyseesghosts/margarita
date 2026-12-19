@@ -43,6 +43,10 @@ pub(crate) enum LocalExtension {
     Undo(String),
     /// `/redo`, dispatched as the server's redo command.
     Redo(String),
+    /// `/clear`: a new session in this directory with these settings.
+    Clear,
+    /// `/reconnect`: replaces the connection to this session's server.
+    Reconnect,
     /// `/permissions <arguments>`, dispatched as the server's
     /// permissions command with the arguments (possibly empty) that
     /// followed the name. Forwarded verbatim so the daemon parses
@@ -72,6 +76,12 @@ pub(crate) fn parse(input: &str) -> Option<LocalExtension> {
     }
     if trimmed == "/info" {
         return Some(LocalExtension::Info);
+    }
+    if trimmed == "/clear" {
+        return Some(LocalExtension::Clear);
+    }
+    if trimmed == "/reconnect" {
+        return Some(LocalExtension::Reconnect);
     }
     let mut words = trimmed.split_whitespace();
     let command = words.next()?;
@@ -217,6 +227,10 @@ mod tests {
         );
         assert_eq!(parse("/revert"), Some(LocalExtension::Revert));
         assert_eq!(parse("/rewind"), None);
+        assert_eq!(parse("/clear"), Some(LocalExtension::Clear));
+        assert_eq!(parse(" /reconnect "), Some(LocalExtension::Reconnect));
+        assert_eq!(parse("/clear now"), None, "no arguments follow /clear");
+        assert_eq!(parse("/reconnect now"), None);
         assert_eq!(parse("/undo"), Some(LocalExtension::Undo(String::new())));
         assert_eq!(
             parse("  /undo   2  "),

@@ -270,6 +270,7 @@ impl Effects {
         dispatch: F,
         intent: client_core::NavigationIntent,
         draft: Option<super::super::NewDraft>,
+        follow: super::super::CreateFollow,
     ) -> tokio::task::AbortHandle
     where
         F: Future<Output = client_core::OperationOutcome<runtime::CreateSessionOutcome>>
@@ -281,6 +282,31 @@ impl Effects {
                 result: dispatch.await,
                 intent,
                 draft,
+                follow,
+            }
+        })
+    }
+
+    /// Replaces one server connection under the same identity and reports
+    /// the request's outcome. The runtime reconciles after this; success
+    /// means the replacement was accepted, not that the server is ready.
+    pub(in crate::app::shell) fn reconnect(
+        &mut self,
+        handle: runtime::ServerHandle,
+        connector: std::sync::Arc<dyn harness_api::Connector>,
+        session: SessionKey,
+    ) -> tokio::task::AbortHandle {
+        self.spawn(async move {
+            let text = match handle
+                .replace_connection(runtime::ConnectionSpec { connector })
+                .await
+            {
+                Ok(()) => Notice::info("Reconnecting…".to_owned()),
+                Err(error) => Notice::error(format!("Reconnect failed · {error}")),
+            };
+            Completion::Notice {
+                session: Some(session),
+                text,
             }
         })
     }

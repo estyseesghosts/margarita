@@ -55,12 +55,23 @@ impl App {
                 result,
                 intent,
                 draft,
+                follow,
             } => {
                 self.dispatches.set_creating(false);
                 match result.result {
                     Ok(CreateSessionOutcome::Created { session }) => {
                         self.catalog.create_baseline = None;
-                        self.land_created(service, session, &intent, draft).await;
+                        match follow.purpose {
+                            // Landing waits for the refreshed listing, so a
+                            // create that outran its catalog entry cannot
+                            // fail the open.
+                            super::super::CreatePurpose::Clear => {
+                                self.park_created(session, follow.purpose, follow.permission)
+                            }
+                            super::super::CreatePurpose::New => {
+                                self.land_created(service, session, &intent, draft).await;
+                            }
+                        }
                     }
                     Ok(CreateSessionOutcome::Unknown { reason }) => {
                         // The daemon may have created the session even

@@ -67,6 +67,8 @@ use app::wheel_rows;
 pub(crate) use app::AgentTarget;
 pub(crate) use app::App;
 use app::Completion;
+pub(crate) use app::CreateFollow;
+pub(crate) use app::CreatePurpose;
 use app::CtrlC;
 pub(crate) use app::Draft;
 pub(crate) use app::InitialPrompt;

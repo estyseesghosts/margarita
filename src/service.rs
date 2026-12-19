@@ -29,6 +29,9 @@ use tokio::sync::broadcast;
 pub(crate) struct ClientService {
     registry: ServerRegistry,
     coordinator: ClientCoordinator<String>,
+    /// The connector each server was registered with, kept so an explicit
+    /// reconnect can replace the connection under the same identity.
+    connectors: std::collections::BTreeMap<ServerId, Arc<dyn harness_api::Connector>>,
 }
 
 /// The backend diagnostic for a catalog read that failed, if it did.
@@ -87,6 +90,7 @@ impl ClientService {
         Ok(Self {
             registry,
             coordinator: ClientCoordinator::new(),
+            connectors: std::collections::BTreeMap::new(),
         })
     }
 
@@ -127,6 +131,7 @@ impl ClientService {
             );
         }
 
+        self.connectors.insert(server, Arc::clone(&connector));
         let config = SupervisorConfig {
             server,
             connection: runtime::ConnectionSpec { connector },
@@ -148,6 +153,13 @@ impl ClientService {
             .context("set the server locality")?;
 
         Ok(server)
+    }
+
+    /// The connector one server was registered with, for an explicit
+    /// reconnect that keeps its identity.
+    #[must_use]
+    pub(crate) fn connector(&self, server: ServerId) -> Option<Arc<dyn harness_api::Connector>> {
+        self.connectors.get(&server).cloned()
     }
 
     /// Subscribes to snapshot publications from all registered servers.

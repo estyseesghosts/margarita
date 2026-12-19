@@ -26,7 +26,7 @@ use crate::catalog::CatalogPicker;
 use identity::LocationKey;
 use identity::ServerId;
 
-use super::{NewLocationRead, NewModelSource, Notice};
+use super::{CreateFollow, CreatePurpose, NewLocationRead, NewModelSource, Notice};
 use crate::app::catalog::NewChoice;
 
 use crate::draft_store;
@@ -605,6 +605,8 @@ impl App {
             LocalExtension::Info => {
                 self.info_command();
             }
+            LocalExtension::Clear => self.clear_session(service, effects, &session)?,
+            LocalExtension::Reconnect => self.reconnect(service, effects, &session)?,
         }
         self.finish_command_draft(service, session, revision, Acceptance::Accepted)
             .await
@@ -1653,6 +1655,94 @@ impl App {
         }
     }
 
+    /// `/clear`: opens a new session in the same directory with the settings
+    /// the client can apply at creation.
+    ///
+    /// The old session is never deleted or emptied: its transcript stays on
+    /// the server and in the overview. Model, agent and, where the harness
+    /// takes one, the permission policy are copied. A reported permission
+    /// mode is not a creation setting, so the completion tells the reader how
+    /// to set it again instead of guessing.
+    fn clear_session(
+        &mut self,
+        service: &mut ClientService,
+        effects: &mut Effects,
+        session: &SessionKey,
+    ) -> Result<()> {
+        anyhow::ensure!(
+            self.catalog.pending_fork.is_none(),
+            "another session is still landing; try again in a moment"
+        );
+        let snapshot = service
+            .snapshot(session.server())
+            .context("waiting for the server snapshot")?;
+        let summary = snapshot
+            .sessions
+            .iter()
+            .find(|summary| &summary.key == session)
+            .context("the open session is not in the server snapshot")?;
+        let location = LocationKey::try_new(summary.location.clone())
+            .context("this session has no usable directory")?;
+        let model = summary
+            .pending_model
+            .clone()
+            .or_else(|| summary.model.clone());
+        let agent = summary
+            .pending_agent
+            .clone()
+            .or_else(|| summary.agent.clone());
+        // OpenCode refuses a policy at creation, so it is offered only to a
+        // harness that advertises the typed policy action.
+        let accepts_policy = snapshot
+            .capabilities
+            .state(harness_api::Feature::PermissionPolicySet)
+            .reason()
+            .is_none();
+        let mut prepared = service
+            .coordinator_mut()
+            .prepare_create_session(session.server(), location, model, None)?
+            .with_agent(agent);
+        if accepts_policy {
+            prepared = prepared.with_permission_policy(summary.permission_policy);
+        }
+        let follow = CreateFollow {
+            purpose: CreatePurpose::Clear,
+            permission: summary.permission_mode,
+        };
+        let intent = prepared.navigation_intent().clone();
+        self.dispatches.set_creating(true);
+        let task = effects.create_session(prepared.dispatch(), intent, None, follow);
+        self.dispatches.track(
+            task.id(),
+            Settling {
+                session: None,
+                kind: SettlingKind::Creating,
+            },
+        );
+        Ok(())
+    }
+
+    /// `/reconnect`: replaces this session's server connection under the same
+    /// identity. Cached state, drafts and the storage namespace stay.
+    fn reconnect(
+        &mut self,
+        service: &mut ClientService,
+        effects: &mut Effects,
+        session: &SessionKey,
+    ) -> Result<()> {
+        let connector = service
+            .connector(session.server())
+            .context("this server has no connector to reconnect with")?;
+        let handle = service
+            .coordinator()
+            .servers()
+            .handle(session.server())
+            .cloned()
+            .context("the server is not attached")?;
+        effects.reconnect(handle, connector, session.clone());
+        Ok(())
+    }
+
     /// Dispatches a `/fork` or `/rename` for the open session.
     fn mutate(
         &mut self,
@@ -2257,8 +2347,29 @@ impl App {
         Ok(())
     }
 
+    /// Parks a created session for the refresh path to open, so a
+    /// listing that lands a moment after the create cannot fail the open.
+    pub(super) fn park_created(
+        &mut self,
+        session: SessionKey,
+        purpose: CreatePurpose,
+        permission: Option<harness_api::PermissionMode>,
+    ) {
+        self.catalog.pending_fork = Some(super::PendingForkLanding {
+            session,
+            checks: 0,
+            purpose,
+            permission,
+        });
+    }
+
     pub(super) fn park_forked(&mut self, session: SessionKey) {
-        self.catalog.pending_fork = Some(super::PendingForkLanding { session, checks: 0 });
+        self.catalog.pending_fork = Some(super::PendingForkLanding {
+            session,
+            checks: 0,
+            purpose: CreatePurpose::New,
+            permission: None,
+        });
     }
 
     /// Lands a parked fork from the refresh path, once the server
@@ -2281,10 +2392,27 @@ impl App {
                 self.catalog.pending_fork = Some(pending);
             }
             ForkLanding::Land | ForkLanding::GiveUp => {
-                if let Err(error) = self.open(service, pending.session).await {
+                let session = pending.session;
+                if let Err(error) = self.open(service, session.clone()).await {
                     self.notice_error(error.to_string());
                 } else {
-                    self.notice_info("Forked into a new session");
+                    match pending.purpose {
+                        CreatePurpose::New => {
+                            self.notice_info("Forked into a new session");
+                        }
+                        CreatePurpose::Clear => {
+                            let text = match pending.permission {
+                                Some(mode) => format!(
+                                    "Started a new session · the previous one is kept · set the permission mode again with /permissions {}",
+                                    mode.wire()
+                                ),
+                                None => {
+                                    "Started a new session · the previous one is kept".to_owned()
+                                }
+                            };
+                            self.notice_info(text);
+                        }
+                    }
                 }
             }
         }

@@ -139,7 +139,12 @@ pub(in crate::app::shell) async fn overview_key(
             location,
         )?);
         dispatches.set_creating(true);
-        let task = effects.create_session(prepared.dispatch(), intent, draft);
+        let task = effects.create_session(
+            prepared.dispatch(),
+            intent,
+            draft,
+            super::super::CreateFollow::default(),
+        );
         dispatches.track(
             task.id(),
             Settling {
