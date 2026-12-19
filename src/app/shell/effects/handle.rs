@@ -1134,6 +1134,119 @@ impl Effects {
             }
         })
     }
+
+    /// Runs one location catalog read in the background and reports only a
+    /// failure. A successful read shows through the snapshot.
+    pub(in crate::app::shell) fn location_catalogs(
+        &mut self,
+        read: impl Future<Output = anyhow::Result<()>> + Send + 'static,
+        session: SessionKey,
+    ) -> tokio::task::AbortHandle {
+        self.spawn(async move {
+            let text = match read.await {
+                Ok(()) => Notice::info(String::new()),
+                Err(error) => Notice::error(format!("Catalog read failed · {error:#}")),
+            };
+            Completion::Notice {
+                session: Some(session),
+                text,
+            }
+        })
+    }
+
+    /// Sends one MCP mutation through the neutral catalog contract and
+    /// reports it for the overlay that dispatched it.
+    pub(in crate::app::shell) fn mcp_mutation(
+        &mut self,
+        connection: std::sync::Arc<dyn harness_api::Connection>,
+        directory: String,
+        action: crate::app::shell::mcp::McpAction,
+        session: SessionKey,
+    ) -> tokio::task::AbortHandle {
+        self.spawn(async move {
+            let catalogs = connection.catalogs();
+            let result = match &action {
+                crate::app::shell::mcp::McpAction::Add(config) => {
+                    catalogs.add_mcp_server(&directory, config).await
+                }
+                crate::app::shell::mcp::McpAction::Remove(name) => {
+                    catalogs.remove_mcp_server(&directory, name).await
+                }
+                crate::app::shell::mcp::McpAction::Connect(name) => {
+                    catalogs.connect_mcp_server(&directory, name).await
+                }
+                crate::app::shell::mcp::McpAction::Disconnect(name) => {
+                    catalogs.disconnect_mcp_server(&directory, name).await
+                }
+            }
+            .map_err(|error| error.to_string());
+            Completion::McpMutation {
+                session,
+                action,
+                result,
+            }
+        })
+    }
+
+    /// Reads one bounded skill file and reports it with the view identity
+    /// that requested it.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the read carries the connection, the location, the skill identity, the path, the budget and the owning session; a bag would hide which is which"
+    )]
+    pub(in crate::app::shell) fn skill_read(
+        &mut self,
+        connection: std::sync::Arc<dyn harness_api::Connection>,
+        directory: String,
+        skill_id: String,
+        name: String,
+        path: String,
+        max_bytes: usize,
+        session: SessionKey,
+    ) -> tokio::task::AbortHandle {
+        self.spawn(async move {
+            let result = connection
+                .catalogs()
+                .skill_file(&directory, &skill_id, &path, max_bytes)
+                .await
+                .map(|file| String::from_utf8_lossy(&file.bytes).into_owned())
+                .map_err(|error| error.to_string());
+            Completion::SkillFile {
+                session,
+                read: crate::app::shell::skills::SkillRead {
+                    skill_id,
+                    name,
+                    path,
+                },
+                result,
+            }
+        })
+    }
+
+    /// Activates one skill in a session with the reader's resume choice and
+    /// reports it.
+    pub(in crate::app::shell) fn skill_activate(
+        &mut self,
+        connection: std::sync::Arc<dyn harness_api::Connection>,
+        target: identity::OperationTarget,
+        skill_id: String,
+        name: String,
+        resume: Option<bool>,
+        session: SessionKey,
+    ) -> tokio::task::AbortHandle {
+        self.spawn(async move {
+            let result = connection
+                .management()
+                .activate_skill(&target, &skill_id, resume)
+                .await
+                .map_err(|error| error.to_string());
+            Completion::SkillActivated {
+                session,
+                name,
+                result,
+            }
+        })
+    }
 }
 
 impl Default for Effects {

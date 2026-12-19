@@ -11307,3 +11307,77 @@ async fn wheel_scroll_and_completed_copy_clear_the_selection() {
     );
     service.shutdown().await.expect("shut down fixture client");
 }
+
+#[tokio::test]
+async fn management_overlays_open_and_escape_back_to_the_conversation() {
+    let fake = FakeServer::start(FakeConfig::long(1))
+        .await
+        .expect("fake OpenCode");
+    let (_state, mut service, session) = connect_fake(&fake);
+    let server = session.server();
+    service
+        .ready_snapshot(server)
+        .await
+        .expect("fake server ready");
+    let mut app = App::new(Some(&session), None);
+    app.open(&mut service, session.clone())
+        .await
+        .expect("open the fixture conversation");
+    let location = identity::LocationKey::try_new("/srv/long").expect("fixture directory");
+    let mut effects = Effects::new();
+
+    app.open_mcp(&mut service, &mut effects).expect("open MCP");
+    assert!(matches!(app.screen.route, Route::Mcp));
+    let mut terminal =
+        ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).expect("test backend");
+    terminal.draw(|frame| app.render(frame)).expect("draw MCP");
+    let buffer = terminal.backend().buffer();
+    let painted: String = (0..24)
+        .map(|row| row_text(buffer, row))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(painted.contains("MCP servers"), "{painted}");
+    assert!(painted.contains("a to add"), "{painted}");
+    assert!(painted.contains("esc to close"), "{painted}");
+    assert_eq!(
+        app.screen.overlay_base,
+        Some(crate::app::screen::OverlayBase::Conversation)
+    );
+    app.key(
+        &mut service,
+        &mut effects,
+        server,
+        &location,
+        KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+    )
+    .await
+    .expect("close MCP");
+    assert!(matches!(app.screen.route, Route::Conversation));
+
+    app.open_skills(&mut service, &mut effects)
+        .expect("open skills");
+    assert!(matches!(app.screen.route, Route::Skills));
+    terminal
+        .draw(|frame| app.render(frame))
+        .expect("draw skills");
+    let buffer = terminal.backend().buffer();
+    let painted: String = (0..24)
+        .map(|row| row_text(buffer, row))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(painted.contains("Skills"), "{painted}");
+    assert!(painted.contains("esc to close"), "{painted}");
+    app.key(
+        &mut service,
+        &mut effects,
+        server,
+        &location,
+        KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+    )
+    .await
+    .expect("close skills");
+    assert!(matches!(app.screen.route, Route::Conversation));
+
+    effects.abort_all();
+    service.shutdown().await.expect("shut down fixture client");
+}

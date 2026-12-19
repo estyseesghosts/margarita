@@ -1,0 +1,829 @@
+//! Skills from the bottom overlay slot: list, read a file, activate.
+//!
+//! The runtime publishes each location's skill catalog (identity, name,
+//! optional description and the auto-invoke flag) and refreshes it when the
+//! server reports `skill.updated`. File bodies are read through the bounded
+//! file contract and activation goes through the session's management
+//! contract, so nothing here keeps a body or a path in catalog state.
+
+use anyhow::Result;
+use crossterm::event::KeyCode;
+use crossterm::event::KeyEvent;
+use crossterm::event::KeyEventKind;
+use crossterm::event::KeyModifiers;
+use harness_api::SkillSummary;
+use ratatui::text::Line;
+use runtime::CatalogStatus;
+use runtime::CatalogView;
+
+use super::App;
+use crate::app::notice::Notice;
+use crate::app::screen::Screen;
+use crate::app::shell::effects::Effects;
+use crate::app::shell::overlay::LinesContent;
+use crate::editor::composer_lines;
+use crate::editor::Editor;
+use crate::service::ClientService;
+
+/// Most bytes one skill file read may return. The server errors on a larger
+/// file instead of truncating it, so this is a budget, not a cut.
+pub(crate) const MAX_SKILL_FILE_BYTES: usize = 64 * 1024;
+
+/// The default file read when a skill is opened.
+const SKILL_ENTRY: &str = "SKILL.md";
+
+/// The skills overlay's reader state.
+pub(crate) struct Skills {
+    selection: usize,
+    mode: SkillsMode,
+    pending: bool,
+    feedback: Option<String>,
+}
+
+enum SkillsMode {
+    List,
+    File(SkillFile),
+    Path {
+        file: SkillFile,
+        editor: Box<Editor>,
+    },
+    Activate(SkillFile),
+}
+
+/// One skill file being read or shown.
+#[derive(Clone, Debug)]
+struct SkillFile {
+    skill_id: String,
+    name: String,
+    path: String,
+    state: FileState,
+    scroll: usize,
+}
+
+/// What the file view currently knows.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum FileState {
+    Loading,
+    Loaded(String),
+    Failed(String),
+    Unavailable(String),
+}
+
+impl Skills {
+    pub(crate) const fn new() -> Self {
+        Self {
+            selection: 0,
+            mode: SkillsMode::List,
+            pending: false,
+            feedback: None,
+        }
+    }
+
+    /// Forgets the selection and any half-finished step.
+    pub(crate) fn reset(&mut self) {
+        *self = Self::new();
+    }
+
+    fn select(&mut self, index: usize, count: usize) {
+        self.selection = index.min(count.saturating_sub(1));
+    }
+
+    /// Handles Esc. Returns true when the key was consumed: each sub-step
+    /// goes back one level and the list closes the overlay onto its base.
+    pub(crate) fn escape(&mut self, screen: &mut Screen) -> bool {
+        match std::mem::replace(&mut self.mode, SkillsMode::List) {
+            SkillsMode::List => screen.close_overlay(),
+            SkillsMode::File(_) => self.mode = SkillsMode::List,
+            SkillsMode::Path { file, .. } => self.mode = SkillsMode::File(file),
+            SkillsMode::Activate(file) => self.mode = SkillsMode::File(file),
+        }
+        true
+    }
+}
+
+impl Default for Skills {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Skill rows for the list mode. A missing description is named as absent,
+/// never shown as an empty string.
+pub(crate) fn skill_rows(skills: &[SkillSummary], selected: usize) -> Vec<Line<'static>> {
+    let label_width = skills
+        .iter()
+        .map(|skill| unicode_width::UnicodeWidthStr::width(skill.name.as_str()))
+        .max()
+        .unwrap_or(0)
+        .max(1);
+    skills
+        .iter()
+        .enumerate()
+        .map(|(index, skill)| {
+            let mut detail = match &skill.description {
+                Some(description) => description.clone(),
+                None => "no description".to_owned(),
+            };
+            if skill.autoinvoke {
+                detail.push_str(" · auto");
+            }
+            margarita_ui::ui::list_row(
+                &margarita_ui::ui::Row {
+                    label: &skill.name,
+                    detail: &detail,
+                    selected: index == selected,
+                    enabled: true,
+                },
+                label_width,
+                200,
+            )
+        })
+        .collect()
+}
+
+/// List-mode body for the catalog's state, named rather than zeroed.
+pub(crate) fn catalog_lines(
+    unavailable: Option<&str>,
+    catalog: Option<&CatalogView<SkillSummary>>,
+    selected: usize,
+) -> Vec<Line<'static>> {
+    if let Some(reason) = unavailable {
+        return vec![Line::from(format!(
+            "Skills are unavailable on this harness · {reason}"
+        ))];
+    }
+    let Some(catalog) = catalog else {
+        return vec![Line::from(
+            "Skills have not been read for this location yet.",
+        )];
+    };
+    match &catalog.status {
+        CatalogStatus::Unloaded => vec![Line::from(
+            "Skills have not been read for this location yet.",
+        )],
+        CatalogStatus::Loading => vec![Line::from("Reading skills…")],
+        CatalogStatus::Failed { message } => {
+            vec![Line::from(format!("The skill catalog failed · {message}"))]
+        }
+        CatalogStatus::Loaded if catalog.items.is_empty() => {
+            vec![Line::from("No skills are published for this location.")]
+        }
+        CatalogStatus::Loaded => skill_rows(&catalog.items, selected),
+    }
+}
+
+/// File-view body: the bounded read's result, with an empty file named as
+/// empty and a failure named as a failure.
+pub(crate) fn file_lines(state: &FileState, path: &str) -> Vec<Line<'static>> {
+    match state {
+        FileState::Loading => vec![Line::from(format!("Reading {path}…"))],
+        FileState::Failed(message) => vec![Line::from(format!("Read failed · {message}"))],
+        FileState::Unavailable(reason) => {
+            vec![Line::from(format!("Unavailable · {reason}"))]
+        }
+        FileState::Loaded(text) if text.is_empty() => {
+            vec![Line::from(format!("{path} is empty."))]
+        }
+        FileState::Loaded(text) => text
+            .lines()
+            .map(|line| Line::from(line.to_owned()))
+            .collect(),
+    }
+}
+
+impl App {
+    /// Skills overlay content: the catalog, one skill file, a path editor,
+    /// or the resume choice.
+    pub(super) fn skills_overlay_lines(&self, width: u16) -> LinesContent {
+        let snapshot = self.conversation.snapshot.as_deref();
+        let session = self.conversation.session.as_ref();
+        let unavailable = snapshot.and_then(|snapshot| {
+            snapshot
+                .capabilities
+                .state(harness_api::Feature::Skills)
+                .reason()
+        });
+        let catalog = session
+            .zip(snapshot)
+            .and_then(|(session, snapshot)| snapshot.catalog_for(session))
+            .map(|catalog| &catalog.skills);
+        match &self.skills.mode {
+            SkillsMode::List => {
+                let mut lines = catalog_lines(unavailable, catalog, self.skills.selection);
+                if let Some(feedback) = &self.skills.feedback {
+                    lines.push(Line::from(feedback.clone()));
+                }
+                let listed = catalog.is_some_and(|catalog| {
+                    matches!(catalog.status, CatalogStatus::Loaded) && !catalog.items.is_empty()
+                });
+                let mut hints = Vec::new();
+                if listed {
+                    hints.push("↑/↓ to select".to_owned());
+                    hints.push("enter to view files".to_owned());
+                }
+                hints.push("esc to close".to_owned());
+                LinesContent {
+                    title: "Skills".to_owned(),
+                    subtitle: None,
+                    hints,
+                    lines,
+                    scroll: self.skills.selection,
+                }
+            }
+            SkillsMode::File(file) => {
+                let mut lines = file_lines(&file.state, &file.path);
+                if let Some(feedback) = &self.skills.feedback {
+                    lines.push(Line::from(feedback.clone()));
+                }
+                LinesContent {
+                    title: format!("Skill · {}", file.name),
+                    subtitle: Some(file.path.clone()),
+                    hints: vec![
+                        "↑/↓ to scroll".to_owned(),
+                        "f to read another file".to_owned(),
+                        "a to activate".to_owned(),
+                        "esc to go back".to_owned(),
+                    ],
+                    lines,
+                    scroll: file.scroll,
+                }
+            }
+            SkillsMode::Path { editor, .. } => {
+                let body_width = usize::from(width.max(1)).saturating_sub(4).max(1);
+                let layout = composer_lines(editor.text(), editor.cursor(), body_width);
+                let mut lines = vec![Line::from("Path relative to the skill root.")];
+                lines.extend(layout.lines.into_iter().map(Line::from));
+                if let Some(feedback) = &self.skills.feedback {
+                    lines.push(Line::from(feedback.clone()));
+                }
+                LinesContent {
+                    title: "Read skill file".to_owned(),
+                    subtitle: None,
+                    hints: vec!["enter to read".to_owned(), "esc to go back".to_owned()],
+                    lines,
+                    scroll: 0,
+                }
+            }
+            SkillsMode::Activate(file) => LinesContent {
+                title: "Activate skill".to_owned(),
+                subtitle: Some(file.name.clone()),
+                hints: vec![
+                    "enter to activate".to_owned(),
+                    "r to activate and resume".to_owned(),
+                    "esc to cancel".to_owned(),
+                ],
+                lines: vec![
+                    Line::from(format!("Activate {} in this session?", file.name)),
+                    Line::from("enter  activate without resuming the turn"),
+                    Line::from("r      activate and resume the turn"),
+                ],
+                scroll: 0,
+            },
+        }
+    }
+
+    /// Skills overlay keys: list, read, path entry, activation.
+    pub(super) async fn skills_key(
+        &mut self,
+        service: &mut ClientService,
+        effects: &mut Effects,
+        key: KeyEvent,
+    ) -> Result<()> {
+        if key.code == KeyCode::Esc {
+            self.skills.escape(&mut self.screen);
+            return Ok(());
+        }
+        if self.skills.pending || key.kind != KeyEventKind::Press {
+            return Ok(());
+        }
+        let Some(session) = self.conversation.session.clone() else {
+            return Ok(());
+        };
+        let Some(snapshot) = self.conversation.snapshot.clone() else {
+            return Ok(());
+        };
+        let Some(summary) = snapshot
+            .sessions
+            .iter()
+            .find(|summary| summary.key == session)
+        else {
+            return Ok(());
+        };
+        let location = summary.location.clone();
+        let mode = std::mem::replace(&mut self.skills.mode, SkillsMode::List);
+        match mode {
+            SkillsMode::List => {
+                let skills = snapshot
+                    .catalog_for(&session)
+                    .map(|catalog| catalog.skills.items.clone())
+                    .unwrap_or_default();
+                match key.code {
+                    KeyCode::Up => {
+                        self.skills
+                            .select(self.skills.selection.saturating_sub(1), skills.len());
+                    }
+                    KeyCode::Down => {
+                        let next = self.skills.selection.saturating_add(1);
+                        self.skills.select(next, skills.len());
+                    }
+                    KeyCode::Enter => {
+                        let Some(skill) = skills.get(self.skills.selection) else {
+                            return Ok(());
+                        };
+                        let mut file = SkillFile {
+                            skill_id: skill.id.clone(),
+                            name: skill.name.clone(),
+                            path: SKILL_ENTRY.to_owned(),
+                            state: FileState::Loading,
+                            scroll: 0,
+                        };
+                        if let Some(reason) =
+                            capability_reason(&snapshot, harness_api::Feature::SkillFiles)
+                        {
+                            file.state = FileState::Unavailable(reason);
+                            self.skills.mode = SkillsMode::File(file);
+                            return Ok(());
+                        }
+                        let read = SkillRead::of(&file);
+                        self.skills.mode = SkillsMode::File(file);
+                        dispatch_skill_read(service, effects, &session, &location, &read)?;
+                    }
+                    _ => {}
+                }
+            }
+            SkillsMode::File(mut file) => match key.code {
+                KeyCode::Up => {
+                    file.scroll = file.scroll.saturating_sub(1);
+                    self.skills.mode = SkillsMode::File(file);
+                }
+                KeyCode::Down => {
+                    file.scroll = file.scroll.saturating_add(1);
+                    self.skills.mode = SkillsMode::File(file);
+                }
+                KeyCode::PageUp => {
+                    file.scroll = file.scroll.saturating_sub(10);
+                    self.skills.mode = SkillsMode::File(file);
+                }
+                KeyCode::PageDown => {
+                    file.scroll = file.scroll.saturating_add(10);
+                    self.skills.mode = SkillsMode::File(file);
+                }
+                KeyCode::Char('f') => {
+                    self.skills.mode = SkillsMode::Path {
+                        file,
+                        editor: Box::new(Editor::new()),
+                    };
+                }
+                KeyCode::Char('a') => {
+                    if let Some(reason) =
+                        capability_reason(&snapshot, harness_api::Feature::SkillActivation)
+                    {
+                        self.skills.feedback = Some(format!("Unavailable · {reason}"));
+                        self.skills.mode = SkillsMode::File(file);
+                        return Ok(());
+                    }
+                    self.skills.feedback = None;
+                    self.skills.mode = SkillsMode::Activate(file);
+                }
+                _ => self.skills.mode = SkillsMode::File(file),
+            },
+            SkillsMode::Path { file, mut editor } => match key.code {
+                KeyCode::Enter => {
+                    let path = editor.text().trim().to_owned();
+                    if path.is_empty() {
+                        self.skills.mode = SkillsMode::Path { file, editor };
+                        return Ok(());
+                    }
+                    let read = SkillRead {
+                        skill_id: file.skill_id.clone(),
+                        name: file.name.clone(),
+                        path: path.clone(),
+                    };
+                    let mut next = file;
+                    next.path = path;
+                    next.state = FileState::Loading;
+                    next.scroll = 0;
+                    self.skills.mode = SkillsMode::File(next);
+                    dispatch_skill_read(service, effects, &session, &location, &read)?;
+                }
+                KeyCode::Backspace => {
+                    editor.backspace();
+                    self.skills.mode = SkillsMode::Path { file, editor };
+                }
+                KeyCode::Delete => {
+                    editor.delete();
+                    self.skills.mode = SkillsMode::Path { file, editor };
+                }
+                KeyCode::Left => {
+                    editor.move_left();
+                    self.skills.mode = SkillsMode::Path { file, editor };
+                }
+                KeyCode::Right => {
+                    editor.move_right();
+                    self.skills.mode = SkillsMode::Path { file, editor };
+                }
+                KeyCode::Home => {
+                    editor.home();
+                    self.skills.mode = SkillsMode::Path { file, editor };
+                }
+                KeyCode::End => {
+                    editor.end();
+                    self.skills.mode = SkillsMode::Path { file, editor };
+                }
+                KeyCode::Char(ch)
+                    if !ch.is_control()
+                        && !key
+                            .modifiers
+                            .intersects(KeyModifiers::ALT | KeyModifiers::CONTROL) =>
+                {
+                    editor.insert(ch.encode_utf8(&mut [0; 4]));
+                    self.skills.mode = SkillsMode::Path { file, editor };
+                }
+                _ => self.skills.mode = SkillsMode::Path { file, editor },
+            },
+            SkillsMode::Activate(file) => {
+                let resume = match key.code {
+                    KeyCode::Enter => Some(false),
+                    KeyCode::Char('r') => Some(true),
+                    _ => None,
+                };
+                if let Some(resume) = resume {
+                    let target = match service.coordinator().action_target(&session) {
+                        Ok(target) => target,
+                        Err(reason) => {
+                            self.skills.feedback = Some(format!(
+                                "The session has no active target to activate in · {reason}"
+                            ));
+                            self.skills.mode = SkillsMode::File(file);
+                            return Ok(());
+                        }
+                    };
+                    let connection = service.management_connection(session.server())?;
+                    self.skills.pending = true;
+                    effects.skill_activate(
+                        connection,
+                        target,
+                        file.skill_id.clone(),
+                        file.name.clone(),
+                        Some(resume),
+                        session,
+                    );
+                } else {
+                    self.skills.mode = SkillsMode::Activate(file);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// One bounded skill file read, captured so its completion can be matched to
+/// the view that requested it.
+#[derive(Clone, Debug)]
+pub(crate) struct SkillRead {
+    pub(crate) skill_id: String,
+    pub(crate) name: String,
+    pub(crate) path: String,
+}
+
+impl SkillRead {
+    fn of(file: &SkillFile) -> Self {
+        Self {
+            skill_id: file.skill_id.clone(),
+            name: file.name.clone(),
+            path: file.path.clone(),
+        }
+    }
+}
+
+fn dispatch_skill_read(
+    service: &ClientService,
+    effects: &mut Effects,
+    session: &identity::SessionKey,
+    location: &str,
+    read: &SkillRead,
+) -> Result<()> {
+    let connection = service.management_connection(session.server())?;
+    effects.skill_read(
+        connection,
+        location.to_owned(),
+        read.skill_id.clone(),
+        read.name.clone(),
+        read.path.clone(),
+        MAX_SKILL_FILE_BYTES,
+        session.clone(),
+    );
+    Ok(())
+}
+
+/// The reason one harness feature is unavailable, if it is.
+fn capability_reason(
+    snapshot: &runtime::ServerSnapshot,
+    feature: harness_api::Feature,
+) -> Option<String> {
+    snapshot
+        .capabilities
+        .state(feature)
+        .reason()
+        .map(str::to_owned)
+}
+
+impl App {
+    /// Settles one bounded skill file read in the view that requested it.
+    /// A reply for another skill or path is dropped, never shown as current.
+    pub(super) fn complete_skill_file(
+        &mut self,
+        session: &identity::SessionKey,
+        read: &SkillRead,
+        result: Result<String, String>,
+    ) {
+        if self.conversation.session.as_ref() != Some(session) {
+            return;
+        }
+        let SkillsMode::File(file) = &mut self.skills.mode else {
+            return;
+        };
+        if file.skill_id != read.skill_id || file.path != read.path {
+            return;
+        }
+        file.state = match result {
+            Ok(text) => FileState::Loaded(text),
+            Err(reason) => FileState::Failed(reason),
+        };
+        file.scroll = 0;
+    }
+
+    /// Settles one skill activation and returns the overlay to its list.
+    pub(super) fn complete_skill_activation(
+        &mut self,
+        session: &identity::SessionKey,
+        name: &str,
+        result: Result<(), String>,
+    ) {
+        if self.conversation.session.as_ref() != Some(session) {
+            return;
+        }
+        self.skills.pending = false;
+        if matches!(self.skills.mode, SkillsMode::Activate(_)) {
+            self.skills.mode = SkillsMode::List;
+        }
+        match result {
+            Ok(()) => {
+                self.skills.feedback = None;
+                self.notice = Notice::info(format!("Activated {name}"));
+            }
+            Err(reason) => {
+                self.skills.feedback = Some(format!("Activate {name} failed · {reason}"));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use client_core::ServerLocality;
+    use fake_opencode::server::FakeConfig;
+    use fake_opencode::FakeServer;
+    use identity::BindingRevision;
+    use identity::ConnectionEpoch;
+    use identity::OperationTarget;
+    use identity::ServerId;
+    use identity::SessionId;
+    use identity::SessionKey;
+    use profiles::ServerEndpoint;
+    use profiles::TransportSecurity;
+    use storage_redb::StorageConfig;
+    use tempfile::tempdir;
+    use tempfile::TempDir;
+
+    use super::catalog_lines;
+    use super::file_lines;
+    use super::FileState;
+    use super::Skills;
+    use crate::app::screen::Route;
+    use crate::app::screen::Screen;
+    use crate::app::shell::app::Completion;
+    use crate::app::shell::effects::Effects;
+    use crate::service::ClientService;
+
+    fn session_key(server: ServerId) -> SessionKey {
+        SessionKey::new(
+            server,
+            SessionId::try_new("ses_management").expect("session id"),
+        )
+    }
+
+    async fn fixture(config: FakeConfig) -> (FakeServer, TempDir, ClientService, ServerId) {
+        let fake = FakeServer::start(config).await.expect("fake server");
+        let directory = tempdir().expect("temporary directory");
+        let mut service = ClientService::try_new(
+            directory.path().join("margarita.redb"),
+            StorageConfig::default(),
+            tokio::runtime::Handle::current(),
+        )
+        .expect("service");
+        let server = ServerId::new();
+        service
+            .register_server(
+                server,
+                ServerEndpoint::parse(&fake.base_url(), TransportSecurity::AllowPlaintext)
+                    .expect("endpoint"),
+                None,
+                None,
+                ServerLocality::Local,
+            )
+            .expect("register the fake server");
+        (fake, directory, service, server)
+    }
+
+    fn row_text(line: &ratatui::text::Line<'_>) -> String {
+        line.spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect::<Vec<_>>()
+            .join("")
+    }
+
+    #[test]
+    fn a_missing_description_is_named_not_left_empty() {
+        let skills = [
+            harness_api::SkillSummary {
+                id: "sk_1".to_owned(),
+                name: "review".to_owned(),
+                description: None,
+                autoinvoke: false,
+                enabled: None,
+                scope: None,
+                extra: std::collections::BTreeMap::new(),
+            },
+            harness_api::SkillSummary {
+                id: "sk_2".to_owned(),
+                name: "deploy".to_owned(),
+                description: Some("ship it".to_owned()),
+                autoinvoke: true,
+                enabled: Some(true),
+                scope: None,
+                extra: std::collections::BTreeMap::new(),
+            },
+        ];
+        let rows = super::skill_rows(&skills, 0);
+        assert!(row_text(&rows[0]).contains("no description"));
+        assert!(row_text(&rows[1]).contains("ship it"));
+        assert!(row_text(&rows[1]).contains("auto"));
+    }
+
+    #[test]
+    fn the_catalog_names_unavailable_never_read_empty_and_failed_separately() {
+        let unavailable = catalog_lines(Some("no skills"), None, 0);
+        assert!(row_text(&unavailable[0]).contains("unavailable"));
+        assert!(row_text(&unavailable[0]).contains("no skills"));
+
+        let never = catalog_lines(None, None, 0);
+        assert!(row_text(&never[0]).contains("not been read"));
+
+        let empty: runtime::CatalogView<harness_api::SkillSummary> = runtime::CatalogView {
+            status: runtime::CatalogStatus::Loaded,
+            items: std::sync::Arc::from([]),
+        };
+        let empty = catalog_lines(None, Some(&empty), 0);
+        assert!(row_text(&empty[0]).contains("No skills"));
+
+        let failed: runtime::CatalogView<harness_api::SkillSummary> = runtime::CatalogView {
+            status: runtime::CatalogStatus::Failed {
+                message: "boom".to_owned(),
+            },
+            items: std::sync::Arc::from([]),
+        };
+        let failed = catalog_lines(None, Some(&failed), 0);
+        assert!(row_text(&failed[0]).contains("failed"));
+        assert!(row_text(&failed[0]).contains("boom"));
+    }
+
+    #[test]
+    fn the_file_view_distinguishes_empty_loading_failure_and_text() {
+        let empty = file_lines(&FileState::Loaded(String::new()), "SKILL.md");
+        assert!(row_text(&empty[0]).contains("empty"));
+        let loading = file_lines(&FileState::Loading, "SKILL.md");
+        assert!(row_text(&loading[0]).contains("Reading"));
+        let failed = file_lines(&FileState::Failed("no such file".to_owned()), "SKILL.md");
+        assert!(row_text(&failed[0]).contains("failed"));
+        assert!(row_text(&failed[0]).contains("no such file"));
+        let text = file_lines(
+            &FileState::Loaded(
+                "one
+two
+"
+                .to_owned(),
+            ),
+            "SKILL.md",
+        );
+        assert_eq!(text.len(), 2);
+    }
+
+    #[test]
+    fn esc_walks_back_one_level_and_then_restores_the_base() {
+        let mut screen = Screen::new(false);
+        screen.route = Route::Conversation;
+        screen.base_for_overlay();
+        screen.route = Route::Skills;
+        let mut skills = Skills::new();
+        skills.mode = super::SkillsMode::Activate(super::SkillFile {
+            skill_id: "sk_1".to_owned(),
+            name: "review".to_owned(),
+            path: "SKILL.md".to_owned(),
+            state: FileState::Loaded(String::new()),
+            scroll: 0,
+        });
+        assert!(skills.escape(&mut screen));
+        assert!(matches!(skills.mode, super::SkillsMode::File(_)));
+        assert!(skills.escape(&mut screen));
+        assert!(matches!(skills.mode, super::SkillsMode::List));
+        assert!(
+            matches!(screen.route, Route::Skills),
+            "the list still owns the overlay"
+        );
+        assert!(skills.escape(&mut screen));
+        assert!(
+            matches!(screen.route, Route::Conversation),
+            "the list restores the base"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_skill_file_read_returns_the_bounded_body() {
+        let (fake, _directory, service, server) = fixture(FakeConfig::default()).await;
+        let mut effects = Effects::new();
+        let connection = service.management_connection(server).expect("connection");
+        effects.skill_read(
+            connection,
+            "/work".to_owned(),
+            "sk_1".to_owned(),
+            "review".to_owned(),
+            "SKILL.md".to_owned(),
+            super::MAX_SKILL_FILE_BYTES,
+            session_key(server),
+        );
+        let completion = effects
+            .join_next()
+            .await
+            .expect("task")
+            .expect("completion");
+        let Completion::SkillFile { read, result, .. } = completion else {
+            panic!("expected a skill file completion");
+        };
+        assert_eq!(read.path, "SKILL.md");
+        assert_eq!(
+            result.expect("read"),
+            "# Review\n\nRead the diff before approving.\n"
+        );
+        let state = fake.state();
+        let locked = state.lock().await;
+        assert_eq!(
+            locked.skill_file_reads,
+            [("/work".to_owned(), "sk_1".to_owned(), "SKILL.md".to_owned())]
+        );
+        drop(locked);
+        fake.shutdown();
+    }
+
+    #[tokio::test]
+    async fn activating_a_skill_sends_the_resume_choice() {
+        let (fake, _directory, service, server) = fixture(FakeConfig::default()).await;
+        let mut effects = Effects::new();
+        let connection = service.management_connection(server).expect("connection");
+        let session = session_key(server);
+        // No snapshot exists in this fixture, so the prepared connection
+        // owns the initial epoch; the target must observe the same one.
+        let target = OperationTarget::new(
+            session.clone(),
+            BindingRevision::new(1),
+            ConnectionEpoch::INITIAL,
+        );
+        effects.skill_activate(
+            connection,
+            target,
+            "sk_1".to_owned(),
+            "review".to_owned(),
+            Some(true),
+            session,
+        );
+        let completion = effects
+            .join_next()
+            .await
+            .expect("task")
+            .expect("completion");
+        let Completion::SkillActivated { result, .. } = completion else {
+            panic!("expected a skill activation completion");
+        };
+        assert_eq!(result, Ok(()));
+        let state = fake.state();
+        let locked = state.lock().await;
+        assert_eq!(locked.skill_activations.len(), 1);
+        assert_eq!(
+            locked.skill_activations[0].1,
+            serde_json::json!({"id": "sk_1", "resume": true})
+        );
+        drop(locked);
+        fake.shutdown();
+    }
+}

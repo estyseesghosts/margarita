@@ -25,6 +25,8 @@ pub(crate) enum Route {
     Help,
     Queue,
     Status,
+    Mcp,
+    Skills,
     Usage,
     Search(Editor),
     Export(Editor),
@@ -160,6 +162,8 @@ impl Screen {
                 | Route::Rewind(_)
                 | Route::Review(_)
                 | Route::Queue
+                | Route::Mcp
+                | Route::Skills
                 | Route::Requests
                 | Route::Question(_)
                 | Route::Permission(_)

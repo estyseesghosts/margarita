@@ -93,6 +93,12 @@ impl App {
                 key,
             );
         }
+        if matches!(self.screen.route, Route::Mcp) {
+            return self.mcp_key(service, effects, key).await;
+        }
+        if matches!(self.screen.route, Route::Skills) {
+            return self.skills_key(service, effects, key).await;
+        }
         if matches!(
             self.screen.route,
             Route::Queue

@@ -925,6 +925,8 @@ impl App {
                 | Route::Rewind(_)
                 | Route::Review(_)
                 | Route::Queue
+                | Route::Mcp
+                | Route::Skills
                 | Route::Requests
                 | Route::Question(_)
                 | Route::Permission(_)
@@ -1008,6 +1010,8 @@ impl App {
             Route::Rewind(view) => Some(view.overlay_lines(width)),
             Route::Review(picker) => Some(picker.overlay_lines()),
             Route::Queue => Some(self.queue_overlay_lines()),
+            Route::Mcp => Some(self.mcp_overlay_lines(width)),
+            Route::Skills => Some(self.skills_overlay_lines(width)),
             Route::Requests => Some(self.requests_overlay_lines()),
             Route::Question(question) => Some(question.overlay_lines()),
             Route::Permission(screen) => {

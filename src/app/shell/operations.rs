@@ -660,6 +660,8 @@ impl App {
             LocalExtension::Delete => {
                 self.session_action_command(service, effects, session, SessionMutation::Delete)?
             }
+            LocalExtension::Mcp => self.open_mcp(service, effects)?,
+            LocalExtension::Skills => self.open_skills(service, effects)?,
         }
         self.finish_command_draft(service, session, revision, Acceptance::Accepted)
             .await
@@ -2278,6 +2280,78 @@ impl App {
             .as_ref()
             .filter(|view| &view.session == session)
             .map(|view| &view.result)
+    }
+
+    /// `/mcp`: opens the MCP overlay over the conversation and asks for the
+    /// location's catalogs when they were never read.
+    pub(super) fn open_mcp(
+        &mut self,
+        service: &mut ClientService,
+        effects: &mut Effects,
+    ) -> Result<()> {
+        let session = self
+            .conversation
+            .session
+            .clone()
+            .context("select a session first")?;
+        self.mcp.reset();
+        self.notice.clear();
+        self.screen.base_for_overlay();
+        self.screen.route = Route::Mcp;
+        self.request_management_catalogs(service, effects, &session)
+    }
+
+    /// `/skills`: opens the skills overlay over the conversation and asks for
+    /// the location's catalogs when they were never read.
+    pub(super) fn open_skills(
+        &mut self,
+        service: &mut ClientService,
+        effects: &mut Effects,
+    ) -> Result<()> {
+        let session = self
+            .conversation
+            .session
+            .clone()
+            .context("select a session first")?;
+        self.skills.reset();
+        self.notice.clear();
+        self.screen.base_for_overlay();
+        self.screen.route = Route::Skills;
+        self.request_management_catalogs(service, effects, &session)
+    }
+
+    /// Reads the location's catalogs in the background when an overlay needs
+    /// one that was never read. Already loaded slots are not read again.
+    fn request_management_catalogs(
+        &mut self,
+        service: &mut ClientService,
+        effects: &mut Effects,
+        session: &SessionKey,
+    ) -> Result<()> {
+        let Some(snapshot) = service.snapshot(session.server()) else {
+            return Ok(());
+        };
+        let Some(summary) = snapshot
+            .sessions
+            .iter()
+            .find(|summary| summary.key == *session)
+        else {
+            return Ok(());
+        };
+        let location = identity::LocationKey::try_new(summary.location.clone())
+            .context("the session location is not a valid location key")?;
+        let unread = snapshot
+            .catalog_for_location(&location)
+            .is_none_or(|catalog| {
+                matches!(catalog.mcp_servers.status, runtime::CatalogStatus::Unloaded)
+                    || matches!(catalog.skills.status, runtime::CatalogStatus::Unloaded)
+            });
+        if !unread {
+            return Ok(());
+        }
+        let read = service.request_location_catalogs(session.server(), location)?;
+        effects.location_catalogs(read, session.clone());
+        Ok(())
     }
 
     /// Opens the status overlay and reads the harness's own permission policy

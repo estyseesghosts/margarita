@@ -15,6 +15,7 @@ enum Family {
     Interaction,
     Session,
     Command,
+    Manage,
 }
 
 impl Family {
@@ -48,6 +49,9 @@ impl Family {
             | Completion::Diff { .. }
             | Completion::GoalChange { .. }
             | Completion::Notice { .. } => Self::Command,
+            Completion::McpMutation { .. }
+            | Completion::SkillFile { .. }
+            | Completion::SkillActivated { .. } => Self::Manage,
         }
     }
 }
@@ -64,6 +68,29 @@ impl App {
             Family::Interaction => self.complete_interaction(service, completion).await,
             Family::Session => self.complete_session(service, completion).await,
             Family::Command => self.complete_command(service, completion).await,
+            Family::Manage => self.complete_manage(completion),
+        }
+    }
+
+    /// Settles MCP and skill management replies in the overlay that asked.
+    fn complete_manage(&mut self, completion: Completion) {
+        match completion {
+            Completion::McpMutation {
+                session,
+                action,
+                result,
+            } => self.complete_mcp_mutation(&session, &action, result),
+            Completion::SkillFile {
+                session,
+                read,
+                result,
+            } => self.complete_skill_file(&session, &read, result),
+            Completion::SkillActivated {
+                session,
+                name,
+                result,
+            } => self.complete_skill_activation(&session, &name, result),
+            _ => {}
         }
     }
 }

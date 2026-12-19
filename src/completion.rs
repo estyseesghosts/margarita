@@ -276,7 +276,11 @@ mod tests {
             command("sketch", Some("draw")),
         ];
         let labels: Vec<String> = items("/sk", &server).into_iter().map(|i| i.label).collect();
-        assert_eq!(labels, ["/sketch", "/task", "/other"], "{labels:?}");
+        assert_eq!(
+            labels,
+            ["/skills", "/sketch", "/task", "/other"],
+            "{labels:?}"
+        );
         // label_match recorded
         let first = items("/sk", &server)[0].clone();
         assert_eq!(first.label_match, Some(1..3));

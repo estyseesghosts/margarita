@@ -11,6 +11,7 @@ use super::dispatches;
 use super::dispatches::Settling;
 use super::dispatches::SettlingKind;
 use super::exit;
+use super::mcp;
 use super::notice;
 use super::open::begin_open;
 use super::open::complete_opened;
@@ -24,6 +25,7 @@ use super::persistence;
 use super::queue;
 use super::screen;
 use super::screen::Route;
+use super::skills;
 use super::update;
 use super::update::permissions::open_request;
 use crate::app::shell::effects::Effects;
@@ -148,6 +150,24 @@ pub(super) enum Completion {
     MarkViewed {
         session: SessionKey,
         result: OperationOutcome<runtime::MarkViewedOutcome>,
+    },
+    /// An MCP mutation finished; the overlay settles on it.
+    McpMutation {
+        session: SessionKey,
+        action: mcp::McpAction,
+        result: Result<(), String>,
+    },
+    /// A bounded skill file read finished.
+    SkillFile {
+        session: SessionKey,
+        read: skills::SkillRead,
+        result: Result<String, String>,
+    },
+    /// A skill activation finished.
+    SkillActivated {
+        session: SessionKey,
+        name: String,
+        result: Result<(), String>,
     },
     /// Server files for an `@reference` query. The session names the
     /// request's owner: results resolved against another session's
@@ -538,6 +558,8 @@ pub(crate) struct App {
     /// In-flight dispatches and what each one holds pending.
     pub(super) dispatches: dispatches::Dispatches,
     pub(super) queue: queue::Queue,
+    pub(super) mcp: mcp::Mcp,
+    pub(super) skills: skills::Skills,
     /// The session action waiting for its second command, if any.
     pub(super) pending_session_action: Option<PendingSessionAction>,
     pub(super) notice: Notice,
@@ -793,6 +815,8 @@ impl App {
             composer: composer::Composer::new(),
             dispatches: dispatches::Dispatches::new(),
             queue: queue::Queue::new(),
+            mcp: mcp::Mcp::new(),
+            skills: skills::Skills::new(),
             pending_session_action: None,
             notice: Notice::default(),
             exit: exit::Exit::new(),

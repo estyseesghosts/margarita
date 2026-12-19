@@ -199,6 +199,8 @@ mod tests {
             "/archive",
             "/unarchive",
             "/delete",
+            "/mcp",
+            "/skills",
         ] {
             assert!(
                 rows.iter().any(|(label, _)| label == extension),

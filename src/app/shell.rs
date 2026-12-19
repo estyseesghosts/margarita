@@ -9,6 +9,7 @@ mod input;
 pub(super) mod layout;
 #[cfg(test)]
 mod live_tests;
+mod mcp;
 mod open;
 mod operations;
 pub(crate) mod overlay;
@@ -16,6 +17,7 @@ mod persist;
 mod queue;
 #[cfg(test)]
 mod replay_referee_tests;
+mod skills;
 
 use super::activity;
 use super::catalog;

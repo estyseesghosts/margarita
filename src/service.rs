@@ -162,6 +162,35 @@ impl ClientService {
         self.connectors.get(&server).cloned()
     }
 
+    /// Prepares a one-shot connection for management operations the
+    /// runtime has no command for yet.
+    ///
+    /// The runtime publishes each location's MCP and skill catalogs but
+    /// exposes no command that mutates an MCP server or reads and activates a
+    /// skill. The connector this server was registered with prepares another
+    /// connection to the same endpoint, and the neutral `CatalogBackend` and
+    /// `ManagementBackend` contracts live on it. Nothing here subscribes or
+    /// owns state: the runtime still owns the published catalogs and refreshes
+    /// them from server events after a mutation.
+    pub(crate) fn management_connection(
+        &self,
+        server: ServerId,
+    ) -> Result<Arc<dyn harness_api::Connection>> {
+        let connector = self
+            .connectors
+            .get(&server)
+            .with_context(|| format!("server {server} has no connector"))?;
+        let epoch = self
+            .registry
+            .snapshot(server)
+            .map_or(identity::ConnectionEpoch::INITIAL, |snapshot| {
+                snapshot.epoch
+            });
+        connector
+            .connect(server, epoch)
+            .map_err(|error| anyhow::anyhow!("prepare the management connection: {error}"))
+    }
+
     /// Subscribes to snapshot publications from all registered servers.
     #[must_use]
     pub(crate) fn subscribe(&self) -> broadcast::Receiver<Arc<ServerSnapshot>> {

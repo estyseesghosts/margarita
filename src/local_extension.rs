@@ -68,6 +68,10 @@ pub(crate) enum LocalExtension {
     /// `cycle`, `auto`, `readonly`, `always` and its other modes
     /// authoritatively, even before the command catalog loads.
     Permissions(String),
+    /// `/mcp`: manage this location's MCP servers from the overlay.
+    Mcp,
+    /// `/skills`: list skills, read their files and activate one.
+    Skills,
 }
 
 /// The extension commands not already named by a shared
@@ -79,6 +83,8 @@ pub(crate) const CATALOG: &[(&str, &str)] = &[
     ("clear", "Start a new session here with the same settings"),
     ("delete", "Delete the open session, after a confirmation"),
     ("info", "Show the open session's basic facts"),
+    ("mcp", "Manage MCP servers"),
+    ("skills", "List, read and activate skills"),
     ("parent", "Return from a viewed child to its parent"),
     (
         "permissions",
@@ -133,6 +139,12 @@ pub(crate) fn parse(input: &str) -> Option<LocalExtension> {
     }
     if trimmed == "/delete" {
         return Some(LocalExtension::Delete);
+    }
+    if trimmed == "/mcp" {
+        return Some(LocalExtension::Mcp);
+    }
+    if trimmed == "/skills" {
+        return Some(LocalExtension::Skills);
     }
     let mut words = trimmed.split_whitespace();
     let command = words.next()?;
@@ -316,6 +328,16 @@ mod tests {
             parse("/redo now"),
             Some(LocalExtension::Redo("now".to_owned()))
         );
+    }
+
+    #[test]
+    fn the_management_overlays_open_from_bare_commands() {
+        assert_eq!(parse("/mcp"), Some(LocalExtension::Mcp));
+        assert_eq!(parse(" /skills "), Some(LocalExtension::Skills));
+        assert_eq!(parse("/mcp now"), None, "no arguments follow /mcp");
+        assert_eq!(parse("/skills now"), None, "no arguments follow /skills");
+        assert_eq!(parse("/mcpx"), None);
+        assert_eq!(parse("/skill"), None);
     }
 
     #[test]
