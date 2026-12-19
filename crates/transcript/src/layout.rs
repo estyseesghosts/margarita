@@ -789,7 +789,7 @@ impl TranscriptView {
                 let style = Style::default()
                     .fg(margarita_ui::theme::DIM)
                     .add_modifier(Modifier::ITALIC);
-                let heading = "∴ Reasoning (model-provided)";
+                let heading = "Thought";
                 lines.extend(wrap_text(
                     heading,
                     &[(0..heading.len(), style)],
@@ -1125,7 +1125,7 @@ pub(super) fn live_block_lines(
             let style = Style::default()
                 .fg(margarita_ui::theme::DIM)
                 .add_modifier(Modifier::ITALIC);
-            let heading = "∴ Reasoning (model-provided)";
+            let heading = "Thought";
             let mut out = live_text_lines(heading, style, width, "", wanted);
             let body_wanted = wanted.saturating_sub(out.len());
             out.extend(live_text_lines(
