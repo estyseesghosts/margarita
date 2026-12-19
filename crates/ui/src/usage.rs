@@ -1,9 +1,12 @@
 //! Truthful `/usage` formatting from the shared usage projection.
 //!
-//! Every number here comes from [`projection::usage::UsageSnapshot`]. Missing
-//! values are named rather than shown as zero, and loaded-only history is
-//! labelled so a partial count cannot pass for a lifetime total.
+//! Spend comes from [`projection::usage::UsageSnapshot`]; limit windows come
+//! from the harness's [`harness_api::UsageReport`]. Missing values are named
+//! rather than shown as zero, and loaded-only history is labelled so a partial
+//! count cannot pass for a lifetime total.
 
+use harness_api::UsageAccount;
+use harness_api::UsageReport;
 use projection::usage::Context;
 use projection::usage::UsageSnapshot;
 use ratatui::text::Line;
@@ -112,46 +115,92 @@ pub fn lines(usage: &UsageSnapshot) -> Vec<Line<'static>> {
     lines
 }
 
-/// Formats the account's usage windows as the same popup's continuation.
+/// Formats the usage report as the same popup's continuation.
 ///
-/// `None` means the read is still in flight; an empty list means the server
-/// reported no windows, which is different from a failed or unknown figure.
+/// `None` means the read is still in flight; a report with no meters means
+/// the server reported no windows, which is different from a failed or
+/// unknown figure. Report fields the neutral model does not name stay in the
+/// model's `extra`; a human-facing view is not the place to dump raw JSON.
 #[must_use]
-pub fn limit_lines(
-    limits: Option<&Result<Vec<harness_api::UsageLimit>, String>>,
-) -> Vec<Line<'static>> {
+pub fn limit_lines(limits: Option<&Result<UsageReport, String>>) -> Vec<Line<'static>> {
     let kv = |key: &str, value: &str| crate::ui::key_value(key, value, 13);
     let Some(result) = limits else {
         return vec![kv("Limits", "reading usage windows…")];
     };
-    let limits = match result {
-        Ok(limits) if limits.is_empty() => return vec![kv("Limits", "no usage windows reported")],
-        Ok(limits) => limits,
+    let report = match result {
+        Ok(report) if meter_count(report) == 0 => {
+            return vec![kv("Limits", "no usage windows reported")];
+        }
+        Ok(report) => report,
         Err(reason) => return vec![kv("Limits", &format!("unavailable · {reason}"))],
     };
+    let meters = meter_count(report);
     let mut lines = vec![kv(
         "Limits",
         &format!(
-            "{} usage window{}",
-            limits.len(),
-            if limits.len() == 1 { "" } else { "s" }
+            "{meters} usage window{}",
+            if meters == 1 { "" } else { "s" }
         ),
     )];
-    for limit in limits {
-        let window = match limit.window_minutes {
-            Some(minutes) => window_label(minutes),
-            None => "window unknown".to_owned(),
+    let named_accounts = report.accounts.len() > 1;
+    for account in &report.accounts {
+        let prefix = if named_accounts {
+            format!("{} · ", account_label(account))
+        } else {
+            String::new()
         };
-        let reset = match limit.resets_at {
-            Some(epoch) => reset_label(epoch),
-            None => "reset unknown".to_owned(),
-        };
-        lines.push(kv(
-            "",
-            &format!("{window} · {}% used · {reset}", limit.used_percent),
-        ));
+        for meter in &account.meters {
+            let mut identity = meter.kind.clone();
+            if let Some(label) = &meter.label {
+                identity.push_str(" · ");
+                identity.push_str(label);
+            }
+            let window = match meter.window_minutes {
+                Some(minutes) => format!("{identity} ({})", window_label(minutes)),
+                None => identity,
+            };
+            let used = match meter.used_percent {
+                Some(percent) if percent.is_finite() && percent >= 0.0 => {
+                    format!("{percent:.0}% used")
+                }
+                _ => "used unknown".to_owned(),
+            };
+            let reset = match meter.resets_at {
+                Some(epoch) => reset_label(epoch),
+                None => "reset unknown".to_owned(),
+            };
+            let limited = match meter.limited {
+                Some(true) => " · limited",
+                _ => "",
+            };
+            lines.push(kv(
+                "",
+                &format!("{prefix}{window} · {used} · {reset}{limited}"),
+            ));
+        }
     }
     lines
+}
+
+/// The report's meters across every account; the popup's header counts them.
+fn meter_count(report: &UsageReport) -> usize {
+    report
+        .accounts
+        .iter()
+        .map(|account| account.meters.len())
+        .sum()
+}
+
+/// How a meter line names its account: the harness's display name, else its
+/// identifier, else the generic word. Only shown when there is more than one
+/// account, so the common single-account report keeps its flat shape.
+fn account_label(account: &UsageAccount) -> String {
+    account
+        .name
+        .as_deref()
+        .or(account.id.as_deref())
+        .unwrap_or("account")
+        .to_owned()
 }
 
 /// One human window length, keeping the reported minutes exact when they do
@@ -169,19 +218,21 @@ fn window_label(minutes: u64) -> String {
 }
 
 /// A reset time relative to now; an elapsed reset is named rather than shown
-/// as a negative countdown.
-fn reset_label(epoch: i64) -> String {
+/// as a negative countdown. The report carries the instant in seconds with
+/// fractional precision, so the countdown is computed in seconds too.
+fn reset_label(epoch: f64) -> String {
+    if !epoch.is_finite() {
+        return "reset unknown".to_owned();
+    }
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |duration| {
-            i64::try_from(duration.as_secs()).unwrap_or(i64::MAX)
-        });
-    let remaining = epoch.saturating_sub(now);
-    if remaining <= 0 {
+        .map_or(0.0, |duration| duration.as_secs_f64());
+    let remaining = epoch - now;
+    if remaining <= 0.0 {
         return "reset due".to_owned();
     }
-    let hours = remaining / 3_600;
-    let minutes = (remaining % 3_600) / 60;
+    let hours = (remaining / 3_600.0) as i64;
+    let minutes = ((remaining % 3_600.0) / 60.0) as i64;
     if hours > 0 {
         format!("resets in {hours}h {minutes}m")
     } else {
@@ -208,6 +259,9 @@ fn number(value: f64) -> String {
 #[cfg(test)]
 mod tests {
     use harness_api::Usage;
+    use harness_api::UsageAccount;
+    use harness_api::UsageMeter;
+    use harness_api::UsageReport;
     use projection::usage::Context;
     use projection::usage::MessageUsage;
     use projection::usage::UsageSnapshot;
@@ -334,32 +388,37 @@ mod tests {
 
     #[test]
     fn usage_windows_keep_unknown_fields_named() {
-        let limits = vec![
-            harness_api::UsageLimit {
-                window_minutes: Some(300),
-                used_percent: 42,
-                resets_at: None,
-            },
-            harness_api::UsageLimit {
-                window_minutes: None,
-                used_percent: 7,
-                resets_at: Some(1),
-            },
-        ];
-        let text = super::limit_lines(Some(&Ok(limits)))
+        let report = UsageReport {
+            accounts: vec![UsageAccount {
+                meters: vec![
+                    UsageMeter {
+                        kind: "rolling".to_owned(),
+                        window_minutes: Some(300),
+                        used_percent: Some(42.0),
+                        ..UsageMeter::default()
+                    },
+                    UsageMeter {
+                        kind: "weekly".to_owned(),
+                        used_percent: Some(7.0),
+                        resets_at: Some(1.0),
+                        ..UsageMeter::default()
+                    },
+                ],
+                ..UsageAccount::default()
+            }],
+            ..UsageReport::default()
+        };
+        let text = super::limit_lines(Some(&Ok(report)))
             .iter()
             .map(ToString::to_string)
             .collect::<Vec<_>>();
         assert_eq!(text[0], "Limits       2 usage windows");
         assert!(
-            text[1].contains("5-hour · 42% used · reset unknown"),
+            text[1].contains("rolling (5-hour) · 42% used · reset unknown"),
             "{text:?}"
         );
-        assert!(
-            text[2].contains("window unknown · 7% used · reset due"),
-            "{text:?}"
-        );
-        let empty = super::limit_lines(Some(&Ok(Vec::new())))
+        assert!(text[2].contains("weekly · 7% used · reset due"), "{text:?}");
+        let empty = super::limit_lines(Some(&Ok(UsageReport::default())))
             .iter()
             .map(ToString::to_string)
             .collect::<Vec<_>>();
@@ -375,6 +434,78 @@ mod tests {
                 .map(ToString::to_string)
                 .collect::<Vec<_>>(),
             ["Limits       reading usage windows…"]
+        );
+    }
+
+    #[test]
+    fn a_limited_meter_is_flagged_and_budgets_keep_their_label() {
+        // One account: the meter line keeps the flat shape, a budget names
+        // itself with its label, and a non-finite reset is named unknown
+        // rather than counted down.
+        let single = UsageReport {
+            accounts: vec![UsageAccount {
+                name: Some("work".to_owned()),
+                meters: vec![UsageMeter {
+                    kind: "budget".to_owned(),
+                    label: Some("monthly_cap".to_owned()),
+                    resets_at: Some(f64::NAN),
+                    ..UsageMeter::default()
+                }],
+                ..UsageAccount::default()
+            }],
+            ..UsageReport::default()
+        };
+        let text = super::limit_lines(Some(&Ok(single)))
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>();
+        assert_eq!(text[0], "Limits       1 usage window");
+        assert!(
+            text[1].contains("budget · monthly_cap · used unknown · reset unknown"),
+            "{text:?}"
+        );
+
+        // More than one account: each meter line is prefixed with the
+        // account's name or identifier, and a meter the harness is currently
+        // limiting is flagged.
+        let multi = UsageReport {
+            accounts: vec![
+                UsageAccount {
+                    name: Some("work".to_owned()),
+                    meters: vec![UsageMeter {
+                        kind: "rolling".to_owned(),
+                        limited: Some(true),
+                        used_percent: Some(100.0),
+                        ..UsageMeter::default()
+                    }],
+                    ..UsageAccount::default()
+                },
+                UsageAccount {
+                    id: Some("acct_2".to_owned()),
+                    meters: vec![UsageMeter {
+                        kind: "monthly".to_owned(),
+                        window_minutes: Some(43_200),
+                        used_percent: Some(61.0),
+                        resets_at: Some(f64::NAN),
+                        ..UsageMeter::default()
+                    }],
+                    ..UsageAccount::default()
+                },
+            ],
+            ..UsageReport::default()
+        };
+        let text = super::limit_lines(Some(&Ok(multi)))
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>();
+        assert_eq!(text[0], "Limits       2 usage windows");
+        assert!(
+            text[1].contains("work · rolling · 100% used · reset unknown · limited"),
+            "{text:?}"
+        );
+        assert!(
+            text[2].contains("acct_2 · monthly (30-day) · 61% used · reset unknown"),
+            "{text:?}"
         );
     }
 
