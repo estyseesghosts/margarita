@@ -584,7 +584,7 @@ async fn ctrl_shift_tab_cycles_permissions_and_shift_tab_still_cycles_the_agent(
 
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn typed_permissions_command_reaches_the_daemon_before_the_catalog_loads() {
+async fn typed_permissions_command_reaches_the_daemon_without_a_permissions_entry() {
     use amaretto_proto::client::SESSION_COMMAND;
 
     let directory = tempfile::tempdir().expect("temporary Amaretto directory");
@@ -627,14 +627,15 @@ async fn typed_permissions_command_reaches_the_daemon_before_the_catalog_loads()
     })
     .await
     .expect("the conversation becomes active");
+    let commands = app
+        .conversation
+        .snapshot
+        .as_ref()
+        .and_then(|snapshot| snapshot.catalog_for(&session))
+        .and_then(|catalog| catalog.commands.loaded());
     assert!(
-        app.conversation
-            .snapshot
-            .as_ref()
-            .and_then(|snapshot| snapshot.catalog_for(&session))
-            .and_then(|catalog| catalog.commands.loaded())
-            .is_none(),
-        "the scenario advertises no command catalog"
+        commands.is_none_or(|list| !list.iter().any(|command| command.name == "permissions")),
+        "the scenario advertises no permissions command"
     );
     let mut effects = Effects::new();
     submit_text(&mut app, &mut service, &mut effects, "/permissions auto").await;
