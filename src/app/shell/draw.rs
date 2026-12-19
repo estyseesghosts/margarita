@@ -214,16 +214,19 @@ impl App {
     fn render_overview(&mut self, frame: &mut Frame<'_>, area: Rect) {
         let has_notice = self.has_notice();
         let width = area.width.saturating_sub(2).max(1);
+        let searching = self.overview.searching;
+        let (input_text, input_cursor) = if searching {
+            (self.overview.search.text(), self.overview.search.cursor())
+        } else {
+            (self.overview.editor.text(), self.overview.editor.cursor())
+        };
+        let input_empty = input_text.is_empty();
         let ComposerLayout {
             lines,
             row_starts: _,
             cursor_row: row,
             cursor_column: column,
-        } = composer_lines(
-            self.overview.editor.text(),
-            self.overview.editor.cursor(),
-            usize::from(width),
-        );
+        } = composer_lines(input_text, input_cursor, usize::from(width));
         let rows = lines.len().min(usize::from((area.height / 4).max(1))) as u16;
         let [list, notice, composer] = Layout::vertical([
             Constraint::Min(0),
@@ -261,7 +264,14 @@ impl App {
                 location.as_str()
             });
         let directory = directory_name(location);
-        let overview_marker = if self.overview.editor.text().starts_with('!') {
+        let overview_marker = if searching {
+            Span::styled(
+                "/",
+                Style::default()
+                    .fg(margarita_ui::theme::PERMISSION)
+                    .add_modifier(ratatui::style::Modifier::BOLD),
+            )
+        } else if self.overview.editor.text().starts_with('!') {
             Span::styled("!", Style::default().fg(margarita_ui::theme::SHELL))
         } else if self.overview.focused {
             Span::styled(
@@ -289,16 +299,15 @@ impl App {
             return;
         }
         let offset = row.saturating_sub(usize::from(input.height.saturating_sub(1)));
-        if self.overview.editor.text().is_empty() {
-            frame.render_widget(
-                Line::from(if self.screen.fresh {
-                    format!("working in {directory} · ← overview")
-                } else {
-                    format!("New session in {directory}")
-                })
-                .fg(margarita_ui::theme::DIM),
-                input,
-            );
+        if input_empty {
+            let placeholder = if searching {
+                "Search sessions".to_owned()
+            } else if self.screen.fresh {
+                format!("working in {directory} · ← overview")
+            } else {
+                format!("New session in {directory}")
+            };
+            frame.render_widget(Line::from(placeholder).fg(margarita_ui::theme::DIM), input);
         } else {
             let visible = lines
                 .into_iter()
@@ -308,7 +317,7 @@ impl App {
                 .collect::<Vec<_>>();
             frame.render_widget(Paragraph::new(visible), input);
         }
-        if self.overview.focused && !self.dispatches.creating() {
+        if (self.overview.focused || searching) && !self.dispatches.creating() {
             self.composer.soft_cursor = cursor_pos(input, column, row.saturating_sub(offset));
         }
     }

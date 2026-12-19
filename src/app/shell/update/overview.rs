@@ -54,6 +54,19 @@ pub(in crate::app::shell) async fn overview_key(
     key: KeyEvent,
 ) -> Result<OverviewOutcome> {
     catalog.sync_new_location(overview, screen, service);
+    if overview.searching {
+        search_key(overview, key);
+        return Ok(OverviewOutcome::Handled);
+    }
+    if !overview.focused
+        && key.code == KeyCode::Char('/')
+        && !key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+    {
+        overview.searching = true;
+        return Ok(OverviewOutcome::Handled);
+    }
     if !dispatches.creating() {
         let modifiers = key.modifiers;
         match key.code {
@@ -176,6 +189,11 @@ pub(in crate::app::shell) async fn overview_key(
             }
             _ => {}
         }
+    } else if key.code == KeyCode::Esc && !overview.search.text().is_empty() {
+        // The list stays filtered until its search is cleared; the next
+        // Escape returns to the conversation.
+        overview.search = Editor::new();
+        overview.view.set_search("");
     } else if key.code == KeyCode::Esc && conversation.session.is_some() {
         screen.route = Route::Conversation;
     } else if let KeyCode::Char(character) = key.code {
@@ -207,6 +225,59 @@ pub(in crate::app::shell) async fn overview_key(
     }
     Ok(OverviewOutcome::Handled)
 }
+
+/// Pushes the search editor's text into the filtered overview.
+fn sync_search(overview: &mut Overview) {
+    let query = overview.search.text().to_owned();
+    overview.view.set_search(&query);
+}
+
+/// Edits the search query while the overview's bottom input is in search
+/// mode. Up and Down still move the list selection; Enter keeps the query
+/// and Escape clears it.
+fn search_key(overview: &mut Overview, key: KeyEvent) {
+    match key.code {
+        KeyCode::Esc => {
+            overview.search = Editor::new();
+            overview.searching = false;
+            sync_search(overview);
+        }
+        KeyCode::Enter => overview.searching = false,
+        KeyCode::Up | KeyCode::Down => {
+            overview.view.handle_key(key);
+        }
+        KeyCode::Backspace => {
+            overview.search.backspace();
+            sync_search(overview);
+        }
+        KeyCode::Delete => {
+            overview.search.delete();
+            sync_search(overview);
+        }
+        KeyCode::Left => {
+            overview.search.move_left();
+        }
+        KeyCode::Right => {
+            overview.search.move_right();
+        }
+        KeyCode::Home => {
+            overview.search.home();
+        }
+        KeyCode::End => {
+            overview.search.end();
+        }
+        KeyCode::Char(character)
+            if !key
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+        {
+            overview.search.insert(character.encode_utf8(&mut [0; 4]));
+            sync_search(overview);
+        }
+        _ => {}
+    }
+}
+
 /// F2 switches between the conversation and the session list.
 pub(in crate::app::shell) fn toggle_overview(
     screen: &mut Screen,
@@ -225,4 +296,32 @@ pub(in crate::app::shell) fn toggle_overview(
         }
         Route::Overview
     };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::search_key;
+    use crate::app::overview::Overview;
+    use crossterm::event::KeyCode;
+    use crossterm::event::KeyEvent;
+    use crossterm::event::KeyModifiers;
+
+    fn press(overview: &mut Overview, code: KeyCode) {
+        search_key(overview, KeyEvent::new(code, KeyModifiers::NONE));
+    }
+
+    #[test]
+    fn search_key_edits_the_query_and_escape_clears_it() {
+        let mut overview = Overview::new(false);
+        overview.searching = true;
+        for character in ['a', 'b', 'c'] {
+            press(&mut overview, KeyCode::Char(character));
+        }
+        assert_eq!(overview.search.text(), "abc");
+        press(&mut overview, KeyCode::Backspace);
+        assert_eq!(overview.search.text(), "ab");
+        press(&mut overview, KeyCode::Esc);
+        assert!(!overview.searching, "escape leaves search");
+        assert_eq!(overview.search.text(), "", "escape clears the query");
+    }
 }

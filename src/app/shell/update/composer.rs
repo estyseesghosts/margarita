@@ -219,8 +219,14 @@ pub(in crate::app::shell) async fn paste(
             );
         }
         Route::Overview if !dispatches.creating() => {
-            overview.focused = true;
-            overview.edit(|editor| editor.insert(&text));
+            if overview.searching {
+                overview.search.insert(&text.replace(['\n', '\t'], " "));
+                let query = overview.search.text().to_owned();
+                overview.view.set_search(&query);
+            } else {
+                overview.focused = true;
+                overview.edit(|editor| editor.insert(&text));
+            }
         }
         Route::Question(question) => {
             question.insert_text(&text);

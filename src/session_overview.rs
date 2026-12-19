@@ -126,6 +126,8 @@ struct ProjectGroup {
 pub(crate) struct SessionOverviewView {
     groups: Vec<ProjectGroup>,
     filter: Filter,
+    /// Case-insensitive text filter over session titles. Empty shows all.
+    search: String,
     selected: Option<Target>,
     /// Tabs take the arrow keys only after Up reaches the top of the list.
     tabs_focused: bool,
@@ -235,6 +237,14 @@ impl SessionOverviewView {
         self.selected = Some(Target::Session(selection));
         self.tabs_focused = false;
         true
+    }
+
+    /// Applies a case-insensitive title search and keeps the selection valid.
+    ///
+    /// An empty query shows every row again, exactly as before a search.
+    pub(crate) fn set_search(&mut self, query: &str) {
+        self.search = query.to_owned();
+        self.repair_selection();
     }
 
     /// Returns the owning server and directory for the selected project row.
@@ -457,7 +467,7 @@ impl SessionOverviewView {
             self.groups
                 .iter()
                 .flat_map(|group| &group.sessions)
-                .filter(|row| matches_filter(row, filter))
+                .filter(|row| matches_filter(row, filter) && matches_search(row, &self.search))
                 .count()
         });
         let labels = ["All", "Local", "Remotes", "Active", "Needs input"];
@@ -479,6 +489,12 @@ impl SessionOverviewView {
             ));
             spans.push(Span::raw(if width < 60 { " " } else { "  " }));
         }
+        if !self.search.is_empty() {
+            spans.push(Span::styled(
+                format!("/{}", self.search),
+                Style::default().fg(margarita_ui::theme::TEXT_STRONG),
+            ));
+        }
         Line::from(spans)
     }
 
@@ -486,7 +502,7 @@ impl SessionOverviewView {
         group
             .sessions
             .iter()
-            .filter(|row| matches_filter(row, self.filter))
+            .filter(|row| matches_filter(row, self.filter) && matches_search(row, &self.search))
             .collect()
     }
 
@@ -641,6 +657,13 @@ fn session_row(session: &OverviewSession) -> SessionRow {
         has_pending_input: session.pending_input.total() > 0,
         working: session.is_working(),
     }
+}
+
+fn matches_search(row: &SessionRow, query: &str) -> bool {
+    if query.is_empty() {
+        return true;
+    }
+    row.title.to_lowercase().contains(&query.to_lowercase())
 }
 
 fn matches_filter(row: &SessionRow, filter: Filter) -> bool {
@@ -1118,6 +1141,59 @@ mod tests {
         let now_ms = view.server_now_ms(server).expect("clock recorded");
         assert!((60_000..=62_000).contains(&now_ms), "{now_ms}");
         assert_eq!(view.server_now_ms(ServerId::new()), None);
+    }
+
+    #[test]
+    fn search_filters_titles_and_clearing_restores_every_row() {
+        let server = ServerId::new();
+        let mut view = SessionOverviewView::new();
+        view.groups = vec![ProjectGroup {
+            key: GroupKey {
+                server,
+                project: ProjectId::try_new("project").expect("valid project"),
+                location: "/work/project".into(),
+            },
+            server,
+            location_key: Some(LocationKey::try_new("/work/project").expect("valid location")),
+            name: "project".into(),
+            location: "/work/project".into(),
+            locality: ServerLocality::Local,
+            freshness: OverviewFreshness::Live,
+            sessions: vec![
+                row(server, "Alpha", ServerLocality::Local, false, false),
+                row(server, "beta", ServerLocality::Local, false, false),
+                row(server, "alphabet", ServerLocality::Local, false, false),
+            ],
+        }];
+        let visible = |view: &SessionOverviewView| {
+            view.groups
+                .iter()
+                .map(|group| view.filtered_rows(group).len())
+                .sum::<usize>()
+        };
+        assert_eq!(visible(&view), 3, "an empty query shows every row");
+        view.set_search("alpha");
+        assert_eq!(
+            visible(&view),
+            2,
+            "matching is a case-insensitive substring"
+        );
+        view.set_search("");
+        assert_eq!(visible(&view), 3, "clearing restores the full list");
+    }
+
+    #[test]
+    fn search_repairs_a_selection_it_hides() {
+        let mut overview = overview();
+        overview.repair_selection();
+        let hidden = overview.groups[0].sessions[1].selection.clone();
+        overview.selected = Some(Target::Session(hidden));
+        overview.set_search("Session 0");
+        let selected = overview.selected.as_ref().expect("a visible selection");
+        assert!(
+            overview.targets().contains(selected),
+            "the selection moved to a row the search still shows"
+        );
     }
 
     #[test]

@@ -22,6 +22,11 @@ pub(crate) struct Overview {
     /// The launch directory, used when no project is selected.
     pub(super) working_directory: String,
     pub(super) focused: bool,
+    /// Whether the bottom input edits the session search instead of the
+    /// new-session draft.
+    pub(super) searching: bool,
+    /// The session search query, kept when search closes.
+    pub(super) search: Editor,
 }
 
 impl Overview {
@@ -41,6 +46,8 @@ impl Overview {
             project: None,
             working_directory: String::new(),
             focused,
+            searching: false,
+            search: Editor::new(),
         }
     }
 }
