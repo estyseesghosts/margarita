@@ -37,6 +37,7 @@ use super::wheel_rows;
 use harness_api::PermissionReply;
 
 use super::{App, Completion, Draft, Route};
+use crate::clipboard::ClipboardContent;
 use crate::draft_store;
 use crate::editor::Editor;
 use crate::service::ClientService;
@@ -6766,7 +6767,13 @@ async fn an_attachment_without_text_survives_a_restart() {
         app.open(&mut service, session.clone())
             .await
             .expect("open fixture conversation");
-        app.paste_clipboard_content(&mut service, vec![path], None);
+        app.paste_clipboard_content(
+            &mut service,
+            ClipboardContent {
+                files: vec![path],
+                ..ClipboardContent::default()
+            },
+        );
         assert_eq!(
             app.composer
                 .drafts
@@ -6830,8 +6837,10 @@ async fn clipboard_text_pastes_as_text_and_a_clipboard_path_as_an_attachment() {
     // Clipboard text with no file behind it pastes as text too.
     app.paste_clipboard_content(
         &mut service,
-        Vec::new(),
-        Some(" from the clipboard".to_owned()),
+        ClipboardContent {
+            text: Some(" from the clipboard".to_owned()),
+            ..ClipboardContent::default()
+        },
     );
     assert_eq!(
         app.composer
@@ -6849,8 +6858,10 @@ async fn clipboard_text_pastes_as_text_and_a_clipboard_path_as_an_attachment() {
     std::fs::write(&path, PIXEL_PNG).expect("write the fixture PNG");
     app.paste_clipboard_content(
         &mut service,
-        Vec::new(),
-        Some(format!("{}\n", path.display())),
+        ClipboardContent {
+            text: Some(format!("{}\n", path.display())),
+            ..ClipboardContent::default()
+        },
     );
     let draft = app.composer.drafts.get(&session).expect("draft");
     assert_eq!(
@@ -6889,10 +6900,15 @@ async fn a_clipboard_attachment_is_sent_with_enter() {
         .await
         .expect("open fixture conversation");
     let location = LocationKey::try_new("/srv/long").expect("fixture directory");
-    let directory = tempfile::tempdir().expect("attachment directory");
-    let path = directory.path().join("pixel.png");
-    std::fs::write(&path, PIXEL_PNG).expect("write the fixture PNG");
-    app.paste_clipboard_content(&mut service, vec![path], None);
+    // A clipboard image arrives as decoded pixels; the paste path turns them
+    // into PNG. Here the fixture PNG stands in for those encoded bytes.
+    app.paste_clipboard_content(
+        &mut service,
+        ClipboardContent {
+            image: Some(PIXEL_PNG.to_vec()),
+            ..ClipboardContent::default()
+        },
+    );
     // The OpenCode transport refuses empty prompt text, so the message
     // carries a line of text beside the attachment.
     app.paste(&mut service, "look at this").await;
@@ -6922,7 +6938,7 @@ async fn a_clipboard_attachment_is_sent_with_enter() {
             .as_array()
             .expect("the prompt carries a files array");
         assert_eq!(files.len(), 1);
-        assert_eq!(files[0]["name"], "pixel.png");
+        assert_eq!(files[0]["name"], "clipboard.png");
         assert!(
             files[0]["uri"]
                 .as_str()

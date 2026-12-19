@@ -266,13 +266,12 @@ fn paste_clipboard(
         notice,
         persistence,
         service,
-        crate::clipboard::files(),
-        crate::clipboard::paste(),
+        crate::clipboard::read(),
     );
 }
 
-/// The testable half of the clipboard paste: file references become draft
-/// attachments, anything else becomes text.
+/// The testable half of the clipboard paste: file references and images
+/// become draft attachments, anything else becomes text.
 ///
 /// A refused attachment reports the admission error and pastes nothing; a
 /// file is never silently downgraded to its path text. An unreadable
@@ -283,15 +282,18 @@ fn paste_clipboard_content(
     notice: &mut Notice,
     persistence: &mut Persistence,
     service: &mut ClientService,
-    files: Vec<PathBuf>,
-    text: Option<String>,
+    content: crate::clipboard::ClipboardContent,
 ) {
     let Some(session) = conversation.session.clone() else {
         return;
     };
-    let mut files = files;
+    let mut files = content.files;
     if files.is_empty() {
-        if let Some(path) = text.as_deref().and_then(crate::clipboard::existing_file) {
+        if let Some(path) = content
+            .text
+            .as_deref()
+            .and_then(crate::clipboard::existing_file)
+        {
             files.push(path);
         }
     }
@@ -299,7 +301,11 @@ fn paste_clipboard_content(
         attach_files(composer, notice, persistence, service, &session, &files);
         return;
     }
-    match text {
+    if let Some(image) = content.image {
+        attach_image(composer, notice, persistence, service, &session, &image);
+        return;
+    }
+    match content.text {
         Some(text) => insert_pasted_text(composer, conversation, persistence, service, &text),
         None => notice.set_error("The clipboard holds nothing this build can read"),
     }
@@ -325,7 +331,38 @@ fn attach_files(
             ..PromptFileAttachment::default()
         })
         .collect();
-    match draft_store::admit(&queued, target_prompt_policy(service, session)) {
+    admit_into_draft(composer, notice, persistence, service, session, &queued);
+}
+
+/// Admits a clipboard image as a PNG attachment on the draft. The bytes are
+/// already a real PNG, so admission sniffs them like any other payload.
+fn attach_image(
+    composer: &mut Composer,
+    notice: &mut Notice,
+    persistence: &mut Persistence,
+    service: &ClientService,
+    session: &SessionKey,
+    png: &[u8],
+) {
+    let queued = [PromptFileAttachment {
+        uri: format!("data:image/png;base64,{}", crate::base64::encode(png)),
+        name: Some("clipboard.png".to_owned()),
+        ..PromptFileAttachment::default()
+    }];
+    admit_into_draft(composer, notice, persistence, service, session, &queued);
+}
+
+/// Admits prepared file references and parks them on the draft, scheduling
+/// its save.
+fn admit_into_draft(
+    composer: &mut Composer,
+    notice: &mut Notice,
+    persistence: &mut Persistence,
+    service: &ClientService,
+    session: &SessionKey,
+    queued: &[PromptFileAttachment],
+) {
+    match draft_store::admit(queued, target_prompt_policy(service, session)) {
         Ok(admission) => {
             let summary = admission.summary();
             let draft = composer.drafts.entry(session.clone()).or_default();
@@ -361,8 +398,7 @@ impl App {
     pub(in crate::app::shell) fn paste_clipboard_content(
         &mut self,
         service: &mut ClientService,
-        files: Vec<PathBuf>,
-        text: Option<String>,
+        content: crate::clipboard::ClipboardContent,
     ) {
         paste_clipboard_content(
             &mut self.composer,
@@ -370,8 +406,7 @@ impl App {
             &mut self.notice,
             &mut self.persistence,
             service,
-            files,
-            text,
+            content,
         );
     }
 

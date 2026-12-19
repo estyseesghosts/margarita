@@ -2064,11 +2064,15 @@ impl App {
         self.composer.composer_width = usize::from(input.width);
         let offset = cursor_row.saturating_sub(usize::from(input.height.saturating_sub(1)));
         if draft_text.is_empty() {
-            if queued_count > 0 {
-                frame.render_widget(
-                    Line::from("press ↑ to edit queued messages").fg(margarita_ui::theme::DIM),
-                    input,
-                );
+            let attachments: Vec<&str> = self
+                .conversation
+                .session
+                .as_ref()
+                .and_then(|session| self.composer.drafts.get(session))
+                .map(|draft| draft.attachments.iter().map(|file| file.name()).collect())
+                .unwrap_or_default();
+            if let Some(hint) = empty_draft_hint(&attachments, queued_count) {
+                frame.render_widget(Line::from(hint).fg(margarita_ui::theme::DIM), input);
             }
         } else {
             // Own the draft text first: the cached command list
@@ -2706,6 +2710,29 @@ fn help_lines(rows: &[(String, String)], frame_width: u16) -> Vec<Line<'static>>
     lines
 }
 
+/// The dim hint for an empty composer: the pending attachments, then
+/// the queued-message reminder. `None` when there is nothing to say.
+fn empty_draft_hint(attachments: &[&str], queued: usize) -> Option<String> {
+    let mut parts = Vec::new();
+    match attachments {
+        [] => {}
+        [one] => parts.push(format!("1 attachment: {one}")),
+        many => {
+            let shown: Vec<&str> = many.iter().take(3).copied().collect();
+            let ellipsis = if many.len() > shown.len() { "…" } else { "" };
+            parts.push(format!(
+                "{} attachments: {}{ellipsis}",
+                many.len(),
+                shown.join(", ")
+            ));
+        }
+    }
+    if queued > 0 {
+        parts.push("press ↑ to edit queued messages".to_owned());
+    }
+    (!parts.is_empty()).then(|| parts.join(" · "))
+}
+
 /// The cursor cell for a wrapped composer position inside `input`:
 /// column/row clamped to the rect and added with `checked_add`, so
 /// an out-of-range position lands on the last cell instead of
@@ -2979,6 +3006,7 @@ mod tests {
     use ratatui::Terminal;
 
     use super::composer_lines;
+    use super::empty_draft_hint;
     use super::policy_text;
     use super::queued_lines;
     use super::running_activity;
@@ -3189,6 +3217,23 @@ mod tests {
             ]
         );
         assert!(queued_lines(None).is_empty());
+    }
+
+    #[test]
+    fn empty_draft_hint_names_attachments_then_the_queue() {
+        assert_eq!(empty_draft_hint(&[], 0), None);
+        assert_eq!(
+            empty_draft_hint(&[], 2).as_deref(),
+            Some("press ↑ to edit queued messages")
+        );
+        assert_eq!(
+            empty_draft_hint(&["clipboard.png"], 0).as_deref(),
+            Some("1 attachment: clipboard.png")
+        );
+        assert_eq!(
+            empty_draft_hint(&["a.png", "b.pdf", "c.txt", "d.md"], 1).as_deref(),
+            Some("4 attachments: a.png, b.pdf, c.txt… · press ↑ to edit queued messages")
+        );
     }
 
     #[test]
