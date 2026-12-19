@@ -1154,36 +1154,34 @@ impl Effects {
         })
     }
 
-    /// Sends one MCP mutation through the neutral catalog contract and
-    /// reports it for the overlay that dispatched it.
+    /// Sends one MCP mutation through the attached supervisor and reports it
+    /// for the overlay that dispatched it.
     pub(in crate::app::shell) fn mcp_mutation(
         &mut self,
-        connection: std::sync::Arc<dyn harness_api::Connection>,
+        handle: runtime::ServerHandle,
         directory: String,
         action: crate::app::shell::mcp::McpAction,
         session: SessionKey,
     ) -> tokio::task::AbortHandle {
         self.spawn(async move {
-            let catalogs = connection.catalogs();
             let result = match &action {
                 crate::app::shell::mcp::McpAction::Add(config) => {
-                    catalogs.add_mcp_server(&directory, config).await
+                    handle.add_mcp_server(directory, config.clone()).await
                 }
                 crate::app::shell::mcp::McpAction::Remove(name) => {
-                    catalogs.remove_mcp_server(&directory, name).await
+                    handle.remove_mcp_server(directory, name.clone()).await
                 }
                 crate::app::shell::mcp::McpAction::Connect(name) => {
-                    catalogs.connect_mcp_server(&directory, name).await
+                    handle.connect_mcp_server(directory, name.clone()).await
                 }
                 crate::app::shell::mcp::McpAction::Disconnect(name) => {
-                    catalogs.disconnect_mcp_server(&directory, name).await
+                    handle.disconnect_mcp_server(directory, name.clone()).await
                 }
-            }
-            .map_err(|error| error.to_string());
+            };
             Completion::McpMutation {
                 session,
                 action,
-                result,
+                result: settle_command(result),
             }
         })
     }
@@ -1192,11 +1190,11 @@ impl Effects {
     /// that requested it.
     #[expect(
         clippy::too_many_arguments,
-        reason = "the read carries the connection, the location, the skill identity, the path, the budget and the owning session; a bag would hide which is which"
+        reason = "the read carries the handle, the location, the skill identity, the path, the budget and the owning session; a bag would hide which is which"
     )]
     pub(in crate::app::shell) fn skill_read(
         &mut self,
-        connection: std::sync::Arc<dyn harness_api::Connection>,
+        handle: runtime::ServerHandle,
         directory: String,
         skill_id: String,
         name: String,
@@ -1205,12 +1203,14 @@ impl Effects {
         session: SessionKey,
     ) -> tokio::task::AbortHandle {
         self.spawn(async move {
-            let result = connection
-                .catalogs()
-                .skill_file(&directory, &skill_id, &path, max_bytes)
+            let result = match handle
+                .skill_file(directory, skill_id.clone(), path.clone(), max_bytes)
                 .await
-                .map(|file| String::from_utf8_lossy(&file.bytes).into_owned())
-                .map_err(|error| error.to_string());
+            {
+                Ok(Ok(file)) => Ok(String::from_utf8_lossy(&file.bytes).into_owned()),
+                Ok(Err(reason)) => Err(reason),
+                Err(error) => Err(error.to_string()),
+            };
             Completion::SkillFile {
                 session,
                 read: crate::app::shell::skills::SkillRead {
@@ -1227,7 +1227,7 @@ impl Effects {
     /// reports it.
     pub(in crate::app::shell) fn skill_activate(
         &mut self,
-        connection: std::sync::Arc<dyn harness_api::Connection>,
+        handle: runtime::ServerHandle,
         target: identity::OperationTarget,
         skill_id: String,
         name: String,
@@ -1235,17 +1235,31 @@ impl Effects {
         session: SessionKey,
     ) -> tokio::task::AbortHandle {
         self.spawn(async move {
-            let result = connection
-                .management()
-                .activate_skill(&target, &skill_id, resume)
-                .await
-                .map_err(|error| error.to_string());
+            let result = settle_command(handle.activate_skill(target, skill_id, resume).await);
             Completion::SkillActivated {
                 session,
                 name,
                 result,
             }
         })
+    }
+}
+
+/// Settles one runtime command reply as an overlay's success or failure text.
+fn settle_command(
+    outcome: Result<runtime::CommandOutcome, runtime::RuntimeError>,
+) -> Result<(), String> {
+    match outcome {
+        Ok(runtime::CommandOutcome::Succeeded) => Ok(()),
+        Ok(
+            runtime::CommandOutcome::Rejected { reason }
+            | runtime::CommandOutcome::NotAdmitted { reason }
+            | runtime::CommandOutcome::LocalOverload { reason }
+            | runtime::CommandOutcome::Unknown { reason }
+            | runtime::CommandOutcome::Stale { reason },
+        ) => Err(reason),
+        Ok(_) => Err("the server did not settle the command".to_owned()),
+        Err(error) => Err(error.to_string()),
     }
 }
 

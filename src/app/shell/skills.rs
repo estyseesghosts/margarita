@@ -2,10 +2,11 @@
 //!
 //! The runtime publishes each location's skill catalog (identity, name,
 //! optional description and the auto-invoke flag) and refreshes it when the
-//! server reports `skill.updated`. File bodies are read through the bounded
-//! file contract and activation goes through the session's management
-//! contract, so nothing here keeps a body or a path in catalog state.
+//! server reports `skill.updated`. File bodies and activation go through the
+//! attached supervisor's commands, so nothing here keeps a body or a path in
+//! catalog state.
 
+use anyhow::Context;
 use anyhow::Result;
 use crossterm::event::KeyCode;
 use crossterm::event::KeyEvent;
@@ -458,10 +459,19 @@ impl App {
                             return Ok(());
                         }
                     };
-                    let connection = service.management_connection(session.server())?;
+                    let Some(handle) = service
+                        .coordinator()
+                        .servers()
+                        .handle(session.server())
+                        .cloned()
+                    else {
+                        self.skills.feedback = Some("The harness is not attached".to_owned());
+                        self.skills.mode = SkillsMode::File(file);
+                        return Ok(());
+                    };
                     self.skills.pending = true;
                     effects.skill_activate(
-                        connection,
+                        handle,
                         target,
                         file.skill_id.clone(),
                         file.name.clone(),
@@ -503,9 +513,14 @@ fn dispatch_skill_read(
     location: &str,
     read: &SkillRead,
 ) -> Result<()> {
-    let connection = service.management_connection(session.server())?;
+    let handle = service
+        .coordinator()
+        .servers()
+        .handle(session.server())
+        .cloned()
+        .context("the harness is not attached")?;
     effects.skill_read(
-        connection,
+        handle,
         location.to_owned(),
         read.skill_id.clone(),
         read.name.clone(),
@@ -584,8 +599,6 @@ mod tests {
     use client_core::ServerLocality;
     use fake_opencode::server::FakeConfig;
     use fake_opencode::FakeServer;
-    use identity::BindingRevision;
-    use identity::ConnectionEpoch;
     use identity::OperationTarget;
     use identity::ServerId;
     use identity::SessionId;
@@ -611,6 +624,33 @@ mod tests {
             server,
             SessionId::try_new("ses_management").expect("session id"),
         )
+    }
+
+    /// Waits until the supervisor publishes the session, so a target built
+    /// from the snapshot observes the connection and binding it validates.
+    async fn wait_for_session(
+        service: &ClientService,
+        server: ServerId,
+        session: &SessionKey,
+    ) -> std::sync::Arc<runtime::ServerSnapshot> {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            if let Some(snapshot) = service.snapshot(server) {
+                if snapshot.status == runtime::ConnectionStatus::Ready
+                    && snapshot
+                        .sessions
+                        .iter()
+                        .any(|summary| &summary.key == session)
+                {
+                    return snapshot;
+                }
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for the session in the snapshot"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
     }
 
     async fn fixture(config: FakeConfig) -> (FakeServer, TempDir, ClientService, ServerId) {
@@ -753,9 +793,14 @@ two
     async fn a_skill_file_read_returns_the_bounded_body() {
         let (fake, _directory, service, server) = fixture(FakeConfig::default()).await;
         let mut effects = Effects::new();
-        let connection = service.management_connection(server).expect("connection");
+        let handle = service
+            .coordinator()
+            .servers()
+            .handle(server)
+            .cloned()
+            .expect("server handle");
         effects.skill_read(
-            connection,
+            handle,
             "/work".to_owned(),
             "sk_1".to_owned(),
             "review".to_owned(),
@@ -788,19 +833,42 @@ two
 
     #[tokio::test]
     async fn activating_a_skill_sends_the_resume_choice() {
-        let (fake, _directory, service, server) = fixture(FakeConfig::default()).await;
+        let config = FakeConfig {
+            sessions: vec![serde_json::json!({
+                "id": "ses_management",
+                "projectID": "prj_shared",
+                "agent": "build",
+                "model": {"id": "model", "providerID": "provider"},
+                "cost": 0.0,
+                "tokens": {
+                    "input": 0, "output": 0, "reasoning": 0,
+                    "cache": {"read": 0, "write": 0}
+                },
+                "time": {"created": 1.0, "updated": 2.0},
+                "title": "Management",
+                "location": {"directory": "/work"},
+                "outcome": "succeeded"
+            })],
+            ..FakeConfig::default()
+        };
+        let (fake, _directory, service, server) = fixture(config).await;
         let mut effects = Effects::new();
-        let connection = service.management_connection(server).expect("connection");
         let session = session_key(server);
-        // No snapshot exists in this fixture, so the prepared connection
-        // owns the initial epoch; the target must observe the same one.
-        let target = OperationTarget::new(
-            session.clone(),
-            BindingRevision::new(1),
-            ConnectionEpoch::INITIAL,
-        );
+        let snapshot = wait_for_session(&service, server, &session).await;
+        let summary = snapshot
+            .sessions
+            .iter()
+            .find(|summary| summary.key == session)
+            .expect("the session is in the snapshot");
+        let target = OperationTarget::new(session.clone(), summary.binding, snapshot.epoch);
+        let handle = service
+            .coordinator()
+            .servers()
+            .handle(server)
+            .cloned()
+            .expect("server handle");
         effects.skill_activate(
-            connection,
+            handle,
             target,
             "sk_1".to_owned(),
             "review".to_owned(),

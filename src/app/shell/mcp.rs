@@ -395,10 +395,19 @@ impl App {
                             self.mcp.mode = McpMode::List;
                             return Ok(());
                         }
+                        let Some(handle) = service
+                            .coordinator()
+                            .servers()
+                            .handle(session.server())
+                            .cloned()
+                        else {
+                            self.mcp
+                                .set_feedback("The harness is not attached".to_owned());
+                            return Ok(());
+                        };
                         self.mcp.feedback = None;
                         self.mcp.pending = true;
-                        let connection = service.management_connection(session.server())?;
-                        effects.mcp_mutation(connection, location, McpAction::Add(config), session);
+                        effects.mcp_mutation(handle, location, McpAction::Add(config), session);
                     }
                     Err(message) => {
                         self.mcp.set_feedback(message);
@@ -448,10 +457,19 @@ impl App {
                         self.mcp.set_feedback(reason);
                         return Ok(());
                     }
+                    let Some(handle) = service
+                        .coordinator()
+                        .servers()
+                        .handle(session.server())
+                        .cloned()
+                    else {
+                        self.mcp
+                            .set_feedback("The harness is not attached".to_owned());
+                        return Ok(());
+                    };
                     self.mcp.feedback = None;
                     self.mcp.pending = true;
-                    let connection = service.management_connection(session.server())?;
-                    effects.mcp_mutation(connection, location, McpAction::Remove(name), session);
+                    effects.mcp_mutation(handle, location, McpAction::Remove(name), session);
                 } else {
                     self.mcp.mode = McpMode::ConfirmRemove(name);
                 }
@@ -504,10 +522,19 @@ impl App {
                             self.mcp.set_feedback(format!("Unavailable · {reason}"));
                             return Ok(());
                         }
+                        let Some(handle) = service
+                            .coordinator()
+                            .servers()
+                            .handle(session.server())
+                            .cloned()
+                        else {
+                            self.mcp
+                                .set_feedback("The harness is not attached".to_owned());
+                            return Ok(());
+                        };
                         self.mcp.feedback = None;
                         self.mcp.pending = true;
-                        let connection = service.management_connection(session.server())?;
-                        effects.mcp_mutation(connection, location, action, session);
+                        effects.mcp_mutation(handle, location, action, session);
                     }
                     _ => {}
                 }
@@ -556,15 +583,22 @@ impl App {
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering;
+    use std::sync::Arc;
 
     use client_core::ServerLocality;
     use fake_opencode::server::FakeConfig;
     use fake_opencode::FakeServer;
+    use harness_api::BackendError;
+    use harness_api::Connection;
+    use harness_api::Connector;
     use harness_api::McpAuth;
     use harness_api::McpLocalTransport;
     use harness_api::McpRemoteTransport;
     use harness_api::McpServerConfig;
     use harness_api::McpTransport;
+    use identity::ConnectionEpoch;
     use identity::ServerId;
     use identity::SessionId;
     use identity::SessionKey;
@@ -771,9 +805,14 @@ mod tests {
         let (fake, _directory, service, server) = fixture(FakeConfig::default()).await;
         let mut effects = Effects::new();
         let session = session_key(server);
-        let connection = service.management_connection(server).expect("connection");
+        let handle = service
+            .coordinator()
+            .servers()
+            .handle(server)
+            .cloned()
+            .expect("server handle");
         effects.mcp_mutation(
-            connection,
+            handle,
             "/work".to_owned(),
             McpAction::Add(local("files")),
             session.clone(),
@@ -794,9 +833,14 @@ mod tests {
             assert_eq!(locked.mcp_add_requests[0].0, "/work");
             assert_eq!(locked.mcp_add_requests[0].1, "files");
         }
-        let connection = service.management_connection(server).expect("connection");
+        let handle = service
+            .coordinator()
+            .servers()
+            .handle(server)
+            .cloned()
+            .expect("server handle");
         effects.mcp_mutation(
-            connection,
+            handle,
             "/work".to_owned(),
             McpAction::Remove("files".to_owned()),
             session,
@@ -836,8 +880,13 @@ mod tests {
             McpAction::Connect("files".to_owned()),
             McpAction::Disconnect("files".to_owned()),
         ] {
-            let connection = service.management_connection(server).expect("connection");
-            effects.mcp_mutation(connection, "/work".to_owned(), action, session.clone());
+            let handle = service
+                .coordinator()
+                .servers()
+                .handle(server)
+                .cloned()
+                .expect("server handle");
+            effects.mcp_mutation(handle, "/work".to_owned(), action, session.clone());
             let completion = effects
                 .join_next()
                 .await
@@ -866,9 +915,14 @@ mod tests {
     async fn an_oauth_server_is_refused_before_any_request() {
         let (fake, _directory, service, server) = fixture(FakeConfig::default()).await;
         let mut effects = Effects::new();
-        let connection = service.management_connection(server).expect("connection");
+        let handle = service
+            .coordinator()
+            .servers()
+            .handle(server)
+            .cloned()
+            .expect("server handle");
         effects.mcp_mutation(
-            connection,
+            handle,
             "/work".to_owned(),
             McpAction::Add(oauth_remote("private")),
             session_key(server),
@@ -890,6 +944,91 @@ mod tests {
             "a refused configuration never reaches the server"
         );
         drop(locked);
+        fake.shutdown();
+    }
+
+    /// Wraps the real connector and counts every prepared connection.
+    #[derive(Debug)]
+    struct CountingConnector {
+        inner: Arc<dyn Connector>,
+        connects: Arc<AtomicUsize>,
+    }
+
+    impl Connector for CountingConnector {
+        fn connect(
+            &self,
+            server: ServerId,
+            epoch: ConnectionEpoch,
+        ) -> Result<Arc<dyn Connection>, BackendError> {
+            self.connects.fetch_add(1, Ordering::SeqCst);
+            self.inner.connect(server, epoch)
+        }
+    }
+
+    #[tokio::test]
+    async fn a_mutation_reuses_the_attached_supervisor_connection() {
+        let config = FakeConfig {
+            mcp_servers: vec![serde_json::json!({
+                "name": "files",
+                "status": {"status": "disabled"},
+            })],
+            ..FakeConfig::default()
+        };
+        let fake = FakeServer::start(config).await.expect("fake server");
+        let directory = tempdir().expect("temporary directory");
+        let mut service = ClientService::try_new(
+            directory.path().join("margarita.redb"),
+            StorageConfig::default(),
+            tokio::runtime::Handle::current(),
+        )
+        .expect("service");
+        let server = ServerId::new();
+        let connects = Arc::new(AtomicUsize::new(0));
+        let connector = CountingConnector {
+            inner: profiles::opencode_connector(
+                ServerEndpoint::parse(&fake.base_url(), TransportSecurity::AllowPlaintext)
+                    .expect("endpoint"),
+                None,
+                profiles::ClientLimits::default(),
+            ),
+            connects: Arc::clone(&connects),
+        };
+        service
+            .register_connector(server, Arc::new(connector), None, ServerLocality::Local)
+            .expect("register the counting connector");
+        service
+            .ready_snapshot(server)
+            .await
+            .expect("the server becomes ready");
+        let baseline = connects.load(Ordering::SeqCst);
+        assert!(baseline >= 1, "registration prepared one connection");
+        let handle = service
+            .coordinator()
+            .servers()
+            .handle(server)
+            .cloned()
+            .expect("server handle");
+        let mut effects = Effects::new();
+        effects.mcp_mutation(
+            handle,
+            "/work".to_owned(),
+            McpAction::Connect("files".to_owned()),
+            session_key(server),
+        );
+        let completion = effects
+            .join_next()
+            .await
+            .expect("task")
+            .expect("completion");
+        let Completion::McpMutation { result, .. } = completion else {
+            panic!("expected an MCP completion");
+        };
+        assert_eq!(result, Ok(()));
+        assert_eq!(
+            connects.load(Ordering::SeqCst),
+            baseline,
+            "an MCP command must not prepare a second connection"
+        );
         fake.shutdown();
     }
 }
