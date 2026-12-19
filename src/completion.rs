@@ -46,6 +46,11 @@ pub(crate) fn items(text: &str, server: &[CommandInfo]) -> Vec<Item> {
             ranked.push((rank, 0, name, command.description().to_owned()));
         }
     }
+    for (name, description) in crate::local_extension::CATALOG {
+        if let Some(rank) = match_rank(name, description, &query) {
+            ranked.push((rank, 0, (*name).to_owned(), (*description).to_owned()));
+        }
+    }
     for command in server {
         if LocalCommand::from_name(&command.name).is_some() {
             continue;
@@ -255,7 +260,8 @@ mod tests {
                 "/goal keep working until an objective is met"
             ]
         );
-        assert_eq!(items("/c", &server)[0].label, "/compact");
+        assert_eq!(items("/c", &server)[0].label, "/children");
+        assert_eq!(items("/com", &server)[0].label, "/compact");
         assert!(items("/compact", &server).is_empty(), "already typed");
         assert!(items("/goal x", &server).is_empty(), "arguments close it");
         assert!(items("hello", &server).is_empty());

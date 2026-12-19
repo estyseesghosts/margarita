@@ -207,11 +207,18 @@ Typing `/` lists local commands and the server's published commands. Typing `@`
 lists agents, files and folders to attach. In both lists, Up and Down move, Tab
 or Enter accepts, and Esc dismisses.
 
-The local commands that work are `/agent`, `/attach`, `/children`,
-`/compact`, `/copy`, `/criteria`, `/diff`, `/effort`, `/export`, `/fork`,
-`/help`, `/history`, `/info`, `/interrupt`, `/model`, `/new`, `/parent`,
-`/permissions`, `/plan`, `/queue`, `/redo`, `/rename`, `/revert`, `/rewind`,
-`/sessions`, `/status`, `/steer`, `/transcript`, `/undo` and `/usage`.
+The local commands that work are `/agent`, `/archive`, `/attach`, `/children`,
+`/clear`, `/compact`, `/copy`, `/criteria`, `/delete`, `/diff`, `/effort`,
+`/export`, `/fork`, `/help`, `/history`, `/info`, `/interrupt`, `/model`,
+`/new`, `/parent`, `/permissions`, `/plan`, `/queue`, `/reconnect`, `/redo`,
+`/rename`, `/revert`, `/rewind`, `/sessions`, `/status`, `/steer`,
+`/transcript`, `/unarchive`, `/undo` and `/usage`.
+
+`/clear` opens a new session in the same directory with the same model and
+agent. The old session stays in the overview; nothing is deleted. `/delete`
+asks once more and names the session before it deletes. `/archive` hides a
+session from the overview until `/unarchive` restores it. `/reconnect`
+replaces the connection to the server under the same identity.
 `!<command>` runs a shell command through OpenCode, and `//` sends a
 literal slash.
 

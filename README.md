@@ -22,6 +22,7 @@ OpenClient and Amaretto crates, so the checkout geometry described in
 *   Session overview across servers and projects
 *   Searchable model and agent pickers
 *   Prompt queue, including steering into the running turn
+*   Session lifecycle commands: clear, reconnect, archive, unarchive and delete
 *   Prompt history and completion
 *   Staged rewind and revert
 *   Native goals and review, where the harness supports them

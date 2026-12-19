@@ -61,6 +61,25 @@ pub(crate) enum LocalExtension {
     Permissions(String),
 }
 
+/// The extension commands not already named by a shared
+/// `LocalCommand`, as `(name, description)` rows for help and completion.
+pub(crate) const CATALOG: &[(&str, &str)] = &[
+    ("archive", "Archive the open session"),
+    ("attach", "Resume a session by its unique id prefix"),
+    ("children", "Switch to a child session"),
+    ("clear", "Start a new session here with the same settings"),
+    ("delete", "Delete the open session, after a confirmation"),
+    ("info", "Show the open session's basic facts"),
+    ("parent", "Return from a viewed child to its parent"),
+    (
+        "permissions",
+        "Change the permission mode through the server",
+    ),
+    ("reconnect", "Reconnect to this session's server"),
+    ("redo", "Replay the last undone change"),
+    ("unarchive", "Restore the open session from the archive"),
+    ("undo", "Undo the last change"),
+];
 /// Recognizes an extension form. Anything else returns `None` and follows the
 /// shared classifier, including literal `//` prompts.
 pub(crate) fn parse(input: &str) -> Option<LocalExtension> {

@@ -107,6 +107,9 @@ pub(crate) fn rows(server: &[CommandInfo], unavailable: &Unavailable<'_>) -> Vec
             (format!("/{}", command.name()), description)
         })
         .collect();
+    for (name, description) in crate::local_extension::CATALOG {
+        rows.push((format!("/{name}"), (*description).to_owned()));
+    }
     for command in server {
         if LocalCommand::from_name(&command.name).is_some() {
             continue;
@@ -188,6 +191,12 @@ mod tests {
             );
         }
         assert!(rows.iter().any(|(label, _)| label == "/goal"));
+        for extension in ["/clear", "/reconnect", "/archive", "/unarchive", "/delete"] {
+            assert!(
+                rows.iter().any(|(label, _)| label == extension),
+                "help rows missing {extension}"
+            );
+        }
         assert!(rows.iter().any(|(label, _)| label == "!<command>"));
         assert!(rows.iter().any(|(label, _)| label == "//<text>"));
         assert!(
