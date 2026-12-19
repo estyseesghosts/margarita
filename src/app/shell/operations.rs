@@ -179,6 +179,29 @@ pub(crate) enum Steering {
     Queue,
 }
 
+/// A session action waiting for its second command.
+#[derive(Debug)]
+pub(super) struct PendingSessionAction {
+    /// The exact session the first command named.
+    session: SessionKey,
+    /// The action the second command must repeat.
+    mutation: SessionMutation,
+    /// The binding captured at the first command. A changed session makes
+    /// the confirmation refuse instead of acting on a stale target.
+    captured: client_core::SessionActionTarget,
+}
+
+/// Whether two session mutations are the same action on the same target.
+fn same_mutation(left: &SessionMutation, right: &SessionMutation) -> bool {
+    match (left, right) {
+        (
+            SessionMutation::Archive { archived: left },
+            SessionMutation::Archive { archived: right },
+        ) => left == right,
+        (SessionMutation::Delete, SessionMutation::Delete) => true,
+        _ => false,
+    }
+}
 /// Which half of a permission policy a cycle advances.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum PolicyHalf {
@@ -614,8 +637,23 @@ impl App {
             LocalExtension::Info => {
                 self.info_command();
             }
-            LocalExtension::Clear => self.clear_session(service, effects, &session)?,
-            LocalExtension::Reconnect => self.reconnect(service, effects, &session)?,
+            LocalExtension::Clear => self.clear_session(service, effects, session)?,
+            LocalExtension::Reconnect => self.reconnect(service, effects, session)?,
+            LocalExtension::Archive => self.session_action_command(
+                service,
+                effects,
+                session,
+                SessionMutation::Archive { archived: true },
+            )?,
+            LocalExtension::Unarchive => self.session_action_command(
+                service,
+                effects,
+                session,
+                SessionMutation::Archive { archived: false },
+            )?,
+            LocalExtension::Delete => {
+                self.session_action_command(service, effects, session, SessionMutation::Delete)?
+            }
         }
         self.finish_command_draft(service, session, revision, Acceptance::Accepted)
             .await
@@ -1772,10 +1810,58 @@ impl App {
         }
         let prepared = service
             .coordinator_mut()
-            .prepare_session_mutation(session, mutation)?;
+            .prepare_session_mutation(session, mutation.clone())?;
         let intent = prepared.navigation_intent().cloned();
-        effects.mutation(prepared, intent);
+        effects.mutation(prepared, intent, mutation);
         Ok(())
+    }
+
+    /// `/archive`, `/unarchive` and `/delete`: delete asks once more, naming the
+    /// session, and the confirmation dispatches through the binding captured
+    /// when it was asked, so a changed session is refused, not retargeted.
+    fn session_action_command(
+        &mut self,
+        service: &mut ClientService,
+        effects: &mut Effects,
+        session: &SessionKey,
+        mutation: SessionMutation,
+    ) -> Result<()> {
+        let confirmed = self.pending_session_action.take().filter(|pending| {
+            pending.session == *session && same_mutation(&pending.mutation, &mutation)
+        });
+        if let Some(pending) = confirmed {
+            let prepared = service
+                .coordinator_mut()
+                .prepare_captured_session_mutation(pending.captured, mutation.clone())?;
+            let intent = prepared.navigation_intent().cloned();
+            effects.mutation(prepared, intent, mutation);
+            return Ok(());
+        }
+        match mutation {
+            SessionMutation::Delete => {
+                let captured = service.coordinator().capture_session_action(session)?;
+                let title = self
+                    .conversation
+                    .summary()
+                    .map_or_else(String::new, |summary| info_field(&summary.title));
+                self.pending_session_action = Some(PendingSessionAction {
+                    session: session.clone(),
+                    mutation: SessionMutation::Delete,
+                    captured,
+                });
+                let title = if title.trim().is_empty() {
+                    "Untitled"
+                } else {
+                    title.as_str()
+                };
+                self.notice_info(format!(
+                    "Delete session {} (\"{title}\")? Run /delete again to confirm.",
+                    session.session().as_str()
+                ));
+                Ok(())
+            }
+            other => self.mutate(service, effects, session, other),
+        }
     }
 
     /// Records a model choice for the next message instead of switching the

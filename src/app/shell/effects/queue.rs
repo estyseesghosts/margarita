@@ -19,7 +19,11 @@ impl App {
         completion: Completion,
     ) {
         match completion {
-            Completion::Mutation { result, intent } => match result.result {
+            Completion::Mutation {
+                result,
+                intent,
+                action,
+            } => match result.result {
                 Ok(runtime::SessionMutationOutcome::Forked { session }) => {
                     let current = intent.as_ref().is_none_or(|intent| {
                         service
@@ -30,7 +34,23 @@ impl App {
                         self.park_forked(session);
                     }
                 }
-                Ok(runtime::SessionMutationOutcome::Succeeded) => {}
+                Ok(runtime::SessionMutationOutcome::Succeeded) => match action {
+                    client_core::SessionMutation::Archive { archived: true } => {
+                        self.notice_info("Session archived".to_owned());
+                    }
+                    client_core::SessionMutation::Archive { archived: false } => {
+                        self.notice_info("Session unarchived".to_owned());
+                    }
+                    client_core::SessionMutation::Delete => {
+                        // Nothing is left to read under a deleted session.
+                        if self.conversation.session == result.session {
+                            self.conversation.session = None;
+                            self.screen.route = super::super::Route::Overview;
+                        }
+                        self.notice_info("Session deleted".to_owned());
+                    }
+                    _ => {}
+                },
                 Ok(
                     runtime::SessionMutationOutcome::Failed { reason }
                     | runtime::SessionMutationOutcome::Unknown { reason },

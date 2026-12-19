@@ -6771,6 +6771,159 @@ async fn reconnect_replaces_the_connection_under_the_same_identity() {
     );
     service.shutdown().await.expect("shut down fixture client");
 }
+
+#[tokio::test]
+async fn delete_asks_once_naming_the_session_then_deletes_it() {
+    let fake = FakeServer::start(FakeConfig::long(1))
+        .await
+        .expect("fake OpenCode");
+    let (_state, mut service, session) = connect_fake(&fake);
+    service
+        .ready_snapshot(session.server())
+        .await
+        .expect("fake server ready");
+    let mut app = App::new(None, None);
+    app.open(&mut service, session.clone())
+        .await
+        .expect("open the conversation");
+    let mut effects = Effects::new();
+    submit_text(&mut app, &mut service, &mut effects, "/delete").await;
+    assert!(
+        app.notice.text.contains("ses_long")
+            && app.notice.text.contains("Sandcat long session")
+            && app.notice.text.contains("again"),
+        "the confirmation names the session and asks again: {:?}",
+        app.notice.text
+    );
+    {
+        let state = fake.state();
+        let state = state.lock().await;
+        assert!(
+            state
+                .config
+                .sessions
+                .iter()
+                .any(|item| item["id"] == serde_json::json!("ses_long")),
+            "nothing is deleted before the confirmation"
+        );
+    }
+    submit_text(&mut app, &mut service, &mut effects, "/delete").await;
+    drain_effects(&mut app, &mut service, &mut effects).await;
+    let state = fake.state();
+    let state = state.lock().await;
+    assert!(
+        !state
+            .config
+            .sessions
+            .iter()
+            .any(|item| item["id"] == serde_json::json!("ses_long")),
+        "the confirmed delete reaches the server"
+    );
+    assert_eq!(app.notice.text, "Session deleted");
+    assert_eq!(app.conversation.session, None);
+    assert!(matches!(app.screen.route, Route::Overview));
+}
+
+#[tokio::test]
+async fn archive_and_unarchive_dispatch_without_a_confirmation() {
+    let fake = FakeServer::start(FakeConfig::long(1))
+        .await
+        .expect("fake OpenCode");
+    let (_state, mut service, session) = connect_fake(&fake);
+    service
+        .ready_snapshot(session.server())
+        .await
+        .expect("fake server ready");
+    let mut app = App::new(None, None);
+    app.open(&mut service, session.clone())
+        .await
+        .expect("open the conversation");
+    let mut effects = Effects::new();
+    submit_text(&mut app, &mut service, &mut effects, "/archive").await;
+    drain_effects(&mut app, &mut service, &mut effects).await;
+    {
+        let state = fake.state();
+        let state = state.lock().await;
+        let archived = state
+            .config
+            .sessions
+            .iter()
+            .find(|item| item["id"] == serde_json::json!("ses_long"))
+            .and_then(|item| item["time"].get("archived"));
+        assert!(archived.is_some(), "the server recorded the archive");
+    }
+    assert_eq!(app.notice.text, "Session archived");
+    submit_text(&mut app, &mut service, &mut effects, "/unarchive").await;
+    drain_effects(&mut app, &mut service, &mut effects).await;
+    let state = fake.state();
+    let state = state.lock().await;
+    let unarchived = state
+        .config
+        .sessions
+        .iter()
+        .find(|item| item["id"] == serde_json::json!("ses_long"))
+        .and_then(|item| item["time"].get("archived"));
+    assert!(unarchived.is_none(), "unarchive restores the session");
+    assert_eq!(app.notice.text, "Session unarchived");
+}
+
+#[tokio::test]
+async fn a_delete_confirmation_refuses_a_reconnected_target() {
+    let fake = FakeServer::start(FakeConfig::long(1))
+        .await
+        .expect("fake OpenCode");
+    let (_state, mut service, session) = connect_fake(&fake);
+    let server = session.server();
+    let mut updates = service.subscribe();
+    service
+        .ready_snapshot(server)
+        .await
+        .expect("fake server ready");
+    let before = service.snapshot(server).expect("snapshot").epoch;
+    let mut app = App::new(None, None);
+    app.open(&mut service, session.clone())
+        .await
+        .expect("open the conversation");
+    let mut effects = Effects::new();
+    submit_text(&mut app, &mut service, &mut effects, "/delete").await;
+    submit_text(&mut app, &mut service, &mut effects, "/reconnect").await;
+    drain_effects(&mut app, &mut service, &mut effects).await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            app.refresh(&mut service, server).await;
+            if service.snapshot(server).is_some_and(|snapshot| {
+                snapshot.epoch != before && snapshot.status == runtime::ConnectionStatus::Ready
+            }) {
+                break;
+            }
+            updates.recv().await.expect("reconnect update");
+        }
+    })
+    .await
+    .expect("the connection is replaced");
+    app.edit(&mut service, |editor| {
+        editor.set_text("/delete".to_owned());
+        true
+    });
+    let result = app
+        .submit(&mut service, &mut effects, Steering::Queue)
+        .await;
+    let error = result.expect_err("a confirmation from another connection is refused");
+    assert!(
+        error.to_string().contains("awaiting confirmation"),
+        "the refusal names the stale target: {error}"
+    );
+    let state = fake.state();
+    let state = state.lock().await;
+    assert!(
+        state
+            .config
+            .sessions
+            .iter()
+            .any(|item| item["id"] == serde_json::json!("ses_long")),
+        "a stale confirmation deletes nothing"
+    );
+}
 #[tokio::test]
 #[ignore = "manual performance measurement on this machine"]
 async fn measure_key_latency_with_storage() {

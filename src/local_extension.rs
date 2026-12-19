@@ -45,6 +45,12 @@ pub(crate) enum LocalExtension {
     Redo(String),
     /// `/clear`: a new session in this directory with these settings.
     Clear,
+    /// `/archive`: archive the open session.
+    Archive,
+    /// `/unarchive`: restore the open session from the archive.
+    Unarchive,
+    /// `/delete`: delete the open session, after a confirmation.
+    Delete,
     /// `/reconnect`: replaces the connection to this session's server.
     Reconnect,
     /// `/permissions <arguments>`, dispatched as the server's
@@ -82,6 +88,15 @@ pub(crate) fn parse(input: &str) -> Option<LocalExtension> {
     }
     if trimmed == "/reconnect" {
         return Some(LocalExtension::Reconnect);
+    }
+    if trimmed == "/archive" {
+        return Some(LocalExtension::Archive);
+    }
+    if trimmed == "/unarchive" {
+        return Some(LocalExtension::Unarchive);
+    }
+    if trimmed == "/delete" {
+        return Some(LocalExtension::Delete);
     }
     let mut words = trimmed.split_whitespace();
     let command = words.next()?;
@@ -231,6 +246,10 @@ mod tests {
         assert_eq!(parse(" /reconnect "), Some(LocalExtension::Reconnect));
         assert_eq!(parse("/clear now"), None, "no arguments follow /clear");
         assert_eq!(parse("/reconnect now"), None);
+        assert_eq!(parse("/archive"), Some(LocalExtension::Archive));
+        assert_eq!(parse(" /unarchive "), Some(LocalExtension::Unarchive));
+        assert_eq!(parse("/delete"), Some(LocalExtension::Delete));
+        assert_eq!(parse("/delete now"), None, "no arguments follow /delete");
         assert_eq!(parse("/undo"), Some(LocalExtension::Undo(String::new())));
         assert_eq!(
             parse("  /undo   2  "),

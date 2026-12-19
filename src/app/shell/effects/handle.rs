@@ -664,11 +664,13 @@ impl Effects {
         &mut self,
         prepared: client_core::PreparedSessionMutation,
         intent: Option<client_core::NavigationIntent>,
+        action: client_core::SessionMutation,
     ) -> tokio::task::AbortHandle {
         self.spawn(async move {
             Completion::Mutation {
                 result: prepared.dispatch().await,
                 intent,
+                action,
             }
         })
     }

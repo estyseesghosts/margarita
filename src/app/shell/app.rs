@@ -16,6 +16,7 @@ use super::open::begin_open;
 use super::open::complete_opened;
 use super::operations::Compaction;
 use super::operations::Interpretation;
+use super::operations::PendingSessionAction;
 use super::overlay;
 use super::overview;
 use super::permissions;
@@ -188,10 +189,11 @@ pub(super) enum Completion {
         session: SessionKey,
         text: Notice,
     },
-    /// `/fork` or `/rename` finished.
+    /// A session mutation finished.
     Mutation {
         result: OperationOutcome<runtime::SessionMutationOutcome>,
         intent: Option<client_core::NavigationIntent>,
+        action: client_core::SessionMutation,
     },
     /// A local criteria/plan document read or edit finished.
     Plan {
@@ -536,6 +538,8 @@ pub(crate) struct App {
     /// In-flight dispatches and what each one holds pending.
     pub(super) dispatches: dispatches::Dispatches,
     pub(super) queue: queue::Queue,
+    /// The session action waiting for its second command, if any.
+    pub(super) pending_session_action: Option<PendingSessionAction>,
     pub(super) notice: Notice,
     /// The first idle Ctrl+C arms exit; only a second press quits.
     pub(super) exit: exit::Exit,
@@ -789,6 +793,7 @@ impl App {
             composer: composer::Composer::new(),
             dispatches: dispatches::Dispatches::new(),
             queue: queue::Queue::new(),
+            pending_session_action: None,
             notice: Notice::default(),
             exit: exit::Exit::new(),
         }
