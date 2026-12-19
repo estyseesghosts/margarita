@@ -23,6 +23,8 @@ impl App {
                 result,
             } => {
                 if self.conversation.session.as_ref() == Some(&session) {
+                    // An authoritative read supersedes a requested policy.
+                    self.permissions.pending = None;
                     self.permissions.policy = Some(super::super::PolicyView {
                         session,
                         location,
@@ -51,6 +53,24 @@ impl App {
                         result: policy,
                     });
                     self.notice = notice;
+                }
+            }
+            Completion::PermissionSet {
+                session,
+                policy,
+                result,
+            } => {
+                if self.conversation.session.as_ref() == Some(&session) {
+                    if result.is_ok() {
+                        self.permissions.pending = Some((session, policy));
+                    }
+                    self.notice = match result {
+                        Ok(()) => Notice::info(format!(
+                            "Permissions · next turn: {}",
+                            super::super::draw::policy_text(policy)
+                        )),
+                        Err(reason) => Notice::error(reason),
+                    };
                 }
             }
             Completion::Interaction { session, result } => {

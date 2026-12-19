@@ -1465,15 +1465,20 @@ impl App {
         Ok(())
     }
 
-    /// Cycles the open session's permission mode through the server
-    /// command path the daemon owns (`/permissions cycle`), mirroring
-    /// the agent cycle: the daemon advances and reports the mode, this
-    /// side never invents the next value. The policy is re-read after
-    /// the dispatch so the footer shows the harness-reported result.
+    /// Cycles the open session's permission mode.
+    ///
+    /// A harness that advertises `PermissionPolicySet` takes the typed
+    /// session action: Alt+M advances the approval policy and Alt+Shift+M
+    /// the sandbox policy, and the change applies from the next turn.
+    /// Otherwise the daemon-owned `/permissions cycle` command advances
+    /// and reports the mode, and this side never invents the next value.
+    /// The policy is re-read after the command dispatch so the footer
+    /// shows the harness-reported result.
     pub(super) fn cycle_permissions(
         &self,
         service: &mut ClientService,
         effects: &mut Effects,
+        sandbox: bool,
     ) -> Result<()> {
         let session = self
             .conversation
@@ -1483,6 +1488,14 @@ impl App {
         let snapshot = service
             .snapshot(session.server())
             .context("waiting for the server snapshot")?;
+        if snapshot
+            .capabilities
+            .state(harness_api::Feature::PermissionPolicySet)
+            .reason()
+            .is_none()
+        {
+            return self.set_permission_policy(service, effects, &session, &snapshot, sandbox);
+        }
         // Gate on the reported command catalog: a loaded catalog with
         // no `permissions` command means this harness cannot answer
         // the cycle, so refuse before dispatching anything.
@@ -1514,6 +1527,53 @@ impl App {
             .cloned()
             .context("waiting for the server snapshot")?;
         effects.permission_cycle(prepared, handle, location, session);
+        Ok(())
+    }
+
+    /// Requests the next approval or sandbox policy for a session whose
+    /// harness applies typed policy changes. The reported policy is the
+    /// starting point: an unknown or missing half refuses instead of
+    /// guessing a permissive value.
+    fn set_permission_policy(
+        &self,
+        service: &mut ClientService,
+        effects: &mut Effects,
+        session: &SessionKey,
+        snapshot: &runtime::ServerSnapshot,
+        sandbox: bool,
+    ) -> Result<()> {
+        let current = self
+            .permissions
+            .pending
+            .as_ref()
+            .filter(|(pending, _)| pending == session)
+            .map(|(_, policy)| *policy)
+            .or_else(|| self.permission_policy_now())
+            .or_else(|| {
+                snapshot
+                    .sessions
+                    .iter()
+                    .find(|summary| &summary.key == session)
+                    .and_then(|summary| summary.permission_policy)
+            })
+            .context("this session has not reported a permission policy yet")?;
+        let next = if sandbox {
+            harness_api::PermissionPolicy::new(
+                current.approval,
+                next_sandbox(current.sandbox)
+                    .context("the reported sandbox policy is unknown; it cannot be cycled")?,
+            )
+        } else {
+            harness_api::PermissionPolicy::new(
+                next_approval(current.approval)
+                    .context("the reported approval policy is unknown; it cannot be cycled")?,
+                current.sandbox,
+            )
+        };
+        let prepared = service
+            .coordinator_mut()
+            .prepare_session_action(session, runtime::SessionAction::SetPermissionPolicy(next))?;
+        effects.set_permission_policy(prepared, session.clone(), next);
         Ok(())
     }
     /// Cycles model variants for the open session's model (or the change
@@ -1934,14 +1994,27 @@ impl App {
     /// only this reported value, never a guessed mode.
     pub(super) fn permission_policy_now(&self) -> Option<harness_api::PermissionPolicy> {
         let session = self.conversation.session.as_ref()?;
-        self.permissions
+        let read = self
+            .permissions
             .policy
             .as_ref()
             .filter(|view| &view.session == session)
             .and_then(|view| match &view.result {
                 Ok(policy) => Some(*policy),
                 Err(_) => None,
-            })
+            });
+        // The session summary carries the policy its harness reported when
+        // it opened the thread, so the footer shows it before an explicit
+        // read (and after a failed one).
+        read.or_else(|| {
+            self.conversation
+                .snapshot
+                .as_ref()?
+                .sessions
+                .iter()
+                .find(|summary| &summary.key == session)?
+                .permission_policy
+        })
     }
 
     /// The account usage windows, only while they describe the open session.
@@ -2784,6 +2857,30 @@ pub(super) fn switch_notice(result: OperationOutcome<Result<(), String>>) -> Not
         Ok(Err(reason)) => Notice::error(reason),
         Err(error) => Notice::error(error.to_string()),
     }
+}
+
+/// The next approval policy in the cycle, or `None` for a value this
+/// build does not interpret: an unknown policy is never replaced by a
+/// guessed permissive one.
+const fn next_approval(policy: harness_api::ApprovalPolicy) -> Option<harness_api::ApprovalPolicy> {
+    use harness_api::ApprovalPolicy;
+    Some(match policy {
+        ApprovalPolicy::Untrusted => ApprovalPolicy::OnRequest,
+        ApprovalPolicy::OnRequest => ApprovalPolicy::Never,
+        ApprovalPolicy::Never => ApprovalPolicy::Untrusted,
+        _ => return None,
+    })
+}
+
+/// The next sandbox policy in the cycle, or `None` for an unknown one.
+const fn next_sandbox(policy: harness_api::SandboxPolicy) -> Option<harness_api::SandboxPolicy> {
+    use harness_api::SandboxPolicy;
+    Some(match policy {
+        SandboxPolicy::ReadOnly => SandboxPolicy::WorkspaceWrite,
+        SandboxPolicy::WorkspaceWrite => SandboxPolicy::DangerFullAccess,
+        SandboxPolicy::DangerFullAccess => SandboxPolicy::ReadOnly,
+        _ => return None,
+    })
 }
 
 #[cfg(test)]

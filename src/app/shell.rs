@@ -1,5 +1,7 @@
 #[cfg(test)]
 mod amaretto_defer_tests;
+#[cfg(test)]
+mod codex_tests;
 mod compaction;
 pub(crate) mod draw;
 mod effects;

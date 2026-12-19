@@ -458,6 +458,30 @@ impl Effects {
         })
     }
 
+    /// Dispatches one typed permission-policy change and reports the
+    /// policy it requested, so the notice never claims more than the
+    /// request the harness accepted.
+    pub(in crate::app::shell) fn set_permission_policy(
+        &mut self,
+        prepared: client_core::PreparedSessionAction,
+        session: SessionKey,
+        policy: harness_api::PermissionPolicy,
+    ) -> tokio::task::AbortHandle {
+        self.spawn(async move {
+            let outcome = prepared.dispatch().await;
+            let result = match outcome.result {
+                Ok(Ok(())) => Ok(()),
+                Ok(Err(reason)) => Err(reason),
+                Err(error) => Err(error.to_string()),
+            };
+            Completion::PermissionSet {
+                session,
+                policy,
+                result,
+            }
+        })
+    }
+
     /// Reads one session's stored plan and reports it to the plan view.
     pub(in crate::app::shell) fn plan_load(
         &mut self,

@@ -25,6 +25,10 @@ pub(super) struct PendingInterrupt {
 pub(crate) struct Permissions {
     /// The open location's last authoritative permission policy read.
     pub(super) policy: Option<PolicyView>,
+    /// The policy a typed change requested for one session and the next
+    /// turn has not reported back yet. Cycling builds on it so the two
+    /// halves do not overwrite each other; an authoritative read clears it.
+    pub(super) pending: Option<(SessionKey, harness_api::PermissionPolicy)>,
     pub(super) interaction_pending: BTreeSet<SessionKey>,
     /// Sessions with an interrupt press dispatched but not yet
     /// confirmed by a snapshot, keyed by session with the press
@@ -46,6 +50,7 @@ impl Permissions {
     pub(super) fn new() -> Self {
         Self {
             policy: None,
+            pending: None,
             interaction_pending: BTreeSet::new(),
             pending_interrupts: BTreeMap::new(),
             interrupt_press: 0,

@@ -221,6 +221,12 @@ pub(super) enum Completion {
         dispatch: Result<(), String>,
         policy: Result<harness_api::PermissionPolicy, String>,
     },
+    /// A typed permission-policy change and the policy it requested.
+    PermissionSet {
+        session: SessionKey,
+        policy: harness_api::PermissionPolicy,
+        result: Result<(), String>,
+    },
     /// The account usage windows for the open session.
     UsageLimits {
         session: SessionKey,

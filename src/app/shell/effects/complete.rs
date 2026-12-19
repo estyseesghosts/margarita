@@ -34,7 +34,8 @@ impl Family {
             | Completion::Interrupt { .. } => Self::Queue,
             Completion::Interaction { .. }
             | Completion::PermissionPolicy { .. }
-            | Completion::PermissionCycle { .. } => Self::Interaction,
+            | Completion::PermissionCycle { .. }
+            | Completion::PermissionSet { .. } => Self::Interaction,
             Completion::Revert { .. }
             | Completion::RewindPreview { .. }
             | Completion::HistoryRevert { .. }

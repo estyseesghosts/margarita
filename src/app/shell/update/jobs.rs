@@ -25,7 +25,7 @@ pub(in crate::app::shell) enum JobsAction {
     StopChild,
     KillShell(runtime::JobInfo),
     RequestChanges,
-    CyclePermissions,
+    CyclePermissions { sandbox: bool },
     CycleAgent(isize),
 }
 
@@ -165,7 +165,10 @@ pub(in crate::app::shell) fn side_panel_key(
                 && (key.code == KeyCode::BackTab
                     || (key.code == KeyCode::Tab && key.modifiers.contains(KeyModifiers::SHIFT)))))
     {
-        return Ok((true, Some(JobsAction::CyclePermissions)));
+        // Alt+Shift+M is the sandbox twin of Alt+M; the terminal-only
+        // Ctrl+Shift+Tab spelling keeps cycling the single reported mode.
+        let sandbox = key.code == KeyCode::Char('m') && key.modifiers.contains(KeyModifiers::SHIFT);
+        return Ok((true, Some(JobsAction::CyclePermissions { sandbox })));
     }
     if matches!(screen.route, Route::Conversation)
         && (key.code == KeyCode::BackTab
@@ -227,9 +230,18 @@ mod tests {
     fn alt_m_cycles_permissions_but_plain_m_does_not() {
         let (consumed, action) = key(KeyCode::Char('m'), KeyModifiers::ALT);
         assert!(consumed);
-        assert!(matches!(action, Some(JobsAction::CyclePermissions)));
+        assert!(matches!(
+            action,
+            Some(JobsAction::CyclePermissions { sandbox: false })
+        ));
         let (consumed, action) = key(KeyCode::Char('m'), KeyModifiers::NONE);
         assert!(!consumed);
         assert!(action.is_none());
+        let (consumed, action) = key(KeyCode::Char('m'), KeyModifiers::ALT | KeyModifiers::SHIFT);
+        assert!(consumed);
+        assert!(matches!(
+            action,
+            Some(JobsAction::CyclePermissions { sandbox: true })
+        ));
     }
 }

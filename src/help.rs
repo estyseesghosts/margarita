@@ -38,6 +38,10 @@ const KEY_ROWS: &[(&str, &str)] = &[
         "Alt+M / Ctrl+Shift+Tab",
         "Cycle permission mode (Ctrl+Shift+Tab where the terminal reports it distinctly)",
     ),
+    (
+        "Alt+Shift+M",
+        "Cycle the sandbox policy where the harness offers one",
+    ),
     ("Alt+P or F10", "Choose the model"),
     ("F11", "Choose the agent"),
     (

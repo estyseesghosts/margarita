@@ -250,10 +250,21 @@ impl Catalog {
         let Some(catalog) = snapshot.catalog_for_location(location) else {
             return;
         };
-        let (Some(models), Some(agents)) = (catalog.models.loaded(), catalog.agents.loaded())
-        else {
+        let Some(models) = catalog.models.loaded() else {
             return;
         };
+        let agents = catalog.agents.loaded();
+        // A harness that advertises no agent catalog will never load one, so
+        // waiting for it would keep the model from seeding forever. Wait only
+        // when the harness actually offers agents.
+        let agents_offered = snapshot
+            .capabilities
+            .state(harness_api::Feature::Agents)
+            .reason()
+            .is_none();
+        if agents.is_none() && agents_offered {
+            return;
+        }
         let last = snapshot
             .sessions
             .iter()
@@ -265,9 +276,11 @@ impl Catalog {
             self.new_choice.agent = last
                 .and_then(|item| item.agent.as_ref())
                 .filter(|id| {
-                    agents
-                        .iter()
-                        .any(|agent| &agent.id == *id && !agent.hidden && agent.mode.selectable())
+                    agents.is_some_and(|agents| {
+                        agents.iter().any(|agent| {
+                            &agent.id == *id && !agent.hidden && agent.mode.selectable()
+                        })
+                    })
                 })
                 .cloned();
         }
