@@ -1556,6 +1556,9 @@ impl App {
                 safe_text(summary.agent.as_deref().unwrap_or("Unknown")),
             ),
         ];
+        if let Some(mode) = summary.permission_mode {
+            rows.push(("Mode".to_owned(), mode.wire().to_owned()));
+        }
         if summary.archived {
             rows.push(("Archived".to_owned(), "yes".to_owned()));
         }

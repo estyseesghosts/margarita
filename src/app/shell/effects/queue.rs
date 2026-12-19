@@ -34,6 +34,18 @@ impl App {
                         self.park_forked(session);
                     }
                 }
+                Ok(runtime::SessionMutationOutcome::Imported { session }) => {
+                    // An import returns a new server-owned session; land
+                    // in it the way a fork does.
+                    let current = intent.as_ref().is_none_or(|intent| {
+                        service
+                            .coordinator()
+                            .navigation_eligible(intent, session.server())
+                    });
+                    if current {
+                        self.park_forked(session);
+                    }
+                }
                 Ok(runtime::SessionMutationOutcome::Succeeded) => match action {
                     client_core::SessionMutation::Archive { archived: true } => {
                         self.notice_info("Session archived".to_owned());

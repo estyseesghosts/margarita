@@ -59,6 +59,96 @@ pub(super) fn remove_turns_refusal(history_revert: runtime::Capability) -> Optio
         .map(|_| "/revert is not available on this server.")
 }
 
+/// What `/undo` or `/redo` should do under the reported file-undo
+/// capability: dispatch one typed action, or show one line.
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum FileUndoStep {
+    /// Show this line instead of dispatching.
+    Line(String),
+    /// Dispatch this typed action.
+    Dispatch(runtime::SessionAction),
+}
+
+/// Decides a file-undo request. The capability wins over the arguments: a
+/// harness without file undo gets its reason even for malformed input.
+fn file_undo_step(undo: bool, arguments: &str, unavailable: Option<&str>) -> FileUndoStep {
+    if let Some(reason) = unavailable {
+        return FileUndoStep::Line(format!(
+            "File undo is not available on this harness · {reason}"
+        ));
+    }
+    if undo {
+        if !crate::local_extension::undo_arguments_valid(arguments) {
+            return FileUndoStep::Line("Usage: /undo [count]".to_owned());
+        }
+        let turns = arguments.trim().parse::<u32>().unwrap_or(1);
+        FileUndoStep::Dispatch(runtime::SessionAction::UndoFileChanges { turns })
+    } else {
+        if !crate::local_extension::redo_arguments_valid(arguments) {
+            return FileUndoStep::Line("Usage: /redo".to_owned());
+        }
+        FileUndoStep::Dispatch(runtime::SessionAction::RedoFileChanges)
+    }
+}
+
+/// The notice label for one file-undo action.
+fn file_undo_label(action: &runtime::SessionAction) -> String {
+    match action {
+        runtime::SessionAction::UndoFileChanges { turns: 1 } => "Undo 1 turn".to_owned(),
+        runtime::SessionAction::UndoFileChanges { turns } => format!("Undo {turns} turns"),
+        runtime::SessionAction::RedoFileChanges => "Redo".to_owned(),
+        _ => "Session change".to_owned(),
+    }
+}
+
+/// What `/permissions <argument>` should do once the neutral
+/// permission-mode path is known to exist.
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum PermissionModeRequest {
+    /// Show this line instead of dispatching.
+    Line(String),
+    /// Dispatch this mode.
+    Set(harness_api::PermissionMode),
+}
+
+/// Decides `/permissions` under the neutral path. An empty argument reports
+/// the current mode, `cycle` advances from it, and a mode word sets it. An
+/// unknown current mode is never guessed.
+fn permission_mode_request(
+    arguments: &str,
+    current: Option<harness_api::PermissionMode>,
+) -> PermissionModeRequest {
+    const USAGE: &str = "Usage: /permissions [ask|auto|readonly|always|cycle]";
+    let word = arguments.trim();
+    if word.is_empty() {
+        return match current {
+            Some(mode) => PermissionModeRequest::Line(format!("Permission mode · {}", mode.wire())),
+            None => PermissionModeRequest::Line(
+                "Permission mode · not reported by this harness".to_owned(),
+            ),
+        };
+    }
+    if word == "cycle" {
+        return match current.and_then(next_permission_mode) {
+            Some(mode) => PermissionModeRequest::Set(mode),
+            None => PermissionModeRequest::Line(
+                "The current permission mode is unknown; it cannot be cycled".to_owned(),
+            ),
+        };
+    }
+    match harness_api::PermissionMode::from_wire(word) {
+        Some(mode) => PermissionModeRequest::Set(mode),
+        None => PermissionModeRequest::Line(USAGE.to_owned()),
+    }
+}
+
+/// The mode after `mode` in the harness's own order, wrapping around.
+fn next_permission_mode(mode: harness_api::PermissionMode) -> Option<harness_api::PermissionMode> {
+    let all = harness_api::PermissionMode::ALL;
+    let index = all.iter().position(|candidate| *candidate == mode)?;
+    all.get((index + 1) % all.len()).copied()
+}
+
 /// Display fallback: the blocking files a rewind-conflict refusal
 /// names in its message, when the refusal is one. The typed
 /// conflicts on the runtime outcome are consumed first; this parse
@@ -549,6 +639,91 @@ impl App {
         Ok(())
     }
 
+    /// `/undo` and `/redo`: typed file-undo actions, gated on the harness's
+    /// reported file-undo capability. A harness without it gets one line
+    /// naming the reason instead of a named command nobody verified.
+    fn file_undo(
+        &mut self,
+        service: &mut ClientService,
+        effects: &mut Effects,
+        session: &SessionKey,
+        undo: bool,
+        arguments: &str,
+    ) -> Result<()> {
+        let unavailable = self
+            .conversation
+            .feature_reason(harness_api::Feature::FileUndo)
+            .map(str::to_owned);
+        match file_undo_step(undo, arguments, unavailable.as_deref()) {
+            FileUndoStep::Line(text) => {
+                self.notice_info(text);
+            }
+            FileUndoStep::Dispatch(action) => {
+                let label = file_undo_label(&action);
+                let prepared = service
+                    .coordinator_mut()
+                    .prepare_session_action(session, action)?;
+                effects.session_action(prepared, session.clone(), label);
+            }
+        }
+        Ok(())
+    }
+
+    /// `/permissions [ask|auto|readonly|always|cycle]`: the neutral
+    /// permission-mode action when the harness reports it, and the daemon's
+    /// own command only when the neutral path does not exist.
+    fn permissions_command(
+        &mut self,
+        service: &mut ClientService,
+        effects: &mut Effects,
+        session: &SessionKey,
+        revision: u64,
+        arguments: &str,
+    ) -> Result<()> {
+        if self
+            .conversation
+            .feature_reason(harness_api::Feature::PermissionMode)
+            .is_some()
+        {
+            return self.server_command(
+                service,
+                effects,
+                session,
+                revision,
+                "permissions",
+                arguments.to_owned(),
+            );
+        }
+        let current = self
+            .conversation
+            .snapshot
+            .as_ref()
+            .and_then(|snapshot| {
+                snapshot
+                    .sessions
+                    .iter()
+                    .find(|summary| &summary.key == session)
+            })
+            .and_then(|summary| summary.permission_mode);
+        match permission_mode_request(arguments, current) {
+            PermissionModeRequest::Line(text) => {
+                self.notice_info(text);
+            }
+            PermissionModeRequest::Set(mode) => {
+                let prepared = service.coordinator_mut().prepare_session_action(
+                    session,
+                    runtime::SessionAction::SetPermissionMode(mode),
+                )?;
+                effects.session_action(
+                    prepared,
+                    session.clone(),
+                    format!("Permission mode {}", mode.wire()),
+                );
+            }
+        }
+        Ok(())
+    }
+
     async fn local_extension(
         &mut self,
         service: &mut ClientService,
@@ -581,31 +756,13 @@ impl App {
                 self.open_rewind(service, effects, RewindMode::RemoveTurns)?;
             }
             LocalExtension::Undo(arguments) => {
-                if crate::local_extension::undo_arguments_valid(&arguments) {
-                    self.server_command(service, effects, session, revision, "undo", arguments)?;
-                } else {
-                    self.notice_info("Usage: /undo [count]");
-                }
+                self.file_undo(service, effects, session, true, &arguments)?;
             }
             LocalExtension::Redo(arguments) => {
-                if crate::local_extension::redo_arguments_valid(&arguments) {
-                    self.server_command(service, effects, session, revision, "redo", arguments)?;
-                } else {
-                    self.notice_info("Usage: /redo");
-                }
+                self.file_undo(service, effects, session, false, &arguments)?;
             }
             LocalExtension::Permissions(arguments) => {
-                // Forwarded verbatim to the daemon's own command, which
-                // parses the mode; this works before the command catalog
-                // loads because it never consults the catalog.
-                self.server_command(
-                    service,
-                    effects,
-                    session,
-                    revision,
-                    "permissions",
-                    arguments,
-                )?;
+                self.permissions_command(service, effects, session, revision, &arguments)?;
             }
             LocalExtension::DiffTurn => {
                 let from = self.newest_user_message();
@@ -1571,6 +1728,33 @@ impl App {
             .is_none()
         {
             return self.set_permission_policy(service, effects, &session, &snapshot, half);
+        }
+        // The neutral permission-mode action, when the harness reports it:
+        // the daemon's named command is the fallback, not the first path.
+        if snapshot
+            .capabilities
+            .state(harness_api::Feature::PermissionMode)
+            .reason()
+            .is_none()
+        {
+            let current = snapshot
+                .sessions
+                .iter()
+                .find(|summary| summary.key == session)
+                .and_then(|summary| summary.permission_mode);
+            let Some(mode) = current.and_then(next_permission_mode) else {
+                anyhow::bail!("the current permission mode is unknown; it cannot be cycled");
+            };
+            let prepared = service.coordinator_mut().prepare_session_action(
+                &session,
+                runtime::SessionAction::SetPermissionMode(mode),
+            )?;
+            effects.session_action(
+                prepared,
+                session.clone(),
+                format!("Permission mode {}", mode.wire()),
+            );
+            return Ok(());
         }
         // Gate on the reported command catalog: a loaded catalog with
         // no `permissions` command means this harness cannot answer
@@ -3442,5 +3626,141 @@ mod tests {
         let message = error.to_string();
         assert!(message.contains("timed out"), "{message}");
         assert!(message.contains("location catalog"), "{message}");
+    }
+}
+
+#[cfg(test)]
+mod file_undo_tests {
+    use super::file_undo_label;
+    use super::file_undo_step;
+    use super::FileUndoStep;
+
+    #[test]
+    fn undo_and_redo_parse_into_typed_actions() {
+        assert_eq!(
+            file_undo_step(true, "", None),
+            FileUndoStep::Dispatch(runtime::SessionAction::UndoFileChanges { turns: 1 })
+        );
+        assert_eq!(
+            file_undo_step(true, "3", None),
+            FileUndoStep::Dispatch(runtime::SessionAction::UndoFileChanges { turns: 3 })
+        );
+        assert_eq!(
+            file_undo_step(false, "", None),
+            FileUndoStep::Dispatch(runtime::SessionAction::RedoFileChanges)
+        );
+    }
+
+    #[test]
+    fn malformed_arguments_get_the_usage_line() {
+        assert_eq!(
+            file_undo_step(true, "soon", None),
+            FileUndoStep::Line("Usage: /undo [count]".to_owned())
+        );
+        assert_eq!(
+            file_undo_step(false, "now", None),
+            FileUndoStep::Line("Usage: /redo".to_owned())
+        );
+    }
+
+    #[test]
+    fn the_capability_reason_wins_and_is_not_hidden() {
+        let step = file_undo_step(true, "", Some("the server has no checkpoints"));
+        let FileUndoStep::Line(text) = step else {
+            panic!("an unsupported harness must not dispatch");
+        };
+        assert!(text.contains("not available"), "{text}");
+        assert!(text.contains("the server has no checkpoints"), "{text}");
+    }
+
+    #[test]
+    fn labels_say_what_was_asked() {
+        assert_eq!(
+            file_undo_label(&runtime::SessionAction::UndoFileChanges { turns: 1 }),
+            "Undo 1 turn"
+        );
+        assert_eq!(
+            file_undo_label(&runtime::SessionAction::UndoFileChanges { turns: 4 }),
+            "Undo 4 turns"
+        );
+        assert_eq!(
+            file_undo_label(&runtime::SessionAction::RedoFileChanges),
+            "Redo"
+        );
+    }
+}
+
+#[cfg(test)]
+mod permission_mode_tests {
+    use harness_api::PermissionMode;
+
+    use super::next_permission_mode;
+    use super::permission_mode_request;
+    use super::PermissionModeRequest;
+
+    #[test]
+    fn a_bare_command_reports_the_reported_mode_and_never_guesses() {
+        assert_eq!(
+            permission_mode_request("", Some(PermissionMode::Ask)),
+            PermissionModeRequest::Line("Permission mode · ask".to_owned())
+        );
+        let unreported = permission_mode_request("", None);
+        let PermissionModeRequest::Line(text) = unreported else {
+            panic!("no mode is reported, so nothing is set");
+        };
+        assert!(text.contains("not reported"), "{text}");
+    }
+
+    #[test]
+    fn a_mode_word_sets_exactly_that_mode() {
+        for mode in PermissionMode::ALL {
+            assert_eq!(
+                permission_mode_request(mode.wire(), None),
+                PermissionModeRequest::Set(mode)
+            );
+        }
+        assert_eq!(
+            permission_mode_request("  auto ", Some(PermissionMode::Ask)),
+            PermissionModeRequest::Set(PermissionMode::Auto)
+        );
+    }
+
+    #[test]
+    fn cycle_advances_from_the_reported_mode_and_wraps() {
+        assert_eq!(
+            permission_mode_request("cycle", Some(PermissionMode::Ask)),
+            PermissionModeRequest::Set(PermissionMode::Auto)
+        );
+        assert_eq!(
+            permission_mode_request("cycle", Some(PermissionMode::Always)),
+            PermissionModeRequest::Set(PermissionMode::Ask)
+        );
+        let unknown = permission_mode_request("cycle", None);
+        let PermissionModeRequest::Line(text) = unknown else {
+            panic!("an unknown mode is not cycled");
+        };
+        assert!(text.contains("unknown"), "{text}");
+    }
+
+    #[test]
+    fn an_unnamed_word_gets_the_usage_line() {
+        assert_eq!(
+            permission_mode_request("sometimes", None),
+            PermissionModeRequest::Line(
+                "Usage: /permissions [ask|auto|readonly|always|cycle]".to_owned()
+            )
+        );
+    }
+
+    #[test]
+    fn every_mode_has_a_next_and_the_chain_covers_them_all() {
+        let mut seen = Vec::new();
+        let mut mode = PermissionMode::Ask;
+        for _ in 0..PermissionMode::ALL.len() {
+            assert!(!seen.contains(&mode), "{mode:?} repeated");
+            seen.push(mode);
+            mode = next_permission_mode(mode).expect("every mode has a next");
+        }
+        assert_eq!(mode, PermissionMode::Ask, "the cycle wraps");
     }
 }

@@ -48,6 +48,7 @@ impl Family {
             | Completion::Compaction { .. }
             | Completion::Diff { .. }
             | Completion::GoalChange { .. }
+            | Completion::SessionAction { .. }
             | Completion::Notice { .. } => Self::Command,
             Completion::McpMutation { .. }
             | Completion::SkillFile { .. }

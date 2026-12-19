@@ -598,6 +598,23 @@ impl Effects {
         })
     }
 
+    /// Dispatches one typed session change (file undo or redo, permission
+    /// mode) and reports it under the label its notice names.
+    pub(in crate::app::shell) fn session_action(
+        &mut self,
+        prepared: client_core::PreparedSessionAction,
+        session: SessionKey,
+        label: String,
+    ) -> tokio::task::AbortHandle {
+        self.spawn(async move {
+            Completion::SessionAction {
+                session,
+                label,
+                result: prepared.dispatch().await,
+            }
+        })
+    }
+
     /// Reads one session's stored plan and reports it to the plan view.
     pub(in crate::app::shell) fn plan_load(
         &mut self,

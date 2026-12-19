@@ -256,6 +256,13 @@ pub(super) enum Completion {
         policy: harness_api::PermissionPolicy,
         result: Result<(), String>,
     },
+    /// A typed session change (file undo or redo, permission mode) and
+    /// the label its notice names.
+    SessionAction {
+        session: SessionKey,
+        label: String,
+        result: OperationOutcome<Result<(), String>>,
+    },
     /// The account usage windows for the open session.
     UsageLimits {
         session: SessionKey,

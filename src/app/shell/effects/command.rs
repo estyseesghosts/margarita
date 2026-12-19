@@ -135,6 +135,19 @@ impl App {
                     self.notice = text;
                 }
             }
+            Completion::SessionAction {
+                session,
+                label,
+                result,
+            } => {
+                if self.conversation.session.as_ref() == Some(&session) {
+                    self.notice = match result.result {
+                        Ok(Ok(())) => Notice::info(format!("{label} · accepted")),
+                        Ok(Err(reason)) => Notice::error(format!("{label} failed · {reason}")),
+                        Err(error) => Notice::error(format!("{label} failed · {error}")),
+                    };
+                }
+            }
             _ => {}
         }
     }
