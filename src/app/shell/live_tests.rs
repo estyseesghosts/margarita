@@ -31,7 +31,9 @@ use super::App;
 use crate::service::ClientService;
 
 const SESSION_ID: &str = "ses_live";
-const WAIT: Duration = Duration::from_secs(5);
+// The timeout only bounds failure detection; slow shared CI runners can take
+// several seconds to deliver the broadcast frames, and 5s proved too tight.
+const WAIT: Duration = Duration::from_secs(30);
 
 fn state(turn: TurnState) -> SessionState {
     SessionState {
