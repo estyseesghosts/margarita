@@ -179,6 +179,15 @@ pub(crate) enum Steering {
     Queue,
 }
 
+/// Which half of a permission policy a cycle advances.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum PolicyHalf {
+    /// The approval policy: how often the harness asks.
+    Approval,
+    /// The sandbox policy: how the harness confines execution.
+    Sandbox,
+}
+
 /// Whether the text is sent as typed or parsed as a command.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Interpretation {
@@ -1481,7 +1490,7 @@ impl App {
         &self,
         service: &mut ClientService,
         effects: &mut Effects,
-        sandbox: bool,
+        half: PolicyHalf,
     ) -> Result<()> {
         let session = self
             .conversation
@@ -1497,7 +1506,7 @@ impl App {
             .reason()
             .is_none()
         {
-            return self.set_permission_policy(service, effects, &session, &snapshot, sandbox);
+            return self.set_permission_policy(service, effects, &session, &snapshot, half);
         }
         // Gate on the reported command catalog: a loaded catalog with
         // no `permissions` command means this harness cannot answer
@@ -1543,7 +1552,7 @@ impl App {
         effects: &mut Effects,
         session: &SessionKey,
         snapshot: &runtime::ServerSnapshot,
-        sandbox: bool,
+        half: PolicyHalf,
     ) -> Result<()> {
         let current = self
             .permissions
@@ -1560,7 +1569,7 @@ impl App {
                     .and_then(|summary| summary.permission_policy)
             })
             .context("this session has not reported a permission policy yet")?;
-        let next = if sandbox {
+        let next = if half == PolicyHalf::Sandbox {
             harness_api::PermissionPolicy::new(
                 current.approval,
                 next_sandbox(current.sandbox)

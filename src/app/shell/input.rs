@@ -230,8 +230,8 @@ impl App {
                 }
             }
             JobsAction::RequestChanges => self.request_changes(service, effects, None)?,
-            JobsAction::CyclePermissions { sandbox } => {
-                self.cycle_permissions(service, effects, sandbox)?;
+            JobsAction::CyclePermissions { half } => {
+                self.cycle_permissions(service, effects, half)?;
             }
             JobsAction::CycleAgent(delta) => self.cycle_agent(service, effects, delta)?,
         }

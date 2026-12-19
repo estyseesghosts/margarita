@@ -300,8 +300,12 @@ async fn codex_permission_cycles_reach_the_next_turn() {
         "the footer shows the policy the thread reported"
     );
 
-    app.cycle_permissions(&mut fixture.service, &mut effects, false)
-        .expect("cycle the approval policy");
+    app.cycle_permissions(
+        &mut fixture.service,
+        &mut effects,
+        super::operations::PolicyHalf::Approval,
+    )
+    .expect("cycle the approval policy");
     let set = join(&mut effects).await;
     app.complete(&mut fixture.service, set).await;
     assert!(
@@ -320,8 +324,12 @@ async fn codex_permission_cycles_reach_the_next_turn() {
     )
     .await;
 
-    app.cycle_permissions(&mut fixture.service, &mut effects, true)
-        .expect("cycle the sandbox policy");
+    app.cycle_permissions(
+        &mut fixture.service,
+        &mut effects,
+        super::operations::PolicyHalf::Sandbox,
+    )
+    .expect("cycle the sandbox policy");
     let set = join(&mut effects).await;
     app.complete(&mut fixture.service, set).await;
     assert!(
