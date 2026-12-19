@@ -2,6 +2,7 @@
 //! terminal loop shared by the marg and margarita executables.
 
 mod app;
+mod base64;
 mod catalog;
 mod changes;
 mod cli;

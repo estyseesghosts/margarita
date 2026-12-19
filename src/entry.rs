@@ -442,7 +442,17 @@ pub(super) async fn run_terminal(
     if enhanced {
         push_keyboard_enhancement(&mut guard)?;
     }
-    let result = app::run(&mut terminal, service, server, location, launch, storage).await;
+    let attachments = state_directory()?.join("attachments");
+    let result = app::run(
+        &mut terminal,
+        service,
+        server,
+        location,
+        launch,
+        storage,
+        attachments,
+    )
+    .await;
     drop(guard);
     result
 }

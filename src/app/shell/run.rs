@@ -80,8 +80,22 @@ pub(crate) async fn run(
     location: LocationKey,
     launch: crate::startup::Conversation,
     storage: storage_redb::StorageHandle,
+    attachments: std::path::PathBuf,
 ) -> Result<()> {
     let mut app = App::new(launch.session.as_ref(), Some(storage));
+    // The attachment cache lives beside the redb store and is bounded at
+    // every open: an old entry is evicted before it can be restored by
+    // mistake, and the directory never grows without limit.
+    let attachment_store = crate::draft_store::AttachmentStore::open(attachments);
+    if let Ok(eviction) = attachment_store.evict(crate::draft_store::now_ms()) {
+        if eviction.entries > 0 {
+            crate::log::append(&format!(
+                "evicted {} attachment entries ({} bytes)",
+                eviction.entries, eviction.bytes
+            ));
+        }
+    }
+    app.persistence.attachments = Some(attachment_store);
     app.overview.working_directory = location.as_str().to_owned();
     app.catalog.home = Some((location.clone(), server));
     app.catalog.new_choice_target = app.catalog.home.clone();

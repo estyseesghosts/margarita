@@ -399,6 +399,9 @@ pub(super) fn paste_placeholder(number: u32, chars: usize) -> String {
 #[derive(Default)]
 pub(crate) struct Draft {
     pub(in super::super) editor: Editor,
+    /// Admitted, unsent attachments; the draft store persists their
+    /// payloads and keeps only descriptors in the record.
+    pub(in super::super) attachments: Vec<crate::draft_store::AdmittedAttachment>,
     /// Large pasted texts shown in the composer as a placeholder.
     pub(in super::super) pastes: BTreeMap<u32, String>,
     pub(in super::super) next_paste: u32,

@@ -281,6 +281,7 @@ pub(super) async fn complete_opened(
         Recovery::KeepCurrent | Recovery::Nothing => {}
         Recovery::Restore(draft) => {
             load_recovered(composer, service, &session, &draft.text, draft.revision);
+            restore_attachments(persistence, composer, notice, &session);
         }
         Recovery::AlreadyConfirmed(sent) => {
             if let Some(storage) = persistence.storage.clone() {
@@ -298,7 +299,11 @@ pub(super) async fn complete_opened(
             notice.set_info("A message was not confirmed as sent. Check the conversation before sending it again.");
             if let Some(storage) = persistence.storage.clone() {
                 let scope = draft_store::scope(&session);
-                let record = draft_store::draft_record(&sent.text, storage.next_draft_revision());
+                let record = draft_store::draft_record(
+                    &sent.text,
+                    storage.next_draft_revision(),
+                    Vec::new(),
+                );
                 if let Err(error) = storage
                     .recover_submission(
                         session.server(),
@@ -317,6 +322,33 @@ pub(super) async fn complete_opened(
     if !has_detail {
         if let Some(error) = detail_error {
             notice.set_error(format!("Session details unavailable · {error}"));
+        }
+    }
+}
+
+/// Puts back the persisted attachment payloads for a restored draft.
+///
+/// The cache hands a set over once. A missing entry is ordinary: nothing was
+/// attached, or the bounded cache evicted it. A read failure is reported,
+/// never swallowed, and the entry stays for the next open.
+fn restore_attachments(
+    persistence: &Persistence,
+    composer: &mut Composer,
+    notice: &mut Notice,
+    session: &SessionKey,
+) {
+    let Some(store) = &persistence.attachments else {
+        return;
+    };
+    match store.restore(&draft_store::scope(session)) {
+        Ok(Some(attachments)) => {
+            if let Some(draft) = composer.drafts.get_mut(session) {
+                draft.attachments = attachments;
+            }
+        }
+        Ok(None) => {}
+        Err(error) => {
+            notice.set_error(format!("Draft attachments could not be restored · {error}"));
         }
     }
 }

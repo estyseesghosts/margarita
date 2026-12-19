@@ -67,7 +67,7 @@ fn desktop_available_now() -> bool {
 /// Wraps an OSC 52 sequence in tmux passthrough when inside tmux:
 /// `\x1bPtmux;\x1b<sequence with ESC doubled>\x1b\\`.
 fn osc52_sequence(text: &str, in_tmux: bool) -> String {
-    let sequence = format!("\x1b]52;c;{}\x07", base64(text.as_bytes()));
+    let sequence = format!("\x1b]52;c;{}\x07", crate::base64::encode(text.as_bytes()));
     if in_tmux {
         let doubled = sequence.replace('\x1b', "\x1b\x1b");
         format!("\x1bPtmux;{doubled}\x1b\\")
@@ -109,35 +109,9 @@ pub(crate) fn paste() -> Option<String> {
     guard.as_mut()?.get_text().ok()
 }
 
-fn base64(bytes: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for chunk in bytes.chunks(3) {
-        let value = chunk.iter().enumerate().fold(0u32, |acc, (index, byte)| {
-            acc | u32::from(*byte) << (16 - 8 * index)
-        });
-        for index in 0..4 {
-            if index <= chunk.len() {
-                out.push(char::from(TABLE[(value >> (18 - 6 * index)) as usize & 63]));
-            } else {
-                out.push('=');
-            }
-        }
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn base64_matches_the_standard_alphabet() {
-        assert_eq!(base64(b""), "");
-        assert_eq!(base64(b"f"), "Zg==");
-        assert_eq!(base64(b"foo"), "Zm9v");
-        assert_eq!(base64("ünï".as_bytes()), "w7xuw68=");
-    }
 
     #[test]
     fn tmux_wrapping_doubles_escapes_and_wraps_the_sequence() {

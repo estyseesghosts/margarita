@@ -38,6 +38,7 @@ pub(super) fn flush_due(
         return;
     };
     let now = Instant::now();
+    let attachments = persistence.attachments.clone();
     let due: Vec<SessionKey> = persistence
         .draft_saves
         .iter()
@@ -54,7 +55,15 @@ pub(super) fn flush_due(
         let text = expand_pastes(draft.editor.text(), &draft.pastes);
         let revision = storage.next_draft_revision();
         draft.storage_revision = revision;
-        effects.save_draft(storage.clone(), session, text, revision);
+        let pending = draft.attachments.clone();
+        effects.save_draft(
+            storage.clone(),
+            attachments.clone(),
+            session,
+            text,
+            revision,
+            pending,
+        );
     }
 }
 

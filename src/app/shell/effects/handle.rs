@@ -89,28 +89,51 @@ impl Effects {
     pub(in crate::app::shell) fn save_draft(
         &mut self,
         storage: storage_redb::StorageHandle,
+        attachments: Option<crate::draft_store::AttachmentStore>,
         session: SessionKey,
         text: String,
         revision: u64,
+        pending: Vec<crate::draft_store::AdmittedAttachment>,
     ) {
         self.spawn(async move {
             let scope = crate::draft_store::scope(&session);
-            let result = if text.is_empty() {
-                storage
-                    .remove_draft(session.server(), scope.key(), revision)
-                    .await
-                    .map(|_| ())
+            let result: Result<(), String> = if text.is_empty() {
+                let cleared = attachments.as_ref().map_or(Ok(()), |store| {
+                    store
+                        .persist(&scope, revision, &[], crate::draft_store::now_ms())
+                        .map(|_| ())
+                });
+                match cleared {
+                    Err(error) => Err(format!("could not clear saved attachments: {error}")),
+                    Ok(()) => storage
+                        .remove_draft(session.server(), scope.key(), revision)
+                        .await
+                        .map(|_| ())
+                        .map_err(|error| error.to_string()),
+                }
             } else {
-                let record = crate::draft_store::draft_record(&text, revision);
-                storage
-                    .write_draft(session.server(), scope.key(), record)
-                    .await
-                    .map(|_| ())
+                let saved = match &attachments {
+                    Some(store) => {
+                        store.persist(&scope, revision, &pending, crate::draft_store::now_ms())
+                    }
+                    None if pending.is_empty() => Ok(Vec::new()),
+                    None => Err(std::io::Error::other(
+                        "attachments are pending but the attachment cache is not available",
+                    )),
+                };
+                match saved {
+                    Err(error) => Err(format!("could not save draft attachments: {error}")),
+                    Ok(descriptors) => {
+                        let record = crate::draft_store::draft_record(&text, revision, descriptors);
+                        storage
+                            .write_draft(session.server(), scope.key(), record)
+                            .await
+                            .map(|_| ())
+                            .map_err(|error| error.to_string())
+                    }
+                }
             };
-            Completion::DraftSaved {
-                session,
-                result: result.map_err(|error| error.to_string()),
-            }
+            Completion::DraftSaved { session, result }
         });
     }
 

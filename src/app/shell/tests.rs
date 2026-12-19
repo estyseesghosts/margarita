@@ -6535,6 +6535,98 @@ async fn exit_flushes_pending_drafts() {
     service.shutdown().await.expect("shut down fixture client");
 }
 
+/// A structurally complete one-pixel PNG, as the sniffer requires.
+const PIXEL_PNG: &[u8] =
+    b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02\x00\x00\x00\x00\x00\x00\x00";
+
+#[tokio::test]
+async fn an_unsent_attachment_survives_a_restart_exactly_once() {
+    let fake = FakeServer::start(FakeConfig::long(1))
+        .await
+        .expect("fake OpenCode");
+    let (_state, mut service, session) = connect_fake(&fake);
+    service
+        .ready_snapshot(session.server())
+        .await
+        .expect("fake server ready");
+    let cache = tempfile::tempdir().expect("attachment cache");
+    let policy = harness_api::PromptPolicy {
+        max_attachment_bytes: 1024,
+        admitted_kinds: &[harness_api::AttachmentKind::Png],
+        ..harness_api::PromptPolicy::default()
+    };
+    let admitted = draft_store::admit(
+        &[harness_api::PromptFileAttachment {
+            uri: format!("data:image/png;base64,{}", crate::base64::encode(PIXEL_PNG)),
+            name: Some("pixel.png".to_owned()),
+            ..harness_api::PromptFileAttachment::default()
+        }],
+        policy,
+    )
+    .expect("the fixture PNG is admitted");
+    {
+        let mut app = App::new(None, Some(service.storage()));
+        app.persistence.attachments = Some(draft_store::AttachmentStore::open(cache.path()));
+        app.open(&mut service, session.clone())
+            .await
+            .expect("open fixture conversation");
+        app.edit(&mut service, |editor| {
+            editor.set_text("unsent with a picture".to_owned());
+            true
+        });
+        app.composer
+            .drafts
+            .get_mut(&session)
+            .expect("session draft")
+            .attachments = admitted.attachments().to_vec();
+        let mut effects = Effects::new();
+        super::persist::flush_due(
+            &mut app.persistence,
+            &mut app.composer,
+            &mut effects,
+            Flush::All,
+        );
+        while let Some(done) = tokio::time::timeout(Duration::from_secs(5), effects.join_next())
+            .await
+            .expect("draft save settles")
+        {
+            app.complete(&mut service, done.expect("draft save effect"))
+                .await;
+        }
+        // Dropping the app is the restart: nothing else is flushed.
+    }
+    let mut app = App::new(None, Some(service.storage()));
+    app.persistence.attachments = Some(draft_store::AttachmentStore::open(cache.path()));
+    app.open(&mut service, session.clone())
+        .await
+        .expect("reopen after the restart");
+    assert_eq!(
+        app.composer
+            .drafts
+            .get(&session)
+            .expect("restored draft")
+            .attachments,
+        admitted.attachments().to_vec(),
+        "the unsent attachment comes back with its draft"
+    );
+    let mut again = App::new(None, Some(service.storage()));
+    again.persistence.attachments = Some(draft_store::AttachmentStore::open(cache.path()));
+    again
+        .open(&mut service, session.clone())
+        .await
+        .expect("reopen a second time");
+    assert!(
+        again
+            .composer
+            .drafts
+            .get(&session)
+            .expect("draft")
+            .attachments
+            .is_empty(),
+        "the cache hands a set over exactly once"
+    );
+    service.shutdown().await.expect("shut down fixture client");
+}
 #[tokio::test]
 #[ignore = "manual performance measurement on this machine"]
 async fn measure_key_latency_with_storage() {

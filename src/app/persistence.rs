@@ -18,6 +18,8 @@ const DRAFT_SAVE_DELAY: Duration = Duration::from_millis(300);
 /// The storage handle and the work queued against it.
 pub(crate) struct Persistence {
     pub(super) storage: Option<storage_redb::StorageHandle>,
+    /// The bounded cache for unsent attachment payloads, beside the store.
+    pub(super) attachments: Option<crate::draft_store::AttachmentStore>,
     /// Drafts edited since their last save, and when each save is due.
     pub(super) draft_saves: BTreeMap<SessionKey, Instant>,
     /// The session whose open is in flight in the background, if any.
@@ -30,6 +32,7 @@ impl Persistence {
     pub(super) fn new(storage: Option<storage_redb::StorageHandle>) -> Self {
         Self {
             storage,
+            attachments: None,
             draft_saves: BTreeMap::new(),
             opening: None,
         }

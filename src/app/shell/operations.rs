@@ -1186,7 +1186,8 @@ impl App {
                 .map_or_else(String::new, |draft| {
                     super::expand_pastes(draft.editor.text(), &draft.pastes)
                 });
-            let record = draft_store::draft_record(&text, storage.next_draft_revision());
+            let record =
+                draft_store::draft_record(&text, storage.next_draft_revision(), Vec::new());
             storage
                 .recover_submission(server, scope.key(), pending.revision, operation, record)
                 .await
