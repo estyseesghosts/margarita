@@ -236,7 +236,7 @@ pub(super) enum Completion {
     /// The account usage windows for the open session.
     UsageLimits {
         session: SessionKey,
-        result: Result<Vec<harness_api::UsageLimit>, String>,
+        result: Result<harness_api::UsageReport, String>,
     },
 }
 
@@ -320,7 +320,7 @@ pub(crate) struct PolicyView {
 #[derive(Debug)]
 pub(crate) struct UsageLimitView {
     pub(crate) session: SessionKey,
-    pub(crate) result: Result<Vec<harness_api::UsageLimit>, String>,
+    pub(crate) result: Result<harness_api::UsageReport, String>,
 }
 
 /// Which staged-rewind request a completion answers.
@@ -1788,7 +1788,7 @@ impl App {
             .cloned()
         {
             let result = handle
-                .list_children(root.clone())
+                .list_children(root.clone(), harness_api::SessionFilter::default())
                 .await
                 .map(|_| ())
                 .map_err(|error| error.to_string());
@@ -1826,7 +1826,7 @@ impl App {
                             .cloned()
                         {
                             let result = handle
-                                .list_children(root.clone())
+                                .list_children(root.clone(), harness_api::SessionFilter::default())
                                 .await
                                 .map(|_| ())
                                 .map_err(|error| error.to_string());

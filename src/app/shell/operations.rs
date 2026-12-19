@@ -1665,6 +1665,7 @@ impl App {
             SessionMutation::Rename { .. }
             | SessionMutation::Archive { .. }
             | SessionMutation::Delete => (harness_api::Feature::SessionEditing, "session editing"),
+            SessionMutation::Move { .. } => (harness_api::Feature::SessionEditing, "move"),
         };
         if let Some(reason) = self.conversation.feature_reason(feature) {
             anyhow::bail!("{action} is unavailable on this harness: {reason}");
@@ -2019,7 +2020,7 @@ impl App {
 
     /// The account usage windows, only while they describe the open session.
     #[must_use]
-    pub(super) fn usage_limits_now(&self) -> Option<&Result<Vec<harness_api::UsageLimit>, String>> {
+    pub(super) fn usage_limits_now(&self) -> Option<&Result<harness_api::UsageReport, String>> {
         let session = self.conversation.session.as_ref()?;
         self.conversation
             .usage_limits
@@ -2137,7 +2138,25 @@ impl App {
             });
             return Ok(());
         };
-        effects.usage_limits(handle, session);
+        let location = self
+            .conversation
+            .snapshot
+            .as_ref()
+            .and_then(|snapshot| {
+                snapshot
+                    .sessions
+                    .iter()
+                    .find(|summary| summary.key == session)
+            })
+            .map(|summary| summary.location.clone());
+        let Some(location) = location else {
+            self.conversation.usage_limits = Some(super::UsageLimitView {
+                session,
+                result: Err("the session is not in the snapshot".to_owned()),
+            });
+            return Ok(());
+        };
+        effects.usage_limits(handle, location, session);
         Ok(())
     }
 

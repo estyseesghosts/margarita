@@ -644,15 +644,18 @@ impl Effects {
         })
     }
 
-    /// Reads the attached server's usage limits and reports them.
+    /// Reads one location's account usage windows and reports them for its session.
     pub(in crate::app::shell) fn usage_limits(
         &mut self,
         handle: runtime::ServerHandle,
+        location: String,
         session: SessionKey,
     ) -> tokio::task::AbortHandle {
         self.spawn(async move {
-            let result = match handle.usage_limits().await {
-                Ok(result) => result,
+            let result = match handle.usage_limits(location).await {
+                Ok(Ok(Some(report))) => Ok(report),
+                Ok(Ok(None)) => Err("the harness reported no usage windows".to_owned()),
+                Ok(Err(message)) => Err(message),
                 Err(error) => Err(error.to_string()),
             };
             Completion::UsageLimits { session, result }
