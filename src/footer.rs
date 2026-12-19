@@ -6,6 +6,8 @@
 //! only chooses colors and binds the returned actions to its own routes.
 
 use harness_api::ModelRef;
+use harness_api::Usage;
+use harness_api::UsageReport;
 use unicode_width::UnicodeWidthStr;
 
 /// Server-backed execution state, plus the one local needs-input condition.
@@ -66,6 +68,10 @@ pub(crate) enum SegmentRole {
     Model,
     /// Backend execution state.
     State,
+    /// Lifetime input and output tokens.
+    Tokens,
+    /// Tightest usage-limit percentage from the last cached report.
+    Limit,
     /// Server-reported session spend.
     Cost,
     /// Authoritative queue depth.
@@ -129,6 +135,19 @@ pub(crate) struct FooterFacts<'a> {
     /// Whether the harness advertises jobs at all. When it does not,
     /// the counts and their manage action are hidden, not faked.
     pub jobs_supported: bool,
+    /// Lifetime input and output tokens, borrowed from the server snapshot.
+    /// `None` until the server reports them; never derived from transcript
+    /// length or shown as zero.
+    pub tokens: Option<&'a Usage>,
+    /// Tightest usage-limit percentage from the last cached report. `None`
+    /// until `/usage` has been opened and a report lands; the footer never
+    /// fetches it proactively and never fabricates it.
+    ///
+    /// The context-window figure (`ctx`) is deliberately absent here: the
+    /// shell has no read path that pairs context tokens and limit with these
+    /// footer facts, and wiring one up is a separate scoped task, so this row
+    /// shows neither.
+    pub usage_percent: Option<f64>,
     /// Lifetime server-reported cost in US dollars.
     pub cost: Option<f64>,
     /// Whether the underlying figures may be out of date.
@@ -232,6 +251,36 @@ pub(crate) fn footer_segments(facts: &FooterFacts<'_>, width: u16) -> Vec<Footer
         priority: 0,
         min_width: 1,
     });
+    if let Some(tokens) = facts.tokens.filter(|tokens| {
+        tokens.input.is_finite()
+            && tokens.output.is_finite()
+            && (tokens.input > 0.0 || tokens.output > 0.0)
+    }) {
+        candidates.push(Candidate {
+            segment: FooterSegment {
+                text: format!(
+                    "{} in/{} out",
+                    compact(tokens.input),
+                    compact(tokens.output)
+                ),
+                role: SegmentRole::Tokens,
+                action: Some(FooterAction::Usage),
+            },
+            priority: 3,
+            min_width: 1,
+        });
+    }
+    if let Some(percent) = facts.usage_percent {
+        candidates.push(Candidate {
+            segment: FooterSegment {
+                text: format!("lim {percent:.0}%"),
+                role: SegmentRole::Limit,
+                action: None,
+            },
+            priority: 3,
+            min_width: 1,
+        });
+    }
     let cost = facts.cost.filter(|cost| cost.is_finite() && *cost >= 0.0);
     let cost_text = cost.map_or_else(|| "cost —".to_owned(), |cost| format!("${cost:.2}"));
     candidates.push(Candidate {
@@ -372,10 +421,45 @@ fn display_order(role: SegmentRole) -> u8 {
         SegmentRole::Permissions => 1,
         SegmentRole::Model => 2,
         SegmentRole::State => 3,
-        SegmentRole::Cost => 4,
-        SegmentRole::Queue => 5,
-        SegmentRole::Background => 6,
+        SegmentRole::Tokens => 4,
+        SegmentRole::Limit => 5,
+        SegmentRole::Cost => 6,
+        SegmentRole::Queue => 7,
+        SegmentRole::Background => 8,
     }
+}
+
+/// Abbreviates a token count the way the footer has always shown it: one
+/// decimal at M and above, whole thousands below, and an explicit marker for
+/// a figure that is not a usable count.
+fn compact(value: f64) -> String {
+    if !value.is_finite() || value < 0.0 {
+        return "—".to_owned();
+    }
+    if value >= 1_000_000.0 {
+        return format!("{:.1}M", value / 1_000_000.0);
+    }
+    if value >= 1_000.0 {
+        return format!("{:.0}k", value / 1_000.0);
+    }
+    format!("{value:.0}")
+}
+
+/// The tightest usage-limit percentage a cached report can name, or `None`
+/// when the report is absent, failed, or names no readable window. Mirrors
+/// the popup's meter filter: a figure counts only when it is finite and not
+/// negative. Several windows collapse to their highest, because the binding
+/// limit is the one closest to its ceiling.
+#[must_use]
+pub(crate) fn cached_usage_percent(limits: Option<&Result<UsageReport, String>>) -> Option<f64> {
+    let Ok(report) = limits? else { return None };
+    report
+        .accounts
+        .iter()
+        .flat_map(|account| account.meters.iter())
+        .filter_map(|meter| meter.used_percent)
+        .filter(|percent| percent.is_finite() && *percent >= 0.0)
+        .reduce(f64::max)
 }
 
 /// Renders the projected segments as one line. This is the deterministic
@@ -395,6 +479,9 @@ pub(crate) fn footer_text(segments: &[FooterSegment]) -> String {
 mod tests {
     use harness_api::ModelRef;
     use harness_api::Usage;
+    use harness_api::UsageAccount;
+    use harness_api::UsageMeter;
+    use harness_api::UsageReport;
     use unicode_width::UnicodeWidthStr;
 
     use super::footer_segments;
@@ -407,7 +494,7 @@ mod tests {
     fn facts<'a>(
         agent: Option<&'a str>,
         model: Option<&'a ModelRef>,
-        _tokens: Option<&'a harness_api::Usage>,
+        tokens: Option<&'a Usage>,
         cost: Option<f64>,
     ) -> FooterFacts<'a> {
         FooterFacts {
@@ -420,6 +507,8 @@ mod tests {
             shells: 0,
             agents: 0,
             jobs_supported: true,
+            tokens,
+            usage_percent: None,
             cost,
             stale: false,
         }
@@ -492,8 +581,8 @@ mod tests {
             "state: {line}"
         );
         assert!(
-            !line.contains("in/"),
-            "tokens moved to /usage (C3-02): {line}"
+            line.contains("84k in/12k out"),
+            "lifetime tokens ride the footer again: {line}"
         );
         assert!(!line.contains("▶▶"), "no play glyph in footer: {line}");
         assert!(line.ends_with("$0.38"), "server-reported spend: {line}");
@@ -513,6 +602,66 @@ mod tests {
         assert!(
             !line.contains('%'),
             "no percentage without a verified limit: {line}"
+        );
+    }
+
+    #[test]
+    fn cached_usage_limit_shows_its_percentage_only() {
+        let mut input = facts(None, None, None, Some(0.38));
+        input.usage_percent = Some(80.0);
+        let line = footer_text(&footer_segments(&input, 120));
+        assert!(
+            line.contains("lim 80%"),
+            "a cached report's percentage rides the footer: {line}"
+        );
+        let bare = facts(None, None, None, Some(0.38));
+        assert!(
+            !footer_text(&footer_segments(&bare, 120)).contains('%'),
+            "no cached report means no percentage figure"
+        );
+    }
+
+    #[test]
+    fn the_cached_percent_takes_the_tightest_readable_window() {
+        let report = UsageReport {
+            accounts: vec![UsageAccount {
+                meters: vec![
+                    UsageMeter {
+                        kind: "rolling".to_owned(),
+                        used_percent: Some(42.0),
+                        ..UsageMeter::default()
+                    },
+                    UsageMeter {
+                        kind: "weekly".to_owned(),
+                        used_percent: Some(61.0),
+                        ..UsageMeter::default()
+                    },
+                    UsageMeter {
+                        kind: "budget".to_owned(),
+                        used_percent: None,
+                        ..UsageMeter::default()
+                    },
+                ],
+                ..UsageAccount::default()
+            }],
+            ..UsageReport::default()
+        };
+        let cached: Result<UsageReport, String> = Ok(report);
+        assert_eq!(
+            super::cached_usage_percent(Some(&cached)),
+            Some(61.0),
+            "the binding window is the highest readable percentage"
+        );
+        assert_eq!(
+            super::cached_usage_percent(None),
+            None,
+            "no cache, no figure"
+        );
+        let failed: Result<UsageReport, String> = Err("down".to_owned());
+        assert_eq!(
+            super::cached_usage_percent(Some(&failed)),
+            None,
+            "a failed report names no figure"
         );
     }
 
@@ -600,7 +749,7 @@ mod tests {
             !line.contains("local/"),
             "provider is dropped at 80: {line}"
         );
-        assert!(!line.contains("in/"), "tokens gone at 80: {line}");
+        assert!(line.contains("84k in/12k out"), "tokens ride at 80: {line}");
         assert!(line.ends_with("$0.38"), "spend survives at 80: {line}");
     }
 
@@ -627,6 +776,7 @@ mod tests {
                 .and_then(|segment| segment.action)
         };
         assert_eq!(action(SegmentRole::State), Some(FooterAction::Status));
+        assert_eq!(action(SegmentRole::Tokens), Some(FooterAction::Usage));
         assert_eq!(action(SegmentRole::Cost), Some(FooterAction::Usage));
     }
 

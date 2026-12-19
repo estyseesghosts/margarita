@@ -741,6 +741,12 @@ impl App {
             shells: running_shells,
             agents: running_agents,
             jobs_supported: self.jobs_supported(),
+            // Lifetime tokens ride with the server snapshot; None until the
+            // server reports them, never fabricated.
+            tokens: summary.map(|item| &item.tokens),
+            // Only once a report is cached from opening /usage; the footer
+            // never fetches one proactively.
+            usage_percent: crate::footer::cached_usage_percent(self.usage_limits_now()),
             cost: summary.and_then(|item| item.cost),
             stale: status != Some(ConnectionStatus::Ready),
         };
@@ -3679,18 +3685,43 @@ mod tests {
     }
 
     #[test]
-    fn footer_row_has_no_token_counts_or_play_glyphs() {
-        // What this checks, plainly: the footer row never paints token
-        // counts or a play glyph at any width. The counts segment and
-        // its jobs hit rect are covered against a live fake snapshot in
-        // app::tests::footer_counts_click_opens_jobs, where the Jobs
-        // capability is actually advertised.
+    fn footer_row_paints_reported_tokens_and_never_a_play_glyph() {
+        // What this checks, plainly: the footer row paints the lifetime
+        // token totals the server reports, at every width, and never paints
+        // a play glyph. Totals that were not reported paint nothing: absent,
+        // never fabricated. C3-02 dropped tokens from the footer and the
+        // user ruled them back, so this asserts the restored behaviour at
+        // render level; the jobs hit rect stays covered by
+        // app::tests::footer_counts_click_opens_jobs.
         let (mut app, _session) = composer_app("");
+        // The fake snapshot reports zero totals: no token segment anywhere.
         for (w, h) in [(40u16, 12u16), (80, 24), (120, 35)] {
             let mut terminal = Terminal::new(TestBackend::new(w, h)).expect("backend");
             terminal.draw(|f| app.render(f)).expect("draw");
             let row = screen_row(terminal.backend().buffer(), h - 1);
-            assert!(!row.contains("in/"), "no tokens at {w}: {row}");
+            assert!(
+                !row.contains("in/"),
+                "zero totals paint no tokens at {w}: {row}"
+            );
+            assert!(!row.contains("▶▶"), "no play glyph at {w}: {row}");
+        }
+        // With reported totals, the tokens ride the footer row at every width.
+        let (mut reported, reported_session) = composer_app("");
+        let mut summary = summary_for(&reported_session, "margarita-redo");
+        summary.tokens = harness_api::Usage {
+            input: 84_000.0,
+            output: 12_000.0,
+            ..harness_api::Usage::default()
+        };
+        reported.conversation.snapshot = Some(snapshot_with(summary));
+        for (w, h) in [(40u16, 12u16), (80, 24), (120, 35)] {
+            let mut terminal = Terminal::new(TestBackend::new(w, h)).expect("backend");
+            terminal.draw(|f| reported.render(f)).expect("draw");
+            let row = screen_row(terminal.backend().buffer(), h - 1);
+            assert!(
+                row.contains("84k in/12k out"),
+                "reported tokens ride the footer at {w}: {row}"
+            );
             assert!(!row.contains("▶▶"), "no play glyph at {w}: {row}");
         }
     }
