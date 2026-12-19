@@ -52,6 +52,20 @@ enum McpMode {
     List,
     Add(Box<Editor>),
     ConfirmRemove(String),
+    /// One server's resources and templates, read from the location.
+    Resources(ResourcesView),
+}
+
+/// What the resources view knows about one server.
+struct ResourcesView {
+    server: String,
+    state: ResourcesState,
+}
+
+enum ResourcesState {
+    Loading,
+    Loaded(harness_api::McpResourceCatalog),
+    Failed(String),
 }
 
 impl Mcp {
@@ -84,7 +98,7 @@ impl Mcp {
             McpMode::List => {
                 screen.close_overlay();
             }
-            McpMode::Add(_) | McpMode::ConfirmRemove(_) => {
+            McpMode::Add(_) | McpMode::ConfirmRemove(_) | McpMode::Resources(_) => {
                 self.mode = McpMode::List;
                 self.feedback = None;
             }
@@ -271,9 +285,51 @@ pub(crate) fn inventory_lines(
     }
 }
 
+/// Rows for one server's resources and templates.
+///
+/// The runtime read is location-wide, so entries owned by another server are
+/// left out: this view is about the selected one. An empty catalog for it is a
+/// real answer, distinct from a failed read.
+fn resources_lines(server: &str, state: &ResourcesState) -> Vec<Line<'static>> {
+    match state {
+        ResourcesState::Loading => vec![Line::from(format!("Reading resources for {server}…"))],
+        ResourcesState::Failed(reason) => {
+            vec![Line::from(format!(
+                "Resources could not be read · {reason}"
+            ))]
+        }
+        ResourcesState::Loaded(catalog) => {
+            let mut lines: Vec<Line<'static>> = catalog
+                .resources
+                .iter()
+                .filter(|resource| resource.server == server)
+                .map(|resource| Line::from(format!("{} ({})", resource.name, resource.uri)))
+                .collect();
+            lines.extend(
+                catalog
+                    .templates
+                    .iter()
+                    .filter(|template| template.server == server)
+                    .map(|template| {
+                        Line::from(format!(
+                            "{} (template {})",
+                            template.name, template.uri_template
+                        ))
+                    }),
+            );
+            if lines.is_empty() {
+                lines.push(Line::from(format!(
+                    "No resources are reported for {server}."
+                )));
+            }
+            lines
+        }
+    }
+}
+
 impl App {
-    /// MCP overlay content: the inventory, the add line, or a removal
-    /// confirmation.
+    /// MCP overlay content: the inventory, the add line, a removal
+    /// confirmation, or one server's resources.
     pub(super) fn mcp_overlay_lines(&self, width: u16) -> LinesContent {
         let snapshot = self.conversation.snapshot.as_deref();
         let session = self.conversation.session.as_ref();
@@ -309,6 +365,7 @@ impl App {
                 hints.push("a to add".to_owned());
                 if listed {
                     hints.push("d to remove".to_owned());
+                    hints.push("r to read resources".to_owned());
                 }
                 hints.push("esc to close".to_owned());
                 LinesContent {
@@ -340,6 +397,13 @@ impl App {
                     scroll: 0,
                 }
             }
+            McpMode::Resources(view) => LinesContent {
+                title: "MCP resources".to_owned(),
+                subtitle: Some(view.server.clone()),
+                hints: vec!["esc to go back".to_owned()],
+                lines: resources_lines(&view.server, &view.state),
+                scroll: 0,
+            },
             McpMode::ConfirmRemove(name) => LinesContent {
                 title: "Remove MCP server".to_owned(),
                 subtitle: None,
@@ -536,9 +600,39 @@ impl App {
                         self.mcp.pending = true;
                         effects.mcp_mutation(handle, location, action, session);
                     }
+                    KeyCode::Char('r') => {
+                        let Some(server) = servers.get(self.mcp.selection) else {
+                            return Ok(());
+                        };
+                        let name = server.name.clone();
+                        if let Some(reason) =
+                            capability_reason(&snapshot, harness_api::Feature::McpResources)
+                        {
+                            self.mcp.set_feedback(format!("Unavailable · {reason}"));
+                            return Ok(());
+                        }
+                        let Some(handle) = service
+                            .coordinator()
+                            .servers()
+                            .handle(session.server())
+                            .cloned()
+                        else {
+                            self.mcp
+                                .set_feedback("The harness is not attached".to_owned());
+                            return Ok(());
+                        };
+                        self.mcp.feedback = None;
+                        self.mcp.pending = true;
+                        self.mcp.mode = McpMode::Resources(ResourcesView {
+                            server: name.clone(),
+                            state: ResourcesState::Loading,
+                        });
+                        effects.mcp_resources(handle, location.clone(), name, session.clone());
+                    }
                     _ => {}
                 }
             }
+            McpMode::Resources(view) => self.mcp.mode = McpMode::Resources(view),
         }
         Ok(())
     }
@@ -577,6 +671,30 @@ impl App {
                 self.mcp.feedback = Some(format!("{} failed · {reason}", action.describe()));
             }
         }
+    }
+
+    /// Settles one resources read in the view that asked for it. A reply for
+    /// another server is dropped, never shown as this one's.
+    pub(super) fn complete_mcp_resources(
+        &mut self,
+        session: &SessionKey,
+        server: &str,
+        result: Result<harness_api::McpResourceCatalog, String>,
+    ) {
+        if self.conversation.session.as_ref() != Some(session) {
+            return;
+        }
+        self.mcp.pending = false;
+        let McpMode::Resources(view) = &mut self.mcp.mode else {
+            return;
+        };
+        if view.server != server {
+            return;
+        }
+        view.state = match result {
+            Ok(catalog) => ResourcesState::Loaded(catalog),
+            Err(reason) => ResourcesState::Failed(reason),
+        };
     }
 }
 
@@ -1030,5 +1148,101 @@ mod tests {
             "an MCP command must not prepare a second connection"
         );
         fake.shutdown();
+    }
+}
+
+#[cfg(test)]
+mod resources_tests {
+    use super::resources_lines;
+    use super::ResourcesState;
+    use harness_api::McpResource;
+    use harness_api::McpResourceCatalog;
+    use harness_api::McpResourceTemplate;
+
+    fn text(line: &ratatui::text::Line<'_>) -> String {
+        line.spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect::<Vec<_>>()
+            .join("")
+    }
+
+    #[test]
+    fn one_servers_resources_and_templates_are_listed_and_others_are_not() {
+        let catalog = McpResourceCatalog {
+            resources: vec![
+                McpResource {
+                    server: "files".to_owned(),
+                    name: "notes".to_owned(),
+                    uri: "file:///notes".to_owned(),
+                },
+                McpResource {
+                    server: "other".to_owned(),
+                    name: "hidden".to_owned(),
+                    uri: "file:///x".to_owned(),
+                },
+            ],
+            templates: vec![McpResourceTemplate {
+                server: "files".to_owned(),
+                name: "doc".to_owned(),
+                uri_template: "file:///{name}".to_owned(),
+            }],
+        };
+        let rows: Vec<String> = resources_lines("files", &ResourcesState::Loaded(catalog))
+            .iter()
+            .map(text)
+            .collect();
+        assert!(
+            rows.iter()
+                .any(|row| row.contains("notes") && row.contains("file:///notes")),
+            "{rows:?}"
+        );
+        assert!(
+            rows.iter().any(|row| row.contains("doc")
+                && row.contains("template")
+                && row.contains("file:///{name}")),
+            "{rows:?}"
+        );
+        assert!(!rows.iter().any(|row| row.contains("hidden")), "{rows:?}");
+    }
+
+    #[test]
+    fn an_empty_catalog_is_named_not_shown_as_a_failure() {
+        let rows = resources_lines(
+            "files",
+            &ResourcesState::Loaded(McpResourceCatalog::default()),
+        );
+        assert_eq!(text(&rows[0]), "No resources are reported for files.");
+    }
+
+    #[test]
+    fn loading_and_failure_are_distinct() {
+        let loading = resources_lines("files", &ResourcesState::Loading);
+        assert!(text(&loading[0]).contains("Reading"));
+        let failed = resources_lines("files", &ResourcesState::Failed("offline".to_owned()));
+        assert!(text(&failed[0]).contains("could not be read"));
+        assert!(text(&failed[0]).contains("offline"));
+    }
+
+    #[test]
+    fn esc_from_the_resources_view_returns_to_the_server_list() {
+        use crate::app::screen::Route;
+        use crate::app::screen::Screen;
+
+        let mut screen = Screen::new(false);
+        screen.route = Route::Conversation;
+        screen.base_for_overlay();
+        screen.route = Route::Mcp;
+        let mut mcp = super::Mcp::new();
+        mcp.mode = super::McpMode::Resources(super::ResourcesView {
+            server: "files".to_owned(),
+            state: super::ResourcesState::Loading,
+        });
+        assert!(mcp.escape(&mut screen));
+        assert!(
+            matches!(screen.route, Route::Mcp),
+            "the list keeps the overlay"
+        );
+        assert!(matches!(mcp.mode, super::McpMode::List));
     }
 }

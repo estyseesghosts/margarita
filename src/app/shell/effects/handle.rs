@@ -1203,6 +1203,28 @@ impl Effects {
         })
     }
 
+    /// Reads one location's MCP resources and reports them for the server
+    /// whose view asked.
+    pub(in crate::app::shell) fn mcp_resources(
+        &mut self,
+        handle: runtime::ServerHandle,
+        directory: String,
+        server: String,
+        session: SessionKey,
+    ) -> tokio::task::AbortHandle {
+        self.spawn(async move {
+            let result = match handle.mcp_resources(directory).await {
+                Ok(result) => result,
+                Err(error) => Err(error.to_string()),
+            };
+            Completion::McpResources {
+                session,
+                server,
+                result,
+            }
+        })
+    }
+
     /// Reads one bounded skill file and reports it with the view identity
     /// that requested it.
     #[expect(
@@ -1236,6 +1258,36 @@ impl Effects {
                     path,
                 },
                 result,
+            }
+        })
+    }
+
+    /// Sends one skill configuration write through the attached supervisor
+    /// and reports it for the overlay that dispatched it.
+    pub(in crate::app::shell) fn skill_config(
+        &mut self,
+        handle: runtime::ServerHandle,
+        directory: String,
+        action: crate::app::shell::skills::SkillConfigAction,
+        session: SessionKey,
+    ) -> tokio::task::AbortHandle {
+        self.spawn(async move {
+            let outcome = match &action {
+                crate::app::shell::skills::SkillConfigAction::Enable {
+                    selector, enabled, ..
+                } => {
+                    handle
+                        .set_skill_enabled(directory, selector.clone(), *enabled)
+                        .await
+                }
+                crate::app::shell::skills::SkillConfigAction::ExtraRoots { roots, .. } => {
+                    handle.set_skill_extra_roots(directory, roots.clone()).await
+                }
+            };
+            Completion::SkillConfigured {
+                session,
+                action,
+                outcome,
             }
         })
     }

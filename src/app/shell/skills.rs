@@ -39,16 +39,77 @@ pub(crate) struct Skills {
     mode: SkillsMode,
     pending: bool,
     feedback: Option<String>,
+    /// Extra roots this frontend has set for the location. The runtime has no
+    /// read for them, so this is everything the overlay can honestly show.
+    extra_roots: Vec<String>,
 }
 
 enum SkillsMode {
     List,
     File(SkillFile),
     Path {
-        file: SkillFile,
+        purpose: PathPurpose,
         editor: Box<Editor>,
     },
     Activate(SkillFile),
+}
+
+/// What the shared path editor is entering.
+#[derive(Clone, Debug)]
+enum PathPurpose {
+    /// A file under the selected skill.
+    File(SkillFile),
+    /// One extra root searched for skills.
+    Root,
+}
+
+/// One skill configuration write, through the neutral catalog contract.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum SkillConfigAction {
+    /// Enable or disable one published skill.
+    Enable {
+        /// Display name for the completion.
+        name: String,
+        /// The one skill the write selects.
+        selector: harness_api::SkillSelector,
+        /// The requested state; the server can override it.
+        enabled: bool,
+    },
+    /// Replace the extra roots with an authoritative list.
+    ExtraRoots {
+        /// The root just added.
+        root: String,
+        /// The whole list, which the server treats as authoritative.
+        roots: Vec<String>,
+    },
+}
+
+impl SkillConfigAction {
+    /// What the completion reports, in the present tense.
+    pub(crate) fn describe(&self) -> String {
+        match self {
+            Self::Enable { name, enabled, .. } => {
+                format!("{} {name}", if *enabled { "Enable" } else { "Disable" })
+            }
+            Self::ExtraRoots { root, .. } => format!("Add skill root {root}"),
+        }
+    }
+}
+
+/// The one line under the list naming the extra roots this frontend set.
+/// Empty when there are none: the runtime reports no roots to invent.
+fn extra_roots_line(roots: &[String]) -> Option<String> {
+    (!roots.is_empty()).then(|| format!("Extra roots · {}", roots.join(", ")))
+}
+
+/// The selector for one published skill: its name, or its server path when
+/// the name is empty.
+fn skill_selector(skill: &SkillSummary) -> harness_api::SkillSelector {
+    if skill.name.is_empty() {
+        harness_api::SkillSelector::Path(skill.id.clone())
+    } else {
+        harness_api::SkillSelector::Name(skill.name.clone())
+    }
 }
 
 /// One skill file being read or shown.
@@ -77,12 +138,17 @@ impl Skills {
             mode: SkillsMode::List,
             pending: false,
             feedback: None,
+            extra_roots: Vec::new(),
         }
     }
 
-    /// Forgets the selection and any half-finished step.
+    /// Forgets the selection and any half-finished step. The extra roots this
+    /// frontend set stay: the server keeps them and nothing here can re-read
+    /// them.
     pub(crate) fn reset(&mut self) {
+        let extra_roots = std::mem::take(&mut self.extra_roots);
         *self = Self::new();
+        self.extra_roots = extra_roots;
     }
 
     fn select(&mut self, index: usize, count: usize) {
@@ -95,7 +161,10 @@ impl Skills {
         match std::mem::replace(&mut self.mode, SkillsMode::List) {
             SkillsMode::List => screen.close_overlay(),
             SkillsMode::File(_) => self.mode = SkillsMode::List,
-            SkillsMode::Path { file, .. } => self.mode = SkillsMode::File(file),
+            SkillsMode::Path { purpose, .. } => match purpose {
+                PathPurpose::File(file) => self.mode = SkillsMode::File(file),
+                PathPurpose::Root => self.mode = SkillsMode::List,
+            },
             SkillsMode::Activate(file) => self.mode = SkillsMode::File(file),
         }
         true
@@ -211,6 +280,9 @@ impl App {
         match &self.skills.mode {
             SkillsMode::List => {
                 let mut lines = catalog_lines(unavailable, catalog, self.skills.selection);
+                if let Some(line) = extra_roots_line(&self.skills.extra_roots) {
+                    lines.push(Line::from(line));
+                }
                 if let Some(feedback) = &self.skills.feedback {
                     lines.push(Line::from(feedback.clone()));
                 }
@@ -221,6 +293,8 @@ impl App {
                 if listed {
                     hints.push("↑/↓ to select".to_owned());
                     hints.push("enter to view files".to_owned());
+                    hints.push("e to enable/disable".to_owned());
+                    hints.push("r to add root".to_owned());
                 }
                 hints.push("esc to close".to_owned());
                 LinesContent {
@@ -249,18 +323,30 @@ impl App {
                     scroll: file.scroll,
                 }
             }
-            SkillsMode::Path { editor, .. } => {
+            SkillsMode::Path { purpose, editor } => {
                 let body_width = usize::from(width.max(1)).saturating_sub(4).max(1);
                 let layout = composer_lines(editor.text(), editor.cursor(), body_width);
-                let mut lines = vec![Line::from("Path relative to the skill root.")];
+                let (title, prompt, hint) = match purpose {
+                    PathPurpose::File(_) => (
+                        "Read skill file",
+                        "Path relative to the skill root.",
+                        "enter to read",
+                    ),
+                    PathPurpose::Root => (
+                        "Add skill root",
+                        "Directory searched for skills, in the server's path syntax.",
+                        "enter to add root",
+                    ),
+                };
+                let mut lines = vec![Line::from(prompt)];
                 lines.extend(layout.lines.into_iter().map(Line::from));
                 if let Some(feedback) = &self.skills.feedback {
                     lines.push(Line::from(feedback.clone()));
                 }
                 LinesContent {
-                    title: "Read skill file".to_owned(),
+                    title: title.to_owned(),
                     subtitle: None,
-                    hints: vec!["enter to read".to_owned(), "esc to go back".to_owned()],
+                    hints: vec![hint.to_owned(), "esc to go back".to_owned()],
                     lines,
                     scroll: 0,
                 }
@@ -349,6 +435,56 @@ impl App {
                         self.skills.mode = SkillsMode::File(file);
                         dispatch_skill_read(service, effects, &session, &location, &read)?;
                     }
+                    KeyCode::Char('e') => {
+                        let Some(skill) = skills.get(self.skills.selection) else {
+                            return Ok(());
+                        };
+                        if let Some(reason) =
+                            capability_reason(&snapshot, harness_api::Feature::SkillConfigWrite)
+                        {
+                            self.skills.feedback = Some(format!("Unavailable · {reason}"));
+                            return Ok(());
+                        }
+                        let Some(enabled) = skill.enabled else {
+                            self.skills.feedback =
+                                Some(format!("{} reports no enabled state to toggle", skill.name));
+                            return Ok(());
+                        };
+                        let Some(handle) = service
+                            .coordinator()
+                            .servers()
+                            .handle(session.server())
+                            .cloned()
+                        else {
+                            self.skills.feedback = Some("The harness is not attached".to_owned());
+                            return Ok(());
+                        };
+                        self.skills.feedback = None;
+                        self.skills.pending = true;
+                        effects.skill_config(
+                            handle,
+                            location.clone(),
+                            SkillConfigAction::Enable {
+                                name: skill.name.clone(),
+                                selector: skill_selector(skill),
+                                enabled: !enabled,
+                            },
+                            session.clone(),
+                        );
+                    }
+                    KeyCode::Char('r') => {
+                        if let Some(reason) =
+                            capability_reason(&snapshot, harness_api::Feature::SkillExtraRoots)
+                        {
+                            self.skills.feedback = Some(format!("Unavailable · {reason}"));
+                        } else {
+                            self.skills.feedback = None;
+                            self.skills.mode = SkillsMode::Path {
+                                purpose: PathPurpose::Root,
+                                editor: Box::new(Editor::new()),
+                            };
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -371,7 +507,7 @@ impl App {
                 }
                 KeyCode::Char('f') => {
                     self.skills.mode = SkillsMode::Path {
-                        file,
+                        purpose: PathPurpose::File(file),
                         editor: Box::new(Editor::new()),
                     };
                 }
@@ -388,48 +524,84 @@ impl App {
                 }
                 _ => self.skills.mode = SkillsMode::File(file),
             },
-            SkillsMode::Path { file, mut editor } => match key.code {
+            SkillsMode::Path {
+                purpose,
+                mut editor,
+            } => match key.code {
                 KeyCode::Enter => {
                     let path = editor.text().trim().to_owned();
                     if path.is_empty() {
-                        self.skills.mode = SkillsMode::Path { file, editor };
+                        self.skills.mode = SkillsMode::Path { purpose, editor };
                         return Ok(());
                     }
-                    let read = SkillRead {
-                        skill_id: file.skill_id.clone(),
-                        name: file.name.clone(),
-                        path: path.clone(),
-                    };
-                    let mut next = file;
-                    next.path = path;
-                    next.state = FileState::Loading;
-                    next.scroll = 0;
-                    self.skills.mode = SkillsMode::File(next);
-                    dispatch_skill_read(service, effects, &session, &location, &read)?;
+                    match purpose {
+                        PathPurpose::File(file) => {
+                            let read = SkillRead {
+                                skill_id: file.skill_id.clone(),
+                                name: file.name.clone(),
+                                path: path.clone(),
+                            };
+                            let mut next = file;
+                            next.path = path;
+                            next.state = FileState::Loading;
+                            next.scroll = 0;
+                            self.skills.mode = SkillsMode::File(next);
+                            dispatch_skill_read(service, effects, &session, &location, &read)?;
+                        }
+                        PathPurpose::Root => {
+                            let mut roots = self.skills.extra_roots.clone();
+                            if !roots.iter().any(|root| root == &path) {
+                                roots.push(path.clone());
+                            }
+                            let Some(handle) = service
+                                .coordinator()
+                                .servers()
+                                .handle(session.server())
+                                .cloned()
+                            else {
+                                self.skills.feedback =
+                                    Some("The harness is not attached".to_owned());
+                                self.skills.mode = SkillsMode::Path {
+                                    purpose: PathPurpose::Root,
+                                    editor,
+                                };
+                                return Ok(());
+                            };
+                            self.skills.feedback = None;
+                            self.skills.pending = true;
+                            self.skills.mode = SkillsMode::List;
+                            effects.skill_config(
+                                handle,
+                                location.clone(),
+                                SkillConfigAction::ExtraRoots { root: path, roots },
+                                session.clone(),
+                            );
+                        }
+                    }
                 }
                 KeyCode::Backspace => {
                     editor.backspace();
-                    self.skills.mode = SkillsMode::Path { file, editor };
+                    self.skills.mode = SkillsMode::Path { purpose, editor };
                 }
                 KeyCode::Delete => {
                     editor.delete();
-                    self.skills.mode = SkillsMode::Path { file, editor };
+                    self.skills.mode = SkillsMode::Path { purpose, editor };
                 }
                 KeyCode::Left => {
                     editor.move_left();
-                    self.skills.mode = SkillsMode::Path { file, editor };
+                    self.skills.mode = SkillsMode::Path { purpose, editor };
                 }
                 KeyCode::Right => {
                     editor.move_right();
-                    self.skills.mode = SkillsMode::Path { file, editor };
+                    self.skills.mode = SkillsMode::Path { purpose, editor };
                 }
                 KeyCode::Home => {
                     editor.home();
-                    self.skills.mode = SkillsMode::Path { file, editor };
+                    self.skills.mode = SkillsMode::Path { purpose, editor };
                 }
                 KeyCode::End => {
                     editor.end();
-                    self.skills.mode = SkillsMode::Path { file, editor };
+                    self.skills.mode = SkillsMode::Path { purpose, editor };
                 }
                 KeyCode::Char(ch)
                     if !ch.is_control()
@@ -438,9 +610,9 @@ impl App {
                             .intersects(KeyModifiers::ALT | KeyModifiers::CONTROL) =>
                 {
                     editor.insert(ch.encode_utf8(&mut [0; 4]));
-                    self.skills.mode = SkillsMode::Path { file, editor };
+                    self.skills.mode = SkillsMode::Path { purpose, editor };
                 }
-                _ => self.skills.mode = SkillsMode::Path { file, editor },
+                _ => self.skills.mode = SkillsMode::Path { purpose, editor },
             },
             SkillsMode::Activate(file) => {
                 let resume = match key.code {
@@ -566,6 +738,59 @@ impl App {
             Err(reason) => FileState::Failed(reason),
         };
         file.scroll = 0;
+    }
+
+    /// Settles one skill configuration write. An applied write updates the
+    /// local extra-root line and clears the feedback; every refusal keeps its
+    /// own reason, and an unknown outcome says it may have taken effect.
+    pub(super) fn complete_skill_config(
+        &mut self,
+        session: &identity::SessionKey,
+        action: &SkillConfigAction,
+        outcome: Result<runtime::SkillWriteOutcome, runtime::RuntimeError>,
+    ) {
+        if self.conversation.session.as_ref() != Some(session) {
+            return;
+        }
+        self.skills.pending = false;
+        let described = action.describe();
+        let settled: Result<String, String> = match outcome {
+            Ok(runtime::SkillWriteOutcome::Applied { config }) => {
+                let message = match action {
+                    SkillConfigAction::Enable { enabled, .. } => {
+                        let effective = config
+                            .as_ref()
+                            .map_or(*enabled, |config| config.effective_enabled);
+                        format!(
+                            "{described} · {}",
+                            if effective { "enabled" } else { "disabled" }
+                        )
+                    }
+                    SkillConfigAction::ExtraRoots { roots, .. } => {
+                        self.skills.extra_roots = roots.clone();
+                        described
+                    }
+                };
+                Ok(message)
+            }
+            Ok(
+                runtime::SkillWriteOutcome::Rejected { reason }
+                | runtime::SkillWriteOutcome::NotAdmitted { reason }
+                | runtime::SkillWriteOutcome::LocalOverload { reason },
+            ) => Err(format!("{described} failed · {reason}")),
+            Ok(runtime::SkillWriteOutcome::Unknown { reason }) => {
+                Err(format!("{described} may have taken effect · {reason}"))
+            }
+            Ok(_) => Err(format!("{described} did not settle")),
+            Err(error) => Err(format!("{described} failed · {error}")),
+        };
+        match settled {
+            Ok(message) => {
+                self.skills.feedback = None;
+                self.notice = Notice::info(message);
+            }
+            Err(message) => self.skills.feedback = Some(message),
+        }
     }
 
     /// Settles one skill activation and returns the overlay to its list.
@@ -893,5 +1118,77 @@ two
         );
         drop(locked);
         fake.shutdown();
+    }
+}
+
+#[cfg(test)]
+mod adopt_tests {
+    use super::extra_roots_line;
+    use super::skill_selector;
+    use super::PathPurpose;
+    use super::Skills;
+    use super::SkillsMode;
+    use crate::app::screen::Route;
+    use crate::app::screen::Screen;
+    use harness_api::SkillSelector;
+    use harness_api::SkillSummary;
+
+    fn skill(name: &str, id: &str) -> SkillSummary {
+        SkillSummary {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            description: None,
+            autoinvoke: false,
+            enabled: Some(true),
+            scope: None,
+            extra: std::collections::BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn the_extra_roots_line_is_one_line_and_absent_when_empty() {
+        assert_eq!(extra_roots_line(&[]), None);
+        assert_eq!(
+            extra_roots_line(&["/a/skills".to_owned(), "/b/skills".to_owned()]),
+            Some("Extra roots · /a/skills, /b/skills".to_owned())
+        );
+    }
+
+    #[test]
+    fn a_reset_keeps_the_configured_roots() {
+        let mut skills = Skills::new();
+        skills.extra_roots = vec!["/a/skills".to_owned()];
+        skills.reset();
+        assert_eq!(skills.extra_roots, ["/a/skills"]);
+    }
+
+    #[test]
+    fn the_selector_uses_the_name_and_falls_back_to_the_path() {
+        assert_eq!(
+            skill_selector(&skill("review", "/fake/SKILL.md")),
+            SkillSelector::Name("review".to_owned())
+        );
+        assert_eq!(
+            skill_selector(&skill("", "/fake/SKILL.md")),
+            SkillSelector::Path("/fake/SKILL.md".to_owned())
+        );
+    }
+
+    #[test]
+    fn the_root_editor_escapes_to_the_list_and_then_to_the_base() {
+        let mut screen = Screen::new(false);
+        screen.route = Route::Conversation;
+        screen.base_for_overlay();
+        screen.route = Route::Skills;
+        let mut skills = Skills::new();
+        skills.mode = SkillsMode::Path {
+            purpose: PathPurpose::Root,
+            editor: Box::new(crate::editor::Editor::new()),
+        };
+        assert!(skills.escape(&mut screen));
+        assert!(matches!(skills.mode, SkillsMode::List));
+        assert!(matches!(screen.route, Route::Skills));
+        assert!(skills.escape(&mut screen));
+        assert!(matches!(screen.route, Route::Conversation));
     }
 }

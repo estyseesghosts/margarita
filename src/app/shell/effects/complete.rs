@@ -51,8 +51,10 @@ impl Family {
             | Completion::SessionAction { .. }
             | Completion::Notice { .. } => Self::Command,
             Completion::McpMutation { .. }
+            | Completion::McpResources { .. }
             | Completion::SkillFile { .. }
-            | Completion::SkillActivated { .. } => Self::Manage,
+            | Completion::SkillActivated { .. }
+            | Completion::SkillConfigured { .. } => Self::Manage,
         }
     }
 }
@@ -81,6 +83,11 @@ impl App {
                 action,
                 result,
             } => self.complete_mcp_mutation(&session, &action, result),
+            Completion::McpResources {
+                session,
+                server,
+                result,
+            } => self.complete_mcp_resources(&session, &server, result),
             Completion::SkillFile {
                 session,
                 read,
@@ -91,6 +98,11 @@ impl App {
                 name,
                 result,
             } => self.complete_skill_activation(&session, &name, result),
+            Completion::SkillConfigured {
+                session,
+                action,
+                outcome,
+            } => self.complete_skill_config(&session, &action, outcome),
             _ => {}
         }
     }

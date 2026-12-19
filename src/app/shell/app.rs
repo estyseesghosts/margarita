@@ -157,6 +157,12 @@ pub(super) enum Completion {
         action: mcp::McpAction,
         result: Result<(), String>,
     },
+    /// A location's MCP resources finished reading for one server's view.
+    McpResources {
+        session: SessionKey,
+        server: String,
+        result: Result<harness_api::McpResourceCatalog, String>,
+    },
     /// A bounded skill file read finished.
     SkillFile {
         session: SessionKey,
@@ -168,6 +174,12 @@ pub(super) enum Completion {
         session: SessionKey,
         name: String,
         result: Result<(), String>,
+    },
+    /// A skill configuration write finished.
+    SkillConfigured {
+        session: SessionKey,
+        action: skills::SkillConfigAction,
+        outcome: Result<runtime::SkillWriteOutcome, runtime::RuntimeError>,
     },
     /// Server files for an `@reference` query. The session names the
     /// request's owner: results resolved against another session's
