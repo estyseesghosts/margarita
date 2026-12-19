@@ -14,7 +14,7 @@ cargo run --locked -- --resume <session-id>
 ```
 
 Margarita does not build standalone from a clean clone yet. The OpenClient
-pin in `Cargo.toml` is current: `413e6eaa` is OpenClient `main` with the
+pin in `Cargo.toml` is current: `91a68c4853710edaa2f5036bc325006171b5a519` is OpenClient `main` with the
 Amaretto backend and every API this crate uses. The blocker is the wiring.
 A `[patch]` table redirects every pinned OpenClient crate to the local
 checkout at `/home/terezi/workdir/opencode-stuff/openclient`, and

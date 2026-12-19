@@ -1,6 +1,6 @@
 # OpenClient dependency during local development
 
-The OpenClient pin in `Cargo.toml` names `413e6eaa`, OpenClient
+The OpenClient pin in `Cargo.toml` names `91a68c4853710edaa2f5036bc325006171b5a519`, OpenClient
 `main` with permission policies carried through sessions. That revision
 contains the Amaretto backend, `fake-amaretto`, `fake-codex`, and every
 API Margarita uses. The earlier pins were `4c6b8701` (the per-session
