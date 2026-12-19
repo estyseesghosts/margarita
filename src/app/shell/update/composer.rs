@@ -673,12 +673,22 @@ pub(in crate::app::shell) async fn composer_key(
             if !ch.is_control()
                 && !modifiers.intersects(KeyModifiers::ALT | KeyModifiers::CONTROL) =>
         {
+            // Enhanced terminals report Shift+letter as the lowercase
+            // character plus SHIFT; legacy terminals send the uppercase
+            // character already. Uppercasing only lowercase characters
+            // under Shift keeps both paths, Caps Lock and Shift+punctuation
+            // unchanged.
+            let inserted = if modifiers.contains(KeyModifiers::SHIFT) {
+                ch.to_uppercase().collect::<String>()
+            } else {
+                ch.to_string()
+            };
             conversation.transcript.clear_focus();
             composer.edit(
                 conversation.session.as_ref(),
                 service,
                 persistence,
-                |editor| editor.insert(ch.encode_utf8(&mut [0; 4])),
+                |editor| editor.insert(&inserted),
             );
         }
         _ => {}

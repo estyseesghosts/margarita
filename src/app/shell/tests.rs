@@ -4402,6 +4402,104 @@ async fn readline_keys_edit_and_move_by_word() {
 }
 
 #[tokio::test]
+async fn shift_letter_types_uppercase_without_disturbing_other_shift_keys() {
+    let fake = FakeServer::start(FakeConfig::long(1))
+        .await
+        .expect("fake OpenCode");
+    let (_state, mut service, session) = connect_fake(&fake);
+    let server = session.server();
+    service
+        .ready_snapshot(server)
+        .await
+        .expect("fake server ready");
+    let mut app = App::new(None, None);
+    app.open(&mut service, session.clone())
+        .await
+        .expect("open fixture conversation");
+    let location = LocationKey::try_new("/srv/long").expect("fixture directory");
+    let mut effects = Effects::new();
+    let press = |code: KeyCode, modifiers: KeyModifiers| KeyEvent::new(code, modifiers);
+    let text = |app: &App| {
+        app.composer
+            .drafts
+            .get(&session)
+            .expect("draft")
+            .editor
+            .text()
+            .to_owned()
+    };
+    // An enhanced terminal reports Shift+a as lowercase 'a' plus SHIFT.
+    app.key(
+        &mut service,
+        &mut effects,
+        server,
+        &location,
+        press(KeyCode::Char('a'), KeyModifiers::SHIFT),
+    )
+    .await
+    .expect("shift+a");
+    assert_eq!(text(&app), "A", "Shift+letter inserts the uppercase character");
+    // Caps Lock already delivers the uppercase character.
+    app.key(
+        &mut service,
+        &mut effects,
+        server,
+        &location,
+        press(KeyCode::Char('B'), KeyModifiers::NONE),
+    )
+    .await
+    .expect("caps lock b");
+    assert_eq!(text(&app), "AB", "Caps Lock is unchanged");
+    // Shift+punctuation is already the shifted character.
+    app.key(
+        &mut service,
+        &mut effects,
+        server,
+        &location,
+        press(KeyCode::Char('!'), KeyModifiers::SHIFT),
+    )
+    .await
+    .expect("shift+1");
+    assert_eq!(text(&app), "AB!", "Shift+punctuation is unchanged");
+    // Ctrl+A still moves the caret home instead of typing.
+    app.key(
+        &mut service,
+        &mut effects,
+        server,
+        &location,
+        press(KeyCode::Char('a'), KeyModifiers::CONTROL),
+    )
+    .await
+    .expect("ctrl+a");
+    app.key(
+        &mut service,
+        &mut effects,
+        server,
+        &location,
+        press(KeyCode::Char('z'), KeyModifiers::SHIFT),
+    )
+    .await
+    .expect("shift+z");
+    assert_eq!(text(&app), "ZAB!", "Ctrl+A moved the caret, then Shift+Z typed");
+    // Shift+Enter still inserts a newline instead of a capital 'N'.
+    app.key(
+        &mut service,
+        &mut effects,
+        server,
+        &location,
+        press(KeyCode::Enter, KeyModifiers::SHIFT),
+    )
+    .await
+    .expect("shift+enter");
+    assert_eq!(
+        text(&app),
+        "Z\nAB!",
+        "Shift+Enter still inserts a newline at the caret"
+    );
+    service.shutdown().await.expect("shut down fixture client");
+}
+
+#[tokio::test]
 async fn space_is_never_swallowed_by_a_focused_group() {
     let fake = FakeServer::start(FakeConfig::long(1))
         .await
