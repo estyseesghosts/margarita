@@ -11,6 +11,10 @@ Margarita is a terminal frontend for the OpenCode, Codex and Amaretto harnesses
 through OpenClient. It makes them feel more like Claude or Codex: one terminal,
 one transcript, one set of keys. It connects to services you already run and
 leaves them alone. It is its own Cargo workspace and never depends on Sandcat.
+A clean clone does not build standalone yet: `Cargo.toml` still patches
+OpenClient to a local checkout and names absolute paths for several
+OpenClient and Amaretto crates, so the checkout geometry described in
+[BUILD.md](BUILD.md) is required.
 
 ## What it does
 

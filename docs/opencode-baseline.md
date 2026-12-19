@@ -10,7 +10,7 @@ The plan’s two reference IDs resolve to **commits** in the local checkouts.
 Tracked files under `margarita/` matched Sandcat HEAD at baseline. The supplied
 completion plan was untracked. Other projects contained pre-existing changes.
 
-The active [OpenCode contract](../../core/fixtures/opencode-v2/PIN.json) pins
+The active [OpenCode contract pin](../../openclient/fixtures/opencode-v2/PIN.json) pins
 `@opencode/protocol` 2.4.3 at `4e517ca4987fd57daffef1b47dd16c31c165b114`.
 The OpenAPI document’s `info.version` is independent of the package version.
 

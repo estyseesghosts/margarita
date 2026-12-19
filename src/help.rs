@@ -6,7 +6,8 @@ use client_core::LocalCommand;
 use harness_api::CommandInfo;
 
 /// Static key-binding rows (`label`, `description`), listing every
-/// binding from `src/app/input.rs` including the B9/B11/B13/B14 keys.
+/// binding from `src/app/shell/input.rs` and the per-domain leaves under
+/// `src/app/shell/update/`, including the B9/B11/B13/B14 keys.
 const KEY_ROWS: &[(&str, &str)] = &[
     ("Enter", "Send or queue the prompt"),
     ("Alt+Enter / Ctrl+Enter / F6", "Send into the running turn"),
@@ -54,6 +55,7 @@ const KEY_ROWS: &[(&str, &str)] = &[
     ("F4 or /requests", "Review a pending permission or question"),
     ("F9", "Open or close changes for the latest turn"),
     ("F12", "Review jobs and shell output"),
+    ("X in the job list", "Kill the shell or stop the subagent"),
     (
         "Shift+F12 or Ctrl+B",
         "Background tools in the current session",
@@ -200,8 +202,9 @@ mod tests {
 
     #[test]
     fn no_help_row_advertises_the_unbound_f5_key() {
-        // G4: no `KeyCode::F(5)` arm exists in src/app/input.rs, so an F5
-        // row advertised a key that does nothing.
+        // G4: no `KeyCode::F(5)` arm exists in the shell input router
+        // (src/app/shell/input.rs and its update leaves), so an F5 row
+        // advertised a key that does nothing.
         let rows = rows(
             &[],
             &super::Unavailable {

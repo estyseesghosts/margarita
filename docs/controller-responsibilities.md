@@ -13,12 +13,12 @@ to decide what it was about.
 
 | Owner | State it owns | Effects it maps | Public surface |
 |---|---|---|---|
-| `app.rs` shell | Session/route selection, drafts, pending models, notice, overlay base, parent link, selection and clipboard frame, permission policy view | Startup and navigation wiring; dispatch to the route modules | `App::new`, `run`, `open`, `refresh`, `complete` |
+| `app/shell.rs` shell | Session/route selection, drafts, pending models, notice, overlay base, parent link, selection and clipboard frame, permission policy view | Startup and navigation wiring; dispatch to the route modules | `App::new`, `run`, `open`, `refresh`, `complete` |
 | `app/shell/input.rs` | No state; routes one key or mouse event by route | Navigation and overlay dispatch | `App::key` |
 | `app/shell/update/*` | No state of their own; one leaf per domain | Composer, session, overview, overlay, permissions, jobs | Route-specific key handlers |
-| `app/draw.rs` | Cell layout, footer hit map, soft cursor | None | `App::render` |
-| `app/operations.rs` | New-session choice, submitted-draft correlation, new-location reads, retry/revert/compaction completions | Prompt, command, compaction, session mutation, interaction, goal, review, status policy, job, shell, rewind, diff, export | Route-specific key handlers and `complete` |
-| `app/queue.rs` + `queues.rs` | Queue selection/confirmation, pause label projection | Server inbox mutation and local queue read/remove/resume/recall | `open_queue`, `queue_key`, `queue_authority`, `render_queue` |
+| `app/shell/draw.rs` | Cell layout, footer hit map, soft cursor | None | `App::render` |
+| `app/shell/operations.rs` | New-session choice, submitted-draft correlation, new-location reads, retry/revert/compaction completions | Prompt, command, compaction, session mutation, interaction, goal, review, status policy, job, shell, rewind, diff, export | Route-specific key handlers and `complete` |
+| `app/shell/queue.rs` + `queues.rs` | Queue selection/confirmation, pause label projection | Server inbox mutation and local queue read/remove/resume/recall | `open_queue`, `queue_key`, `queue_authority`, `render_queue` |
 | `requests.rs` | Request inbox order, dismissal, retained editors, picker selection | None; the shell dispatches a prepared reply | `sync`, `pending`, `first_visible_for`, `needs_input` |
 | `question.rs` | One form editor, field state and validation | None; returns a typed answer or cancel | `QuestionView` |
 | `catalog.rs` | One captured model/agent picker over a server/session/location/epoch | None; returns a typed `CatalogChoice` | `CatalogPicker`, `selected_if_current` |
@@ -49,7 +49,7 @@ to decide what it was about.
   `app/shell/operations.rs` maps effects. The leaves are still `impl App`
   extensions: narrowing their signatures to the domains they touch depends on
   moving the operations they call first.
-- `app/operations.rs` is still one impl block of effect mapping. Its handlers
+- `app/shell/operations.rs` is still one impl block of effect mapping. Its handlers
   are already grouped by feature (prompt/command, settings/goal, inspection,
   jobs, rewind, diff/export) and can be moved file-by-file with no public API
   change.

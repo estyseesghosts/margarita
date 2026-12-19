@@ -13,15 +13,20 @@ cargo run --locked -- --server https://opencode.example.test --cwd /server/workt
 cargo run --locked -- --resume <session-id>
 ```
 
-Margarita does not build standalone from a clean clone yet, and the
-wiring says so outright. The OpenClient pin in `Cargo.toml` names the
-newest revision on the OpenClient remote, but that revision predates
-the Amaretto backend and APIs this crate uses, so a `[patch]` table
-redirects every pinned crate to the local OpenClient checkout, and
-the fake-amaretto test double plus Amaretto's wire crate are direct
-absolute paths. That setup builds in this checkout geometry only. See
-[dependency-development.md](docs/dependency-development.md) for exactly
-what a standalone release still needs.
+Margarita does not build standalone from a clean clone yet. The OpenClient
+pin in `Cargo.toml` is current: `413e6eaa` is OpenClient `main` with the
+Amaretto backend and every API this crate uses. The blocker is the wiring.
+A `[patch]` table redirects every pinned OpenClient crate to the local
+checkout at `/home/terezi/workdir/opencode-stuff/openclient`, and
+`conversations`, `fake-amaretto`, `fake-codex`, `backend-amaretto` and
+Amaretto's wire crate are direct absolute paths (the wire crate resolves to
+`/home/terezi/workdir/amaretto/crates/proto`). That geometry builds only on
+a machine with those checkouts. A standalone release needs Amaretto's wire
+crate published or pinned by git, every OpenClient dependency switched to
+the pushed revision, the `[patch]` table and absolute paths removed, and
+`Cargo.lock` regenerated. See
+[dependency-development.md](docs/dependency-development.md) for the full
+sequence.
 
 The installed command is `marg`. `margarita` remains available for existing
 launchers. A single quoted positional prompt opens the interactive client.
@@ -137,6 +142,7 @@ why the event loop ended — never prompt or draft text.
 | Enter | Send or queue the prompt |
 | Alt+Enter, Ctrl+Enter or F6 | Send into the running turn; F6 also submits a focused question |
 | Shift+Enter or Ctrl+J | Insert a newline (where Shift+Enter is indistinguishable, use Ctrl+J or a trailing `\` + Enter) |
+| Up / Down within the draft | Move between lines first |
 | Up / Down or Ctrl+P / Ctrl+N | Browse prompt history |
 | Ctrl+A / Ctrl+E | Start / end of the current line |
 | Ctrl+K / Ctrl+U | Kill to line end / start |
@@ -156,6 +162,8 @@ why the event loop ended — never prompt or draft text.
 | Ctrl+F | Find in the loaded transcript |
 | Ctrl+G / Ctrl+Shift+G | Find the next or previous matching row |
 | Shift+Tab / Alt+Shift+Tab | Next or previous agent |
+| Alt+M / Ctrl+Shift+Tab | Cycle permission mode (Ctrl+Shift+Tab where the terminal reports it distinctly) |
+| Alt+Shift+M | Cycle the sandbox policy where the harness offers one |
 | Alt+P or F10 | Choose the model; type to filter, Right and Left show and hide its variants |
 | F11 | Choose the agent; type to filter |
 | Alt+E / Alt+Shift+E | Next or previous model variant (effort) |
@@ -166,12 +174,12 @@ why the event loop ended — never prompt or draft text.
 | F7 | Create an empty session from the overview |
 | F4 or `/requests` | Review a pending permission or question |
 | `/review` | Choose and start a native review target (where supported) |
-| F5 | Interrupt the current session |
 | F9 | Open or close changes for the latest turn |
 | F12 | Review jobs and shell output; X kills a shell or stops a subagent |
 | Shift+F12 or Ctrl+B | Ask OpenCode to background tools in the current session (inside tmux, Ctrl+B is the tmux prefix: press it twice) |
 | Enter in the job view | Open the selected job's child session |
 | Esc | Close the focused panel or completion, interrupt a running session, or return from an idle child to its parent |
+| Esc Esc | Clear the draft, or open rewind when idle |
 | Up / Down in /history | Select an earlier accepted prompt; type to filter; Enter uses it |
 | Up / Down in /rewind | Choose a turn; S stages the shown preview, C commits, X clears |
 | Enter in /revert | Remove the selected and later turns after the preview |
@@ -199,11 +207,13 @@ Typing `/` lists local commands and the server's published commands. Typing `@`
 lists agents, files and folders to attach. In both lists, Up and Down move, Tab
 or Enter accepts, and Esc dismisses.
 
-The local commands that work are `/agent`, `/compact`, `/copy`, `/criteria`,
-`/diff`, `/effort`, `/export`, `/fork`, `/help`, `/history`, `/interrupt`,
-`/model`, `/new`, `/plan`, `/queue`, `/rename`, `/revert`, `/rewind`,
-`/sessions`, `/status`, `/steer`, `/transcript` and `/usage`. `!<command>` runs
-a shell command through OpenCode, and `//` sends a literal slash.
+The local commands that work are `/agent`, `/attach`, `/children`,
+`/compact`, `/copy`, `/criteria`, `/diff`, `/effort`, `/export`, `/fork`,
+`/help`, `/history`, `/info`, `/interrupt`, `/model`, `/new`, `/parent`,
+`/permissions`, `/plan`, `/queue`, `/redo`, `/rename`, `/revert`, `/rewind`,
+`/sessions`, `/status`, `/steer`, `/transcript`, `/undo` and `/usage`.
+`!<command>` runs a shell command through OpenCode, and `//` sends a
+literal slash.
 
 The TypeScript conveniences `/keys`, `/quit`, `/servers` and a `/copy` selector
 are not local commands here. They are absent from help and completion. `/copy`

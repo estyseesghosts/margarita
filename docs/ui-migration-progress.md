@@ -273,7 +273,6 @@ on Linux with Rust 1.98.1. One commit per task; see each commit message.
 | B18 | Done — throbber facts kept (same start/seed) through TURN_IDLE_GRACE idle gaps and dropped after; activity_redraw keeps waking in grace; notice row reserved whenever the conversation area is at least 8 rows (empty row painted otherwise); test notice_and_idle_grace_do_not_move_the_transcript. Size-matrix expectations unchanged. |
 | B19 | Done — single-entry StreamPrefix cache (id/width/detailed/prefix_len/hash) for AssistantText over 2 KB: stable split after last blank-line separator outside fences, indent-aware backoff, tail rendered with continuation indent and shifted starts; tests streaming_increments_match_rendering_the_whole_message_at_once, a_fence_is_never_cut_by_the_stream_split, ignored measure_streaming_delta_time_stays_flat (first 24.3us, last 60ns over 293 deltas). |
 | B20 | Done — Notice { text, tone: Tone::{Info,Error} } replaces the bare String; notice_info/notice_error at every set site (Error for Err/last_error/refusal outcomes, Info otherwise), keyword-matching removed from render_notice (tone picks ERROR vs DIM), error lifetime kept; "unrecognized server event" skipped in retire_notice until A2 (removal in the later pin-bump commit); Completion::Notice/Queue/OlderLoaded/Plan carry Notice so async failures keep their tone; EXIT_HINT compares notice.text; tests notice_tone_decides_the_colour_not_the_words, an_unrecognized_event_error_is_not_shown_as_a_notice. Suite: 227 unit + 4 corpus + 2 boundary + 3 print. |
-| C1-00 | Done — contract item 6 in docs/marg-rs-ui-migration-plan.md replaced verbatim with the C1 spec text (TUI interface report as visual reference; orbit throbber ◜◝◞◟ stays; no ▶▶; model+cost stay in footer; cat/greetings/verbs stay; Windows+Linux only). README Documents gained an Implementation package row pointing at docs/margarita-implementation-package/. The report files (01-ui-recreation-spec.md, 02-ui-behaviour-and-interactions.md) are not in this checkout and docs/reference/ does not exist locally, so they are referenced by name only. Baseline suite: 227 unit + 4 corpus + 2 boundary + 3 print, all passing before C1 edits. |
 
 ## Rewrite cleanup after the plan tasks
 
@@ -312,13 +311,13 @@ beside OpenCode. It is recorded separately from the earlier UI milestones.
 
 | Task | Status | Evidence and remaining work |
 |---|---|---|
-| T1 startup, CLI, sessions | Done | Saved profiles (`--profile`, `--harness`, `--pair`, `--unpair`), exact cwd/model/effort and one initial prompt; mixed-harness reconnect test. Live OpenCode pairing and a live Codex profile connection were verified. The Linux startup receipt is waived (no Linux host); remaining Codex setup edges are listed in the verification notes. |
+| T1 startup, CLI, sessions | Done | Saved profiles (`--profile`, `--harness`, `--pair`, `--unpair`), exact cwd/model/effort and one initial prompt; mixed-harness reconnect test. Live OpenCode pairing and a live Codex profile connection were verified. Linux build and tests were verified 2026-12-09 on Fedora with Rust 1.98.1 ([opencode-verification.md](opencode-verification.md)); the physical-terminal matrix is still pending B9 hand verification. Remaining Codex setup edges are listed in the verification notes. |
 | T2 request inbox | Done | `requests.rs` owns presentation only; F4 lists dismissed, child and location requests; exact tickets; dismissal distinct from cancel. |
 | T3 admission and queue | Done | One projection for the server inbox and Codex local queue, authority-scoped identities, atomic recall, pause/unknown labels. |
 | T4 goals, controls | Done as fake-verified | Native `/goal` actions, read-only `/status` policy, pending next-turn model, unsupported picker refusals, native review picker. Live Codex goal/review rows are blocked by the disposable `%TEMP%` helper-binary restriction; live goal/review transitions remain unverified. The manual small-screen pass is waived in favor of the small-terminal render tests. |
 | T5 transcript, children, jobs | Done | Bounded row cache with a long-transcript resize test, child progress in `/status`, job controls, corpus replay. The physical-terminal check is waived; authorized ConPTY runs exercised the transcript at 30x100. |
 | T6 changes, usage, context | Partial, live rewinds passed | Staged OpenCode rewind, history-only turn removal warning, usage windows with unknown fields named, MCP inventory and failure text, export/copy parity. Live receipts: an OpenCode staged rewind restored the exact tracked blob, and a Codex history rollback removed the selected turn while the earlier transcript remained and the tree stayed clean. Usage windows, context and MCP inventory remain fake-verified. |
-| T7 controller decomposition | Done | `app/input.rs` is the router; `app.rs` the shell; `app/operations.rs` effect mapping; the map is in [controller-responsibilities.md](controller-responsibilities.md). |
+| T7 controller decomposition | Done | `app/shell/input.rs` is the router; `app/shell.rs` the shell; `app/shell/operations.rs` effect mapping; the map is in [controller-responsibilities.md](controller-responsibilities.md). |
 | T8 acceptance | Partial — live blockers found | Format, Clippy, 193 unit + 4 corpus + 3 print tests (debug and release), release build, benchmark and binary receipt pass. Live OpenCode 2.4.3 pairing/print/staged rewind and live Codex `gpt-6-luna` prompts/history rollback are recorded. Live M4 attempts also exposed an OpenCode streaming decode rejection and a Codex `%TEMP%` helper-binary block; queue/steer, goals and review are not live passes. Linux, physical Windows and the rest of M4 are recorded waivers or blockers. |
 
 The full evidence, revisions, binary hash and unverified list are in
@@ -326,31 +325,15 @@ The full evidence, revisions, binary hash and unverified list are in
 were not filled locally (side-question spelling, configured-skill inventory,
 goal refresh revision) are named in [opencode-parity.md](opencode-parity.md).
 
-## Remaining-gap ledger (not complete)
 
-| Task | Status | Concrete next action |
-|---|---|---|
-| 00 | Partial | Size-matrix captures exist; versioned fixture corpus, defect ledger and stored golden buffers under `margarita/tests/` remain. |
-| 01 | Not started | Graph assertions and crosswalk; do not touch concurrent `core/` work. |
-| 02 | Not started | Typed renderer-neutral presentation contract in shared `core` (needs both consumers). |
-| 03 | Partial | Group rendering is reference-style, but the boundary table is not expressed as shared deterministic tests. |
-| 05 | Partial | Scroll state/anchor/older-page load exist; sticky prompt is in; cross-mode anchor remains. |
-| 06 | Partial | Category-specific formatters and copy actions remain; no Inspector route. |
-| 08 | Not started | Shared diff model/hunk provenance changes in `core`. |
-| 10 | Partial | One shared diff-cell engine now serves inline and Changes; width breakpoints, resize/hunk offsets and mouse navigation remain to verify. |
-| 12 | Partial | Subagent stop exists; delegation presenter and child-tree rendering remain. |
-| 15 | Partial | Composer geometry/editor are tested; `@` completion and the painted caret are in; other attachment kinds remain. |
-| 16 | Partial | Queue preview, real `s`/`x` actions and honest hint are wired; typed notices and admission transitions remain. |
-| 18 | Partial | Queue overlay precedence fixed; a full tested input-precedence matrix and reusable dialog geometry remain. |
-| 20 | Not started | Central terminal theme tokens and notice priority. |
-| 21 | Partial | Indexed source-item lookup is in; instrumentation, layout cache bounds and trace/benchmark harness remain. |
-| 22 | Partial | Key map is implemented but not audited/documented as one matrix; capability probing remains. |
-| 23 | Not started | Final adversarial review, dependency proof, benchmark report and user sign-off. |
+## C-series UI work (implementation package)
 
-The user's rule that agents never invent or ship UI without confirmation is
-still in force. The changes above only implement behavior already specified in
-the plan and keep the existing ASCII cat header and one-transcript /
-one-composer / one-footer layout contract.
+The C rows implement `docs/margarita-implementation-package/`. The suite
+counts in each row are cumulative.
+
+| Task | Status |
+|---|---|
+| C1-00 | Done — contract item 6 in docs/marg-rs-ui-migration-plan.md replaced verbatim with the C1 spec text (TUI interface report as visual reference; orbit throbber ◜◝◞◟ stays; no ▶▶; model+cost stay in footer; cat/greetings/verbs stay; Windows+Linux only). README Documents gained an Implementation package row pointing at docs/margarita-implementation-package/. The report files (01-ui-recreation-spec.md, 02-ui-behaviour-and-interactions.md) are not in this checkout and docs/reference/ does not exist locally, so they are referenced by name only. Baseline suite: 227 unit + 4 corpus + 2 boundary + 3 print, all passing before C1 edits. |
 | C1-01 | Done — src/theme.rs rewritten to the 28 exact spec roles (TEXT..CODE); every colour literal outside #[cfg(test)] replaced per the spec mapping (DarkGray/Gray/MUTED->DIM, Rgb(89,89,89)/prompt border->SUBTLE, Cyan running work->BACKGROUND_WORK, Cyan titles/borders->PERMISSION, Yellow selection->SELECTION, Yellow stale/caution->WARNING, Green->SUCCESS, Red->ERROR, Blue/Rgb(90,169,230) links->SELECTION, Rgb(88,174,227) footer agent->AGENT, White->TEXT_STRONG, black selection fg->INVERSE_TEXT, queued bg->PILL_BG, pill->PILL_FG/PILL_BG, goal badge->GOAL, project badges->GOAL, transcription Change row->DIFF_ADDED_MARK). diff_view::style now builds from DIFF_* roles and is called by transcript blocks.rs (expanded rows) and changes.rs (patch_line); blocks non-expanded rows use DIFF_ADDED_MARK/DIFF_REMOVED_MARK. tests/theme_literals.rs added (strips #[cfg(test)] mod tests per file). DIFF_ADDED_WORD/DIFF_REMOVED_WORD kept as documented spec roles with #[allow(dead_code)] (word-level emphasis is a later spec role). Colour-asserting tests updated to role constants (inline_diff_uses_full_width_add_remove_backgrounds). No layout/text/glyph change: before/after 80x24+120x35 dumps identical. Capture: docs/ui-captures/C1-01.txt — OWNER PICK: USER_BG #5a5a5a (shipped) vs measured #7a7a7a. Suite: 227 unit + 4 corpus + 2 boundary + 3 print + 1 theme_literals. |
 | C1-02 | Done — COLOR_MODE OnceLock + pure detect_color_mode(env map): NO_COLOR non-empty -> Reset; tmux -> 256 unless MARGARITA_TRUECOLOR=1; COLORTERM truecolor/24bit, WT_SESSION present, TERM_PROGRAM WezTerm/iTerm.app/vscode -> RGB; else 256. nearest_256/downsample: 6x6x6 cube + 24 grey ramp by squared distance (#000000->16, #ffffff->231, #808080->244, non-RGB untouched). Buffer pass once per frame in app::draw after render + selection highlight (fg/bg/underline_color), before last_frame clone. Tests: env matrix + known colours. Captures: docs/ui-captures/C1-02.txt (text identical). Suite: 229 unit + 4 + 2 + 3 + 1. |
 | C1-03 | Done — src/ui.rs with truncate_end/start/middle (unicode_width cells, ellipsis rules for widths 0/1/2, wide chars never split), rule, byline (" · " DIM join), Row/list_row (❯ prefix, SELECTION+bold selected label, DIM detail, all-DIM disabled), centred_window, key_value, Ratchet. jobs::truncate and footer::truncate deleted; callers use ui::truncate_end (footer tests pass unchanged). transcript::clip left for C2. Unused-yet primitives carry item-level #[allow(dead_code)] until C1-05/C1-06 consume them. Captures: docs/ui-captures/C1-03.txt (text identical). Suite: 238 unit + 4 + 2 + 3 + 1. |
@@ -377,3 +360,29 @@ one-composer / one-footer layout contract.
 | C3-07 | Done — background work overlay: OverlayContent via jobs_overlay_lines, title 'Background work', subtitle '{N} running · {freshness_label}'; list ui::list_row glyph+title, detail kind·status, shells>agents>others running-first (stable sort in JobsView::update keeps selection-follows-identity); detail pane title/Command-or-desc DIM, shells last-10 in exactly-12-row padded box (scroll_output), agents status/elapsed/tokens summary; glyph table status_glyph_and_style (▶ BACKGROUND_WORK, ✓ SUCCESS, ✗ ERROR/WARNING, • DIM) replacing status_glyph/job_status_style; Enter detail/open-child, Esc back-or-close, x stop/kill unchanged, F12/footer counts open it. Captures docs/ui-captures/C3-07.txt. |
 | C3-08 | Done — permission dialog restyled on overlay: title PERMISSION bold (overlay chrome), subtitle action ui::truncate_start (+ ' · <child title>' for child sessions), body message/resources TEXT scrollable (PgUp/PgDn via screen.scroll) or transcript diff via diff_view::paint when resource maps to an active diff, options numbered ❯ N. always visible (rows reserved first, blank separator, SELECTION bold selected), hints '↑/↓ to select · enter to confirm · pgup/pgdn to scroll · esc to dismiss'; notice row 'Waiting for permission…' DIM while pending with no overlay; B15 decisions/choices unchanged, no auto-open over typed draft. Tests 80x24+40x12 options-visible. Captures docs/ui-captures/C3-08.txt. |
 | C3-09 | Done — help/status/usage final: Help three columns widths 24/35/rest column-major from B17 rows (commands then keys; cell starts 2/26/61 incl. overlay inset at 120), two columns below 80; Status ui::key_value rows key=largest+2 DIM keys, 'MCP servers' TEXT_STRONG bold heading (MCP lines as key_value), 'Diagnostics' heading with snapshot.diagnostics when present; Usage ui::key_value rows (Context/Input/Output/Reasoning/Cache read/Cache write/Cost/Latest step/Current turn/Since compaction/Activity/History + limits) — tokens live here after C3-02, A5 current_turn shown, None shown 'unknown' never 0 (usage_now text '0' only for server-reported zeroes in lifetime fields via number()). Captures docs/ui-captures/C3-09.txt. |
+
+## Remaining-gap ledger (not complete)
+
+| Task | Status | Concrete next action |
+|---|---|---|
+| 00 | Partial | Size-matrix captures exist; versioned fixture corpus, defect ledger and stored golden buffers under `margarita/tests/` remain. |
+| 01 | Not started | Graph assertions and crosswalk; do not touch concurrent `core/` work. |
+| 02 | Not started | Typed renderer-neutral presentation contract in shared `core` (needs both consumers). |
+| 03 | Partial | Group rendering is reference-style, but the boundary table is not expressed as shared deterministic tests. |
+| 05 | Partial | Scroll state/anchor/older-page load exist; sticky prompt is in; cross-mode anchor remains. |
+| 06 | Partial | Category formatters landed in C2-02..C2-04; copy actions and an Inspector route remain. |
+| 08 | Not started | Shared diff model/hunk provenance changes in `core`. |
+| 10 | Partial | One shared diff-cell engine now serves inline and Changes (C2-06, captured at 40/80/120 columns); resize/hunk offsets and mouse navigation remain to verify. |
+| 12 | Done | Subagent stop, the delegation presenter and child-tree rendering are in (C2-10, C3-04). |
+| 15 | Partial | Composer geometry/editor are tested; `@` completion and the painted caret are in; other attachment kinds remain. |
+| 16 | Partial | Queue preview, real `s`/`x` actions and honest hint are wired; typed notices and admission transitions remain. |
+| 18 | Partial | Queue overlay precedence fixed; reusable overlay geometry is in (C1-05, C1-06); a full tested input-precedence matrix remains. |
+| 20 | Done | Central theme roles (C1-01) and the notice row's tone, truncation and goal badge (C3-03) are in. |
+| 21 | Partial | Indexed source-item lookup is in; instrumentation, layout cache bounds and trace/benchmark harness remain. |
+| 22 | Partial | Key map is implemented but not audited/documented as one matrix; capability probing remains. |
+| 23 | Not started | Final adversarial review, dependency proof, benchmark report and user sign-off. |
+
+The user's rule that agents never invent or ship UI without confirmation is
+still in force. The changes above only implement behavior already specified in
+the plan and keep the existing ASCII cat header and one-transcript /
+one-composer / one-footer layout contract.
