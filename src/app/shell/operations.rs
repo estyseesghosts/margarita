@@ -639,6 +639,8 @@ impl App {
             }
             LocalExtension::Clear => self.clear_session(service, effects, session)?,
             LocalExtension::Reconnect => self.reconnect(service, effects, session)?,
+            LocalExtension::Reload => self.reload(service, effects, session)?,
+            LocalExtension::Restart => self.restart(service, effects, session)?,
             LocalExtension::Archive => self.session_action_command(
                 service,
                 effects,
@@ -1787,6 +1789,47 @@ impl App {
             .cloned()
             .context("the server is not attached")?;
         effects.reconnect(handle, connector, session.clone());
+        Ok(())
+    }
+
+    /// `/reload`: asks this session's server to re-read its configuration.
+    /// A successful reload reconciles sessions, the active conversation,
+    /// interactions and catalogs; a refusal or an unknown outcome is
+    /// reported as such and never as success.
+    fn reload(
+        &mut self,
+        service: &mut ClientService,
+        effects: &mut Effects,
+        session: &SessionKey,
+    ) -> Result<()> {
+        let handle = service
+            .coordinator()
+            .servers()
+            .handle(session.server())
+            .cloned()
+            .context("the server is not attached")?;
+        effects.reload_service(handle, session.clone());
+        Ok(())
+    }
+
+    /// `/restart`: restarts the service behind this session's server.
+    /// OpenCode's server is external, so the runtime refuses with the
+    /// owner-naming reason; a service this client owns restarts the same
+    /// way. `/reconnect` stays separate: it replaces the connection under
+    /// the same server identity instead.
+    fn restart(
+        &mut self,
+        service: &mut ClientService,
+        effects: &mut Effects,
+        session: &SessionKey,
+    ) -> Result<()> {
+        let handle = service
+            .coordinator()
+            .servers()
+            .handle(session.server())
+            .cloned()
+            .context("the server is not attached")?;
+        effects.restart_service(handle, session.clone());
         Ok(())
     }
 

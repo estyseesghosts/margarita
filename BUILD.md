@@ -211,14 +211,19 @@ The local commands that work are `/agent`, `/archive`, `/attach`, `/children`,
 `/clear`, `/compact`, `/copy`, `/criteria`, `/delete`, `/diff`, `/effort`,
 `/export`, `/fork`, `/help`, `/history`, `/info`, `/interrupt`, `/model`,
 `/new`, `/parent`, `/permissions`, `/plan`, `/queue`, `/reconnect`, `/redo`,
-`/rename`, `/revert`, `/rewind`, `/sessions`, `/status`, `/steer`,
-`/transcript`, `/unarchive`, `/undo` and `/usage`.
+`/reload`, `/rename`, `/restart`, `/revert`, `/rewind`, `/sessions`,
+`/status`, `/steer`, `/transcript`, `/unarchive`, `/undo` and `/usage`.
 
 `/clear` opens a new session in the same directory with the same model and
 agent. The old session stays in the overview; nothing is deleted. `/delete`
 asks once more and names the session before it deletes. `/archive` hides a
 session from the overview until `/unarchive` restores it. `/reconnect`
-replaces the connection to the server under the same identity.
+replaces the connection to the server under the same identity. `/reload`
+asks the server to re-read its configuration; a successful reload reconciles
+sessions, the active conversation, interactions and catalogs, and a refusal
+names its reason. `/restart` restarts the service only when this client
+owns it; OpenCode's server is external, so it refuses with that reason.
+`/reconnect` is never aliased to either service command.
 `!<command>` runs a shell command through OpenCode, and `//` sends a
 literal slash.
 

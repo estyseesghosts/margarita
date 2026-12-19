@@ -14,9 +14,21 @@ use crate::app::shell::effects::Effects;
 use crossterm::event::MouseButton;
 use crossterm::event::MouseEventKind;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+#[cfg(unix)]
+use fake_amaretto::session_meta;
+#[cfg(unix)]
+use fake_amaretto::FakeDaemon;
+#[cfg(unix)]
+use fake_amaretto::Scenario;
+#[cfg(unix)]
+use fake_amaretto::SessionScenario;
 use fake_opencode::server::{FakeConfig, MessageGate};
 use fake_opencode::FakeServer;
 use identity::{LocationKey, ServerId, SessionId, SessionKey};
+#[cfg(unix)]
+use profiles::add_amaretto_profile;
+#[cfg(unix)]
+use profiles::amaretto_connector;
 use profiles::{ServerEndpoint, TransportSecurity};
 use runtime::SessionActivity;
 
@@ -6768,6 +6780,144 @@ async fn reconnect_replaces_the_connection_under_the_same_identity() {
         app.conversation.session,
         Some(session),
         "reconnect keeps the open session"
+    );
+    service.shutdown().await.expect("shut down fixture client");
+}
+
+#[tokio::test]
+async fn reload_reaches_the_server_and_reports_the_success() {
+    let fake = FakeServer::start(FakeConfig::long(1))
+        .await
+        .expect("fake OpenCode");
+    let (_state, mut service, session) = connect_fake(&fake);
+    let server = session.server();
+    service
+        .ready_snapshot(server)
+        .await
+        .expect("fake server ready");
+    let before = service.snapshot(server).expect("snapshot").epoch;
+    let mut app = App::new(None, None);
+    app.open(&mut service, session.clone())
+        .await
+        .expect("open the conversation");
+    let mut effects = Effects::new();
+    submit_text(&mut app, &mut service, &mut effects, "/reload").await;
+    drain_effects(&mut app, &mut service, &mut effects).await;
+    {
+        let state = fake.state();
+        let state = state.lock().await;
+        assert_eq!(state.location_reloads, 1, "the reload reached the server");
+    }
+    assert_eq!(app.notice.text, "Service reloaded");
+    assert_eq!(
+        service.snapshot(server).expect("snapshot").epoch,
+        before,
+        "a reload reconciles; it does not replace the connection"
+    );
+    assert_eq!(
+        app.conversation.session,
+        Some(session),
+        "the open conversation stays"
+    );
+    service.shutdown().await.expect("shut down fixture client");
+}
+
+#[tokio::test]
+async fn a_refused_restart_shows_the_external_server_reason() {
+    let fake = FakeServer::start(FakeConfig::long(1))
+        .await
+        .expect("fake OpenCode");
+    let (_state, mut service, session) = connect_fake(&fake);
+    let server = session.server();
+    service
+        .ready_snapshot(server)
+        .await
+        .expect("fake server ready");
+    let mut app = App::new(None, None);
+    app.open(&mut service, session.clone())
+        .await
+        .expect("open the conversation");
+    let mut effects = Effects::new();
+    submit_text(&mut app, &mut service, &mut effects, "/restart").await;
+    drain_effects(&mut app, &mut service, &mut effects).await;
+    assert_eq!(
+        app.notice.text,
+        "Service not restarted · this backend is not owned by this client; restart it where it was started"
+    );
+    assert_eq!(
+        app.conversation.session,
+        Some(session),
+        "a refused restart leaves the conversation open"
+    );
+    service.shutdown().await.expect("shut down fixture client");
+}
+
+/// The session id the fake Amaretto daemon scripts; the profile-service
+/// tests use the same id.
+#[cfg(unix)]
+const AMARETTO_SID: &str = "ses_amaretto";
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reload_on_an_unsupported_backend_shows_its_reason() {
+    let directory = tempfile::tempdir().expect("isolated Amaretto directory");
+    let mut meta = session_meta(AMARETTO_SID);
+    meta.cwd = directory
+        .path()
+        .to_str()
+        .expect("temporary path is text")
+        .to_owned();
+    let scenario = Scenario::default().with_session(SessionScenario::new(meta));
+    let daemon = FakeDaemon::start(scenario).await.expect("bind fake daemon");
+    let store =
+        storage_redb::Store::open(&directory.path().join("profiles.redb")).expect("profile store");
+    let server = add_amaretto_profile(&store, daemon.socket_path(), directory.path())
+        .expect("saved Amaretto profile");
+    let connector = amaretto_connector(&store, server)
+        .expect("read the Amaretto connector")
+        .expect("the saved profile has a connector");
+    let session = SessionKey::new(
+        server,
+        SessionId::try_new(AMARETTO_SID).expect("fixture ID"),
+    );
+    let mut service = ClientService::try_new(
+        directory.path().join("margarita.redb"),
+        storage_redb::StorageConfig::default(),
+        tokio::runtime::Handle::current(),
+    )
+    .expect("create Margarita service");
+    service
+        .register_connector(
+            server,
+            connector,
+            Some(session.clone()),
+            client_core::ServerLocality::Local,
+        )
+        .expect("register the Amaretto profile");
+    service
+        .ready_snapshot(server)
+        .await
+        .expect("the Amaretto profile becomes ready");
+    let mut app = App::new(None, None);
+    app.conversation.session = Some(session.clone());
+    app.composer.drafts.insert(
+        session.clone(),
+        Draft {
+            editor: Editor::with_text("/reload".to_owned()),
+            ..Draft::default()
+        },
+    );
+    let mut effects = Effects::new();
+    app.submit(&mut service, &mut effects, Steering::Queue)
+        .await
+        .expect("submit the local command");
+    drain_effects(&mut app, &mut service, &mut effects).await;
+    assert!(
+        app.notice
+            .text
+            .contains("does not offer a configuration reload"),
+        "{}",
+        app.notice.text
     );
     service.shutdown().await.expect("shut down fixture client");
 }

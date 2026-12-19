@@ -311,6 +311,71 @@ impl Effects {
         })
     }
 
+    /// Asks the server service to re-read its configuration and reports
+    /// the settled outcome. Success means the service accepted the reload
+    /// and the runtime reconciled from it; a refusal names its reason and
+    /// a lost reply is unknown, never success.
+    pub(in crate::app::shell) fn reload_service(
+        &mut self,
+        handle: runtime::ServerHandle,
+        session: SessionKey,
+    ) -> tokio::task::AbortHandle {
+        self.spawn(async move {
+            let text = match handle.reload_service().await {
+                Ok(runtime::CommandOutcome::Succeeded) => {
+                    Notice::info("Service reloaded".to_owned())
+                }
+                Ok(
+                    runtime::CommandOutcome::Rejected { reason }
+                    | runtime::CommandOutcome::NotAdmitted { reason }
+                    | runtime::CommandOutcome::LocalOverload { reason }
+                    | runtime::CommandOutcome::Stale { reason },
+                ) => Notice::error(format!("Service not reloaded · {reason}")),
+                Ok(runtime::CommandOutcome::Unknown { reason }) => {
+                    Notice::error(format!("Service reload unknown · {reason}"))
+                }
+                Ok(_) => Notice::error("Service reload not confirmed".to_owned()),
+                Err(error) => Notice::error(format!("Service reload failed · {error}")),
+            };
+            Completion::Notice {
+                session: Some(session),
+                text,
+            }
+        })
+    }
+
+    /// Restarts the server service and reports the settled outcome. The
+    /// runtime refuses a service this client does not own with the
+    /// owner-naming reason; a refused restart is never reported as done.
+    pub(in crate::app::shell) fn restart_service(
+        &mut self,
+        handle: runtime::ServerHandle,
+        session: SessionKey,
+    ) -> tokio::task::AbortHandle {
+        self.spawn(async move {
+            let text = match handle.restart_service().await {
+                Ok(runtime::CommandOutcome::Succeeded) => {
+                    Notice::info("Service restarted".to_owned())
+                }
+                Ok(
+                    runtime::CommandOutcome::Rejected { reason }
+                    | runtime::CommandOutcome::NotAdmitted { reason }
+                    | runtime::CommandOutcome::LocalOverload { reason }
+                    | runtime::CommandOutcome::Stale { reason },
+                ) => Notice::error(format!("Service not restarted · {reason}")),
+                Ok(runtime::CommandOutcome::Unknown { reason }) => {
+                    Notice::error(format!("Service restart unknown · {reason}"))
+                }
+                Ok(_) => Notice::error("Service restart not confirmed".to_owned()),
+                Err(error) => Notice::error(format!("Service restart failed · {error}")),
+            };
+            Completion::Notice {
+                session: Some(session),
+                text,
+            }
+        })
+    }
+
     /// Starts one confirmed native review and reports it.
     pub(in crate::app::shell) fn start_review(
         &mut self,

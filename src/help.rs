@@ -191,7 +191,15 @@ mod tests {
             );
         }
         assert!(rows.iter().any(|(label, _)| label == "/goal"));
-        for extension in ["/clear", "/reconnect", "/archive", "/unarchive", "/delete"] {
+        for extension in [
+            "/clear",
+            "/reconnect",
+            "/reload",
+            "/restart",
+            "/archive",
+            "/unarchive",
+            "/delete",
+        ] {
             assert!(
                 rows.iter().any(|(label, _)| label == extension),
                 "help rows missing {extension}"

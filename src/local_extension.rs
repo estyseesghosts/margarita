@@ -53,6 +53,15 @@ pub(crate) enum LocalExtension {
     Delete,
     /// `/reconnect`: replaces the connection to this session's server.
     Reconnect,
+    /// `/reload`: asks this session's server to re-read its
+    /// configuration. The runtime reconciles from a successful reload; a
+    /// refusal names its reason and an unknown outcome stays unknown,
+    /// never success.
+    Reload,
+    /// `/restart`: restarts the service behind this session's server. An
+    /// external server refuses with the owner-naming reason; a service
+    /// this client owns restarts through the same command.
+    Restart,
     /// `/permissions <arguments>`, dispatched as the server's
     /// permissions command with the arguments (possibly empty) that
     /// followed the name. Forwarded verbatim so the daemon parses
@@ -77,6 +86,8 @@ pub(crate) const CATALOG: &[(&str, &str)] = &[
     ),
     ("reconnect", "Reconnect to this session's server"),
     ("redo", "Replay the last undone change"),
+    ("reload", "Reload the server's configuration"),
+    ("restart", "Restart the server process"),
     ("unarchive", "Restore the open session from the archive"),
     ("undo", "Undo the last change"),
 ];
@@ -107,6 +118,12 @@ pub(crate) fn parse(input: &str) -> Option<LocalExtension> {
     }
     if trimmed == "/reconnect" {
         return Some(LocalExtension::Reconnect);
+    }
+    if trimmed == "/reload" {
+        return Some(LocalExtension::Reload);
+    }
+    if trimmed == "/restart" {
+        return Some(LocalExtension::Restart);
     }
     if trimmed == "/archive" {
         return Some(LocalExtension::Archive);
@@ -265,6 +282,10 @@ mod tests {
         assert_eq!(parse(" /reconnect "), Some(LocalExtension::Reconnect));
         assert_eq!(parse("/clear now"), None, "no arguments follow /clear");
         assert_eq!(parse("/reconnect now"), None);
+        assert_eq!(parse("/reload"), Some(LocalExtension::Reload));
+        assert_eq!(parse(" /restart "), Some(LocalExtension::Restart));
+        assert_eq!(parse("/reload now"), None, "no arguments follow /reload");
+        assert_eq!(parse("/restart now"), None);
         assert_eq!(parse("/archive"), Some(LocalExtension::Archive));
         assert_eq!(parse(" /unarchive "), Some(LocalExtension::Unarchive));
         assert_eq!(parse("/delete"), Some(LocalExtension::Delete));
