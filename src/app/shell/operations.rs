@@ -101,6 +101,33 @@ fn file_undo_label(action: &runtime::SessionAction) -> String {
     }
 }
 
+/// What `/btw` should do: ask one question, or show one line.
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum SideQuestionStep {
+    /// Show this line instead of asking.
+    Line(String),
+    /// Ask this question.
+    Ask(String),
+}
+
+/// Decides a side question. An empty question asks for one, and a harness
+/// without the capability names its reason instead of faking an answer.
+fn side_question_step(question: &str, unavailable: Option<&str>) -> SideQuestionStep {
+    let question = question.trim();
+    if question.is_empty() {
+        return SideQuestionStep::Line(
+            "Type your question after /btw. It is answered transiently and is not a turn."
+                .to_owned(),
+        );
+    }
+    if let Some(reason) = unavailable {
+        return SideQuestionStep::Line(format!(
+            "Side questions are not available on this harness · {reason}"
+        ));
+    }
+    SideQuestionStep::Ask(question.to_owned())
+}
+
 /// What `/permissions <argument>` should do once the neutral
 /// permission-mode path is known to exist.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -669,6 +696,36 @@ impl App {
         Ok(())
     }
 
+    /// `/btw <question>`: one transient side question through the typed
+    /// action. The answer is ephemeral and never becomes a turn, so it is
+    /// shown in the notice row rather than written into the transcript.
+    fn side_question(
+        &mut self,
+        service: &mut ClientService,
+        effects: &mut Effects,
+        session: &SessionKey,
+        question: &str,
+    ) -> Result<()> {
+        match side_question_step(
+            question,
+            self.conversation
+                .feature_reason(harness_api::Feature::SideQuestions)
+                .map(str::to_owned)
+                .as_deref(),
+        ) {
+            SideQuestionStep::Line(text) => {
+                self.notice_info(text);
+            }
+            SideQuestionStep::Ask(question) => {
+                let prepared = service
+                    .coordinator_mut()
+                    .prepare_side_question(session, &question)?;
+                effects.side_question(prepared, session.clone());
+            }
+        }
+        Ok(())
+    }
+
     /// `/permissions [ask|auto|readonly|always|cycle]`: the neutral
     /// permission-mode action when the harness reports it, and the daemon's
     /// own command only when the neutral path does not exist.
@@ -763,6 +820,9 @@ impl App {
             }
             LocalExtension::Permissions(arguments) => {
                 self.permissions_command(service, effects, session, revision, &arguments)?;
+            }
+            LocalExtension::Btw(question) => {
+                self.side_question(service, effects, session, &question)?;
             }
             LocalExtension::DiffTurn => {
                 let from = self.newest_user_message();
@@ -3762,5 +3822,134 @@ mod permission_mode_tests {
             mode = next_permission_mode(mode).expect("every mode has a next");
         }
         assert_eq!(mode, PermissionMode::Ask, "the cycle wraps");
+    }
+}
+
+#[cfg(test)]
+mod side_question_tests {
+    use super::side_question_step;
+    use super::SideQuestionStep;
+
+    #[test]
+    fn an_empty_question_asks_for_one() {
+        let step = side_question_step("   ", None);
+        let SideQuestionStep::Line(text) = step else {
+            panic!("nothing is asked without a question");
+        };
+        assert!(text.contains("/btw"), "{text}");
+        assert!(text.contains("transient"), "{text}");
+    }
+
+    #[test]
+    fn an_unsupported_harness_names_its_reason() {
+        let step = side_question_step("why?", Some("no generate route"));
+        let SideQuestionStep::Line(text) = step else {
+            panic!("an unsupported harness is not asked");
+        };
+        assert!(text.contains("not available"), "{text}");
+        assert!(text.contains("no generate route"), "{text}");
+    }
+
+    #[test]
+    fn a_question_is_trimmed_and_asked() {
+        assert_eq!(
+            side_question_step("  what is two plus two?  ", None),
+            SideQuestionStep::Ask("what is two plus two?".to_owned())
+        );
+    }
+
+    #[tokio::test]
+    async fn a_side_question_dispatches_through_the_typed_action() {
+        use client_core::ServerLocality;
+        use fake_opencode::server::FakeConfig;
+        use fake_opencode::FakeServer;
+        use identity::ServerId;
+        use identity::SessionId;
+        use identity::SessionKey;
+        use profiles::ServerEndpoint;
+        use profiles::TransportSecurity;
+        use storage_redb::StorageConfig;
+        use tempfile::tempdir;
+
+        use crate::app::shell::app::Completion;
+        use crate::app::shell::effects::Effects;
+        use crate::service::ClientService;
+
+        let config = FakeConfig {
+            sessions: vec![serde_json::json!({
+                "id": "ses_side",
+                "projectID": "prj_shared",
+                "agent": "build",
+                "model": {"id": "model", "providerID": "provider"},
+                "cost": 0.0,
+                "tokens": {
+                    "input": 0, "output": 0, "reasoning": 0,
+                    "cache": {"read": 0, "write": 0}
+                },
+                "time": {"created": 1.0, "updated": 2.0},
+                "title": "Side",
+                "location": {"directory": "/work"},
+                "outcome": "succeeded"
+            })],
+            ..FakeConfig::default()
+        };
+        let fake = FakeServer::start(config).await.expect("fake server");
+        let directory = tempdir().expect("temporary directory");
+        let mut service = ClientService::try_new(
+            directory.path().join("margarita.redb"),
+            StorageConfig::default(),
+            tokio::runtime::Handle::current(),
+        )
+        .expect("service");
+        let server = ServerId::new();
+        service
+            .register_server(
+                server,
+                ServerEndpoint::parse(&fake.base_url(), TransportSecurity::AllowPlaintext)
+                    .expect("endpoint"),
+                None,
+                None,
+                ServerLocality::Local,
+            )
+            .expect("register the fake server");
+        let session = SessionKey::new(server, SessionId::try_new("ses_side").expect("session id"));
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            if let Some(snapshot) = service.snapshot(server) {
+                if snapshot.status == runtime::ConnectionStatus::Ready
+                    && snapshot
+                        .sessions
+                        .iter()
+                        .any(|summary| summary.key == session)
+                {
+                    break;
+                }
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for the session in the snapshot"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let prepared = service
+            .coordinator_mut()
+            .prepare_side_question(&session, "what is two plus two?")
+            .expect("the session is ready");
+        let mut effects = Effects::new();
+        effects.side_question(prepared, session);
+        let completion = effects
+            .join_next()
+            .await
+            .expect("task")
+            .expect("completion");
+        let Completion::SideQuestion { result, .. } = completion else {
+            panic!("expected a side question completion");
+        };
+        let Ok(runtime::SideQuestionOutcome::Answered { text, .. }) = result.result else {
+            panic!("expected an answer, got {:?}", result.result);
+        };
+        assert!(text.contains("what is two plus two?"), "{text}");
+        assert_eq!(fake.state().lock().await.generate_requests, 1);
+        fake.shutdown();
     }
 }

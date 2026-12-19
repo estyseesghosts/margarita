@@ -268,6 +268,11 @@ pub(super) enum Completion {
         policy: harness_api::PermissionPolicy,
         result: Result<(), String>,
     },
+    /// A transient side question settled.
+    SideQuestion {
+        session: SessionKey,
+        result: OperationOutcome<runtime::SideQuestionOutcome>,
+    },
     /// A typed session change (file undo or redo, permission mode) and
     /// the label its notice names.
     SessionAction {

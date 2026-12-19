@@ -615,6 +615,21 @@ impl Effects {
         })
     }
 
+    /// Dispatches one transient side question and reports its outcome for
+    /// the session that asked.
+    pub(in crate::app::shell) fn side_question(
+        &mut self,
+        prepared: client_core::PreparedSideQuestion,
+        session: SessionKey,
+    ) -> tokio::task::AbortHandle {
+        self.spawn(async move {
+            Completion::SideQuestion {
+                session,
+                result: prepared.dispatch().await,
+            }
+        })
+    }
+
     /// Reads one session's stored plan and reports it to the plan view.
     pub(in crate::app::shell) fn plan_load(
         &mut self,

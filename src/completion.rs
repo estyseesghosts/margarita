@@ -192,7 +192,14 @@ pub(crate) fn mention_items(
         " "
     };
     let row = |name: &str, glyph: char, is_folder: bool, is_path: bool| {
-        let token = client_core::mention_token(name)?;
+        // A directory token keeps its trailing slash so accepting it opens
+        // the directory instead of searching for its name.
+        let token_name = if is_folder && !name.ends_with('/') {
+            format!("{name}/")
+        } else {
+            name.to_owned()
+        };
+        let token = client_core::mention_token(&token_name)?;
         let display_name = if is_folder && !name.ends_with('/') {
             format!("{name}/")
         } else {
@@ -209,10 +216,38 @@ pub(crate) fn mention_items(
             is_path,
         })
     };
-    let mut items: Vec<Item> = client_core::mentionable_agents(agents, &mention.path)
-        .into_iter()
-        .filter_map(|agent| row(&agent.id, '*', false, false))
-        .collect();
+    let mut items: Vec<Item> = Vec::new();
+    // A breadcrumb row goes up one directory. It is the same rewrite as a
+    // row: the active token is replaced with the parent's.
+    let trimmed = mention.path.trim_end_matches('/');
+    let parent = trimmed.rsplit_once('/').map_or("", |(parent, _)| parent);
+    let parent_token = if parent.is_empty() {
+        client_core::mention_token("")
+    } else {
+        client_core::mention_token(&format!("{parent}/"))
+    };
+    if let Some(token) = parent_token.filter(|_| !trimmed.is_empty()) {
+        let label = if parent.is_empty() {
+            "↑ up to the root".to_owned()
+        } else {
+            format!("↑ up to {parent}/")
+        };
+        items.push(Item {
+            label_match: None,
+            detail_match: None,
+            label: plain(&label),
+            detail: String::new(),
+            cursor: before.len() + token.len() + spacer.len(),
+            insert: format!("{before}{token}{spacer}{after}"),
+            selectable: true,
+            is_path: false,
+        });
+    }
+    items.extend(
+        client_core::mentionable_agents(agents, &mention.path)
+            .into_iter()
+            .filter_map(|agent| row(&agent.id, '*', false, false)),
+    );
     items.extend(files.iter().filter_map(|entry| {
         let is_folder = entry.kind == "directory";
         row(&entry.path, '+', is_folder, true)
@@ -323,15 +358,19 @@ mod tests {
                 .unwrap_or_default();
         let text = "look at @ex please";
         let items = mention_items(text, "look at @ex".len(), &agents, &files);
+        let agent = items
+            .iter()
+            .find(|item| item.label.starts_with("* "))
+            .expect("the agent row");
         // C3-06 glyph form: "* <name>", empty detail; insert unchanged.
-        assert_eq!(items[0].label, "* explore");
-        assert_eq!(items[0].detail, "");
-        assert_eq!(items[0].insert, "look at @explore please");
+        assert_eq!(agent.label, "* explore");
+        assert_eq!(agent.detail, "");
+        assert_eq!(agent.insert, "look at @explore please");
         assert_eq!(
-            items[0].cursor, 16,
+            agent.cursor, 16,
             "before + token, no spacer because text follows"
         );
-        assert!(items[0].selectable);
+        assert!(agent.selectable);
         assert!(mention_items("plain text", 5, &agents, &files).is_empty());
     }
 
@@ -364,5 +403,42 @@ mod tests {
         // fitting happens at paint time, not in the label.
         assert!(items[0].label.ends_with(".rs"), "{}", items[0].label);
         assert!(items[0].label.contains("ffff"), "{}", items[0].label);
+    }
+
+    #[test]
+    fn a_breadcrumb_row_goes_up_one_directory_and_is_absent_at_the_root() {
+        let text = "look at @src/ap";
+        let cursor = text.len();
+        let items = mention_items(text, cursor, &[], &[]);
+        assert_eq!(items[0].label, "↑ up to src/");
+        assert_eq!(items[0].insert, "look at @src/ ");
+        assert_eq!(items[0].cursor, "look at @src/ ".len());
+        assert!(items[0].selectable);
+
+        // Inside a directory the row still goes up exactly one level.
+        let text = "look at @src/";
+        let items = mention_items(text, text.len(), &[], &[]);
+        assert_eq!(items[0].label, "↑ up to the root");
+        assert_eq!(items[0].insert, "look at @ ");
+
+        // At the root there is nowhere to go.
+        let root = mention_items("look at @", 9, &[], &[]);
+        assert!(root.is_empty(), "{root:?}");
+    }
+
+    #[test]
+    fn a_directory_row_insists_on_its_trailing_slash_so_enter_descends() {
+        let files: Vec<harness_api::FsEntry> = vec![harness_api::FsEntry {
+            path: "src/nested".to_owned(),
+            kind: "directory".to_owned(),
+        }];
+        let text = "see @nes";
+        let items = mention_items(text, text.len(), &[], &files);
+        let directory = items
+            .iter()
+            .find(|item| item.label.contains("nested"))
+            .expect("the directory row");
+        assert!(directory.label.ends_with('/'), "{}", directory.label);
+        assert_eq!(directory.insert, "see @src/nested/ ");
     }
 }

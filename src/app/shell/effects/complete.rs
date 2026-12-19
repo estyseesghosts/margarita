@@ -49,6 +49,7 @@ impl Family {
             | Completion::Diff { .. }
             | Completion::GoalChange { .. }
             | Completion::SessionAction { .. }
+            | Completion::SideQuestion { .. }
             | Completion::Notice { .. } => Self::Command,
             Completion::McpMutation { .. }
             | Completion::McpResources { .. }

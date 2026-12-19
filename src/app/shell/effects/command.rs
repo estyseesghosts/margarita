@@ -135,6 +135,24 @@ impl App {
                     self.notice = text;
                 }
             }
+            Completion::SideQuestion { session, result } => {
+                if self.conversation.session.as_ref() == Some(&session) {
+                    self.notice = match result.result {
+                        Ok(runtime::SideQuestionOutcome::Answered { text, .. }) => {
+                            Notice::info(format!("Side question · {text}"))
+                        }
+                        Ok(
+                            runtime::SideQuestionOutcome::Refused { reason }
+                            | runtime::SideQuestionOutcome::Stale { reason },
+                        ) => Notice::error(reason),
+                        Ok(runtime::SideQuestionOutcome::Unknown { reason }) => {
+                            Notice::error(format!("{reason} The answer was not received."))
+                        }
+                        Ok(_) => Notice::error("The side question did not answer".to_owned()),
+                        Err(error) => Notice::error(error.to_string()),
+                    };
+                }
+            }
             Completion::SessionAction {
                 session,
                 label,
