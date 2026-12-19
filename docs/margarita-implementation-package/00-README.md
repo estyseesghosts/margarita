@@ -38,6 +38,9 @@ reinterpretation in any task.
    plain text.
 4. **Keep model and cost in the footer.** Token counts move out of the footer
    to `/usage`.
+   (Superseded 2026-12-19: the owner later ruled that token spend stays in
+   the footer as width-tiered usage segments, and `/usage` keeps the full
+   breakdown. Kept as history.)
 5. **Keep Margarita's own identity.** The ASCII cat, the greetings and the verb
    list stay. Borrow the reference's layout, spacing, glyph grammar for rows
    (`●`, `└`, `⎿`, `❯`), and colour roles. Never copy another product's

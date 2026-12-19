@@ -119,6 +119,11 @@ of background work with `↓ to manage` (spec 01 §13.5). Today's footer
 never shows hints or background counts. Running shells and agents are
 invisible until you press ↓ or F12.
 
+**Superseded (2026-12-19).** The owner later ruled that token spend stays in
+the footer as width-tiered usage segments, and `/usage` keeps the full
+breakdown. The "tokens move to `/usage`" decision above and instruction 1 are
+kept as history; the footer now keeps a `tok` segment.
+
 **Instructions.**
 
 1. In `footer.rs`, remove the `Tokens` candidate (`:204-223`) and its
@@ -324,6 +329,11 @@ Do not move the menu below the composer.
 **Regression traps.** `lists_local_then_server_commands_for_a_bare_prefix`
 (`src/completion.rs:126`) asserts order; local-first within a rank keeps it
 true for prefix queries. Tab/Enter acceptance and caret placement from B16.
+
+**Capture check (2026-12-19).** `docs/claudecode.md` does not document the
+slash menu, so it neither shows nor contradicts the `↑ N more` / `↓ N more`
+clip rows; its only arrows are the jump-to-bottom affordance (line 78) and
+`↓ to manage` (line 83). The markers above stand on the spec alone.
 
 **Verify.** Tests; dump of `/s` at 80x24.
 
