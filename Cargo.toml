@@ -17,18 +17,26 @@ name = "margarita"
 path = "src/bin/margarita.rs"
 test = false
 
+# The Codex app-server double the scenario tests spawn. OpenClient ships it
+# as a binary only, so this package builds it as its own binary from the
+# checkout the [patch] table already names; a dev-dependency would give the
+# tests no executable. See docs/dependency-development.md.
+[[bin]]
+name = "fake-codex"
+path = "/home/terezi/workdir/opencode-stuff/openclient/tools/fake-codex/src/main.rs"
+
 [workspace]
 resolver = "2"
 members = ["crates/transcript", "crates/ui", "xtask"]
 exclude = ["vendor/amaretto-proto"]
 
 [workspace.dependencies]
-harness-api = { git = "https://github.com/estyseesghosts/openclient", rev = "4c6b87015f0a911370bb7129d414aa70b70a6284" }
-identity = { git = "https://github.com/estyseesghosts/openclient", rev = "4c6b87015f0a911370bb7129d414aa70b70a6284" }
-presentation = { git = "https://github.com/estyseesghosts/openclient", rev = "4c6b87015f0a911370bb7129d414aa70b70a6284" }
-projection = { git = "https://github.com/estyseesghosts/openclient", rev = "4c6b87015f0a911370bb7129d414aa70b70a6284" }
+harness-api = { git = "https://github.com/estyseesghosts/openclient", rev = "413e6eaa2cd704590739530e118542f6add34fc7" }
+identity = { git = "https://github.com/estyseesghosts/openclient", rev = "413e6eaa2cd704590739530e118542f6add34fc7" }
+presentation = { git = "https://github.com/estyseesghosts/openclient", rev = "413e6eaa2cd704590739530e118542f6add34fc7" }
+projection = { git = "https://github.com/estyseesghosts/openclient", rev = "413e6eaa2cd704590739530e118542f6add34fc7" }
 ratatui = { version = "0.30.2", default-features = false }
-runtime = { git = "https://github.com/estyseesghosts/openclient", rev = "4c6b87015f0a911370bb7129d414aa70b70a6284" }
+runtime = { git = "https://github.com/estyseesghosts/openclient", rev = "413e6eaa2cd704590739530e118542f6add34fc7" }
 time = { version = "0.3", features = ["local-offset"] }
 unicode-segmentation = "1"
 unicode-width = "0.2"
@@ -87,23 +95,23 @@ anyhow = "1"
 margarita-transcript = { path = "crates/transcript" }
 margarita-ui = { path = "crates/ui" }
 arboard = { version = "3", default-features = false, features = ["wayland-data-control"] }
-client-core = { git = "https://github.com/estyseesghosts/openclient", rev = "4c6b87015f0a911370bb7129d414aa70b70a6284" }
+client-core = { git = "https://github.com/estyseesghosts/openclient", rev = "413e6eaa2cd704590739530e118542f6add34fc7" }
 crossterm = { version = "0.29", features = ["event-stream"] }
 fastrand = "2"
 fs2 = "0.4"
 futures-util = "0.3"
 harness-api = { workspace = true }
 identity = { workspace = true }
-interactions = { git = "https://github.com/estyseesghosts/openclient", rev = "4c6b87015f0a911370bb7129d414aa70b70a6284" }
-platform-api = { git = "https://github.com/estyseesghosts/openclient", rev = "4c6b87015f0a911370bb7129d414aa70b70a6284" }
+interactions = { git = "https://github.com/estyseesghosts/openclient", rev = "413e6eaa2cd704590739530e118542f6add34fc7" }
+platform-api = { git = "https://github.com/estyseesghosts/openclient", rev = "413e6eaa2cd704590739530e118542f6add34fc7" }
 presentation = { workspace = true }
 projection = { workspace = true }
-profiles = { git = "https://github.com/estyseesghosts/openclient", rev = "4c6b87015f0a911370bb7129d414aa70b70a6284" }
+profiles = { git = "https://github.com/estyseesghosts/openclient", rev = "413e6eaa2cd704590739530e118542f6add34fc7" }
 pulldown-cmark = { version = "0.13", default-features = false }
 ratatui = { workspace = true, features = ["crossterm", "crossterm_0_29", "layout-cache", "std", "underline-color"] }
 runtime = { workspace = true }
 serde_json = "1"
-storage-redb = { git = "https://github.com/estyseesghosts/openclient", rev = "4c6b87015f0a911370bb7129d414aa70b70a6284" }
+storage-redb = { git = "https://github.com/estyseesghosts/openclient", rev = "413e6eaa2cd704590739530e118542f6add34fc7" }
 tempfile = "3"
 time = { workspace = true }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
@@ -112,10 +120,10 @@ unicode-width = { workspace = true }
 uuid = { version = "1", features = ["v5"] }
 
 [dev-dependencies]
-backend-codex = { git = "https://github.com/estyseesghosts/openclient", rev = "4c6b87015f0a911370bb7129d414aa70b70a6284" }
-protocol-v2 = { git = "https://github.com/estyseesghosts/openclient", rev = "4c6b87015f0a911370bb7129d414aa70b70a6284" }
-backend-opencode = { git = "https://github.com/estyseesghosts/openclient", rev = "4c6b87015f0a911370bb7129d414aa70b70a6284" }
-fake-opencode = { git = "https://github.com/estyseesghosts/openclient", rev = "4c6b87015f0a911370bb7129d414aa70b70a6284" }
+backend-codex = { git = "https://github.com/estyseesghosts/openclient", rev = "413e6eaa2cd704590739530e118542f6add34fc7" }
+protocol-v2 = { git = "https://github.com/estyseesghosts/openclient", rev = "413e6eaa2cd704590739530e118542f6add34fc7" }
+backend-opencode = { git = "https://github.com/estyseesghosts/openclient", rev = "413e6eaa2cd704590739530e118542f6add34fc7" }
+fake-opencode = { git = "https://github.com/estyseesghosts/openclient", rev = "413e6eaa2cd704590739530e118542f6add34fc7" }
 # The replay harness applies adapter output to the real conversation store.
 # Not in the [patch] table because it is not otherwise a workspace dependency;
 # the path names the same checkout the patched crates come from.

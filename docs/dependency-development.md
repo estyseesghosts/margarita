@@ -1,10 +1,11 @@
 # OpenClient dependency during local development
 
-The OpenClient pin in `Cargo.toml` names `96062b24`, OpenClient
-`main` with the per-session status model. That revision contains the
-Amaretto backend, `fake-amaretto`, and every API Margarita uses. The
-earlier pins were `56773d7b` (the xtask cleanup), `b91dade3`, which
-predated the Amaretto work, and `221ffa95`, a local-only revision a
+The OpenClient pin in `Cargo.toml` names `413e6eaa`, OpenClient
+`main` with permission policies carried through sessions. That revision
+contains the Amaretto backend, `fake-amaretto`, `fake-codex`, and every
+API Margarita uses. The earlier pins were `4c6b8701` (the per-session
+status model), `96062b24`, `56773d7b` (the xtask cleanup), `b91dade3`,
+which predated the Amaretto work, and `221ffa95`, a local-only revision a
 clean clone could not fetch.
 
 The `[patch]` table in `Cargo.toml` is still required wiring, not a

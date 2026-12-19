@@ -613,6 +613,7 @@ mod tests {
     fn summary(key: &SessionKey, parent: Option<SessionId>) -> SessionSummary {
         SessionSummary {
             permission_mode: None,
+            permission_policy: None,
             revert: None,
             key: key.clone(),
             title: key.session().to_string(),

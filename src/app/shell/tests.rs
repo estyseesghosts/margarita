@@ -5591,6 +5591,7 @@ fn pending_summary(
 ) -> runtime::SessionSummary {
     runtime::SessionSummary {
         permission_mode: None,
+        permission_policy: None,
         revert: None,
         key: key.clone(),
         title: "fixture".to_owned(),

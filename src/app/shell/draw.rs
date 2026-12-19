@@ -3476,6 +3476,7 @@ mod tests {
     fn summary_for(key: &SessionKey, title: &str) -> SessionSummary {
         SessionSummary {
             permission_mode: None,
+            permission_policy: None,
             revert: None,
             key: key.clone(),
             title: title.to_owned(),
