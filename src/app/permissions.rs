@@ -46,6 +46,9 @@ pub(crate) struct Permissions {
     pub(super) interrupt_press: u64,
     /// Pending permission and form presentation owned by the request inbox.
     pub(super) requests: crate::requests::RequestInbox,
+    /// The form identity already refreshed from the server, so an open
+    /// overlay reads it once instead of on every snapshot.
+    pub(super) refreshed_form: Option<interactions::FormKey>,
 }
 
 impl Permissions {
@@ -58,6 +61,7 @@ impl Permissions {
             pending_interrupts: BTreeMap::new(),
             interrupt_press: 0,
             requests: crate::requests::RequestInbox::default(),
+            refreshed_form: None,
         }
     }
 

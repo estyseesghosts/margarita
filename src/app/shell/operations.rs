@@ -533,7 +533,10 @@ impl App {
                     LocalInvocation::Queue => self.open_queue(),
                     LocalInvocation::Export => {
                         self.screen.base_for_overlay();
-                        self.screen.route = Route::Export(Editor::new())
+                        self.screen.route = Route::Export(crate::app::screen::PathEditor {
+                            editor: Editor::new(),
+                            purpose: crate::app::screen::EditorPurpose::Export,
+                        })
                     }
                     LocalInvocation::Status => self.open_status(service, effects)?,
                     LocalInvocation::Usage => self.open_usage(service, effects)?,
@@ -827,15 +830,16 @@ impl App {
             LocalExtension::Btw(question) => {
                 self.side_question(service, effects, session, &question)?;
             }
-            LocalExtension::Import(_) => {
-                // The runtime imports a SessionExport, and nothing in the
-                // neutral layer can read one from a document: SessionExport
-                // and SessionRecord implement no Deserialize, and the
-                // transfer wire type is not a frontend contract. Named here
-                // so a path is never sent to the model as prose.
-                self.notice_info(
-                    "Import is unavailable · the runtime exposes no reader for a session export document",
-                );
+            LocalExtension::Import(path) => {
+                self.screen.base_for_overlay();
+                let mut editor = Editor::new();
+                if !path.trim().is_empty() {
+                    editor.insert(path.trim());
+                }
+                self.screen.route = Route::Export(crate::app::screen::PathEditor {
+                    editor,
+                    purpose: crate::app::screen::EditorPurpose::Import,
+                });
             }
             LocalExtension::DiffTurn => {
                 let from = self.newest_user_message();
@@ -2724,6 +2728,43 @@ impl App {
         let read = service.request_location_catalogs(session.server(), location)?;
         effects.location_catalogs(read, session.clone());
         Ok(())
+    }
+
+    /// Refreshes the form the overlay is answering, by identity, so a field
+    /// the snapshot has not carried yet appears. The live form events remain
+    /// authoritative: a failed read changes nothing, and one refresh is sent
+    /// per form identity.
+    pub(super) fn refresh_open_form(&mut self, service: &ClientService, effects: &mut Effects) {
+        let Route::Question(question) = &self.screen.route else {
+            self.permissions.refreshed_form = None;
+            return;
+        };
+        let Some(key) = question.form_key() else {
+            return;
+        };
+        if self.permissions.refreshed_form.as_ref() == Some(&key) {
+            return;
+        }
+        if self
+            .conversation
+            .feature_reason(harness_api::Feature::FormGet)
+            .is_some()
+        {
+            return;
+        }
+        let Some(session) = self.conversation.session.clone() else {
+            return;
+        };
+        let Some(handle) = service
+            .coordinator()
+            .servers()
+            .handle(session.server())
+            .cloned()
+        else {
+            return;
+        };
+        self.permissions.refreshed_form = Some(key.clone());
+        effects.form_get(handle, key, session);
     }
 
     /// Opens the status overlay and reads the harness's own permission policy

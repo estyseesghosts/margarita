@@ -210,8 +210,9 @@ impl Composer {
                 .and_then(|catalog| catalog.agents.loaded())
                 .map_or(&[][..], |agents| agents);
             let mention = client_core::file_reference::active_mention(text, cursor);
-            let search_supported = conversation.file_search_supported();
-            let files = if search_supported
+            let files_supported =
+                conversation.file_search_supported() || conversation.file_list_supported();
+            let files = if files_supported
                 && mention
                     .as_ref()
                     .is_some_and(|mention| mention.path == self.mention_files.0)
@@ -221,7 +222,7 @@ impl Composer {
                 &[]
             };
             let mut items = crate::completion::mention_items(text, cursor, agents, files);
-            if let Some(mention) = mention.as_ref().filter(|_| search_supported) {
+            if let Some(mention) = mention.as_ref().filter(|_| files_supported) {
                 if mention.path == self.mention_files.1 && mention.path != self.mention_files.0 {
                     match &self.mention_error {
                         Some((query, message)) if *query == mention.path => {
@@ -239,7 +240,7 @@ impl Composer {
                         _ => items.push(crate::completion::Item {
                             label_match: None,
                             detail_match: None,
-                            label: "Searching files…".to_owned(),
+                            label: "Reading files…".to_owned(),
                             detail: String::new(),
                             insert: String::new(),
                             cursor: 0,

@@ -810,6 +810,62 @@ impl Effects {
         })
     }
 
+    /// Reads one form by identity and reports it to the open question.
+    pub(in crate::app::shell) fn form_get(
+        &mut self,
+        handle: runtime::ServerHandle,
+        key: interactions::FormKey,
+        session: SessionKey,
+    ) -> tokio::task::AbortHandle {
+        self.spawn(async move {
+            let result = match handle.form_get(key.clone()).await {
+                Ok(result) => result,
+                Err(error) => Err(error.to_string()),
+            };
+            Completion::FormGet {
+                session,
+                key,
+                result,
+            }
+        })
+    }
+
+    /// Imports one session document from a local path and reports the outcome.
+    pub(in crate::app::shell) fn import_session(
+        &mut self,
+        handle: runtime::ServerHandle,
+        path: std::path::PathBuf,
+        session: SessionKey,
+    ) -> tokio::task::AbortHandle {
+        self.spawn(async move {
+            let source = runtime::SessionImportSource::Path(path);
+            let result = handle.import_session_document(source, None).await;
+            Completion::Imported { session, result }
+        })
+    }
+
+    /// Lists one directory and reports it as mention candidates.
+    pub(in crate::app::shell) fn list_files(
+        &mut self,
+        handle: runtime::ServerHandle,
+        directory: String,
+        path: String,
+        query: String,
+        session: SessionKey,
+    ) -> tokio::task::AbortHandle {
+        self.spawn(async move {
+            let result = match handle.list_files(directory, path).await {
+                Ok(result) => result,
+                Err(error) => Err(error.to_string()),
+            };
+            Completion::MentionFiles {
+                session,
+                query,
+                result,
+            }
+        })
+    }
+
     /// Lists the location's shells and reports them to the jobs overlay.
     pub(in crate::app::shell) fn list_shells(
         &mut self,

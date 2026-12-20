@@ -1030,11 +1030,21 @@ impl App {
                     "esc to close".to_owned(),
                 ],
             )),
-            Route::Export(editor) => Some(self.editor_overlay_lines(
+            Route::Export(path) => Some(self.editor_overlay_lines(
                 width,
-                "Export transcript",
-                editor,
-                vec!["enter to export".to_owned(), "esc to close".to_owned()],
+                match path.purpose {
+                    crate::app::screen::EditorPurpose::Export => "Export transcript",
+                    crate::app::screen::EditorPurpose::Import => "Import session",
+                },
+                &path.editor,
+                match path.purpose {
+                    crate::app::screen::EditorPurpose::Export => {
+                        vec!["enter to export".to_owned(), "esc to close".to_owned()]
+                    }
+                    crate::app::screen::EditorPurpose::Import => {
+                        vec!["enter to import".to_owned(), "esc to close".to_owned()]
+                    }
+                },
             )),
             Route::Overview | Route::Conversation => None,
         }

@@ -141,7 +141,9 @@ pub(in crate::app::shell) fn request_mention_files(
     else {
         return;
     };
-    if !conversation.file_search_supported() {
+    let search = conversation.file_search_supported();
+    let list = conversation.file_list_supported();
+    if !search && !list {
         return;
     }
     if mention.path.is_empty() || mention.path == composer.mention_files.1 {
@@ -167,7 +169,14 @@ pub(in crate::app::shell) fn request_mention_files(
     }
     composer.mention_error = None;
     let query = mention.path;
-    let spawned = effects.mention_files(handle, directory, query, session.clone());
+    // A harness that lists directories gets an authoritative listing of the
+    // directory being typed in; one that only searches keeps the fuzzy search.
+    let spawned = if list {
+        let path = crate::completion::mention_directory(&query).to_owned();
+        effects.list_files(handle, directory, path, query, session.clone())
+    } else {
+        effects.mention_files(handle, directory, query, session.clone())
+    };
     composer.mention_lookup = Some(spawned);
 }
 
@@ -193,7 +202,7 @@ pub(in crate::app::shell) async fn paste(
         .filter(|&ch| !ch.is_control() || ch == '\n' || ch == '\t')
         .collect();
     match &mut screen.route {
-        Route::Search(editor) | Route::Export(editor) => {
+        Route::Search(editor) | Route::Export(crate::app::screen::PathEditor { editor, .. }) => {
             editor.insert(&text.replace(['\n', '\t'], " "));
         }
         Route::Catalog(picker) => picker.insert_query(&text),

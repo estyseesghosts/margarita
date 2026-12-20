@@ -446,16 +446,26 @@ pub(in crate::app::shell) async fn overlay_key(
     effects: &mut Effects,
     key: KeyEvent,
 ) -> Result<()> {
-    let exporting = matches!(screen.route, Route::Export(_));
-    if let Route::Search(editor) | Route::Export(editor) = &mut screen.route {
+    let purpose = match &screen.route {
+        Route::Export(path) => Some(path.purpose),
+        _ => None,
+    };
+    if let Route::Search(editor) | Route::Export(crate::app::screen::PathEditor { editor, .. }) =
+        &mut screen.route
+    {
         return match key.code {
             KeyCode::Esc => {
                 screen.close_overlay();
                 Ok(())
             }
-            KeyCode::Enter if exporting => {
+            KeyCode::Enter if purpose.is_some() => {
                 let destination = editor.text().to_owned();
-                export_to(screen, conversation, notice, service, effects, &destination)
+                match purpose {
+                    Some(crate::app::screen::EditorPurpose::Import) => {
+                        import_from(screen, conversation, notice, service, effects, &destination)
+                    }
+                    _ => export_to(screen, conversation, notice, service, effects, &destination),
+                }
             }
             KeyCode::Enter => {
                 screen.search = editor.text().to_owned();
@@ -588,6 +598,43 @@ pub(in crate::app::shell) async fn overlay_key(
         }
         return Ok(());
     }
+    Ok(())
+}
+
+/// Starts a session import from a local document path.
+///
+/// The runtime reads and parses the document, so no wire type reaches this
+/// side. A harness that cannot import gets its reason instead of a dispatch.
+fn import_from(
+    screen: &mut Screen,
+    conversation: &Conversation,
+    notice: &mut Notice,
+    service: &ClientService,
+    effects: &mut Effects,
+    path: &str,
+) -> Result<()> {
+    anyhow::ensure!(!path.trim().is_empty(), "enter a local document path");
+    let session = conversation
+        .session
+        .clone()
+        .context("select a session first")?;
+    if let Some(reason) = conversation.feature_reason(harness_api::Feature::SessionImport) {
+        screen.close_overlay();
+        *notice = Notice::info(format!(
+            "Import is not available on this harness · {reason}"
+        ));
+        return Ok(());
+    }
+    let coordinator = service.coordinator();
+    let handle = coordinator
+        .servers()
+        .handle(session.server())
+        .context("the session’s server is detached")?
+        .clone();
+    let source = std::path::PathBuf::from(path.trim());
+    screen.close_overlay();
+    *notice = Notice::info("Importing session…".to_owned());
+    effects.import_session(handle, source, session);
     Ok(())
 }
 

@@ -32,8 +32,10 @@ impl Family {
             | Completion::MentionFiles { .. } => Self::Prompt,
             Completion::Queue { .. }
             | Completion::Mutation { .. }
+            | Completion::Imported { .. }
             | Completion::Interrupt { .. } => Self::Queue,
             Completion::Interaction { .. }
+            | Completion::FormGet { .. }
             | Completion::PermissionRules { .. }
             | Completion::PermissionPolicy { .. }
             | Completion::PermissionCycle { .. }

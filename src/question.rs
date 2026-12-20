@@ -18,6 +18,7 @@ use interactions::FormEditorState;
 use interactions::FormKey;
 use interactions::FormValue;
 use interactions::InteractionError;
+use interactions::LocationFormKey;
 use ratatui::style::Modifier;
 use ratatui::style::Style;
 use ratatui::text::Line;
@@ -174,6 +175,96 @@ impl QuestionView {
             selected_field,
             selected_options: BTreeMap::new(),
         }
+    }
+
+    /// The identity a server read can address, when the form is
+    /// session-owned. A location form has no `FormKey`.
+    #[must_use]
+    pub(crate) fn form_key(&self) -> Option<FormKey> {
+        match &self.captured {
+            Captured::Session(view) => Some(FormKey::new(
+                view.target.session().clone(),
+                view.form.id.clone(),
+            )),
+            Captured::Location(_) => None,
+        }
+    }
+
+    /// Reconciles a fresh server read with the form being answered.
+    ///
+    /// The identity must match, and typed answers survive: a field the person
+    /// edited keeps their text, and a field the server added starts at its
+    /// default. A foreign read changes nothing, so the live form events stay
+    /// authoritative.
+    pub(crate) fn reconcile(&mut self, read: FormInfo) {
+        let current = self.form();
+        let identity_matches = read.id == current.id
+            && match &self.captured {
+                // A location form's payload session is the wire placeholder,
+                // not an owner, so only its id identifies it.
+                Captured::Session(_) => read.session_id == current.session_id,
+                Captured::Location(_) => true,
+            };
+        if !identity_matches || read.fields == current.fields {
+            return;
+        }
+        let selected_key = self.selected_field().map(|field| field.key.clone());
+        let editor = match &self.captured {
+            Captured::Session(view) => FormEditorState::new(
+                FormKey::new(view.target.session().clone(), read.id.clone()),
+                &read,
+            ),
+            Captured::Location(view) => FormEditorState::new_location(
+                LocationFormKey::new(
+                    view.target.server(),
+                    view.target.directory().clone(),
+                    read.id.clone(),
+                ),
+                &read,
+            ),
+        };
+        let Ok(editor) = editor else {
+            return;
+        };
+        let mut text_inputs = BTreeMap::new();
+        for field in &read.fields {
+            if let Some(existing) = self.text_inputs.remove(&field.key) {
+                text_inputs.insert(field.key.clone(), existing);
+            } else if field.kind == "number"
+                || field.kind == "integer"
+                || (field.kind == "string" && field.options.is_empty())
+            {
+                text_inputs.insert(
+                    field.key.clone(),
+                    Editor::with_text(field_default_text(field)),
+                );
+            }
+        }
+        match &mut self.captured {
+            Captured::Session(view) => view.form = read,
+            Captured::Location(view) => view.form = read,
+        }
+        self.editor = editor;
+        self.visible_fields = self
+            .form()
+            .fields
+            .iter()
+            .enumerate()
+            .filter_map(|(index, field)| (!field.hidden).then_some(index))
+            .collect();
+        self.text_inputs = text_inputs;
+        let live_keys: Vec<String> = self
+            .form()
+            .fields
+            .iter()
+            .map(|field| field.key.clone())
+            .collect();
+        self.selected_options
+            .retain(|key, _| live_keys.iter().any(|live| live == key));
+        self.selected_field = selected_key
+            .and_then(|key| self.form().fields.iter().position(|field| field.key == key))
+            .filter(|index| self.visible_fields.contains(index))
+            .or_else(|| self.visible_fields.first().copied());
     }
 
     /// The form being answered.
@@ -1113,5 +1204,56 @@ mod tests {
             Some("count")
         );
         assert!(!question.next_field());
+    }
+
+    #[test]
+    fn a_form_read_keeps_typed_answers_and_adds_new_fields() {
+        let mut question = question_with(vec![field("name", "string", true, None, Vec::new())]);
+        question.insert_text("Ada");
+        let read = FormInfo {
+            id: FormId::try_new("form_1").expect("form id"),
+            session_id: SessionId::try_new("session_1").expect("session id"),
+            title: "Choices".to_owned(),
+            fields: vec![
+                field("name", "string", true, None, Vec::new()),
+                field("extra", "integer", false, None, Vec::new()),
+            ],
+        };
+        question.reconcile(read);
+        assert_eq!(
+            question.text_input("name"),
+            "Ada",
+            "the typed answer survives"
+        );
+        assert_eq!(question.form().fields.len(), 2, "the new field appears");
+        assert_eq!(
+            question.selected_field().map(|field| field.key.as_str()),
+            Some("name")
+        );
+    }
+
+    #[test]
+    fn a_foreign_or_unchanged_form_read_changes_nothing() {
+        let mut question = question_with(vec![field("name", "string", true, None, Vec::new())]);
+        question.insert_text("Ada");
+        let foreign = FormInfo {
+            id: FormId::try_new("form_2").expect("form id"),
+            session_id: SessionId::try_new("session_1").expect("session id"),
+            title: "Other".to_owned(),
+            fields: vec![field("other", "string", true, None, Vec::new())],
+        };
+        question.reconcile(foreign);
+        assert_eq!(question.form().fields.len(), 1);
+        assert_eq!(question.text_input("name"), "Ada");
+        question.reconcile(question.form().clone());
+        assert_eq!(question.text_input("name"), "Ada");
+    }
+
+    #[test]
+    fn a_session_form_reports_the_key_a_read_addresses() {
+        let question = question_with(vec![field("name", "string", true, None, Vec::new())]);
+        let key = question.form_key().expect("a session form has a key");
+        assert_eq!(key.id(), &FormId::try_new("form_1").expect("form id"));
+        assert_eq!(key.session().session().as_str(), "session_1");
     }
 }

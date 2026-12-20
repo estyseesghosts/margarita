@@ -11391,3 +11391,188 @@ async fn management_overlays_open_and_escape_back_to_the_conversation() {
     effects.abort_all();
     service.shutdown().await.expect("shut down fixture client");
 }
+
+#[tokio::test]
+async fn import_opens_the_shared_editor_and_imports_a_document() {
+    use crate::app::screen::EditorPurpose;
+
+    let fake = FakeServer::start(FakeConfig::long(1))
+        .await
+        .expect("fake OpenCode");
+    let (_state, mut service, session) = connect_fake(&fake);
+    let server = session.server();
+    service
+        .ready_snapshot(server)
+        .await
+        .expect("fake server ready");
+    let mut app = App::new(None, Some(service.storage()));
+    app.open(&mut service, session.clone())
+        .await
+        .expect("open fixture conversation");
+    open_loaded_idle(&fake, &mut app, &mut service, server).await;
+    let document = tempfile::tempdir().expect("document directory");
+    let path = document.path().join("session.json");
+    std::fs::write(
+        &path,
+        serde_json::json!({
+            "info": {
+                "id": "ses_imported",
+                "projectID": "prj_shared",
+                "directory": "/work",
+                "title": "Imported"
+            },
+            "messages": []
+        })
+        .to_string(),
+    )
+    .expect("write document");
+    let mut effects = Effects::new();
+    let location = identity::LocationKey::try_new("/srv/long").expect("fixture directory");
+    submit_text(
+        &mut app,
+        &mut service,
+        &mut effects,
+        &format!("/import {}", path.display()),
+    )
+    .await;
+    let Route::Export(editor) = &app.screen.route else {
+        panic!("the shared editor is open");
+    };
+    assert_eq!(editor.purpose, EditorPurpose::Import);
+    assert_eq!(editor.editor.text(), path.display().to_string());
+    app.key(
+        &mut service,
+        &mut effects,
+        server,
+        &location,
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+    )
+    .await
+    .expect("enter imports");
+    drain_effects(&mut app, &mut service, &mut effects).await;
+    let state = fake.state();
+    let state = state.lock().await;
+    assert_eq!(
+        state.session_imports.len(),
+        1,
+        "the runtime read the document and dispatched one import"
+    );
+    drop(state);
+    service.shutdown().await.expect("shut down fixture client");
+}
+
+#[tokio::test]
+async fn the_open_form_is_refreshed_once_per_identity() {
+    let fake = FakeServer::start(FakeConfig::long(1))
+        .await
+        .expect("fake OpenCode");
+    let (_state, mut service, session) = connect_fake(&fake);
+    let server = session.server();
+    service
+        .ready_snapshot(server)
+        .await
+        .expect("fake server ready");
+    let mut app = App::new(None, Some(service.storage()));
+    app.open(&mut service, session.clone())
+        .await
+        .expect("open fixture conversation");
+    open_loaded_idle(&fake, &mut app, &mut service, server).await;
+    let form = harness_api::FormInfo {
+        id: identity::FormId::try_new("form_1").expect("form id"),
+        session_id: session.session().clone(),
+        title: "Choices".to_owned(),
+        fields: Vec::new(),
+    };
+    let target = identity::OperationTarget::new(
+        session.clone(),
+        identity::BindingRevision::INITIAL,
+        identity::ConnectionEpoch::INITIAL,
+    );
+    let view = runtime::FormView {
+        form,
+        target,
+        stale: false,
+    };
+    app.screen.base_for_overlay();
+    app.screen.route = Route::Question(Box::new(crate::question::QuestionView::new(view)));
+    let mut effects = Effects::new();
+    app.refresh_open_form(&service, &mut effects);
+    assert_eq!(effects.len(), 1, "one read for the opened form");
+    app.refresh_open_form(&service, &mut effects);
+    assert_eq!(effects.len(), 1, "the same identity is not read twice");
+    // Leaving the overlay forgets it, so reopening reads it again.
+    app.screen.route = Route::Conversation;
+    app.refresh_open_form(&service, &mut effects);
+    app.screen.route = Route::Question(Box::new(crate::question::QuestionView::new(
+        runtime::FormView {
+            form: harness_api::FormInfo {
+                id: identity::FormId::try_new("form_1").expect("form id"),
+                session_id: session.session().clone(),
+                title: "Choices".to_owned(),
+                fields: Vec::new(),
+            },
+            target: identity::OperationTarget::new(
+                session.clone(),
+                identity::BindingRevision::INITIAL,
+                identity::ConnectionEpoch::INITIAL,
+            ),
+            stale: false,
+        },
+    )));
+    app.refresh_open_form(&service, &mut effects);
+    assert_eq!(effects.len(), 2, "a reopened form is read again");
+    service.shutdown().await.expect("shut down fixture client");
+}
+
+#[tokio::test]
+async fn a_supported_file_list_sources_mention_rows_from_the_listing() {
+    let fake = FakeServer::start(FakeConfig::long(1))
+        .await
+        .expect("fake OpenCode");
+    let (_state, mut service, session) = connect_fake(&fake);
+    let server = session.server();
+    service
+        .ready_snapshot(server)
+        .await
+        .expect("fake server ready");
+    let mut app = App::new(None, Some(service.storage()));
+    app.open(&mut service, session.clone())
+        .await
+        .expect("open fixture conversation");
+    open_loaded_idle(&fake, &mut app, &mut service, server).await;
+    app.edit(&mut service, |editor| {
+        editor.set_text("see @src/m".to_owned());
+        editor.set_cursor("see @src/m".len());
+        true
+    });
+    let mut effects = Effects::new();
+    app.request_mention_files(&service, &mut effects);
+    let completion = effects
+        .join_next()
+        .await
+        .expect("task")
+        .expect("completion");
+    let Completion::MentionFiles { query, result, .. } = completion else {
+        panic!("expected a mention completion");
+    };
+    assert_eq!(query, "src/m");
+    assert!(result.is_ok(), "the listing read: {result:?}");
+    app.complete(
+        &mut service,
+        Completion::MentionFiles {
+            session,
+            query,
+            result,
+        },
+    )
+    .await;
+    let paths: Vec<&str> = app
+        .composer
+        .mention_files
+        .2
+        .iter()
+        .map(|entry| entry.path.as_str())
+        .collect();
+    assert_eq!(paths, ["src/main.rs"], "only the typed leaf survives");
+    fake.shutdown();
+}

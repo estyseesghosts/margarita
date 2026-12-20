@@ -235,6 +235,8 @@ impl App {
                     match result {
                         Ok(entries) => {
                             self.composer.mention_error = None;
+                            let entries =
+                                crate::completion::filter_mention_entries(&query, entries);
                             self.composer.mention_files = (query.clone(), query, entries);
                         }
                         Err(message) => {

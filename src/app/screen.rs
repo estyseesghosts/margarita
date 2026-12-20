@@ -29,7 +29,7 @@ pub(crate) enum Route {
     Skills,
     Usage,
     Search(Editor),
-    Export(Editor),
+    Export(PathEditor),
     Jobs,
     Requests,
     Question(Box<QuestionView>),
@@ -39,6 +39,22 @@ pub(crate) enum Route {
     Rewind(Box<RewindView>),
     Review(Box<ReviewPicker>),
     Permission(Box<PermissionScreen>),
+}
+
+/// What the shared local-path editor does with the text on Enter.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum EditorPurpose {
+    /// Write the transcript to a local file.
+    Export,
+    /// Import a session document from a local file.
+    Import,
+}
+
+/// The local-path editor and its purpose. One route serves both, so the
+/// title and the Enter action read the purpose rather than the route.
+pub(crate) struct PathEditor {
+    pub(crate) editor: Editor,
+    pub(crate) purpose: EditorPurpose,
 }
 
 /// The route a temporary bounded popup was opened over. Closing the popup

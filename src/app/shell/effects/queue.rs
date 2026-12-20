@@ -82,6 +82,34 @@ impl App {
                     }
                 }
             },
+            Completion::Imported { session, result } => match result {
+                Ok(runtime::SessionMutationOutcome::Imported { session: imported }) => {
+                    self.park_forked(imported);
+                    self.notice_info("Session imported");
+                }
+                Ok(runtime::SessionMutationOutcome::Succeeded) => {
+                    self.notice_info("Session imported");
+                }
+                Ok(
+                    runtime::SessionMutationOutcome::Failed { reason }
+                    | runtime::SessionMutationOutcome::Unknown { reason }
+                    | runtime::SessionMutationOutcome::LocalOverload { reason },
+                ) => {
+                    if self.conversation.session.as_ref() == Some(&session) {
+                        self.notice_error(reason);
+                    }
+                }
+                Ok(_) => {
+                    if self.conversation.session.as_ref() == Some(&session) {
+                        self.notice_error("The session was not imported.");
+                    }
+                }
+                Err(error) => {
+                    if self.conversation.session.as_ref() == Some(&session) {
+                        self.notice_error(error.to_string());
+                    }
+                }
+            },
             Completion::Queue {
                 session,
                 text,

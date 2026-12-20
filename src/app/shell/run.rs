@@ -160,6 +160,7 @@ where
     E: futures_util::StreamExt<Item = std::io::Result<Event>> + Unpin,
 {
     app.refresh(service, server).await;
+    app.refresh_open_form(service, effects);
     let mut resumed_prompt = None;
     if let Some((session, prompt)) = launched_prompt {
         if let Some(session) = session {
@@ -336,6 +337,7 @@ where
                             break;
                         }
                         app.refresh(service, server).await;
+                    app.refresh_open_form(service, effects);
                         if std::mem::take(&mut app.connection.refresh_dirty) {
                             needs_draw = true;
                         }
@@ -362,6 +364,7 @@ where
                     }
                 }
                 app.refresh(service, server).await;
+                    app.refresh_open_form(service, effects);
             }
         }
     }

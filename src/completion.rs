@@ -256,6 +256,41 @@ pub(crate) fn mention_items(
     items
 }
 
+/// The directory part of a mention path, in the spelling the server lists:
+/// a path ending in `/` is already a directory, otherwise the last segment is
+/// the leaf being typed.
+pub(crate) fn mention_directory(path: &str) -> &str {
+    if path.ends_with('/') {
+        return path;
+    }
+    path.rsplit_once('/').map_or("", |(directory, _)| directory)
+}
+
+/// Server entries narrowed to the leaf being typed. An empty leaf keeps the
+/// whole listing, which is what a descended directory shows.
+pub(crate) fn filter_mention_entries(
+    path: &str,
+    entries: Vec<harness_api::FsEntry>,
+) -> Vec<harness_api::FsEntry> {
+    let leaf = path.rsplit('/').next().unwrap_or(path);
+    if leaf.is_empty() {
+        return entries;
+    }
+    let leaf = leaf.to_lowercase();
+    entries
+        .into_iter()
+        .filter(|entry| {
+            let name = entry
+                .path
+                .rsplit(['/', '\\'])
+                .next()
+                .unwrap_or(&entry.path)
+                .to_lowercase();
+            name.starts_with(&leaf)
+        })
+        .collect()
+}
+
 /// Server text on one row without terminal controls.
 fn plain(text: &str) -> String {
     text.chars()
@@ -440,5 +475,45 @@ mod tests {
             .expect("the directory row");
         assert!(directory.label.ends_with('/'), "{}", directory.label);
         assert_eq!(directory.insert, "see @src/nested/ ");
+    }
+
+    #[test]
+    fn a_mention_path_splits_into_a_listed_directory_and_a_leaf() {
+        assert_eq!(mention_directory(""), "");
+        assert_eq!(mention_directory("src"), "");
+        assert_eq!(mention_directory("src/ap"), "src");
+        assert_eq!(mention_directory("src/"), "src/");
+        assert_eq!(mention_directory("src/nested/"), "src/nested/");
+    }
+
+    #[test]
+    fn a_listing_is_narrowed_to_the_leaf_being_typed() {
+        let entries = vec![
+            harness_api::FsEntry {
+                path: "src/main.rs".to_owned(),
+                kind: "file".to_owned(),
+            },
+            harness_api::FsEntry {
+                path: "src/module".to_owned(),
+                kind: "directory".to_owned(),
+            },
+            harness_api::FsEntry {
+                path: "docs/readme.md".to_owned(),
+                kind: "file".to_owned(),
+            },
+        ];
+        let paths = |entries: Vec<harness_api::FsEntry>| -> Vec<String> {
+            entries.into_iter().map(|entry| entry.path).collect()
+        };
+        assert_eq!(
+            paths(filter_mention_entries("src/m", entries.clone())),
+            ["src/main.rs", "src/module"]
+        );
+        assert_eq!(
+            filter_mention_entries("src/", entries.clone()).len(),
+            3,
+            "a descended directory keeps the whole listing"
+        );
+        assert!(filter_mention_entries("src/zz", entries).is_empty());
     }
 }

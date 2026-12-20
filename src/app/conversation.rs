@@ -159,6 +159,12 @@ impl Conversation {
             .is_none()
     }
 
+    /// Whether the visible harness supports listing a directory for mentions.
+    pub(super) fn file_list_supported(&self) -> bool {
+        self.feature_reason(harness_api::Feature::FileList)
+            .is_none()
+    }
+
     /// The open session's history error, when its server reported one.
     pub(super) fn session_history_error(&self) -> Option<String> {
         let session = self.session.as_ref()?;

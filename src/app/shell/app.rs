@@ -102,6 +102,11 @@ pub(super) enum Completion {
         ticket: DiffTicket,
         outcome: DiffOutcome,
     },
+    /// A session import document settled. The runtime owns reading it.
+    Imported {
+        session: SessionKey,
+        result: Result<runtime::SessionMutationOutcome, runtime::RuntimeError>,
+    },
     Queue {
         session: SessionKey,
         text: Notice,
@@ -111,6 +116,12 @@ pub(super) enum Completion {
     Interaction {
         session: SessionKey,
         result: OperationOutcome<InteractionReplyOutcome>,
+    },
+    /// One form read by identity settled for the open question.
+    FormGet {
+        session: SessionKey,
+        key: interactions::FormKey,
+        result: Result<harness_api::FormInfo, String>,
     },
     Notice {
         session: Option<SessionKey>,

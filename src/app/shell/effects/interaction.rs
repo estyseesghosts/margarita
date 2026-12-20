@@ -17,6 +17,24 @@ impl App {
         completion: Completion,
     ) {
         match completion {
+            Completion::FormGet {
+                session,
+                key,
+                result,
+            } => {
+                if self.conversation.session.as_ref() != Some(&session) {
+                    return;
+                }
+                if let Route::Question(question) = &mut self.screen.route {
+                    if question.form_key().as_ref() == Some(&key) {
+                        // Live form events stay authoritative; a failed read
+                        // leaves the open question exactly as it was.
+                        if let Ok(info) = result {
+                            question.reconcile(info);
+                        }
+                    }
+                }
+            }
             Completion::PermissionRules { session, result } => {
                 if self.conversation.session.as_ref() == Some(&session) {
                     self.permissions.rules = Some(super::super::RulesView { session, result });
