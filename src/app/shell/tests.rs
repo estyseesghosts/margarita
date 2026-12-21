@@ -5423,6 +5423,297 @@ async fn a_sessionless_compaction_completion_releases_the_tracked_guard() {
     service.shutdown().await.expect("shut down fixture client");
 }
 
+#[tokio::test]
+async fn failed_rejected_and_unknown_compaction_completions_release_the_guard() {
+    let fake = FakeServer::start(FakeConfig::long(1))
+        .await
+        .expect("fake OpenCode");
+    let (_state, mut service, session) = connect_fake(&fake);
+    service
+        .ready_snapshot(session.server())
+        .await
+        .expect("fake server ready");
+    let mut app = App::new(None, Some(service.storage()));
+    app.open(&mut service, session.clone())
+        .await
+        .expect("open fixture conversation");
+    let outcomes = [
+        Err(runtime::RuntimeError::SupervisorStopped),
+        Ok(runtime::CommandOutcome::Rejected {
+            reason: "offline".to_owned(),
+        }),
+        Ok(runtime::CommandOutcome::NotAdmitted {
+            reason: "busy".to_owned(),
+        }),
+        Ok(runtime::CommandOutcome::Unknown {
+            reason: "lost".to_owned(),
+        }),
+    ];
+    for (index, result) in outcomes.into_iter().enumerate() {
+        app.dispatches.begin_compaction(session.clone());
+        app.composer
+            .drafts
+            .insert(session.clone(), Draft::default());
+        app.composer
+            .drafts
+            .get_mut(&session)
+            .expect("draft")
+            .pending = true;
+        let outcome = client_core::OperationOutcome::new(
+            client_core::OperationId::new(100 + index as u64),
+            client_core::OperationKind::Revert,
+            Some(session.clone()),
+            result,
+        );
+        app.finish_compaction(&mut service, outcome, 0, &session)
+            .await;
+        assert!(
+            !app.dispatches.compaction_in_flight(&session),
+            "case {index} releases the session guard"
+        );
+        assert!(
+            !app.composer.drafts[&session].pending,
+            "case {index} clears the draft pending flag"
+        );
+    }
+    service.shutdown().await.expect("shut down fixture client");
+}
+
+#[tokio::test]
+async fn a_compaction_completion_naming_another_session_still_releases_the_tracked_guard() {
+    let fake = FakeServer::start(FakeConfig::long(1))
+        .await
+        .expect("fake OpenCode");
+    let (_state, mut service, session) = connect_fake(&fake);
+    service
+        .ready_snapshot(session.server())
+        .await
+        .expect("fake server ready");
+    let mut app = App::new(None, Some(service.storage()));
+    app.open(&mut service, session.clone())
+        .await
+        .expect("open fixture conversation");
+    app.dispatches.begin_compaction(session.clone());
+    let other = SessionKey::new(
+        session.server(),
+        SessionId::try_new("ses_other").expect("other session"),
+    );
+    let outcome = client_core::OperationOutcome::new(
+        client_core::OperationId::new(92),
+        client_core::OperationKind::Revert,
+        Some(other),
+        Ok(runtime::CommandOutcome::Succeeded),
+    );
+    app.finish_compaction(&mut service, outcome, 0, &session)
+        .await;
+    assert!(
+        !app.dispatches.compaction_in_flight(&session),
+        "the tracked session is authoritative for releasing the guard"
+    );
+    service.shutdown().await.expect("shut down fixture client");
+}
+
+#[tokio::test]
+async fn switching_sessions_keeps_the_guard_until_its_compaction_settles() {
+    let mut config = FakeConfig::long(1);
+    let mut second = config.sessions[0].clone();
+    second["id"] = serde_json::json!("ses_second");
+    second["title"] = serde_json::json!("Second session");
+    config.sessions.push(second);
+    let fake = FakeServer::start(config).await.expect("fake OpenCode");
+    let (_state, mut service, session) = connect_fake(&fake);
+    let server = session.server();
+    service
+        .ready_snapshot(server)
+        .await
+        .expect("fake server ready");
+    let mut app = App::new(None, Some(service.storage()));
+    app.open(&mut service, session.clone())
+        .await
+        .expect("open the source conversation");
+    app.dispatches.begin_compaction(session.clone());
+    let other = SessionKey::new(
+        server,
+        SessionId::try_new("ses_second").expect("second session"),
+    );
+    app.open(&mut service, other.clone())
+        .await
+        .expect("switch sessions while the request is in flight");
+    assert!(
+        app.dispatches.compaction_in_flight(&session),
+        "the guard stays with its own session while another is visible"
+    );
+    let outcome = client_core::OperationOutcome::new(
+        client_core::OperationId::new(93),
+        client_core::OperationKind::Revert,
+        Some(session.clone()),
+        Ok(runtime::CommandOutcome::Succeeded),
+    );
+    app.finish_compaction(&mut service, outcome, 0, &session)
+        .await;
+    assert!(
+        !app.dispatches.compaction_in_flight(&session),
+        "settling after a session switch still releases the original session"
+    );
+    service.shutdown().await.expect("shut down fixture client");
+}
+
+#[tokio::test]
+async fn a_panicking_or_cancelled_compaction_task_releases_the_guard() {
+    let fake = FakeServer::start(FakeConfig::long(1))
+        .await
+        .expect("fake OpenCode");
+    let (_state, mut service, session) = connect_fake(&fake);
+    service
+        .ready_snapshot(session.server())
+        .await
+        .expect("fake server ready");
+    let mut app = App::new(None, Some(service.storage()));
+    app.open(&mut service, session.clone())
+        .await
+        .expect("open fixture conversation");
+
+    let mut effects = Effects::new();
+    let task = effects.spawn(async {
+        panic!("compaction dispatch panicked");
+        #[expect(unreachable_code, reason = "panic! diverges, so the value after it is unreachable; it keeps the async block typed as a Completion for spawn")]
+        Completion::DraftSaved {
+            session: SessionKey::new(
+                ServerId::new(),
+                SessionId::try_new("ses_panicked").expect("session id"),
+            ),
+            result: Ok(()),
+        }
+    });
+    app.dispatches.begin_compaction(session.clone());
+    app.composer
+        .drafts
+        .insert(session.clone(), Draft::default());
+    app.track_settling(task.id(), &session, Compaction::Active);
+    let Some(Err(error)) = effects.join_next_with_id().await else {
+        panic!("the panicking compaction task fails its join");
+    };
+    app.task_failed(&error);
+    assert!(
+        !app.dispatches.compaction_in_flight(&session),
+        "a panicking task releases the compaction guard"
+    );
+    assert!(
+        !app.composer.drafts[&session].pending,
+        "a panicking task releases the pending draft"
+    );
+
+    let mut effects = Effects::new();
+    let cancel_session = session.clone();
+    let task = effects.spawn(async move {
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        Completion::DraftSaved {
+            session: cancel_session,
+            result: Ok(()),
+        }
+    });
+    app.dispatches.begin_compaction(session.clone());
+    app.track_settling(task.id(), &session, Compaction::Active);
+    effects.abort_all();
+    let Some(Err(error)) = effects.join_next_with_id().await else {
+        panic!("the cancelled compaction task fails its join");
+    };
+    app.task_failed(&error);
+    assert!(
+        !app.dispatches.compaction_in_flight(&session),
+        "a cancelled task releases the compaction guard"
+    );
+    service.shutdown().await.expect("shut down fixture client");
+}
+
+#[tokio::test]
+async fn an_unknown_compaction_notice_is_announced_once_and_not_on_every_refresh() {
+    let fake = FakeServer::start(FakeConfig::long(1))
+        .await
+        .expect("fake OpenCode");
+    let (_state, mut service, session) = connect_fake(&fake);
+    let server = session.server();
+    let mut updates = service.subscribe();
+    service
+        .ready_snapshot(server)
+        .await
+        .expect("fake server ready");
+    let mut app = App::new(None, None);
+    app.open(&mut service, session.clone())
+        .await
+        .expect("open fixture conversation");
+    fake.state()
+        .emit(serde_json::json!({
+            "id": "evt_compaction_started", "created": 10.0,
+            "type": "session.compaction.started",
+            "data": {"sessionID": "ses_long", "reason": "manual"}
+        }))
+        .await
+        .expect("emit compaction started");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            app.refresh(&mut service, server).await;
+            if super::compaction::phase(app.conversation.snapshot.as_deref(), &session)
+                == Some(&runtime::CompactionPhase::Running)
+            {
+                break;
+            }
+            updates.recv().await.expect("running compaction update");
+        }
+    })
+    .await
+    .expect("running phase publishes");
+    fake.state()
+        .emit(serde_json::json!({
+            "id": "evt_compaction_idle", "created": 11.0,
+            "type": "session.idle",
+            "data": {"sessionID": "ses_long"}
+        }))
+        .await
+        .expect("emit idle while running");
+    let mut last_phase = None;
+    let settled = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            app.refresh(&mut service, server).await;
+            last_phase =
+                super::compaction::phase(app.conversation.snapshot.as_deref(), &session).cloned();
+            if last_phase == Some(runtime::CompactionPhase::Unknown) {
+                break;
+            }
+            updates.recv().await.expect("unknown compaction update");
+        }
+    })
+    .await;
+    assert!(
+        settled.is_ok(),
+        "stale running settles to unknown: last phase {last_phase:?}, snapshot {:?}",
+        app.conversation.snapshot.as_ref().map(|snapshot| (
+            snapshot.status,
+            snapshot.compaction.clone(),
+            snapshot.active.as_ref().map(|active| active.key.clone()),
+        ))
+    );
+    assert!(
+        app.notice.text.contains("Compaction result unknown"),
+        "the unknown phase is announced once: {:?}",
+        app.notice
+    );
+    app.notice.clear();
+    app.refresh(&mut service, server).await;
+    assert!(
+        app.notice.text.is_empty(),
+        "the unknown notice does not return on refresh: {:?}",
+        app.notice
+    );
+    app.refresh(&mut service, server).await;
+    assert!(
+        app.notice.text.is_empty(),
+        "the unknown notice stays gone: {:?}",
+        app.notice
+    );
+    service.shutdown().await.expect("shut down fixture client");
+}
+
 #[test]
 fn the_daemon_pending_model_shows_when_no_local_choice_exists() {
     let server = ServerId::new();

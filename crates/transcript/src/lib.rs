@@ -913,6 +913,115 @@ line two"
         }
     }
 
+    fn compaction_item(heading: &str, body: &str) -> Arc<TranscriptItem> {
+        let mut value = Arc::try_unwrap(item("compaction", body)).expect("single owner");
+        value.kind = ItemKind::Compaction;
+        value.heading = heading.to_owned();
+        value.status = ItemStatus::Marker;
+        Arc::new(value)
+    }
+
+    fn rendered_compaction(body: &str, width: u16) -> (Vec<LayoutLine>, String) {
+        let key = session("ses_a");
+        let full = conversation_items(key, vec![compaction_item("Context compacted", body)]);
+        let mut view = TranscriptView::new();
+        view.apply(Some(&full), presentation::CallDetail::Grouped, &[]);
+        let lines: Vec<LayoutLine> = view.row_lines(0, width).iter().cloned().collect();
+        let text = rendered(&lines);
+        (lines, text)
+    }
+
+    #[test]
+    fn compaction_row_paints_the_approved_line_once_in_its_gutter_and_tone() {
+        let body = "Context compacted · 106k → 9k tokens · restored 5 files, 3 skills";
+        for width in [120u16, 80, 60, 40] {
+            let (lines, text) = rendered_compaction(body, width);
+            let painted: Vec<&LayoutLine> = lines
+                .iter()
+                .filter(|line| !line_text(line).is_empty())
+                .collect();
+            let rows: Vec<String> = painted.iter().map(|line| line_text(line)).collect();
+            assert_eq!(
+                text.matches("Context compacted").count(),
+                1,
+                "heading and body appear once at width {width}: {rows:?}"
+            );
+            assert!(
+                !text.contains("completed"),
+                "the old word is gone at width {width}: {rows:?}"
+            );
+            assert!(
+                rows[0].starts_with("  Context compacted"),
+                "the two-space gutter stays at width {width}: {rows:?}"
+            );
+            for line in &rows {
+                assert!(
+                    super::display_width(line) <= usize::from(width),
+                    "line fits at width {width}: {line:?}"
+                );
+                assert!(
+                    !line.ends_with(' '),
+                    "no trailing space at width {width}: {rows:?}"
+                );
+            }
+            for line in rows.iter().skip(1) {
+                assert!(
+                    !line.starts_with(' '),
+                    "no stray leading space on a continuation at width {width}: {rows:?}"
+                );
+            }
+            let joined = rows.join(" ");
+            assert_eq!(
+                joined,
+                format!("  {body}"),
+                "wrapping keeps every word at width {width}"
+            );
+            for line in painted {
+                for span in &line.spans {
+                    if !span.content.is_empty() {
+                        assert_eq!(
+                            span.style.fg,
+                            Some(margarita_ui::theme::DIM),
+                            "the row keeps its dim tone at width {width}"
+                        );
+                    }
+                }
+            }
+            if width >= 80 {
+                assert_eq!(rows.len(), 1, "fits on one row at width {width}: {rows:?}");
+            } else {
+                assert!(rows.len() > 1, "wraps at width {width}: {rows:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn failed_and_interrupted_compaction_rows_paint_their_approved_lines() {
+        let bodies = [
+            "Context compaction failed · summary request timed out",
+            "Context compaction interrupted · context unchanged",
+        ];
+        for body in bodies {
+            for width in [80u16, 40] {
+                let (_, text) = rendered_compaction(body, width);
+                let rows: Vec<String> = text
+                    .lines()
+                    .filter(|line| !line.is_empty())
+                    .map(str::to_owned)
+                    .collect();
+                assert_eq!(
+                    rows.join(" "),
+                    format!("  {body}"),
+                    "the approved line survives wrapping at width {width}: {rows:?}"
+                );
+                assert!(
+                    !text.contains("Context compacted"),
+                    "the generic heading is not repeated at width {width}: {rows:?}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn running_turn_marker_is_painted_inside_the_transcript_viewport() {
         let key = session("ses_a");

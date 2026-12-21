@@ -96,15 +96,15 @@ impl App {
         tracked_session: &SessionKey,
     ) {
         // The outcome should carry its session, but the tracked session
-        // is authoritative for releasing the guard: a sessionless result
-        // must not wedge every later compaction behind it.
+        // is authoritative for releasing the guard: a sessionless or
+        // mislabelled result must not wedge later compactions behind it.
         let session = outcome
             .session
             .clone()
             .unwrap_or_else(|| tracked_session.clone());
         let mut outcome = outcome;
         outcome.session = Some(session.clone());
-        self.dispatches.end_compaction(&session);
+        self.dispatches.end_compaction(tracked_session);
         let accepted = matches!(outcome.result, Ok(CommandOutcome::Succeeded));
         let clear = self.composer.drafts.get_mut(&session).is_some_and(|draft| {
             draft.pending = false;

@@ -3944,6 +3944,54 @@ mod tests {
         );
     }
 
+    #[test]
+    fn compaction_label_disappears_when_the_phase_settles() {
+        let cases = [
+            ("completed", Some(runtime::CompactionPhase::Completed)),
+            (
+                "failed",
+                Some(runtime::CompactionPhase::Failed {
+                    reason: "summary request timed out".to_owned(),
+                }),
+            ),
+            ("unknown", Some(runtime::CompactionPhase::Unknown)),
+            ("none", None),
+        ];
+        for (name, phase) in cases {
+            let (mut app, session) = composer_app("");
+            let mut snap = app.conversation.snapshot.clone().expect("snapshot");
+            Arc::make_mut(&mut snap).active = Some(Arc::new(active_with(&session, Vec::new())));
+            Arc::make_mut(&mut snap).compaction = Some(runtime::CompactionPhase::Running);
+            app.conversation.snapshot = Some(snap);
+            let running = app
+                .activity_facts_with(&[])
+                .expect("running compaction shows the throbber");
+            assert_eq!(
+                running.label_override.as_deref(),
+                Some("Compacting the context…"),
+                "{name}: setup shows the compaction label"
+            );
+            let mut settled = app.conversation.snapshot.clone().expect("snapshot");
+            Arc::make_mut(&mut settled).compaction = phase;
+            app.conversation.snapshot = Some(settled);
+            let facts = app.activity_facts_with(&[]);
+            assert_ne!(
+                facts
+                    .as_ref()
+                    .and_then(|facts| facts.label_override.as_deref()),
+                Some("Compacting the context…"),
+                "{name}: the settled phase drops the compaction label"
+            );
+            let mut terminal = Terminal::new(TestBackend::new(80, 12)).expect("backend");
+            terminal.draw(|f| app.render(f)).expect("draw");
+            let painted = painted_fg(terminal.backend().buffer(), "Compacting the context");
+            assert!(
+                painted.is_empty(),
+                "{name}: the activity row no longer shows the label: {painted:?}"
+            );
+        }
+    }
+
     /// A busy session with a server error, optionally with one item.
     fn busy_app_with_error(
         session: &SessionKey,

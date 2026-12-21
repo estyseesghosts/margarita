@@ -1435,6 +1435,7 @@ pub(super) fn wrap_text(
             || column > cont.1 && (wraps_word || column + grapheme_width(grapheme) > width)
         {
             push_run(&mut spans, &mut run, active_style);
+            trim_line_end(&mut spans);
             let newline = grapheme == "\n";
             lines.push(LayoutLine {
                 spans: std::mem::take(&mut spans),
@@ -1452,8 +1453,14 @@ pub(super) fn wrap_text(
                 column = gutter;
                 continue;
             }
+            let overflowed_space = grapheme.trim().is_empty();
             spans.push(Span::raw(cont.0.clone()));
             column = cont.1;
+            if overflowed_space {
+                // The space that forced the wrap separates words; it must
+                // not become a leading space on the continuation line.
+                continue;
+            }
         }
         while styles.peek().is_some_and(|(range, _)| range.end <= offset) {
             styles.next();
@@ -1495,6 +1502,29 @@ pub(super) fn wrap_text(
 pub(super) fn push_run(spans: &mut Vec<Span<'static>>, run: &mut String, style: Style) {
     if !run.is_empty() {
         spans.push(Span::styled(std::mem::take(run), style));
+    }
+}
+
+/// Drops spaces left at a wrapped line's end so the separator between words
+/// disappears at the break instead of trailing the line.
+fn trim_line_end(spans: &mut Vec<Span<'static>>) {
+    if spans
+        .iter()
+        .all(|span| span.content.chars().all(char::is_whitespace))
+    {
+        return;
+    }
+    while let Some(last) = spans.last_mut() {
+        let trimmed = last.content.trim_end_matches(' ');
+        if trimmed.len() == last.content.len() {
+            break;
+        }
+        let empty = trimmed.is_empty();
+        last.content = trimmed.to_owned().into();
+        if !empty {
+            break;
+        }
+        spans.pop();
     }
 }
 
