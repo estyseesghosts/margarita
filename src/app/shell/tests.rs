@@ -5671,28 +5671,19 @@ async fn an_unknown_compaction_notice_is_announced_once_and_not_on_every_refresh
         }))
         .await
         .expect("emit idle while running");
-    let mut last_phase = None;
-    let settled = tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             app.refresh(&mut service, server).await;
-            last_phase =
-                super::compaction::phase(app.conversation.snapshot.as_deref(), &session).cloned();
-            if last_phase == Some(runtime::CompactionPhase::Unknown) {
+            if super::compaction::phase(app.conversation.snapshot.as_deref(), &session)
+                == Some(&runtime::CompactionPhase::Unknown)
+            {
                 break;
             }
             updates.recv().await.expect("unknown compaction update");
         }
     })
-    .await;
-    assert!(
-        settled.is_ok(),
-        "stale running settles to unknown: last phase {last_phase:?}, snapshot {:?}",
-        app.conversation.snapshot.as_ref().map(|snapshot| (
-            snapshot.status,
-            snapshot.compaction.clone(),
-            snapshot.active.as_ref().map(|active| active.key.clone()),
-        ))
-    );
+    .await
+    .expect("stale running settles to unknown");
     assert!(
         app.notice.text.contains("Compaction result unknown"),
         "the unknown phase is announced once: {:?}",
