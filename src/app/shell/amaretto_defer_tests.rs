@@ -51,6 +51,7 @@ fn running_state() -> SessionState {
     SessionState {
         core: CorePresence::Ready,
         turn: TurnState::Running,
+        compacting: false,
     }
 }
 
@@ -58,6 +59,7 @@ fn idle_state() -> SessionState {
     SessionState {
         core: CorePresence::Ready,
         turn: TurnState::Idle,
+        compacting: false,
     }
 }
 

@@ -2606,6 +2606,7 @@ mod amaretto_subagents {
         SessionState {
             core: CorePresence::Ready,
             turn,
+            compacting: false,
         }
     }
 

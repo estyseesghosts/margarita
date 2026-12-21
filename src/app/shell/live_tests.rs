@@ -39,6 +39,7 @@ fn state(turn: TurnState) -> SessionState {
     SessionState {
         core: CorePresence::Ready,
         turn,
+        compacting: false,
     }
 }
 
