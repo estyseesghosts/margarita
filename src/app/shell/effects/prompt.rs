@@ -9,11 +9,32 @@ use super::super::Completion;
 use super::super::NewModelSource;
 use super::super::Notice;
 use crate::service::ClientService;
+use identity::SessionKey;
 use client_core::ComposerContent;
 use runtime::CreateSessionOutcome;
 use runtime::SubmissionOutcome;
 
 impl App {
+    /// Shows a notice for `session` when it is on screen, or keeps the newest
+    /// failure for a background session until that session is opened again.
+    /// A success drops a kept failure there.
+    pub(super) fn deliver_session_notice(&mut self, session: &SessionKey, notice: Notice) {
+        let current = self.conversation.session.as_ref() == Some(session);
+        if notice.tone == crate::app::notice::Tone::Error {
+            if current {
+                self.notice = notice;
+                self.pending_notices.remove(session);
+            } else {
+                self.pending_notices.insert(session.clone(), notice);
+            }
+        } else {
+            self.pending_notices.remove(session);
+            if current {
+                self.notice = notice;
+            }
+        }
+    }
+
     pub(super) async fn complete_prompt(
         &mut self,
         service: &mut ClientService,
@@ -22,7 +43,6 @@ impl App {
         match completion {
             Completion::Prompt { result, revision } => {
                 let session = result.session.clone();
-                let current = session.is_some() && self.conversation.session == session;
                 let mut notice = match &result.result {
                     Ok(SubmissionOutcome::Accepted { .. }) => {
                         Notice::info("Prompt accepted".to_owned())
@@ -47,8 +67,8 @@ impl App {
                     self.conversation.session.as_ref(),
                     ComposerContent::HasText,
                 ));
-                if current {
-                    self.notice = notice;
+                if let Some(session) = &session {
+                    self.deliver_session_notice(session, notice);
                 }
             }
             Completion::Created {
@@ -247,9 +267,7 @@ impl App {
             }
             Completion::OlderLoaded { session, text } => {
                 self.conversation.loading_older = false;
-                if Some(session) == self.conversation.session {
-                    self.notice = text;
-                }
+                self.deliver_session_notice(&session, text);
             }
             Completion::Opened { .. } => {
                 super::super::open::complete_opened(
@@ -267,11 +285,12 @@ impl App {
                 self.composer.pending_model_save_inflight.remove(&session);
                 if let Err(error) = result {
                     self.composer.pending_model_saves.insert(session.clone());
-                    if self.conversation.session.as_ref() == Some(&session) {
-                        self.notice_error(format!(
+                    self.deliver_session_notice(
+                        &session,
+                        Notice::error(format!(
                             "Pending model could not be saved \u{b7} {error}"
-                        ));
-                    }
+                        )),
+                    );
                 }
             }
             Completion::PendingModelLoaded { session, result } => {
@@ -287,13 +306,12 @@ impl App {
                         self.composer.pending_models.entry(session).or_insert(model);
                     }
                     Ok(None) => {}
-                    Err(error) => {
-                        if self.conversation.session.as_ref() == Some(&session) {
-                            self.notice_error(format!(
-                                "Stored pending model could not be loaded \u{b7} {error}"
-                            ));
-                        }
-                    }
+                    Err(error) => self.deliver_session_notice(
+                        &session,
+                        Notice::error(format!(
+                            "Stored pending model could not be loaded \u{b7} {error}"
+                        )),
+                    ),
                 }
             }
             Completion::DraftSaved { result, session } => {
@@ -306,10 +324,11 @@ impl App {
                         &session,
                     );
                 }
-                if self.conversation.session.as_ref() == Some(&session) {
-                    if let Err(error) = result {
-                        self.notice_error(format!("Draft could not be saved · {error}"));
-                    }
+                if let Err(error) = result {
+                    self.deliver_session_notice(
+                        &session,
+                        Notice::error(format!("Draft could not be saved · {error}")),
+                    );
                 }
             }
             _ => {}

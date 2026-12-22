@@ -61,40 +61,39 @@ impl App {
                 dispatch,
                 policy,
             } => {
+                let notice = match (&dispatch, &policy) {
+                    (Ok(()), Ok(reported)) => Notice::info(format!(
+                        "Permissions · {}",
+                        super::super::draw::policy_text(*reported)
+                    )),
+                    (Ok(()), Err(_)) => Notice::info("Permissions cycled".to_owned()),
+                    (Err(reason), _) => Notice::error(reason.clone()),
+                };
                 if self.conversation.session.as_ref() == Some(&session) {
-                    let notice = match (&dispatch, &policy) {
-                        (Ok(()), Ok(reported)) => Notice::info(format!(
-                            "Permissions · {}",
-                            super::super::draw::policy_text(*reported)
-                        )),
-                        (Ok(()), Err(_)) => Notice::info("Permissions cycled".to_owned()),
-                        (Err(reason), _) => Notice::error(reason.clone()),
-                    };
                     self.permissions.policy = Some(super::super::PolicyView {
-                        session,
+                        session: session.clone(),
                         location,
                         result: policy,
                     });
-                    self.notice = notice;
                 }
+                self.deliver_session_notice(&session, notice);
             }
             Completion::PermissionSet {
                 session,
                 policy,
                 result,
             } => {
-                if self.conversation.session.as_ref() == Some(&session) {
-                    if result.is_ok() {
-                        self.permissions.pending = Some((session, policy));
-                    }
-                    self.notice = match result {
-                        Ok(()) => Notice::info(format!(
-                            "Permissions · next turn: {}",
-                            super::super::draw::policy_text(policy)
-                        )),
-                        Err(reason) => Notice::error(reason),
-                    };
+                let notice = match &result {
+                    Ok(()) => Notice::info(format!(
+                        "Permissions · next turn: {}",
+                        super::super::draw::policy_text(policy)
+                    )),
+                    Err(reason) => Notice::error(reason.clone()),
+                };
+                if result.is_ok() && self.conversation.session.as_ref() == Some(&session) {
+                    self.permissions.pending = Some((session.clone(), policy));
                 }
+                self.deliver_session_notice(&session, notice);
             }
             Completion::Interaction {
                 session,
@@ -103,40 +102,47 @@ impl App {
             } => {
                 self.permissions.interaction_pending.remove(&session);
                 let kind = result.kind;
-                if self.conversation.session.as_ref() == Some(&session) {
-                    match result.result {
-                        Ok(InteractionReplyOutcome::Settled) => {
-                            let closes = match &form {
-                                Some(key) => matches!(
-                                    &self.screen.route,
-                                    Route::Question(question)
-                                        if question.form_key().as_ref() == Some(key)
-                                ),
-                                // A location form has no FormKey; a permission
-                                // reply must never close a question overlay.
-                                None => matches!(
-                                    kind,
-                                    client_core::OperationKind::LocationFormReply
-                                        | client_core::OperationKind::LocationFormCancel
-                                ) && matches!(self.screen.route, Route::Question(_)),
-                            };
-                            if closes {
-                                self.screen.close_overlay();
-                            }
-                            self.notice_info("Reply recorded");
+                let (succeeded, notice) = match result.result {
+                    Ok(InteractionReplyOutcome::Settled) => {
+                        let closes = match &form {
+                            Some(key) => matches!(
+                                &self.screen.route,
+                                Route::Question(question)
+                                    if question.form_key().as_ref() == Some(key)
+                            ),
+                            // A location form has no FormKey; a permission
+                            // reply must never close a question overlay.
+                            None => matches!(
+                                kind,
+                                client_core::OperationKind::LocationFormReply
+                                    | client_core::OperationKind::LocationFormCancel
+                            ) && matches!(self.screen.route, Route::Question(_)),
+                        };
+                        if closes && self.conversation.session.as_ref() == Some(&session) {
+                            self.screen.close_overlay();
                         }
-                        Ok(InteractionReplyOutcome::Stale { .. }) => {
-                            self.notice_error("The request changed; the reply was not applied");
-                        }
-                        Ok(
-                            InteractionReplyOutcome::Unavailable { reason }
-                            | InteractionReplyOutcome::Rejected { reason }
-                            | InteractionReplyOutcome::Unknown { reason }
-                            | InteractionReplyOutcome::LocalOverload { reason },
-                        ) => self.notice_error(reason),
-                        Ok(_) => self.notice_error("The reply outcome is unknown"),
-                        Err(error) => self.notice_error(error.to_string()),
+                        (true, Notice::info("Reply recorded".to_owned()))
                     }
+                    Ok(InteractionReplyOutcome::Stale { .. }) => (
+                        false,
+                        Notice::error("The request changed; the reply was not applied".to_owned()),
+                    ),
+                    Ok(
+                        InteractionReplyOutcome::Unavailable { reason }
+                        | InteractionReplyOutcome::Rejected { reason }
+                        | InteractionReplyOutcome::Unknown { reason }
+                        | InteractionReplyOutcome::LocalOverload { reason },
+                    ) => (false, Notice::error(reason)),
+                    Ok(_) => (false, Notice::error("The reply outcome is unknown".to_owned())),
+                    Err(error) => (false, Notice::error(error.to_string())),
+                };
+                if succeeded {
+                    self.pending_notices.remove(&session);
+                    if self.conversation.session.as_ref() == Some(&session) {
+                        self.notice = notice;
+                    }
+                } else {
+                    self.deliver_session_notice(&session, notice);
                 }
             }
             _ => {}

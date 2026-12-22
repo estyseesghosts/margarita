@@ -83,7 +83,9 @@ impl App {
                         ));
                     }
                 }
-                if result.session == self.conversation.session {
+                if let Some(session) = &result.session {
+                    self.deliver_session_notice(session, notice);
+                } else if self.conversation.session.is_none() {
                     self.notice = notice;
                 }
             }
@@ -126,15 +128,16 @@ impl App {
                         },
                     );
                 }
-                if self.conversation.session.as_ref() == Some(&session) {
-                    self.notice = text;
-                }
+                self.deliver_session_notice(&session, text);
             }
-            Completion::Notice { session, text } => {
-                if session == self.conversation.session {
-                    self.notice = text;
+            Completion::Notice { session, text } => match session {
+                Some(session) => self.deliver_session_notice(&session, text),
+                None => {
+                    if self.conversation.session.is_none() {
+                        self.notice = text;
+                    }
                 }
-            }
+            },
             Completion::ShellInventory { session, result } => {
                 if self.conversation.session.as_ref() == Some(&session) {
                     self.conversation.jobs.apply_inventory(&session, result);
@@ -166,35 +169,33 @@ impl App {
                 }
             }
             Completion::SideQuestion { session, result } => {
-                if self.conversation.session.as_ref() == Some(&session) {
-                    self.notice = match result.result {
-                        Ok(runtime::SideQuestionOutcome::Answered { text, .. }) => {
-                            Notice::info(format!("Side question · {text}"))
-                        }
-                        Ok(
-                            runtime::SideQuestionOutcome::Refused { reason }
-                            | runtime::SideQuestionOutcome::Stale { reason },
-                        ) => Notice::error(reason),
-                        Ok(runtime::SideQuestionOutcome::Unknown { reason }) => {
-                            Notice::error(format!("{reason} The answer was not received."))
-                        }
-                        Ok(_) => Notice::error("The side question did not answer".to_owned()),
-                        Err(error) => Notice::error(error.to_string()),
-                    };
-                }
+                let notice = match result.result {
+                    Ok(runtime::SideQuestionOutcome::Answered { text, .. }) => {
+                        Notice::info(format!("Side question · {text}"))
+                    }
+                    Ok(
+                        runtime::SideQuestionOutcome::Refused { reason }
+                        | runtime::SideQuestionOutcome::Stale { reason },
+                    ) => Notice::error(reason),
+                    Ok(runtime::SideQuestionOutcome::Unknown { reason }) => {
+                        Notice::error(format!("{reason} The answer was not received."))
+                    }
+                    Ok(_) => Notice::error("The side question did not answer".to_owned()),
+                    Err(error) => Notice::error(error.to_string()),
+                };
+                self.deliver_session_notice(&session, notice);
             }
             Completion::SessionAction {
                 session,
                 label,
                 result,
             } => {
-                if self.conversation.session.as_ref() == Some(&session) {
-                    self.notice = match result.result {
-                        Ok(Ok(())) => Notice::info(format!("{label} · accepted")),
-                        Ok(Err(reason)) => Notice::error(format!("{label} failed · {reason}")),
-                        Err(error) => Notice::error(format!("{label} failed · {error}")),
-                    };
-                }
+                let notice = match result.result {
+                    Ok(Ok(())) => Notice::info(format!("{label} · accepted")),
+                    Ok(Err(reason)) => Notice::error(format!("{label} failed · {reason}")),
+                    Err(error) => Notice::error(format!("{label} failed · {error}")),
+                };
+                self.deliver_session_notice(&session, notice);
             }
             _ => {}
         }

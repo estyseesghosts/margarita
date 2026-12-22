@@ -46,48 +46,61 @@ impl App {
                         self.park_forked(session);
                     }
                 }
-                Ok(runtime::SessionMutationOutcome::Succeeded) => match action {
-                    client_core::SessionMutation::Archive { archived: true } => {
-                        self.notice_info("Session archived".to_owned());
+                Ok(runtime::SessionMutationOutcome::Succeeded) => {
+                    if let Some(session) = &result.session {
+                        self.pending_notices.remove(session);
                     }
-                    client_core::SessionMutation::Archive { archived: false } => {
-                        self.notice_info("Session unarchived".to_owned());
-                    }
-                    client_core::SessionMutation::Delete => {
-                        // Nothing is left to read under a deleted session.
-                        if self.conversation.session == result.session {
-                            self.conversation.session = None;
-                            self.screen.route = super::super::Route::Overview;
+                    match action {
+                        client_core::SessionMutation::Archive { archived: true } => {
+                            self.notice_info("Session archived".to_owned());
                         }
-                        self.notice_info("Session deleted".to_owned());
+                        client_core::SessionMutation::Archive { archived: false } => {
+                            self.notice_info("Session unarchived".to_owned());
+                        }
+                        client_core::SessionMutation::Delete => {
+                            // Nothing is left to read under a deleted session.
+                            if self.conversation.session == result.session {
+                                self.conversation.session = None;
+                                self.screen.route = super::super::Route::Overview;
+                            }
+                            self.notice_info("Session deleted".to_owned());
+                        }
+                        _ => {}
                     }
-                    _ => {}
-                },
+                }
                 Ok(
                     runtime::SessionMutationOutcome::Failed { reason }
                     | runtime::SessionMutationOutcome::Unknown { reason },
                 ) => {
-                    if result.session == self.conversation.session {
+                    if let Some(session) = &result.session {
+                        self.deliver_session_notice(session, Notice::error(reason));
+                    } else if self.conversation.session.is_none() {
                         self.notice_error(reason);
                     }
                 }
                 Ok(runtime::SessionMutationOutcome::LocalOverload { reason }) => {
-                    if result.session == self.conversation.session {
+                    if let Some(session) = &result.session {
+                        self.deliver_session_notice(session, Notice::error(reason));
+                    } else if self.conversation.session.is_none() {
                         self.notice_error(reason);
                     }
                 }
                 Err(error) => {
-                    if result.session == self.conversation.session {
+                    if let Some(session) = &result.session {
+                        self.deliver_session_notice(session, Notice::error(error.to_string()));
+                    } else if self.conversation.session.is_none() {
                         self.notice_error(error.to_string());
                     }
                 }
             },
             Completion::Imported { session, result } => match result {
                 Ok(runtime::SessionMutationOutcome::Imported { session: imported }) => {
+                    self.pending_notices.remove(&session);
                     self.park_forked(imported);
                     self.notice_info("Session imported");
                 }
                 Ok(runtime::SessionMutationOutcome::Succeeded) => {
+                    self.pending_notices.remove(&session);
                     self.notice_info("Session imported");
                 }
                 Ok(
@@ -95,19 +108,16 @@ impl App {
                     | runtime::SessionMutationOutcome::Unknown { reason }
                     | runtime::SessionMutationOutcome::LocalOverload { reason },
                 ) => {
-                    if self.conversation.session.as_ref() == Some(&session) {
-                        self.notice_error(reason);
-                    }
+                    self.deliver_session_notice(&session, Notice::error(reason));
                 }
                 Ok(_) => {
-                    if self.conversation.session.as_ref() == Some(&session) {
-                        self.notice_error("The session was not imported.");
-                    }
+                    self.deliver_session_notice(
+                        &session,
+                        Notice::error("The session was not imported.".to_owned()),
+                    );
                 }
                 Err(error) => {
-                    if self.conversation.session.as_ref() == Some(&session) {
-                        self.notice_error(error.to_string());
-                    }
+                    self.deliver_session_notice(&session, Notice::error(error.to_string()));
                 }
             },
             Completion::Queue {
@@ -137,9 +147,7 @@ impl App {
                         },
                     );
                 }
-                if self.conversation.session.as_ref() == Some(&session) {
-                    self.notice = text;
-                }
+                self.deliver_session_notice(&session, text);
             }
             Completion::Interrupt {
                 session,
@@ -159,10 +167,10 @@ impl App {
                         .is_some_and(|pending| pending.press == press);
                     if own_press {
                         self.permissions.pending_interrupts.remove(&session);
-                        if self.conversation.session.as_ref() == Some(&session) {
-                            self.notice = Notice::error(error);
-                        }
+                        self.deliver_session_notice(&session, Notice::error(error));
                     }
+                } else {
+                    self.pending_notices.remove(&session);
                 }
                 // Ok: the daemon accepted the interrupt. Say
                 // nothing yet; refresh confirms or refuses the

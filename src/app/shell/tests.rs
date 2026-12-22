@@ -12035,3 +12035,94 @@ async fn a_late_form_answer_does_not_close_another_open_question() {
     );
     service.shutdown().await.expect("shut down fixture client");
 }
+
+#[tokio::test]
+async fn a_background_failure_is_shown_when_its_session_is_opened_again() {
+    let mut config = FakeConfig::long(1);
+    let mut second = config.sessions[0].clone();
+    second["id"] = serde_json::json!("ses_second");
+    second["title"] = serde_json::json!("Second session");
+    config.sessions.push(second);
+    let fake = FakeServer::start(config).await.expect("fake OpenCode");
+    let (_state, mut service, a) = connect_fake(&fake);
+    let server = a.server();
+    service
+        .ready_snapshot(server)
+        .await
+        .expect("fake server ready");
+    let b = SessionKey::new(server, SessionId::try_new("ses_second").expect("session id"));
+    let mut app = App::new(None, Some(service.storage()));
+    app.open(&mut service, b.clone())
+        .await
+        .expect("open B");
+    app.notice.clear();
+    let interaction = |reason: &str| Completion::Interaction {
+        session: a.clone(),
+        form: None,
+        result: client_core::OperationOutcome::new(
+            client_core::OperationId::new(1),
+            client_core::OperationKind::PermissionReply,
+            Some(a.clone()),
+            Ok(runtime::InteractionReplyOutcome::Unavailable {
+                reason: reason.to_owned(),
+            }),
+        ),
+    };
+    app.complete(&mut service, interaction("first failure")).await;
+    assert_ne!(
+        app.notice.text, "first failure",
+        "a failure in A is not shown while B is displayed"
+    );
+    app.complete(&mut service, interaction("second failure")).await;
+    assert_ne!(
+        app.notice.text, "second failure",
+        "a failure in A is still not shown while B is displayed"
+    );
+    app.open(&mut service, a.clone())
+        .await
+        .expect("open A");
+    assert_eq!(
+        app.notice.text, "second failure",
+        "the newest failure in A is shown on return to A"
+    );
+    assert_eq!(app.notice.tone, crate::app::notice::Tone::Error);
+    // Opening A again does not resurrect a notice that was already shown.
+    app.open(&mut service, b.clone())
+        .await
+        .expect("open B");
+    app.notice.clear();
+    app.open(&mut service, a.clone())
+        .await
+        .expect("open A again");
+    assert_ne!(
+        app.notice.text, "second failure",
+        "a failure is dropped once it has been shown"
+    );
+    // A later successful action in A drops its kept failure.
+    app.open(&mut service, b.clone())
+        .await
+        .expect("open B again");
+    app.complete(&mut service, interaction("third failure")).await;
+    app.complete(
+        &mut service,
+        Completion::Interaction {
+            session: a.clone(),
+            form: None,
+            result: client_core::OperationOutcome::new(
+                client_core::OperationId::new(2),
+                client_core::OperationKind::PermissionReply,
+                Some(a.clone()),
+                Ok(runtime::InteractionReplyOutcome::Settled),
+            ),
+        },
+    )
+    .await;
+    app.open(&mut service, a.clone())
+        .await
+        .expect("open A after success");
+    assert_ne!(
+        app.notice.text, "third failure",
+        "a later success in A drops its kept failure"
+    );
+    service.shutdown().await.expect("shut down fixture client");
+}

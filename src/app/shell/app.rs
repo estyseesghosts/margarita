@@ -641,6 +641,9 @@ pub(crate) struct App {
     /// The session action waiting for its second command, if any.
     pub(super) pending_session_action: Option<PendingSessionAction>,
     pub(super) notice: Notice,
+    /// The newest failure per background session, shown when that session is
+    /// opened again.
+    pub(super) pending_notices: BTreeMap<SessionKey, Notice>,
     /// The first idle Ctrl+C arms exit; only a second press quits.
     pub(super) exit: exit::Exit,
 }
@@ -897,6 +900,7 @@ impl App {
             skills: skills::Skills::new(),
             pending_session_action: None,
             notice: Notice::default(),
+            pending_notices: BTreeMap::new(),
             exit: exit::Exit::new(),
         }
     }
@@ -1756,9 +1760,12 @@ impl App {
             &mut self.changes,
             service,
             &mut effects,
-            session,
+            session.clone(),
         )
         .await?;
+        if let Some(notice) = self.pending_notices.remove(&session) {
+            self.notice = notice;
+        }
         while !effects.is_empty() {
             match effects.join_next().await {
                 Some(Ok(completion)) => {
