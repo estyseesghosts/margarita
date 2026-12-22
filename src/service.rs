@@ -2,6 +2,7 @@
 
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::Context;
 use anyhow::Result;
@@ -39,7 +40,51 @@ pub(crate) struct ClientService {
 /// reported at once instead of being mistaken for a slow load.
 /// The cannot-connect message, carrying the backend diagnostic when the
 /// snapshot published one so a protocol mismatch names its cause.
-fn cannot_connect_message(status: runtime::ConnectionStatus, last_error: Option<&str>) -> String {
+/// How long an Offline connection with a recorded error is given to recover
+/// before a startup wait reports it as unreachable.
+///
+/// Margarita only attaches to backends, but another frontend may have just
+/// asked the local service to start. The supervisor redials a failed
+/// connection at 1.0-1.5 s and again 2.0-2.5 s later, so a backend that is
+/// ready within two seconds is reached by its second redial just under four
+/// seconds. That covers a service still coming up while reporting a
+/// genuinely missing socket or refused address well inside the old
+/// thirty-second wait.
+const CONNECTION_FAILURE_GRACE: Duration = Duration::from_secs(4);
+
+/// Tracks how long a failed connection has stayed Offline with a diagnostic.
+#[derive(Debug, Default)]
+pub(crate) struct OfflineGrace {
+    since: Option<tokio::time::Instant>,
+}
+
+impl OfflineGrace {
+    /// Observes one snapshot and returns how much grace remains while the
+    /// connection is Offline with an error. `Some(Duration::ZERO)` means the
+    /// grace has elapsed and the wait should report the failure. A Ready
+    /// status clears the window so a later drop gets a fresh one.
+    pub(crate) fn observe(
+        &mut self,
+        status: runtime::ConnectionStatus,
+        last_error: Option<&str>,
+    ) -> Option<Duration> {
+        if status == runtime::ConnectionStatus::Ready {
+            self.since = None;
+            return None;
+        }
+        if status != runtime::ConnectionStatus::Offline
+            || !last_error
+                .map(str::trim)
+                .is_some_and(|detail| !detail.is_empty())
+        {
+            return None;
+        }
+        let since = *self.since.get_or_insert_with(tokio::time::Instant::now);
+        Some(CONNECTION_FAILURE_GRACE.saturating_sub(since.elapsed()))
+    }
+}
+
+pub(crate) fn cannot_connect_message(status: runtime::ConnectionStatus, last_error: Option<&str>) -> String {
     match last_error
         .map(str::trim)
         .filter(|detail| !detail.is_empty())
@@ -197,7 +242,8 @@ impl ClientService {
             .handle(server)
             .context("the server is not registered")?
             .subscribe();
-        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            let mut grace = OfflineGrace::default();
             loop {
                 let snapshot = updates.borrow_and_update().clone();
                 match snapshot.status {
@@ -214,10 +260,30 @@ impl ClientService {
                     }
                     _ => {}
                 }
-                updates
-                    .changed()
-                    .await
-                    .context("the connection supervisor stopped")?;
+                let bound = grace.observe(snapshot.status, snapshot.last_error.as_deref());
+                if bound == Some(Duration::ZERO) {
+                    anyhow::bail!(
+                        "{}",
+                        cannot_connect_message(snapshot.status, snapshot.last_error.as_deref())
+                    );
+                }
+                match bound {
+                    Some(remaining) => {
+                        if tokio::time::timeout(remaining, updates.changed())
+                            .await
+                            .is_ok_and(|changed| changed.is_ok())
+                        {
+                            continue;
+                        }
+                        // Either the grace elapsed or the supervisor stopped;
+                        // the next pass reports the first and the change
+                        // error the second.
+                    }
+                    None => updates
+                        .changed()
+                        .await
+                        .context("the connection supervisor stopped")?,
+                }
             }
         })
         .await
@@ -235,11 +301,12 @@ impl ClientService {
             .handle(server)
             .context("the server is not registered")?
             .subscribe();
-        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        tokio::time::timeout(Duration::from_secs(30), async {
             // The catalog load is inside the same deadline as the wait for
             // its reply, so a catalog that never arrives cannot hang the
             // launch before the timeout even starts.
             self.load_catalogs(server, location.clone()).await?;
+            let mut grace = OfflineGrace::default();
             loop {
                 let snapshot = updates.borrow_and_update().clone();
                 if snapshot.status == runtime::ConnectionStatus::Ready {
@@ -269,10 +336,26 @@ impl ClientService {
                     }
                     _ => {}
                 }
-                updates
-                    .changed()
-                    .await
-                    .context("the connection supervisor stopped")?;
+                let bound = grace.observe(snapshot.status, snapshot.last_error.as_deref());
+                if bound == Some(Duration::ZERO) {
+                    anyhow::bail!("{}", cannot_connect_message(snapshot.status, snapshot.last_error.as_deref()));
+                }
+                match bound {
+                    Some(remaining) => {
+                        // A grace timeout loops to report the failure; a
+                        // closed supervisor surfaces on the next await.
+                        if tokio::time::timeout(remaining, updates.changed())
+                            .await
+                            .is_ok_and(|changed| changed.is_ok())
+                        {
+                            continue;
+                        }
+                    }
+                    None => updates
+                        .changed()
+                        .await
+                        .context("the connection supervisor stopped")?,
+                }
             }
         })
         .await
@@ -1392,5 +1475,163 @@ mod tests {
 
         service.shutdown().await.expect("graceful client shutdown");
         daemon.shutdown().await;
+    }
+
+    /// A connector that refuses until a backend has had time to start, then
+    /// delegates to the real fake server connector.
+    #[derive(Debug)]
+    struct DelayedConnector {
+        inner: Arc<dyn harness_api::Connector>,
+        ready_at: std::time::Instant,
+    }
+
+    impl harness_api::Connector for DelayedConnector {
+        fn connect(
+            &self,
+            server: ServerId,
+            epoch: identity::ConnectionEpoch,
+        ) -> Result<Arc<dyn harness_api::Connection>, harness_api::BackendError> {
+            if std::time::Instant::now() < self.ready_at {
+                return Err(harness_api::BackendError::new(
+                    harness_api::ErrorKind::Transport,
+                    "the backend is still starting",
+                ));
+            }
+            self.inner.connect(server, epoch)
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_missing_amaretto_socket_reports_its_reason_promptly() {
+        let directory = tempdir().expect("temporary database directory");
+        let mut service = ClientService::try_new(
+            directory.path().join("margarita.redb"),
+            StorageConfig::default(),
+            tokio::runtime::Handle::current(),
+        )
+        .expect("create Margarita service");
+        let server = ServerId::new();
+        let socket = directory.path().join("missing-amaretto.sock");
+        service
+            .register_connector(
+                server,
+                profiles::amaretto_socket_connector(&socket),
+                None,
+                ServerLocality::Local,
+            )
+            .expect("register the missing Amaretto socket");
+        let started = std::time::Instant::now();
+        let error = tokio::time::timeout(Duration::from_secs(5), service.ready_snapshot(server))
+            .await
+            .expect("an unreachable backend must report inside five seconds")
+            .expect_err("a missing socket cannot connect");
+        let text = format!("{error:#}");
+        assert!(
+            text.contains("cannot connect"),
+            "the refusal uses the cannot-connect message: {text}"
+        );
+        assert!(
+            text.contains(&socket.display().to_string()),
+            "the refusal keeps the backend diagnostic naming the socket: {text}"
+        );
+        assert!(
+            !text.contains("timed out connecting"),
+            "the refusal is not the generic thirty-second timeout: {text}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "reported promptly: {:?}",
+            started.elapsed()
+        );
+        service.shutdown().await.expect("graceful client shutdown");
+    }
+
+    #[tokio::test]
+    async fn a_refused_opencode_address_reports_its_reason_promptly() {
+        let listener =
+            std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind a loopback port");
+        let port = listener.local_addr().expect("bound address").port();
+        drop(listener);
+        let directory = tempdir().expect("temporary database directory");
+        let mut service = ClientService::try_new(
+            directory.path().join("margarita.redb"),
+            StorageConfig::default(),
+            tokio::runtime::Handle::current(),
+        )
+        .expect("create Margarita service");
+        let server = ServerId::new();
+        service
+            .register_server(
+                server,
+                ServerEndpoint::parse(
+                    &format!("http://127.0.0.1:{port}"),
+                    TransportSecurity::AllowPlaintext,
+                )
+                .expect("valid refused endpoint"),
+                None,
+                None,
+                ServerLocality::Remote,
+            )
+            .expect("register the refused address");
+        let started = std::time::Instant::now();
+        let error = tokio::time::timeout(Duration::from_secs(5), service.ready_snapshot(server))
+            .await
+            .expect("a refused address must report inside five seconds")
+            .expect_err("a refused address cannot connect");
+        let text = format!("{error:#}");
+        assert!(
+            text.contains("cannot connect"),
+            "the refusal uses the cannot-connect message: {text}"
+        );
+        assert!(
+            text.contains("connection failed"),
+            "the refusal keeps the backend diagnostic: {text}"
+        );
+        assert!(
+            !text.contains("timed out connecting"),
+            "the refusal is not the generic thirty-second timeout: {text}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "reported promptly: {:?}",
+            started.elapsed()
+        );
+        service.shutdown().await.expect("graceful client shutdown");
+    }
+
+    #[tokio::test]
+    async fn a_backend_that_comes_up_after_two_seconds_still_connects() {
+        let fake = FakeServer::start(FakeConfig::long(1))
+            .await
+            .expect("fake server");
+        let directory = tempdir().expect("temporary database directory");
+        let mut service = ClientService::try_new(
+            directory.path().join("margarita.redb"),
+            StorageConfig::default(),
+            tokio::runtime::Handle::current(),
+        )
+        .expect("create Margarita service");
+        let server = ServerId::new();
+        let endpoint = ServerEndpoint::parse(&fake.base_url(), TransportSecurity::AllowPlaintext)
+            .expect("valid fake endpoint");
+        let connector = Arc::new(DelayedConnector {
+            inner: profiles::opencode_connector(
+                endpoint,
+                None,
+                profiles::ClientLimits::default(),
+            ),
+            ready_at: std::time::Instant::now() + Duration::from_secs(2),
+        });
+        service
+            .register_connector(server, connector, None, ServerLocality::Local)
+            .expect("register the starting backend");
+        let snapshot = tokio::time::timeout(Duration::from_secs(8), service.ready_snapshot(server))
+            .await
+            .expect("a backend starting within the grace still connects")
+            .expect("the delayed backend becomes ready");
+        assert_eq!(snapshot.status, ConnectionStatus::Ready);
+        service.shutdown().await.expect("graceful client shutdown");
+        fake.shutdown();
     }
 }
