@@ -1255,37 +1255,7 @@ impl App {
         if changed || usage_changed {
             self.activity.last_progress = Some(Instant::now());
         }
-        if matches!(
-            self.session_activity(),
-            Some(SessionActivity::Busy | SessionActivity::Retry { .. })
-        ) {
-            if self
-                .activity
-                .idle_since
-                .take()
-                .is_some_and(|since| since.elapsed() > TURN_IDLE_GRACE)
-            {
-                self.activity.started = None;
-                self.activity.held = None;
-                self.activity.done_line = None;
-            }
-            if self.activity.started.is_none() {
-                self.activity.last_progress = Some(Instant::now());
-                self.activity.done_line = None;
-            }
-            self.activity.started.get_or_insert_with(Instant::now);
-        } else {
-            self.activity.idle_since.get_or_insert_with(Instant::now);
-            if self
-                .activity
-                .idle_since
-                .is_some_and(|since| since.elapsed() > TURN_IDLE_GRACE)
-                && self.activity.started.is_some()
-                && self.activity.done_line.is_none()
-            {
-                self.activity.done_line = self.make_done_line();
-            }
-        }
+        self.track_turn();
         if matches!(self.screen.route, Route::Jobs) {
             self.refresh_jobs();
         }
@@ -1909,6 +1879,54 @@ impl App {
                 if self.conversation.session.as_ref() == Some(&key) {
                     self.notice = text;
                 }
+            }
+        }
+    }
+
+    /// Follows the open session's turn for the throbber and the done line.
+    pub(super) fn track_turn(&mut self) {
+        let connected = self
+            .conversation
+            .snapshot
+            .as_deref()
+            .is_none_or(|snap| snap.status == runtime::ConnectionStatus::Ready);
+        if !connected {
+            // Nobody is reporting on a turn that was still running, so it must
+            // not count down to "Done". A finished turn keeps its line.
+            if self.activity.done_line.is_none() {
+                self.activity.started = None;
+                self.activity.held = None;
+                self.activity.idle_since = None;
+            }
+        } else if matches!(
+            self.session_activity(),
+            Some(SessionActivity::Busy | SessionActivity::Retry { .. })
+        ) {
+            if self
+                .activity
+                .idle_since
+                .take()
+                .is_some_and(|since| since.elapsed() > TURN_IDLE_GRACE)
+            {
+                self.activity.started = None;
+                self.activity.held = None;
+                self.activity.done_line = None;
+            }
+            if self.activity.started.is_none() {
+                self.activity.last_progress = Some(Instant::now());
+                self.activity.done_line = None;
+            }
+            self.activity.started.get_or_insert_with(Instant::now);
+        } else {
+            self.activity.idle_since.get_or_insert_with(Instant::now);
+            if self
+                .activity
+                .idle_since
+                .is_some_and(|since| since.elapsed() > TURN_IDLE_GRACE)
+                && self.activity.started.is_some()
+                && self.activity.done_line.is_none()
+            {
+                self.activity.done_line = self.make_done_line();
             }
         }
     }

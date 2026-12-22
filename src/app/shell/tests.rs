@@ -6809,8 +6809,20 @@ async fn turn_start_is_read_as_a_timestamp_against_the_server_clock() {
     let done = app
         .make_done_line()
         .expect("a started turn has a done line");
+    let finished = done.clone();
     let label = done.completed_label.expect("done line is labelled");
     assert!(label.starts_with("Done in 1m 0s"), "{label}");
+
+    // A turn that was running when the connection went away is not done.
+    let mut offline = (*app.conversation.snapshot.clone().expect("snapshot")).clone();
+    offline.status = runtime::ConnectionStatus::Offline;
+    app.conversation.snapshot = Some(Arc::new(offline));
+    app.track_turn();
+    assert!(app.activity_facts().is_none());
+    // One that had finished keeps its line.
+    app.activity.done_line = Some(finished);
+    app.track_turn();
+    assert!(app.activity.done_line.is_some());
     service.shutdown().await.expect("shut down fixture client");
 }
 
