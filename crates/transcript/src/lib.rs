@@ -167,6 +167,8 @@ mod tests {
     fn child(id: &str, label: &str, status: ItemStatus) -> ToolChild {
         let name = label.split_whitespace().next().unwrap_or("tool").to_owned();
         ToolChild {
+            description: None,
+            command: None,
             delegate: None,
             mcp_server: None,
             id: TranscriptItemId::from_encoded(id),
@@ -325,7 +327,7 @@ mod tests {
     }
 
     #[test]
-    fn compact_folds_reads_and_shows_every_edit_and_shell() {
+    fn compact_shows_edits_and_one_live_entry() {
         let key = session("ses_a");
         let mut view = TranscriptView::new();
         let mut edit = child("edit-a", "Edit a.rs", ItemStatus::Completed);
@@ -389,7 +391,10 @@ mod tests {
             ),
             "{text}"
         );
-        assert!(text.contains("● Shell(cargo test)"), "{text}");
+        assert!(
+            text.contains("● Running 1 shell command…\n  ⎿  $ cargo test"),
+            "{text}"
+        );
     }
 
     #[test]
@@ -572,6 +577,146 @@ line two"
         }
     }
 
+    fn running_facts() -> margarita_ui::throbber::Facts {
+        margarita_ui::throbber::Facts {
+            phase: margarita_ui::throbber::Phase::Running,
+            started_at_ms: 0,
+            completed_label: None,
+            output_tokens: None,
+            activity: None,
+            seed: 1,
+            reduced_motion: true,
+            ascii: false,
+            label_override: None,
+            tone: margarita_ui::throbber::Tone::Accent,
+            stall: 0,
+        }
+    }
+
+    /// The turn in the reference recording, step by step: one entry shows the
+    /// current call, stays up while the agent thinks, and ends as a summary.
+    #[test]
+    fn one_entry_follows_the_work_and_settles_into_a_summary() {
+        let shell = |id: &str, about: &str, command: &str, status| {
+            let mut call = child(id, &format!("Shell {command}"), status);
+            call.name = "bash".to_owned();
+            call.kind = harness_api::ToolKind::Shell;
+            call.description = Some(about.to_owned());
+            call.command = Some(command.to_owned());
+            call
+        };
+        let thought = || {
+            let mut thought =
+                Arc::try_unwrap(item("thought", "secret musing")).expect("sole owner");
+            thought.kind = ItemKind::Reasoning;
+            Arc::new(thought)
+        };
+        let mut view = TranscriptView::new();
+        view.set_activity(Some(running_facts()));
+        let key = session("ses_a");
+        let mut show = |items: Vec<Arc<TranscriptItem>>| {
+            let full = conversation_items(key.clone(), items);
+            view.apply(Some(&full), presentation::CallDetail::Grouped, &[]);
+            let rows = view.state.ids().len();
+            let text = (0..rows)
+                .map(|index| rendered(&view.row_lines(index, 60)))
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(!text.contains("musing"), "{text}");
+            text.lines()
+                .map(str::trim_end)
+                .filter(|line| !line.is_empty())
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        };
+        let list = |status| shell("a", "Listing the directory", "ls -la\nwc -l *.md", status);
+        let listing = [
+            "● Listing the directory",
+            "  ⎿  $ ls -la",
+            "     wc -l *.md",
+        ];
+        assert_eq!(
+            show(vec![group_item("one", vec![list(ItemStatus::Running)])]),
+            listing
+        );
+        assert_eq!(
+            show(vec![
+                group_item("one", vec![list(ItemStatus::Completed)]),
+                thought()
+            ]),
+            listing,
+            "thinking after a call leaves the entry up"
+        );
+        let read = child("b", "Read ctr/gpu.md", ItemStatus::Running);
+        assert_eq!(
+            show(vec![
+                group_item("one", vec![list(ItemStatus::Completed)]),
+                thought(),
+                group_item("two", vec![read]),
+            ]),
+            ["● Reading ctr/gpu.md", "  ⎿  ctr/gpu.md"],
+            "the next call replaces it in place"
+        );
+        let settled = show(vec![
+            group_item("one", vec![list(ItemStatus::Completed)]),
+            thought(),
+            group_item(
+                "two",
+                vec![child("b", "Read ctr/gpu.md", ItemStatus::Completed)],
+            ),
+            item("answer", "Done."),
+        ]);
+        assert_eq!(settled[0], "   Ran 1 shell command, read 1 file");
+        assert_eq!(settled.len(), 2, "{settled:?}");
+    }
+
+    #[test]
+    fn a_long_command_is_cut_and_never_overflows() {
+        let mut call = child("a", "Shell x", ItemStatus::Running);
+        call.name = "bash".to_owned();
+        call.kind = harness_api::ToolKind::Shell;
+        call.description = Some("Checking every single file in the tree".to_owned());
+        call.command = Some("grep -rn pattern some/long/path; ".repeat(20));
+        let full = conversation_items(session("ses_a"), vec![group_item("one", vec![call])]);
+        let mut view = TranscriptView::new();
+        view.apply(Some(&full), presentation::CallDetail::Grouped, &[]);
+        for width in 1..90 {
+            let lines = view.row_lines(0, width);
+            for line in lines.iter() {
+                let text: String = line
+                    .spans
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect();
+                assert!(
+                    crate::display_width(&text) <= usize::from(width),
+                    "{width}: {text:?}"
+                );
+            }
+            assert!(lines.len() <= 1 + 3 + 5, "{width}: {} lines", lines.len());
+        }
+        assert!(rendered(&view.row_lines(0, 60)).trim_end().ends_with('…'));
+    }
+
+    #[test]
+    fn live_reasoning_and_tool_input_wait_for_the_detailed_view() {
+        let block = |kind, text: &str| runtime::LiveBlock {
+            block_index: 1,
+            kind,
+            tool_name: None,
+            text: text.to_owned(),
+        };
+        let state = live_state(vec![
+            block(
+                runtime::LiveBlockKind::Text(harness_api::TextKind::Reasoning),
+                "musing",
+            ),
+            block(runtime::LiveBlockKind::ToolInput, "{\"command\""),
+        ]);
+        assert!(live_lines(&state, false, 60, 100).is_empty());
+        assert!(!live_lines(&state, true, 60, 100).is_empty());
+    }
+
     #[test]
     fn live_answer_and_reasoning_paint_in_distinct_styles() {
         let reasoning = runtime::LiveBlock {
@@ -582,6 +727,7 @@ line two"
         };
         let lines = live_lines(
             &live_state(vec![live_answer("the answer"), reasoning]),
+            true,
             40,
             100,
         );
@@ -640,7 +786,7 @@ line two"
             text: "running tests".to_owned(),
         });
         state.activity = Some("reading files".to_owned());
-        let lines = live_lines(&state, 60, 100);
+        let lines = live_lines(&state, true, 60, 100);
         let text: String = lines
             .iter()
             .flat_map(|line| line.spans.iter().map(|span| span.content.to_string()))
@@ -679,7 +825,7 @@ line two"
             body: "<p>hi</p>".to_owned(),
             meta: harness_api::DataValue::Null,
         });
-        let lines = live_lines(&state, 60, 100);
+        let lines = live_lines(&state, true, 60, 100);
         let text: String = lines
             .iter()
             .map(|line| {
@@ -762,7 +908,7 @@ line two"
         let long: String = (0..500).map(|index| format!("line{index}\n")).collect();
         let text = format!("{long}tail end");
         let state = live_state(vec![live_answer(&text)]);
-        let lines = live_lines(&state, 40, 3);
+        let lines = live_lines(&state, true, 40, 3);
         assert!(
             lines.len() <= 3,
             "bounded by the wanted rows: {}",
@@ -781,7 +927,7 @@ line two"
         // A single huge logical line is byte-capped to the same budget.
         let one_line = "x".repeat(100_000);
         let state = live_state(vec![live_answer(&one_line)]);
-        let lines = live_lines(&state, 40, 2);
+        let lines = live_lines(&state, true, 40, 2);
         assert!(
             lines.len() <= 2,
             "one huge line still bounds to the viewport: {}",
@@ -1679,6 +1825,7 @@ line two"
         );
         let id = view.state.ids()[0].clone();
         let key = |width: u16| LayoutCacheKey {
+            working: false,
             id: id.clone(),
             revision: 0,
             width,
@@ -2876,7 +3023,7 @@ line two"
         view.apply(Some(&full), presentation::CallDetail::Grouped, &[]);
         // Freshly seen: only the command line.
         let fresh = rendered(&view.row_lines(0, 80));
-        assert!(fresh.contains("● Shell(cargo test)"), "{fresh}");
+        assert!(fresh.contains("⎿  $ cargo test"), "{fresh}");
         assert!(!fresh.contains("out 12"), "before 2 s no tail: {fresh}");
         // Backdate the observed start past the threshold.
         let started = Instant::now() - Duration::from_secs(3);
@@ -3442,6 +3589,7 @@ line two"
         // The layout cache key must not conflate the implicit default
         // with an explicit page 0.
         let default_key = super::LayoutCacheKey {
+            working: false,
             id: row_id.clone(),
             revision: 1,
             width: 80,
@@ -3453,6 +3601,7 @@ line two"
             tails_due: Vec::new(),
         };
         let explicit_zero_key = super::LayoutCacheKey {
+            working: false,
             child_pages: vec![(group_id.clone(), Some(0))],
             ..default_key.clone()
         };

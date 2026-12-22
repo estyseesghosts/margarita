@@ -1,5 +1,4 @@
 
 ❯ run the tests
 
-● Shell(cargo test)
-  ⎿  test result: ok. 3 passed; 0 failed
+   Ran 1 shell command

@@ -135,6 +135,7 @@ pub(super) struct StreamPrefix {
 #[derive(Debug)]
 pub(super) struct LiveCache {
     pub(super) state: Arc<LiveState>,
+    pub(super) detailed: bool,
     pub(super) width: u16,
     pub(super) complete: bool,
     pub(super) lines: Arc<[Line<'static>]>,

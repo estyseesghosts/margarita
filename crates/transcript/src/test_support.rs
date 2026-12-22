@@ -369,6 +369,8 @@ fn build_child(spec: &Value, id: &str) -> ToolChild {
     let diffs: Vec<DiffPreview> = diff_preview(spec).into_iter().collect();
     let name = text(spec, "name");
     ToolChild {
+        description: None,
+        command: None,
         delegate: None,
         mcp_server: None,
         id: TranscriptItemId::from_encoded(id),

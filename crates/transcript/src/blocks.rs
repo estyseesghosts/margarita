@@ -68,6 +68,9 @@ pub(super) struct Context<'a> {
     pub background_hint: bool,
     /// First-seen Running instants per child id (C2-09 tails).
     pub running_seen: &'a std::collections::HashMap<TranscriptItemId, std::time::Instant>,
+    /// Whether the agent is still at work on the last run of calls here, so
+    /// its entry stays live between two calls.
+    pub working: bool,
     /// Retained size for this row's shell entry, when known.
     pub shell_size: Option<u64>,
 }
@@ -193,12 +196,15 @@ fn split_label(label: &str) -> (&str, Option<&str>, Option<&str>) {
 #[must_use]
 pub(super) fn routine(row: &PresentationRow, context: &Context<'_>) -> Vec<LayoutLine> {
     let mut lines = Vec::new();
-    for node in row.nodes(context.mode == Mode::Detailed) {
+    let nodes = row.nodes(context.mode == Mode::Detailed);
+    let last = nodes.len().saturating_sub(1);
+    for (position, node) in nodes.into_iter().enumerate() {
         match node {
             RowNode::Call(index) => tool_block(&mut lines, &row.children[index], context),
             RowNode::Group(range) => {
                 let children: Vec<&ToolChild> = row.children[range].iter().collect();
-                group_block(&mut lines, &children, context);
+                let working = context.working && position == last;
+                group_block(&mut lines, &children, working, context);
             }
             RowNode::Agents(range) => {
                 let children: Vec<&ToolChild> = row.children[range].iter().collect();
@@ -462,7 +468,15 @@ fn agents_block(lines: &mut Vec<LayoutLine>, children: &[&ToolChild], context: &
     }
 }
 
-fn group_block(lines: &mut Vec<LayoutLine>, children: &[&ToolChild], context: &Context<'_>) {
+/// One run of calls as one entry. While the agent works it shows the current
+/// call and is rewritten in place for the next; afterwards it sums the run up.
+/// Opening it lists every call.
+fn group_block(
+    lines: &mut Vec<LayoutLine>,
+    children: &[&ToolChild],
+    working: bool,
+    context: &Context<'_>,
+) {
     let Some(first) = children.first() else {
         return;
     };
@@ -472,6 +486,10 @@ fn group_block(lines: &mut Vec<LayoutLine>, children: &[&ToolChild], context: &C
         .iter()
         .any(|child| child.status == ItemStatus::Running);
     blank(lines);
+    if !expanded && (running || working) {
+        current_call(lines, children, &key, context);
+        return;
+    }
     for line in super::wrap_spans(
         summary_spans(children, running),
         context.width,
@@ -481,18 +499,6 @@ fn group_block(lines: &mut Vec<LayoutLine>, children: &[&ToolChild], context: &C
         push_spans(lines, line, Some(key.clone()));
     }
     if !expanded {
-        let live = children
-            .iter()
-            .rev()
-            .find(|child| child.status == ItemStatus::Running);
-        if let Some(live) = live {
-            push(
-                lines,
-                super::clip(&format!("    └ {}", live_text(live)), context.width),
-                Style::default().fg(theme::DIM),
-                None,
-            );
-        }
         return;
     }
     let page_size = super::CHILD_PAGE_SIZE.max(1);
@@ -613,17 +619,89 @@ fn default_child_page<'a>(
         .map_or(0, |(index, _)| index / page_size.max(1))
 }
 
-/// `liveToolLine`: a shell names its command; other calls use their label.
-fn live_text(child: &ToolChild) -> String {
-    let label = super::sanitize(child.label.lines().next().unwrap_or_default());
-    if ToolCategory::from(child.kind) != ToolCategory::Shell {
-        return label;
+/// Lines of a command the live entry shows before it is cut.
+const CURRENT_CALL_ROWS: usize = 5;
+
+/// The live form of a run: what the agent is doing now, over the command or
+/// target it is doing it to. Between two calls the last one stays up.
+fn current_call(
+    lines: &mut Vec<LayoutLine>,
+    children: &[&ToolChild],
+    key: &Hit,
+    context: &Context<'_>,
+) {
+    // A call whose input is still arriving has nothing to show yet, so the
+    // one before it stays up until it does.
+    let known = |child: &&&ToolChild| split_label(&child.label).1.is_some();
+    let Some(child) = children
+        .iter()
+        .rev()
+        .filter(known)
+        .find(|child| child.status == ItemStatus::Running)
+        .or_else(|| children.iter().rev().find(known))
+        .or(children.last())
+    else {
+        return;
+    };
+    let (dot, mut live) = dot_style(ItemStatus::Running);
+    let mut heading = vec![Span::styled("● ", dot)];
+    match current_heading(child) {
+        Some(text) => heading.push(Span::styled(text, Style::default().fg(theme::TEXT))),
+        // The dot takes the place of the summary's indent.
+        None => heading.extend(summary_spans(children, true).into_iter().skip(1)),
     }
-    let command = label
-        .split_once(' ')
-        .map_or(label.as_str(), |(_, rest)| rest)
-        .trim();
-    format!("$ {command}")
+    for line in super::wrap_spans(heading, context.width, 2, COMPACT_TITLE_ROWS) {
+        push_live(lines, line, Some(key.clone()), live.take());
+    }
+
+    let dim = Style::default().fg(theme::DIM);
+    let shell = ToolCategory::from(child.kind) == ToolCategory::Shell;
+    let target = match child.command.as_deref() {
+        Some(command) => Some(command),
+        None => split_label(&child.label).1,
+    };
+    let mut left = CURRENT_CALL_ROWS;
+    let mut lead = if shell { "  ⎿  $ " } else { "  ⎿  " };
+    let source = target.unwrap_or_default();
+    let mut texts = source
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .peekable();
+    while let Some(text) = texts.next() {
+        let mut text = format!("{lead}{}", super::sanitize(text));
+        if left == 1 && texts.peek().is_some() {
+            text.push('…');
+        }
+        for line in super::wrap_spans(vec![Span::styled(text, dim)], context.width, 5, left) {
+            push_spans(lines, line, Some(key.clone()));
+            left -= 1;
+        }
+        if left == 0 {
+            break;
+        }
+        lead = "     ";
+    }
+    if child.status == ItemStatus::Running {
+        shell_tail_lines(lines, child, context);
+    }
+}
+
+/// What a call is doing, in words: the agent's own description, else the
+/// category's verb with its target. A shell with no description has none.
+fn current_heading(child: &ToolChild) -> Option<String> {
+    if let Some(description) = &child.description {
+        return Some(super::sanitize(description));
+    }
+    let category = ToolCategory::from(child.kind);
+    let (name, target, _) = split_label(&child.label);
+    match category {
+        ToolCategory::Shell | ToolCategory::Code => None,
+        ToolCategory::Other => Some(format!("Calling {}", super::sanitize(name))),
+        _ => target.map(|target| {
+            let verb = phrase(category, 1, true).verb;
+            format!("{verb} {}", super::sanitize(target))
+        }),
+    }
 }
 
 /// Leading spaces of a group summary, kept on its wrapped lines.
@@ -777,13 +855,9 @@ fn tool_block(lines: &mut Vec<LayoutLine>, child: &ToolChild, context: &Context<
             None,
         );
     }
-    // A running shell already shows its live tail above.
-    let settled_shell = ToolCategory::from(child.kind) == ToolCategory::Shell
-        && child.status != ItemStatus::Running;
     let open = context.mode == Mode::Detailed
         || context.tools.contains(&child.id)
-        || child.status == ItemStatus::Failed
-        || settled_shell;
+        || child.status == ItemStatus::Failed;
     tool_body(lines, child, context, open, "");
 }
 
@@ -1445,6 +1519,8 @@ mod tests {
 
     fn call(id: &str, name: &str) -> ToolChild {
         ToolChild {
+            description: None,
+            command: None,
             delegate: None,
             mcp_server: None,
             id: TranscriptItemId::from_encoded(id),
@@ -1495,30 +1571,25 @@ mod tests {
     }
 
     #[test]
-    fn only_quiet_calls_share_a_summary() {
+    fn shells_and_reads_share_one_entry_and_edits_do_not() {
         let calls = [
             call("a", "bash"),
             call("b", "read"),
-            call("c", "read"),
+            call("c", "bash"),
             call("d", "edit"),
-            call("e", "edit"),
+            call("e", "bash"),
         ];
         let nodes = presentation::row_nodes(&calls, presentation::CallDetail::Grouped);
         assert_eq!(
             nodes,
-            [
-                RowNode::Call(0),
-                RowNode::Group(1..3),
-                RowNode::Call(3),
-                RowNode::Call(4),
-            ]
+            [RowNode::Group(0..3), RowNode::Call(3), RowNode::Group(4..5)]
         );
-        let group: Vec<&ToolChild> = calls[1..3].iter().collect();
+        let group: Vec<&ToolChild> = calls[..3].iter().collect();
         let summary_text: String = super::summary_spans(&group, false)
             .iter()
             .map(|span| span.content.as_ref())
             .collect();
-        assert_eq!(summary_text.trim(), "Read 2 files");
+        assert_eq!(summary_text.trim(), "Ran 2 shell commands, read 1 file");
     }
 
     #[test]
@@ -1662,6 +1733,7 @@ mod tests {
             std::collections::BTreeMap::new();
         let running_seen: HashMap<TranscriptItemId, std::time::Instant> = HashMap::new();
         let context = super::Context {
+            working: false,
             width: 20,
             mode: Mode::Compact,
             groups: &groups,
@@ -1938,6 +2010,7 @@ mod tests {
         }
         let running_seen: HashMap<TranscriptItemId, std::time::Instant> = HashMap::new();
         let context = super::Context {
+            working: false,
             width: 80,
             mode: Mode::Compact,
             groups: &groups,
@@ -1949,7 +2022,7 @@ mod tests {
         };
         let refs: Vec<&ToolChild> = children.iter().collect();
         let mut lines = Vec::new();
-        super::group_block(&mut lines, &refs, &context);
+        super::group_block(&mut lines, &refs, false, &context);
         lines
             .iter()
             .map(|line| {
@@ -2147,6 +2220,7 @@ mod tests {
         let child_pages: BTreeMap<TranscriptItemId, usize> = BTreeMap::new();
         let running_seen: HashMap<TranscriptItemId, std::time::Instant> = HashMap::new();
         let context = super::Context {
+            working: false,
             width: 80,
             mode: Mode::Compact,
             groups: &groups,
@@ -2195,6 +2269,7 @@ mod tests {
         let child_pages: BTreeMap<TranscriptItemId, usize> = BTreeMap::new();
         let running_seen: HashMap<TranscriptItemId, std::time::Instant> = HashMap::new();
         let context = super::Context {
+            working: false,
             width: 80,
             mode: Mode::Compact,
             groups: &groups,

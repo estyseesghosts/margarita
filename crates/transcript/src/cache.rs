@@ -25,6 +25,8 @@ pub(super) struct LayoutCacheKey {
     pub(super) child_pages: Vec<(TranscriptItemId, Option<usize>)>,
     pub(super) shell_size: Option<u64>,
     pub(super) background_hint: bool,
+    /// Whether the row's last run of calls is the one being worked on.
+    pub(super) working: bool,
     pub(super) reduced_motion: bool,
     /// Running shell calls whose tail is due (seen for the hint threshold).
     /// The tail's lines exist only once it is due, so the key carries that.

@@ -54,22 +54,41 @@ impl TranscriptView {
         };
         if let Some(cache) = &self.live_cache {
             if Arc::ptr_eq(&cache.state, &state)
+                && cache.detailed == self.detailed
                 && cache.width == width
                 && (cache.complete || wanted <= cache.lines.len())
             {
                 return Arc::clone(&cache.lines);
             }
         }
-        let lines = live_lines(&state, usize::from(width), wanted);
+        let lines = live_lines(&state, self.detailed, usize::from(width), wanted);
         let complete = lines.len() < wanted;
         let cached: Arc<[Line<'static>]> = Arc::from(lines);
         self.live_cache = Some(LiveCache {
             state,
+            detailed: self.detailed,
             width,
             complete,
             lines: Arc::clone(&cached),
         });
         cached
+    }
+
+    /// Whether the agent is still at work on the calls of row `index`: its
+    /// turn runs, nothing follows the row, and no answer is being written.
+    /// Thinking does not count as following.
+    fn working_on(&self, index: usize) -> bool {
+        let running = self
+            .activity
+            .as_ref()
+            .is_some_and(|facts| facts.phase == margarita_ui::throbber::Phase::Running);
+        let answering = self.live.as_ref().is_some_and(|live| {
+            live.blocks.iter().any(|block| {
+                block.kind == LiveBlockKind::Text(harness_api::TextKind::Answer)
+                    && live_has_text(&block.text)
+            })
+        });
+        running && !answering && index + 1 == self.state.ids().len()
     }
 
     /// The currently cached live lines, for tests asserting that an
@@ -325,6 +344,7 @@ impl TranscriptView {
             tools: &self.expanded_tools,
             child_pages: &self.child_pages,
             background_hint: self.background_hint(),
+            working: self.working_on(row_index),
             running_seen: &self.running_seen,
         };
         // Local disclosures change the layout without changing the row's
@@ -378,6 +398,7 @@ impl TranscriptView {
                 child_pages,
                 shell_size,
                 background_hint: context.background_hint,
+                working: context.working,
                 reduced_motion: self.reduced_motion,
                 tails_due,
             }
@@ -1298,7 +1319,15 @@ pub(super) fn live_take_group(
 /// and formatting stops once the budget is spent, so per-frame cost is
 /// bounded by the viewport, not by the stream. Server text is
 /// sanitized before it paints.
-pub(super) fn live_lines(live: &LiveState, width: usize, wanted: usize) -> Vec<Line<'static>> {
+///
+/// Reasoning and half-written tool input are for the detailed view. The
+/// compact one has the activity line and the live entry for that.
+pub(super) fn live_lines(
+    live: &LiveState,
+    detailed: bool,
+    width: usize,
+    wanted: usize,
+) -> Vec<Line<'static>> {
     if wanted == 0 || width == 0 {
         return Vec::new();
     }
@@ -1355,6 +1384,9 @@ pub(super) fn live_lines(live: &LiveState, width: usize, wanted: usize) -> Vec<L
     for block in live.blocks.iter().rev() {
         if remaining == 0 {
             break;
+        }
+        if !detailed && block.kind != LiveBlockKind::Text(harness_api::TextKind::Answer) {
+            continue;
         }
         let lines = live_block_lines(block, width, remaining);
         live_take_group(&mut groups, &mut remaining, lines);

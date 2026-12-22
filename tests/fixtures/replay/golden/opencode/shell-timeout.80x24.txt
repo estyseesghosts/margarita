@@ -1,7 +1,8 @@
 
 ❯ run the long job
 
-● Shell(sleep 100)
+● Running 1 shell command…
+  ⎿  $ sleep 100
 
 ! sleep 100
   ⎿  timed out

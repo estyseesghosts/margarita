@@ -148,6 +148,8 @@ fn edit_group(id: &str, child: &str, line: &str, revision: u64) -> Arc<Transcrip
         shell_id: None,
         model: None,
         children: vec![ToolChild {
+            description: None,
+            command: None,
             delegate: None,
             mcp_server: None,
             id: TranscriptItemId::from_encoded(child),

@@ -20,7 +20,7 @@
         ] }
       ],
       "expected": {
-        "compact": ["Read 20 files, searched for 5 patterns", "● Shell(cargo test)"],
+        "compact": ["Reading 20 files, searching for 5 patterns, running 1 shell command…", "⎿  $ cargo test"],
         "detailed": ["● Search(p04)"],
         "absent": ["Ran 1 tool"],
         "max_rows": 40,

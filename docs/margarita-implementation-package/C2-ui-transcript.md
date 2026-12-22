@@ -234,9 +234,13 @@ paints it).
    (separate spans).
 4. The server-truncation warning (`tool_body`, `:361-371`) keeps its text,
    uses the `⎿` gutter and `WARNING`.
-5. Live sub-rows under a group summary keep `└`: `"    └ $ command"`
-   (`:232-243`). `└` marks "what is happening now"; `⎿` marks "what came
-   back". Do not mix them.
+5. A run of calls is one entry, rewritten in place. While the agent works it
+   shows the current call's description after the dot and, under it,
+   `"  ⎿  $ command"`, wrapped to at most five lines. It stays up while the
+   agent thinks. Once anything else follows, or the turn ends, it becomes the
+   one-line summary. This replaces the earlier `"    └ $ command"` sub-row
+   (user's reference recording, 2026-12-22). Edits, failures and delegations
+   keep their own rows. Reasoning appears only in Detailed.
 6. Interrupted markers: after A9, a marker row arrives in Compact. In
    `content_lines`' notice branch (`src/transcript.rs:1123-1144`), paint marker
    rows as `"  ⎿  " + text` in `DIM` (or `ERROR` when failed).
