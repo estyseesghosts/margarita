@@ -10,6 +10,7 @@
 //! own completion values.
 
 use std::future::Future;
+use std::sync::atomic::Ordering;
 
 use anyhow::Context;
 
@@ -19,25 +20,55 @@ use tokio::task::JoinError;
 use tokio::task::JoinSet;
 
 use identity::SessionKey;
+use runtime::supervisor::ChildWatching;
 use runtime::InboxMutationOutcome;
 use runtime::QueueRecallOutcome;
 
 use crate::app::notice::Notice;
+use crate::app::shell::open::OpenTask;
 use crate::app::shell::operations::bounded_read;
 use crate::app::shell::operations::switch_notice;
 use crate::app::shell::operations::NEW_LOCATION_READ_TIMEOUT;
 
 use super::super::Completion;
 
+/// The completions of shell-owned effects that update local state rather
+/// than a session family.
+pub(in crate::app::shell) enum LocalCompletion {
+    /// A child-watch enable or disable finished.
+    ChildWatch {
+        root: SessionKey,
+        watching: ChildWatching,
+        result: Result<(), String>,
+    },
+    /// A child listing finished.
+    ChildListing {
+        root: SessionKey,
+        result: Result<(), String>,
+    },
+}
+
+/// One finished effect from either the main or local set.
+#[expect(
+    clippy::large_enum_variant,
+    reason = "the completion payload is handed over whole without boxing at every join"
+)]
+pub(in crate::app::shell) enum Joined {
+    Main(Id, Completion),
+    Local(Id, LocalCompletion),
+}
+
 /// The set of operations running on behalf of the shell.
 pub(in crate::app::shell) struct Effects {
     tasks: JoinSet<Completion>,
+    local: JoinSet<LocalCompletion>,
 }
 
 impl Effects {
     pub(in crate::app::shell) fn new() -> Self {
         Self {
             tasks: JoinSet::new(),
+            local: JoinSet::new(),
         }
     }
 
@@ -50,8 +81,15 @@ impl Effects {
         self.tasks.spawn(future)
     }
 
+    pub(in crate::app::shell) fn spawn_local<F>(&mut self, future: F) -> AbortHandle
+    where
+        F: Future<Output = LocalCompletion> + Send + 'static,
+    {
+        self.local.spawn(future)
+    }
+
     pub(in crate::app::shell) fn is_empty(&self) -> bool {
-        self.tasks.is_empty()
+        self.tasks.is_empty() && self.local.is_empty()
     }
 
     #[cfg(test)]
@@ -59,9 +97,25 @@ impl Effects {
         self.tasks.len()
     }
 
+    #[cfg(test)]
+    pub(in crate::app::shell) fn local_len(&self) -> usize {
+        self.local.len()
+    }
+
+    #[cfg(test)]
+    pub(in crate::app::shell) fn has_main(&self) -> bool {
+        !self.tasks.is_empty()
+    }
+
+    #[cfg(test)]
+    pub(in crate::app::shell) fn has_local(&self) -> bool {
+        !self.local.is_empty()
+    }
+
     /// Aborts every task, e.g. when the event loop is exiting.
     pub(in crate::app::shell) fn abort_all(&mut self) {
         self.tasks.abort_all();
+        self.local.abort_all();
     }
 
     pub(in crate::app::shell) async fn join_next(
@@ -70,10 +124,49 @@ impl Effects {
         self.tasks.join_next().await
     }
 
+    #[cfg(test)]
     pub(in crate::app::shell) async fn join_next_with_id(
         &mut self,
     ) -> Option<Result<(Id, Completion), JoinError>> {
         self.tasks.join_next_with_id().await
+    }
+
+    #[cfg(test)]
+    pub(in crate::app::shell) async fn join_local_with_id(
+        &mut self,
+    ) -> Option<Result<(Id, LocalCompletion), JoinError>> {
+        self.local.join_next_with_id().await
+    }
+
+    /// Waits for the next finished effect in either set.
+    pub(in crate::app::shell) async fn join_any_with_id(
+        &mut self,
+    ) -> Option<Result<Joined, JoinError>> {
+        if self.tasks.is_empty() && self.local.is_empty() {
+            return std::future::pending().await;
+        }
+        if self.tasks.is_empty() {
+            return self
+                .local
+                .join_next_with_id()
+                .await
+                .map(|result| result.map(|(id, local)| Joined::Local(id, local)));
+        }
+        if self.local.is_empty() {
+            return self
+                .tasks
+                .join_next_with_id()
+                .await
+                .map(|result| result.map(|(id, completion)| Joined::Main(id, completion)));
+        }
+        tokio::select! {
+            result = self.tasks.join_next_with_id() => {
+                result.map(|result| result.map(|(id, completion)| Joined::Main(id, completion)))
+            }
+            result = self.local.join_next_with_id() => {
+                result.map(|result| result.map(|(id, local)| Joined::Local(id, local)))
+            }
+        }
     }
 }
 
@@ -200,27 +293,51 @@ impl Effects {
         })
     }
 
-    /// Opens one session in the background: subscribes to its detail stream
-    /// and, when a storage handle is attached, reads its stored composer and
-    /// submissions. The completion carries every captured value so a later
-    /// open cannot be mistaken for this one.
+    /// Opens one session in the background: asks the supervisor to open
+    /// it, subscribes to its detail stream and, when a storage handle is
+    /// attached, reads its stored composer and submissions. A newer open
+    /// choice supersedes this one before it reaches the server.
     pub(in crate::app::shell) fn open_session(
         &mut self,
-        handle: Option<runtime::ServerHandle>,
-        session: SessionKey,
-        captured: client_core::draft_recovery::ComposerCapture,
-        awaiting: Vec<u64>,
-        storage: Option<storage_redb::StorageHandle>,
+        task: OpenTask,
     ) -> tokio::task::AbortHandle {
         self.spawn(async move {
-            let (detail, detail_error) = match &handle {
-                Some(handle) => match handle.subscribe_session(session.clone()).await {
-                    Ok(detail) => (Some(detail), None),
-                    Err(error) => (None, Some(error.to_string())),
+            let session = task.session;
+            let captured = task.captured;
+            let awaiting = task.awaiting;
+            if task.generation != task.latest_generation.load(Ordering::SeqCst) {
+                return Completion::Opened {
+                    session,
+                    detail: None,
+                    detail_error: None,
+                    stored: Ok(client_core::draft_recovery::StoredComposer {
+                        draft: None,
+                        submissions: Vec::new(),
+                    }),
+                    captured,
+                    awaiting: Vec::new(),
+                };
+            }
+            let mut open_error = None;
+            if let Some(handle) = &task.handle {
+                if let Err(error) = handle
+                    .send(runtime::ServerCommand::OpenSession(session.clone()))
+                    .await
+                {
+                    open_error = Some(format!("request opening session {session}: {error}"));
+                }
+            }
+            let (detail, detail_error) = match open_error {
+                Some(error) => (None, Some(error)),
+                None => match &task.handle {
+                    Some(handle) => match handle.subscribe_session(session.clone()).await {
+                        Ok(detail) => (Some(detail), None),
+                        Err(error) => (None, Some(error.to_string())),
+                    },
+                    None => (None, Some("the server is not attached".to_owned())),
                 },
-                None => (None, Some("the server is not attached".to_owned())),
             };
-            let stored = match storage {
+            let stored = match task.storage {
                 Some(storage) => {
                     let scope = crate::draft_store::scope(&session);
                     async {
@@ -248,6 +365,48 @@ impl Effects {
                 captured,
                 awaiting,
             }
+        })
+    }
+
+    /// Enables or disables child watching for one root session.
+    pub(in crate::app::shell) fn watch_children(
+        &mut self,
+        handle: Option<runtime::ServerHandle>,
+        root: SessionKey,
+        watching: ChildWatching,
+    ) -> tokio::task::AbortHandle {
+        self.spawn_local(async move {
+            let result = match handle {
+                Some(handle) => handle
+                    .watch_children(root.clone(), watching)
+                    .await
+                    .map_err(|error| error.to_string()),
+                None => match watching {
+                    ChildWatching::Unwatch => Ok(()),
+                    ChildWatching::Watch => Err("no attached server handle".to_owned()),
+                },
+            };
+            LocalCompletion::ChildWatch {
+                root,
+                watching,
+                result,
+            }
+        })
+    }
+
+    /// Lists one root session's children for the watch reconciliation.
+    pub(in crate::app::shell) fn list_children(
+        &mut self,
+        handle: runtime::ServerHandle,
+        root: SessionKey,
+    ) -> tokio::task::AbortHandle {
+        self.spawn_local(async move {
+            let result = handle
+                .list_children(root.clone(), harness_api::SessionFilter::default())
+                .await
+                .map(|_| ())
+                .map_err(|error| error.to_string());
+            LocalCompletion::ChildListing { root, result }
         })
     }
 

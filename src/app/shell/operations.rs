@@ -864,13 +864,13 @@ impl App {
                 }
             }
             LocalExtension::Children => {
-                self.children_command(service).await?;
+                self.children_command(service, effects)?;
             }
             LocalExtension::Parent => {
-                self.parent_command(service).await;
+                self.parent_command(service, effects);
             }
             LocalExtension::Attach(prefix) => {
-                self.attach_command(service, &prefix).await;
+                self.attach_command(service, effects, &prefix);
             }
             LocalExtension::Info => {
                 self.info_command();
@@ -905,7 +905,11 @@ impl App {
     /// directly; several focus the existing agent list when it can
     /// show them, and the notice always names them so a prefix for
     /// `/attach` is at hand.
-    async fn children_command(&mut self, service: &mut ClientService) -> Result<()> {
+    fn children_command(
+        &mut self,
+        service: &mut ClientService,
+        effects: &mut Effects,
+    ) -> Result<()> {
         let root = self
             .conversation
             .root_session_key()
@@ -921,7 +925,7 @@ impl App {
             }
             1 => {
                 let child = children[0].key.clone();
-                self.open_child_session(service, &child).await?;
+                self.open_child_session_with_effects(service, effects, &child)?;
             }
             count => {
                 self.refresh_jobs();
@@ -953,12 +957,12 @@ impl App {
 
     /// `/parent`: return from a viewed child to its parent, the
     /// command form of Esc.
-    async fn parent_command(&mut self, service: &mut ClientService) {
+    fn parent_command(&mut self, service: &mut ClientService, effects: &mut Effects) {
         if self.conversation.parent.is_none() {
             self.notice_info("This session has no parent to return to.");
             return;
         }
-        if let Err(error) = self.return_to_parent(service).await {
+        if let Err(error) = self.return_to_parent_with_effects(service, effects) {
             self.notice_error(error.to_string());
         }
     }
@@ -966,7 +970,7 @@ impl App {
     /// `/attach <prefix>`: resume the session whose id uniquely
     /// starts with the prefix, among this server's catalog. An
     /// ambiguous prefix lists its matches; none match, nothing moves.
-    async fn attach_command(&mut self, service: &mut ClientService, prefix: &str) {
+    fn attach_command(&mut self, service: &mut ClientService, effects: &mut Effects, prefix: &str) {
         let prefix = prefix.trim();
         if prefix.is_empty() || prefix.contains(char::is_whitespace) {
             self.notice_info("Usage: /attach <session-id-prefix>");
@@ -995,7 +999,7 @@ impl App {
                 let target = matches[0].key.clone();
                 let saved_parent = self.conversation.parent.take();
                 let saved_restoring = self.conversation.restoring_parent.take();
-                if let Err(error) = self.open(service, target).await {
+                if let Err(error) = self.open_with_effects(service, effects, target) {
                     self.conversation.parent = saved_parent;
                     self.conversation.restoring_parent = saved_restoring;
                     self.notice_error(error.to_string());
@@ -3067,7 +3071,7 @@ impl App {
     /// Lands a parked fork from the refresh path, once the server
     /// snapshot lists it, or gives up after the bounded wait and
     /// tries the open anyway, as the old inline poll did.
-    pub(super) async fn land_pending_fork(&mut self, service: &mut ClientService) {
+    pub(super) fn land_pending_fork(&mut self, service: &mut ClientService) {
         let Some(mut pending) = self.catalog.pending_fork.take() else {
             return;
         };
@@ -3085,7 +3089,7 @@ impl App {
             }
             ForkLanding::Land | ForkLanding::GiveUp => {
                 let session = pending.session;
-                if let Err(error) = self.open(service, session.clone()).await {
+                if let Err(error) = self.open_queued(service, session.clone()) {
                     self.notice_error(error.to_string());
                 } else {
                     match pending.purpose {
@@ -3291,7 +3295,7 @@ Reply with the numbered steps only; do not start working yet.";
             .coordinator()
             .navigation_eligible(intent, session.server())
         {
-            if let Err(error) = self.open(service, session.clone()).await {
+            if let Err(error) = self.open_queued(service, session.clone()) {
                 self.notice_error(error.to_string());
             } else {
                 self.screen.fresh = false;

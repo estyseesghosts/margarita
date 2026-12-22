@@ -25,7 +25,8 @@ pub(super) struct Settling {
 /// a completion releases exactly that instead of wedging the flag.
 pub(super) enum SettlingKind {
     /// A prompt/command dispatch holding its draft (and, for
-    /// compaction, the session's compaction request).
+    /// compaction, the session's compaction request). A prompt also
+    /// carries the submitted operation whose entry it parks.
     Draft { compaction: bool },
     /// Session creation in flight (`creating`).
     Creating,
@@ -38,6 +39,10 @@ pub(super) enum SettlingKind {
     LoadingOlder,
     /// A session open in flight (the opening flag holds its session).
     Opening,
+    /// A child-watch request in flight for its root.
+    ChildWatch,
+    /// A child-listing request in flight for its root.
+    ChildListing,
     /// A rewind preview load in flight; the ticket settles its review.
     RewindPreview { ticket: client_core::DiffTicket },
     /// A rewind stage in flight (the view staging flag).

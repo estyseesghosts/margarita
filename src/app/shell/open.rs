@@ -5,16 +5,21 @@
 //! whole application, so the dependency set of an open is visible in one
 //! signature.
 
-use crate::app::shell::persist::Flush;
+use std::sync::atomic::AtomicU64;
+use std::sync::Arc;
 use std::time::Instant;
 
+use anyhow::Context;
 use anyhow::Result;
 use client_core::draft_recovery;
 use client_core::draft_recovery::ComposerCapture;
 use client_core::draft_recovery::Recovery;
 use client_core::ComposerContent;
+use client_core::PreparedMarkView;
+use client_core::SessionSelection;
 use client_core::ViewCandidate;
 use identity::SessionKey;
+use runtime::ServerHandle;
 
 use crate::app::activity::Activity;
 use crate::app::catalog::Catalog;
@@ -27,6 +32,7 @@ use crate::app::permissions::Permissions;
 use crate::app::persistence::Persistence;
 use crate::app::screen::Route;
 use crate::app::screen::Screen;
+#[cfg(test)]
 use crate::app::shell::effects::Effects;
 #[cfg(test)]
 use crate::app::shell::App;
@@ -34,25 +40,46 @@ use crate::draft_store;
 use crate::service::ClientService;
 
 use super::paste_placeholder;
-use super::persist;
 use super::Completion;
 use super::Draft;
-use super::Settling;
-use super::SettlingKind;
 use super::PASTE_COLLAPSE_CHARS;
 
-/// Synchronous part of opening a session: flush the draft being left,
-/// select the session (a local mailbox send), reset local view state,
-/// then spawn the subscription and storage reads in the background.
+/// One session open in flight, owned by the effect that will complete it.
+pub(super) struct OpenTask {
+    pub(super) handle: Option<ServerHandle>,
+    pub(super) session: SessionKey,
+    pub(super) captured: ComposerCapture,
+    pub(super) awaiting: Vec<u64>,
+    pub(super) storage: Option<storage_redb::StorageHandle>,
+    /// The choice this open was begun for; a newer choice wins.
+    pub(super) generation: u64,
+    pub(super) latest_generation: Arc<AtomicU64>,
+}
+
+/// The synchronous outcome of beginning an open: local state already
+/// switched, and the background work the caller spawns or queues.
+pub(super) struct OpenPlan {
+    /// The draft being left was queued for an immediate save.
+    pub(super) flush_due: bool,
+    /// A deferred model choice to read from storage.
+    pub(super) load_model: bool,
+    /// The read receipt this open presents.
+    pub(super) mark_view: Option<(PreparedMarkView, SessionKey)>,
+    /// The detail subscription and storage reads for the session.
+    pub(super) task: OpenTask,
+}
+
+/// Synchronous part of opening a session: validate the selection, switch
+/// local view state, and return the background work to spawn.
 ///
 /// Twelve explicit domains plus the session is the honest dependency set
 /// of a session switch; a new field dependency forces a signature change
 /// here.
 #[expect(
     clippy::too_many_arguments,
-    reason = "begin_open takes one explicit borrow per domain it reads, keeping the dependency set visible in the signature"
+    reason = "prepare_open takes one explicit borrow per domain it reads, keeping the dependency set visible in the signature"
 )]
-pub(super) async fn begin_open(
+pub(super) fn prepare_open(
     conversation: &mut Conversation,
     composer: &mut Composer,
     persistence: &mut Persistence,
@@ -64,14 +91,42 @@ pub(super) async fn begin_open(
     notice: &mut Notice,
     changes: &mut Changes,
     service: &mut ClientService,
-    effects: &mut Effects,
     session: SessionKey,
-) -> Result<()> {
+    generation: u64,
+    latest_generation: Arc<AtomicU64>,
+) -> Result<OpenPlan> {
+    let server = session.server();
+    let snapshot = service
+        .snapshot(server)
+        .with_context(|| format!("server {server} is not registered"))?;
+    let is_known = snapshot
+        .sessions
+        .iter()
+        .any(|summary| summary.key == session)
+        || snapshot
+            .active
+            .as_ref()
+            .is_some_and(|active| active.key == session);
+    anyhow::ensure!(is_known, "session {session} is not in the server snapshot");
+    let selection = SessionSelection::new(server, session.clone())
+        .context("session selection has inconsistent server identity")?;
+    let handle = service
+        .coordinator()
+        .servers()
+        .handle(server)
+        .cloned()
+        .with_context(|| format!("server {server} is not registered"))?;
+    service
+        .coordinator_mut()
+        .select(selection)
+        .context("select session in client navigation")?;
+
+    let mut flush_due = false;
     if let Some(leaving) = &conversation.session {
         if leaving != &session {
             let leaving = leaving.clone();
             persistence.draft_saves.insert(leaving, Instant::now());
-            persist::flush_due(persistence, composer, effects, Flush::Due);
+            flush_due = true;
         }
     }
     if conversation.session.as_ref() != Some(&session) {
@@ -100,11 +155,10 @@ pub(super) async fn begin_open(
     if !composer.drafts.contains_key(&session) {
         composer.drafts.insert(session.clone(), Draft::default());
     }
-    persist::schedule_pending_model_load(persistence, composer, effects, &session);
-    service.select_session(&session).await?;
+    let load_model = persistence.storage.is_some();
     conversation.detail = None;
     changes.close();
-    conversation.snapshot = service.snapshot(session.server());
+    conversation.snapshot = service.snapshot(server);
     conversation.session = Some(session.clone());
     screen.search.clear();
     // Opening a session leaves any overlay behind, Jobs panel
@@ -114,53 +168,42 @@ pub(super) async fn begin_open(
     conversation.transcript.reset();
     conversation.project(screen.detailed);
     notice.clear();
-    persistence.opening = None;
-    note_view_receipt(conversation, service, effects);
-
-    let Some(storage) = persistence.storage.clone() else {
-        // Without storage there are no reads, but the detail
-        // subscription still runs in the background.
-        let handle = service
-            .coordinator()
-            .servers()
-            .handle(session.server())
-            .cloned();
-        persistence.opening = Some(session.clone());
-        let settling_session = session.clone();
-        let captured = ComposerCapture::new(session.clone(), 0, &String::new());
-        let task = effects.open_session(handle, session, captured, Vec::new(), None);
-        dispatches.track(
-            task.id(),
-            Settling {
-                session: Some(settling_session),
-                kind: SettlingKind::Opening,
-            },
-        );
-        return Ok(());
-    };
-    let generation = service.coordinator().drafts().generation(&session);
-    let before = composer
-        .drafts
-        .get(&session)
-        .map_or(String::new(), |draft| draft.editor.text().to_owned());
-    let captured = ComposerCapture::new(session.clone(), generation, &before);
-    let awaiting = dispatches.awaiting(&session);
-    let handle = service
-        .coordinator()
-        .servers()
-        .handle(session.server())
-        .cloned();
     persistence.opening = Some(session.clone());
-    let settling_session = session.clone();
-    let task = effects.open_session(handle, session, captured, awaiting, Some(storage));
-    dispatches.track(
-        task.id(),
-        Settling {
-            session: Some(settling_session),
-            kind: SettlingKind::Opening,
+    let mark_view = note_view_receipt(conversation, service);
+
+    let (captured, awaiting, storage) = match persistence.storage.clone() {
+        Some(storage) => {
+            let generation = service.coordinator().drafts().generation(&session);
+            let before = composer
+                .drafts
+                .get(&session)
+                .map_or(String::new(), |draft| draft.editor.text().to_owned());
+            (
+                ComposerCapture::new(session.clone(), generation, &before),
+                dispatches.awaiting(&session),
+                Some(storage),
+            )
+        }
+        None => (
+            ComposerCapture::new(session.clone(), 0, &String::new()),
+            Vec::new(),
+            None,
+        ),
+    };
+    Ok(OpenPlan {
+        flush_due,
+        load_model,
+        mark_view,
+        task: OpenTask {
+            handle: Some(handle),
+            session,
+            captured,
+            awaiting,
+            storage,
+            generation,
+            latest_generation,
         },
-    );
-    Ok(())
+    })
 }
 
 /// Sends at most one read receipt for the idle transition this open
@@ -170,34 +213,29 @@ pub(super) async fn begin_open(
 fn note_view_receipt(
     conversation: &mut Conversation,
     service: &mut ClientService,
-    effects: &mut Effects,
-) {
-    let Some(session) = conversation.session.clone() else {
-        return;
-    };
-    let Some(summary) = conversation.summary() else {
-        return;
-    };
+) -> Option<(PreparedMarkView, SessionKey)> {
+    let session = conversation.session.clone()?;
+    let summary = conversation.summary()?;
     let candidate = ViewCandidate {
         session: session.clone(),
         idle_ms: summary.idle_ms,
         viewed: summary.viewed,
     };
     let Ok(idle) = client_core::view_eligibility(&candidate) else {
-        return;
+        return None;
     };
     let already_sent = matches!(
         &conversation.view_receipt,
         Some((sent_session, sent_idle)) if sent_session == &session && *sent_idle == idle
     );
     if already_sent {
-        return;
+        return None;
     }
     let Ok(prepared) = service.coordinator_mut().prepare_mark_view(candidate) else {
-        return;
+        return None;
     };
     conversation.view_receipt = Some((session.clone(), idle));
-    effects.mark_view(prepared, session);
+    Some((prepared, session))
 }
 
 /// Applies a finished open: recovery rules unchanged, with the
@@ -394,28 +432,13 @@ fn collapse_recovered(composer: &mut Composer, session: &SessionKey, text: Strin
 #[cfg(test)]
 impl App {
     /// Test shim for beginning an open, used by the app test modules.
-    pub(super) async fn begin_open(
+    pub(super) fn begin_open(
         &mut self,
         service: &mut ClientService,
         effects: &mut Effects,
         session: SessionKey,
     ) -> Result<()> {
-        begin_open(
-            &mut self.conversation,
-            &mut self.composer,
-            &mut self.persistence,
-            &mut self.dispatches,
-            &mut self.activity,
-            &mut self.permissions,
-            &mut self.catalog,
-            &mut self.screen,
-            &mut self.notice,
-            &mut self.changes,
-            service,
-            effects,
-            session,
-        )
-        .await
+        self.open_with_effects(service, effects, session)
     }
 
     /// Test shim for completing an open, used by the app test modules.

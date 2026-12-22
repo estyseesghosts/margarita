@@ -45,6 +45,7 @@ use tokio::sync::broadcast::error::TryRecvError;
 use crate::service::ClientService;
 
 use super::draw;
+use super::effects::handle::Joined;
 use super::effects::Effects;
 use super::event_needs_draw;
 
@@ -184,7 +185,7 @@ where
             .await;
             match outcome {
                 Ok(super::update::overview::OverviewOutcome::Open(session)) => {
-                    if let Err(error) = app.open(service, session).await {
+                    if let Err(error) = app.open_with_effects(service, effects, session) {
                         app.notice_error(error.to_string());
                     }
                 }
@@ -200,6 +201,7 @@ where
         super::persist::flush_due(&mut app.persistence, &mut app.composer, effects, Flush::Due);
         super::persist::flush_pending_models(&app.persistence, &mut app.composer, effects);
         app.drive_new_location(service, effects);
+        app.drain_pending_effects(effects);
         if resumed_prompt
             .as_ref()
             .is_some_and(|(session, _)| app.conversation.session.as_ref() == Some(session))
@@ -337,6 +339,7 @@ where
                             break;
                         }
                         app.refresh(service, server).await;
+                        app.drain_pending_effects(effects);
                     app.refresh_open_form(service, effects);
                         if std::mem::take(&mut app.connection.refresh_dirty) {
                             needs_draw = true;
@@ -349,11 +352,18 @@ where
                     }
                 }
             }
-            Some(result) = effects.join_next_with_id(), if !effects.is_empty() => {
+            Some(result) = effects.join_any_with_id(), if !effects.is_empty() => {
                 match result {
-                    Ok((task, completion)) => {
+                    Ok(Joined::Main(task, completion)) => {
                         app.dispatches.take(task);
                         app.complete(service, completion).await;
+                        app.drain_pending_effects(effects);
+                        needs_draw = true;
+                    }
+                    Ok(Joined::Local(task, local)) => {
+                        app.dispatches.take(task);
+                        app.complete_local(service, effects, local).await;
+                        app.drain_pending_effects(effects);
                         needs_draw = true;
                     }
                     Err(error) => {
@@ -364,6 +374,7 @@ where
                     }
                 }
                 app.refresh(service, server).await;
+                app.drain_pending_effects(effects);
                     app.refresh_open_form(service, effects);
             }
         }

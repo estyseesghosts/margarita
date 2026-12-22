@@ -159,6 +159,7 @@ async fn create(
     .await
     .expect("created session publishes");
     app.complete(&mut fixture.service, created).await;
+    app.drain_effects(&mut fixture.service, effects).await;
     assert!(
         matches!(app.screen.route, Route::Conversation),
         "created session did not open: {:?}",
@@ -171,6 +172,7 @@ async fn send_initial(fixture: &mut Fixture, app: &mut App, effects: &mut Effect
     tokio::time::timeout(WAIT, async {
         loop {
             app.refresh(&mut fixture.service, fixture.server).await;
+            app.drain_effects(&mut fixture.service, effects).await;
             app.send_new_prompt(&mut fixture.service, effects)
                 .await
                 .expect("initial prompt");

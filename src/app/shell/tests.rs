@@ -2733,7 +2733,10 @@ mod amaretto_subagents {
         key: &SessionKey,
     ) {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let mut effects = Effects::new();
         loop {
+            app.refresh(service, server).await;
+            app.drain_effects(service, &mut effects).await;
             app.refresh(service, server).await;
             let listed = service.snapshot(server).is_some_and(|snapshot| {
                 snapshot.sessions.iter().any(|summary| summary.key == *key)
@@ -3050,6 +3053,7 @@ mod amaretto_subagents {
             app.conversation.parent.is_none(),
             "no longer viewing a child"
         );
+        app.drain_effects(&mut service, &mut effects).await;
         assert!(effects.is_empty(), "an idle child dispatches no interrupt");
         service.shutdown().await.expect("shut down fixture client");
     }
@@ -3149,7 +3153,10 @@ mod amaretto_subagents {
             )
             .expect("child spawn event");
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let mut effects = Effects::new();
         loop {
+            app.refresh(&mut service, server).await;
+            app.drain_effects(&mut service, &mut effects).await;
             app.refresh(&mut service, server).await;
             let spawned_running = app.conversation.root_jobs().jobs().iter().any(|job| {
                 job.child_session_id.as_deref() == Some(SPAWNED) && job.status == "running"
@@ -4085,7 +4092,6 @@ async fn opening_a_then_b_quickly_ignores_the_late_completion() {
     let mut effects = Effects::new();
     // Open A, then B before A's background work finishes.
     app.begin_open(&mut service, &mut effects, session.clone())
-        .await
         .expect("begin open A");
     assert_eq!(
         app.persistence.opening,
@@ -4107,7 +4113,6 @@ async fn opening_a_then_b_quickly_ignores_the_late_completion() {
         true
     });
     app.begin_open(&mut service, &mut effects, other.clone())
-        .await
         .expect("begin open B");
     while !effects.is_empty() {
         match tokio::time::timeout(Duration::from_secs(5), effects.join_next()).await {
@@ -5278,7 +5283,6 @@ async fn a_saved_background_draft_is_evicted_after_a_switch() {
         .insert(session.clone(), "hello".to_owned());
     let mut effects = Effects::new();
     app.begin_open(&mut service, &mut effects, other.clone())
-        .await
         .expect("begin open second");
     while !effects.is_empty() {
         match tokio::time::timeout(Duration::from_secs(5), effects.join_next()).await {
@@ -6590,7 +6594,9 @@ async fn a_failed_child_watch_enable_is_retried_on_the_next_refresh() {
         &runtime::JobsState::Confirmed(vec![running_child.clone()]),
         &[],
     );
-    app.sync_child_watch(&mut service).await;
+    let mut effects = Effects::new();
+    app.sync_child_watch(&service);
+    app.drain_effects(&mut service, &mut effects).await;
     assert_eq!(
         app.connection.watched_root, None,
         "a failed enable must not be recorded as watching"
@@ -6602,7 +6608,8 @@ async fn a_failed_child_watch_enable_is_retried_on_the_next_refresh() {
         &runtime::JobsState::Confirmed(vec![running_child]),
         &[],
     );
-    app.sync_child_watch(&mut service).await;
+    app.sync_child_watch(&service);
+    app.drain_effects(&mut service, &mut effects).await;
     assert_eq!(app.connection.watched_root, Some(session));
     service.shutdown().await.expect("shut down fixture client");
 }
@@ -7974,6 +7981,7 @@ async fn modeled_initial_prompt_creates_one_session_and_sends_once() {
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             app.refresh(&mut service, server).await;
+            app.drain_effects(&mut service, &mut effects).await;
             if let Err(error) = app.send_new_prompt(&mut service, &mut effects).await {
                 panic!("initial prompt: {error}");
             }
@@ -12067,6 +12075,347 @@ async fn a_background_failure_is_shown_when_its_session_is_opened_again() {
     assert_ne!(
         app.notice.text, "third failure",
         "a later success in A drops its kept failure"
+    );
+    service.shutdown().await.expect("shut down fixture client");
+}
+
+#[tokio::test]
+async fn typed_characters_and_ctrl_c_stay_responsive_during_a_child_listing() {
+    let fake = FakeServer::start(FakeConfig::long(1))
+        .await
+        .expect("fake OpenCode");
+    let (_state, mut service, session) = connect_fake(&fake);
+    let server = session.server();
+    service
+        .ready_snapshot(server)
+        .await
+        .expect("fake server ready");
+    let gate = MessageGate::default();
+    {
+        let state = fake.state();
+        let mut state = state.lock().await;
+        state.config.sessions_gate = Some(gate.clone());
+    }
+    let mut app = App::new(None, Some(service.storage()));
+    app.screen.route = Route::Conversation;
+    app.screen.fresh = false;
+    app.conversation.session = Some(session.clone());
+    app.composer
+        .drafts
+        .insert(session.clone(), Draft::default());
+    let child_job = runtime::JobInfo {
+        id: "job_child".to_owned(),
+        session_id: None,
+        kind: "subagent".to_owned(),
+        status: "running".to_owned(),
+        title: None,
+        command: None,
+        description: None,
+        shell_id: None,
+        child_session_id: Some("ses_child_of_root".to_owned()),
+    };
+    app.conversation.jobs.update(
+        &session,
+        &runtime::JobsState::Confirmed(vec![child_job]),
+        &[],
+    );
+    app.connection.watched_root = Some(session.clone());
+    let location = LocationKey::try_new("/srv/long").expect("fixture directory");
+    let mut effects = Effects::new();
+    tokio::time::timeout(
+        Duration::from_millis(500),
+        app.refresh(&mut service, server),
+    )
+    .await
+    .expect("refresh returns while the child listing is held");
+    app.drain_pending_effects(&mut effects);
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    tokio::time::timeout(
+        Duration::from_millis(500),
+        app.key(
+            &mut service,
+            &mut effects,
+            server,
+            &location,
+            KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE),
+        ),
+    )
+    .await
+    .expect("typing does not wait on the child listing")
+    .expect("typing key");
+    assert_eq!(
+        app.composer
+            .drafts
+            .get(&session)
+            .expect("session draft")
+            .editor
+            .text(),
+        "x",
+        "the typed character appears during the listing"
+    );
+    let outcome = tokio::time::timeout(
+        Duration::from_millis(500),
+        app.ctrl_c(&mut service, &mut effects),
+    )
+    .await
+    .expect("ctrl-c does not wait on the child listing")
+    .expect("ctrl-c");
+    assert!(matches!(outcome, super::CtrlC::Handled));
+    assert_eq!(
+        app.composer
+            .drafts
+            .get(&session)
+            .expect("session draft")
+            .editor
+            .text(),
+        "",
+        "ctrl-c clears the draft during the listing"
+    );
+    gate.release.add_permits(1);
+    service.shutdown().await.expect("shut down fixture client");
+}
+
+#[tokio::test]
+async fn typed_characters_and_ctrl_c_stay_responsive_during_a_session_open() {
+    let fake = FakeServer::start(FakeConfig::long(1))
+        .await
+        .expect("fake OpenCode");
+    let (_state, mut service, session) = connect_fake(&fake);
+    let server = session.server();
+    let location = LocationKey::try_new("/srv/long").expect("fixture directory");
+    let mut updates = service.subscribe();
+    service
+        .ready_snapshot(server)
+        .await
+        .expect("fake server ready");
+    service
+        .coordinator_mut()
+        .select_server(server)
+        .expect("select the launch server");
+    let mut app = App::new(None, Some(service.storage()));
+    app.catalog.home = Some((location.clone(), server));
+    app.catalog.new_choice_target = app.catalog.home.clone();
+    app.overview.project = Some((location.clone(), server));
+    app.screen.route = Route::Overview;
+    app.screen.fresh = false;
+    app.overview.focused = false;
+    app.refresh(&mut service, server).await;
+    app.overview.view.select_session(&session);
+    // A reconnect that never hears back keeps the supervisor actor busy,
+    // so the session open cannot finish while it waits for the reply.
+    {
+        let state = fake.state();
+        let mut state = state.lock().await;
+        state.config.request_delay = Some(Duration::from_millis(1500));
+    }
+    let mut effects = Effects::new();
+    let connector = service.connector(server).expect("registered connector");
+    let handle = service
+        .coordinator()
+        .servers()
+        .handle(server)
+        .cloned()
+        .expect("attached server handle");
+    effects.reconnect(handle, connector, session.clone());
+    let reconnect = tokio::time::timeout(Duration::from_millis(500), effects.join_next())
+        .await
+        .expect("reconnect effect settles")
+        .expect("reconnect effect")
+        .expect("reconnect task");
+    app.complete(&mut service, reconnect).await;
+    tokio::time::timeout(Duration::from_millis(1000), async {
+        loop {
+            if service
+                .snapshot(server)
+                .is_some_and(|snapshot| snapshot.status == runtime::ConnectionStatus::Connecting)
+            {
+                break;
+            }
+            drop(updates.recv().await);
+        }
+    })
+    .await
+    .expect("the reconnect starts and waits on the server");
+    tokio::time::timeout(
+        Duration::from_millis(500),
+        app.key(
+            &mut service,
+            &mut effects,
+            server,
+            &location,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        ),
+    )
+    .await
+    .expect("opening the session does not wait on the server")
+    .expect("overview enter");
+    assert_eq!(
+        app.conversation.session,
+        Some(session.clone()),
+        "the chosen session is shown"
+    );
+    assert_eq!(
+        app.persistence.opening,
+        Some(session.clone()),
+        "the existing loading indicator is shown while the open is in flight"
+    );
+    tokio::time::timeout(
+        Duration::from_millis(500),
+        app.key(
+            &mut service,
+            &mut effects,
+            server,
+            &location,
+            KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE),
+        ),
+    )
+    .await
+    .expect("typing does not wait on the open")
+    .expect("typing key");
+    assert_eq!(
+        app.composer
+            .drafts
+            .get(&session)
+            .expect("session draft")
+            .editor
+            .text(),
+        "y",
+        "the typed character appears during the open"
+    );
+    let outcome = tokio::time::timeout(
+        Duration::from_millis(500),
+        app.ctrl_c(&mut service, &mut effects),
+    )
+    .await
+    .expect("ctrl-c does not wait on the open")
+    .expect("ctrl-c");
+    assert!(matches!(outcome, super::CtrlC::Handled));
+    assert_eq!(
+        app.composer
+            .drafts
+            .get(&session)
+            .expect("session draft")
+            .editor
+            .text(),
+        "",
+        "ctrl-c clears the draft during the open"
+    );
+    service.shutdown().await.expect("shut down fixture client");
+}
+
+#[tokio::test]
+async fn two_quick_opens_end_on_the_second() {
+    let mut config = FakeConfig::long(1);
+    let mut second = config.sessions[0].clone();
+    second["id"] = serde_json::json!("ses_second");
+    second["title"] = serde_json::json!("Second session");
+    config.sessions.push(second);
+    let fake = FakeServer::start(config).await.expect("fake OpenCode");
+    let (_state, mut service, session) = connect_fake(&fake);
+    let server = session.server();
+    service
+        .ready_snapshot(server)
+        .await
+        .expect("fake server ready");
+    let other = SessionKey::new(server, SessionId::try_new("ses_second").expect("id"));
+    let mut app = App::new(None, Some(service.storage()));
+    let mut effects = Effects::new();
+    app.begin_open(&mut service, &mut effects, session.clone())
+        .expect("begin open A");
+    app.begin_open(&mut service, &mut effects, other.clone())
+        .expect("begin open B");
+    app.drain_effects(&mut service, &mut effects).await;
+    assert_eq!(
+        app.conversation.session.as_ref(),
+        Some(&other),
+        "the later choice wins"
+    );
+    assert_eq!(app.persistence.opening, None, "no open remains in flight");
+    assert_eq!(
+        app.conversation.detail.as_ref().map(|(key, _)| key),
+        Some(&other),
+        "only the later session's detail subscription is kept"
+    );
+    // A late answer for the session that was replaced is dropped.
+    app.complete_opened(
+        &mut service,
+        Completion::Opened {
+            session: session.clone(),
+            detail: None,
+            detail_error: Some("late failure".to_owned()),
+            stored: Ok(super::StoredComposer {
+                draft: None,
+                submissions: Vec::new(),
+            }),
+            captured: super::ComposerCapture::new(session.clone(), 0, &String::new()),
+            awaiting: Vec::new(),
+        },
+    )
+    .await;
+    assert_eq!(app.conversation.session.as_ref(), Some(&other));
+    assert!(
+        app.notice.text.is_empty(),
+        "a stale open answer changes nothing: {:?}",
+        app.notice
+    );
+    service.shutdown().await.expect("shut down fixture client");
+}
+
+#[tokio::test]
+async fn child_watch_and_listing_keep_one_request_and_drop_late_answers() {
+    let fake = FakeServer::start(FakeConfig::long(1))
+        .await
+        .expect("fake OpenCode");
+    let (_state, mut service, session) = connect_fake(&fake);
+    let server = session.server();
+    service
+        .ready_snapshot(server)
+        .await
+        .expect("fake server ready");
+    let mut app = App::new(None, None);
+    app.screen.route = Route::Conversation;
+    app.conversation.session = Some(session.clone());
+    let child_job = runtime::JobInfo {
+        id: "job_child".to_owned(),
+        session_id: None,
+        kind: "subagent".to_owned(),
+        status: "running".to_owned(),
+        title: None,
+        command: None,
+        description: None,
+        shell_id: None,
+        child_session_id: Some("ses_child_of_root".to_owned()),
+    };
+    app.conversation.jobs.update(
+        &session,
+        &runtime::JobsState::Confirmed(vec![child_job]),
+        &[],
+    );
+    let mut effects = Effects::new();
+    app.sync_child_watch(&service);
+    app.sync_child_watch(&service);
+    app.drain_pending_effects(&mut effects);
+    assert_eq!(
+        effects.local_len(),
+        1,
+        "only one watch request runs for the session"
+    );
+    app.drain_effects(&mut service, &mut effects).await;
+    assert_eq!(app.connection.watched_root, Some(session.clone()));
+    // A late listing failure for a root no longer watched is dropped.
+    app.connection.watched_root = None;
+    app.complete_local(
+        &mut service,
+        &mut effects,
+        crate::app::shell::effects::handle::LocalCompletion::ChildListing {
+            root: session.clone(),
+            result: Err("late".to_owned()),
+        },
+    )
+    .await;
+    assert_eq!(
+        app.connection.child_listing_failures, 0,
+        "a late answer for a session no longer shown is dropped"
     );
     service.shutdown().await.expect("shut down fixture client");
 }

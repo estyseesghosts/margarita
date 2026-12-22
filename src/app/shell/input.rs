@@ -169,7 +169,7 @@ impl App {
             {
                 super::update::overview::OverviewOutcome::Handled => Ok(()),
                 super::update::overview::OverviewOutcome::Open(session) => {
-                    self.open(service, session).await?;
+                    self.open_with_effects(service, effects, session)?;
                     self.conversation.parent = None;
                     self.conversation.restoring_parent = None;
                     Ok(())
@@ -180,7 +180,7 @@ impl App {
             if let Some(action) =
                 super::update::jobs::jobs_key(&mut self.screen, &mut self.conversation, key)
             {
-                self.apply_jobs_action(service, effects, action).await?;
+                self.apply_jobs_action(service, effects, action)?;
             }
             return Ok(());
         }
@@ -192,7 +192,7 @@ impl App {
             key,
         )?;
         if let Some(action) = action {
-            self.apply_jobs_action(service, effects, action).await?;
+            self.apply_jobs_action(service, effects, action)?;
         }
         if consumed {
             return Ok(());
@@ -216,7 +216,7 @@ impl App {
     }
 
     /// Applies the shell operation a jobs key asked for.
-    async fn apply_jobs_action(
+    fn apply_jobs_action(
         &mut self,
         service: &mut ClientService,
         effects: &mut Effects,
@@ -224,10 +224,10 @@ impl App {
     ) -> Result<()> {
         use super::update::jobs::JobsAction;
         match action {
-            JobsAction::ReturnToParent => self.return_to_parent(service).await?,
-            JobsAction::OpenChild => self.open_child(service).await?,
+            JobsAction::ReturnToParent => self.return_to_parent_with_effects(service, effects)?,
+            JobsAction::OpenChild => self.open_child_with_effects(service, effects)?,
             JobsAction::OpenChildSession(child) => {
-                self.open_child_session(service, &child).await?;
+                self.open_child_session_with_effects(service, effects, &child)?;
             }
             JobsAction::StopChild => self.stop_selected_child(service, effects)?,
             JobsAction::KillShell(job) => {
@@ -271,7 +271,9 @@ impl App {
                     }
                 }
             }
-            ComposerAction::ReturnToParent => self.return_to_parent(service).await?,
+            ComposerAction::ReturnToParent => {
+                self.return_to_parent_with_effects(service, effects)?;
+            }
             ComposerAction::OpenRewind => {
                 self.open_rewind(service, effects, RewindMode::Staged)?;
             }

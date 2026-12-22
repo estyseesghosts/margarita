@@ -8,19 +8,19 @@ use super::composer;
 use super::connection;
 use super::conversation;
 use super::dispatches;
-use super::dispatches::Settling;
-use super::dispatches::SettlingKind;
+use super::effects::handle::LocalCompletion;
 use super::exit;
 use super::mcp;
 use super::notice;
-use super::open::begin_open;
-use super::open::complete_opened;
+use super::open::prepare_open;
+use super::open::OpenPlan;
 use super::operations::Compaction;
 use super::operations::Interpretation;
 use super::operations::PendingSessionAction;
 use super::overlay;
 use super::overview;
 use super::permissions;
+use super::persist::Flush;
 use super::persistence;
 use super::queue;
 use super::screen;
@@ -28,6 +28,8 @@ use super::screen::Route;
 use super::skills;
 use super::update;
 use super::update::permissions::open_request;
+use super::Settling;
+use super::SettlingKind;
 use crate::app::shell::effects::Effects;
 use crate::app::shell::operations::Steering;
 use crate::editor::Editor;
@@ -68,6 +70,8 @@ use runtime::SessionActivity;
 use runtime::SubmissionOutcome;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 use std::time::Instant;
@@ -325,6 +329,21 @@ pub(super) enum Completion {
     UsageLimits {
         session: SessionKey,
         result: Result<harness_api::UsageReport, String>,
+    },
+}
+
+/// Background work the shell queues when it has no effects handle at hand;
+/// the event loop drains the queue at the top of each iteration.
+pub(super) enum ShellEffect {
+    Open(Box<OpenPlan>),
+    WatchChildren {
+        handle: Option<runtime::ServerHandle>,
+        root: SessionKey,
+        watching: ChildWatching,
+    },
+    ListChildren {
+        handle: runtime::ServerHandle,
+        root: SessionKey,
     },
 }
 
@@ -646,6 +665,14 @@ pub(crate) struct App {
     pub(super) pending_notices: BTreeMap<SessionKey, Notice>,
     /// The first idle Ctrl+C arms exit; only a second press quits.
     pub(super) exit: exit::Exit,
+    /// Background work queued for the event loop to spawn.
+    pending_effects: Vec<ShellEffect>,
+    /// Monotonic identity of the newest session open choice.
+    open_generation: Arc<AtomicU64>,
+    /// Roots with a child-watch request in flight.
+    child_watch_in_flight: BTreeSet<SessionKey>,
+    /// Roots with a child-listing request in flight.
+    child_listing_in_flight: BTreeSet<SessionKey>,
 }
 
 pub(super) fn arc_ptr_eq<T: ?Sized>(left: &Arc<T>, right: &Arc<T>) -> bool {
@@ -907,6 +934,152 @@ impl App {
             notice: Notice::default(),
             pending_notices: BTreeMap::new(),
             exit: exit::Exit::new(),
+            pending_effects: Vec::new(),
+            open_generation: Arc::new(AtomicU64::new(0)),
+            child_watch_in_flight: BTreeSet::new(),
+            child_listing_in_flight: BTreeSet::new(),
+        }
+    }
+
+    pub(super) fn drain_pending_effects(&mut self, effects: &mut Effects) {
+        for effect in std::mem::take(&mut self.pending_effects) {
+            match effect {
+                ShellEffect::Open(plan) => self.spawn_open_plan(*plan, effects),
+                ShellEffect::WatchChildren {
+                    handle,
+                    root,
+                    watching,
+                } => {
+                    let task = effects.watch_children(handle, root.clone(), watching);
+                    self.dispatches.track(
+                        task.id(),
+                        Settling {
+                            session: Some(root),
+                            kind: SettlingKind::ChildWatch,
+                        },
+                    );
+                }
+                ShellEffect::ListChildren { handle, root } => {
+                    let task = effects.list_children(handle, root.clone());
+                    self.dispatches.track(
+                        task.id(),
+                        Settling {
+                            session: Some(root),
+                            kind: SettlingKind::ChildListing,
+                        },
+                    );
+                }
+            }
+        }
+    }
+
+    fn spawn_open_plan(&mut self, plan: OpenPlan, effects: &mut Effects) {
+        if plan.flush_due {
+            crate::app::shell::persist::flush_due(
+                &mut self.persistence,
+                &mut self.composer,
+                effects,
+                Flush::Due,
+            );
+        }
+        if plan.load_model {
+            crate::app::shell::persist::schedule_pending_model_load(
+                &self.persistence,
+                &mut self.composer,
+                effects,
+                &plan.task.session,
+            );
+        }
+        if let Some((prepared, session)) = plan.mark_view {
+            effects.mark_view(prepared, session);
+        }
+        let session = plan.task.session.clone();
+        let task = effects.open_session(plan.task);
+        self.dispatches.track(
+            task.id(),
+            Settling {
+                session: Some(session),
+                kind: SettlingKind::Opening,
+            },
+        );
+    }
+
+    /// Begins an open and spawns its background work into `effects`.
+    pub(super) fn open_with_effects(
+        &mut self,
+        service: &mut ClientService,
+        effects: &mut Effects,
+        session: SessionKey,
+    ) -> Result<()> {
+        let generation = self.open_generation.fetch_add(1, Ordering::SeqCst) + 1;
+        let plan = prepare_open(
+            &mut self.conversation,
+            &mut self.composer,
+            &mut self.persistence,
+            &mut self.dispatches,
+            &mut self.activity,
+            &mut self.permissions,
+            &mut self.catalog,
+            &mut self.screen,
+            &mut self.notice,
+            &mut self.changes,
+            service,
+            session.clone(),
+            generation,
+            self.open_generation.clone(),
+        )?;
+        if let Some(notice) = self.pending_notices.remove(&session) {
+            self.notice = notice;
+        }
+        self.spawn_open_plan(plan, effects);
+        Ok(())
+    }
+
+    /// Begins an open and queues its background work for the event loop.
+    pub(super) fn open_queued(
+        &mut self,
+        service: &mut ClientService,
+        session: SessionKey,
+    ) -> Result<()> {
+        let generation = self.open_generation.fetch_add(1, Ordering::SeqCst) + 1;
+        let plan = prepare_open(
+            &mut self.conversation,
+            &mut self.composer,
+            &mut self.persistence,
+            &mut self.dispatches,
+            &mut self.activity,
+            &mut self.permissions,
+            &mut self.catalog,
+            &mut self.screen,
+            &mut self.notice,
+            &mut self.changes,
+            service,
+            session.clone(),
+            generation,
+            self.open_generation.clone(),
+        )?;
+        if let Some(notice) = self.pending_notices.remove(&session) {
+            self.notice = notice;
+        }
+        self.pending_effects.push(ShellEffect::Open(Box::new(plan)));
+        Ok(())
+    }
+
+    pub(super) async fn complete_local(
+        &mut self,
+        _service: &mut ClientService,
+        _effects: &mut Effects,
+        completion: LocalCompletion,
+    ) {
+        match completion {
+            LocalCompletion::ChildWatch {
+                root,
+                watching,
+                result,
+            } => self.complete_child_watch(&root, watching, result),
+            LocalCompletion::ChildListing { root, result } => {
+                self.complete_child_listing(&root, result);
+            }
         }
     }
 
@@ -1086,7 +1259,7 @@ impl App {
         if matches!(self.screen.route, Route::Jobs) {
             self.refresh_jobs();
         }
-        self.sync_child_watch(service).await;
+        self.sync_child_watch(service);
         if let Some(initial) = &self.conversation.initial {
             if self.conversation.snapshot.as_ref().is_some_and(|snapshot| {
                 snapshot
@@ -1101,7 +1274,7 @@ impl App {
                 let initial = self.conversation.initial.take();
                 if let Some(initial) = initial {
                     self.connection.refresh_dirty = true;
-                    if let Err(error) = self.open(service, initial).await {
+                    if let Err(error) = self.open_queued(service, initial) {
                         self.notice_error(error.to_string());
                     }
                 }
@@ -1110,7 +1283,7 @@ impl App {
         // A parked Unknown creation resolves against reconciled
         // listings as they land here; never at outcome time alone.
         self.land_pending_unknown_create(service).await;
-        self.land_pending_fork(service).await;
+        self.land_pending_fork(service);
         if changed {
             self.conversation.project(self.screen.detailed);
         }
@@ -1271,6 +1444,12 @@ impl App {
                     );
                 }
                 (SettlingKind::Creating, _) => self.dispatches.set_creating(false),
+                (SettlingKind::ChildWatch, Some(session)) => {
+                    self.child_watch_in_flight.remove(session);
+                }
+                (SettlingKind::ChildListing, Some(session)) => {
+                    self.child_listing_in_flight.remove(session);
+                }
                 (SettlingKind::Queue, _) => self.queue.set_pending(false),
                 (SettlingKind::Interaction, Some(session)) => {
                     self.permissions.interaction_pending.remove(session);
@@ -1520,7 +1699,7 @@ impl App {
         if let Some(target) = agent_target {
             match target {
                 AgentTarget::Main => {
-                    if let Err(error) = self.return_to_parent(service).await {
+                    if let Err(error) = self.return_to_parent_with_effects(service, effects) {
                         self.notice_error(error.to_string());
                     }
                 }
@@ -1529,7 +1708,9 @@ impl App {
                         return;
                     };
                     let child_key = SessionKey::new(root.server(), child_id);
-                    if let Err(error) = self.open_child_session(service, &child_key).await {
+                    if let Err(error) =
+                        self.open_child_session_with_effects(service, effects, &child_key)
+                    {
                         self.notice_error(error.to_string());
                     }
                 }
@@ -1744,54 +1925,6 @@ impl App {
         margarita_ui::throbber::now_ms().saturating_sub(instant.elapsed().as_millis())
     }
 
-    /// Thin async wrapper for tests: opens and drives the background
-    /// effect to completion so callers observe the recovered draft.
-    pub(super) async fn open(
-        &mut self,
-        service: &mut ClientService,
-        session: SessionKey,
-    ) -> Result<()> {
-        let mut effects = Effects::new();
-        begin_open(
-            &mut self.conversation,
-            &mut self.composer,
-            &mut self.persistence,
-            &mut self.dispatches,
-            &mut self.activity,
-            &mut self.permissions,
-            &mut self.catalog,
-            &mut self.screen,
-            &mut self.notice,
-            &mut self.changes,
-            service,
-            &mut effects,
-            session.clone(),
-        )
-        .await?;
-        if let Some(notice) = self.pending_notices.remove(&session) {
-            self.notice = notice;
-        }
-        while !effects.is_empty() {
-            match effects.join_next().await {
-                Some(Ok(completion)) => {
-                    complete_opened(
-                        &mut self.conversation,
-                        &mut self.composer,
-                        &mut self.persistence,
-                        &self.screen,
-                        &mut self.notice,
-                        service,
-                        completion,
-                    )
-                    .await
-                }
-                Some(Err(error)) => self.task_failed(&error),
-                None => break,
-            }
-        }
-        Ok(())
-    }
-
     pub(super) async fn stage_initial_prompt(
         &mut self,
         service: &mut ClientService,
@@ -1902,7 +2035,32 @@ impl App {
         }
     }
 
-    pub(super) async fn list_missing_children(&mut self, service: &ClientService) {
+    fn wanted_child_root(&self) -> Option<SessionKey> {
+        if super::draw::agent_rows_preview(&self.conversation).is_some() {
+            self.conversation.root_session_key()
+        } else {
+            None
+        }
+    }
+
+    fn queue_child_listing(&mut self, service: &ClientService, root: SessionKey) {
+        if !self.child_listing_in_flight.insert(root.clone()) {
+            return;
+        }
+        if let Some(handle) = service
+            .coordinator()
+            .servers()
+            .handle(root.server())
+            .cloned()
+        {
+            self.pending_effects
+                .push(ShellEffect::ListChildren { handle, root });
+        } else {
+            self.child_listing_in_flight.remove(&root);
+        }
+    }
+
+    pub(super) fn list_missing_children(&mut self, service: &ClientService) {
         let Some(root) = self.connection.watched_root.clone() else {
             return;
         };
@@ -1929,30 +2087,14 @@ impl App {
             return;
         }
         self.connection.missing_children_listed_at = Some(Instant::now());
-        if let Some(handle) = service
-            .coordinator()
-            .servers()
-            .handle(root.server())
-            .cloned()
-        {
-            let result = handle
-                .list_children(root.clone(), harness_api::SessionFilter::default())
-                .await
-                .map(|_| ())
-                .map_err(|error| error.to_string());
-            self.record_child_listing(&root, result);
-        }
+        self.queue_child_listing(service, root);
     }
 
     /// Toggles A8 child watching for the current root (C3-04).
-    pub(super) async fn sync_child_watch(&mut self, service: &mut ClientService) {
-        let want = if super::draw::agent_rows_preview(&self.conversation).is_some() {
-            self.conversation.root_session_key()
-        } else {
-            None
-        };
+    pub(super) fn sync_child_watch(&mut self, service: &ClientService) {
+        let want = self.wanted_child_root();
         if want == self.connection.watched_root {
-            self.list_missing_children(service).await;
+            self.list_missing_children(service);
             // While a child is displayed, a sibling spawned after the
             // child was opened is invisible to every snapshot fact
             // (no summary, no child_activity entry) until the catalog
@@ -1967,88 +2109,113 @@ impl App {
                 if due {
                     self.connection.parent_children_listed_at = Some(Instant::now());
                     if let Some(root) = self.connection.watched_root.clone() {
-                        if let Some(handle) = service
-                            .coordinator()
-                            .servers()
-                            .handle(root.server())
-                            .cloned()
-                        {
-                            let result = handle
-                                .list_children(root.clone(), harness_api::SessionFilter::default())
-                                .await
-                                .map(|_| ())
-                                .map_err(|error| error.to_string());
-                            self.record_child_listing(&root, result);
-                        }
+                        self.queue_child_listing(service, root);
                     }
                 }
             }
             return;
         }
-        let server = want.as_ref().map_or_else(
-            || self.conversation.session.as_ref().map(SessionKey::server),
-            |k| Some(k.server()),
-        );
         // Turn off old. A failed disable is logged and the old root
         // stays recorded, so the next refresh retries disabling it
         // instead of silently assuming the watch is off.
         if let Some(old_root) = self.connection.watched_root.clone() {
-            let result = match service
-                .coordinator()
-                .servers()
-                .handle(old_root.server())
-                .cloned()
-            {
-                Some(handle) => handle
-                    .watch_children(old_root.clone(), ChildWatching::Unwatch)
-                    .await
-                    .map_err(|error| error.to_string()),
-                // No attached handle: nothing is watching server-side.
-                None => Ok(()),
-            };
-            if !settle_child_watch_disable(&mut self.connection.watched_root, &old_root, result) {
-                return;
+            if self.child_watch_in_flight.insert(old_root.clone()) {
+                let handle = service
+                    .coordinator()
+                    .servers()
+                    .handle(old_root.server())
+                    .cloned();
+                self.pending_effects.push(ShellEffect::WatchChildren {
+                    handle,
+                    root: old_root,
+                    watching: ChildWatching::Unwatch,
+                });
             }
+            return;
         }
         // Record the new watch only once enabling it has succeeded.
         // A failed enable (no handle, or the supervisor refused the
         // command) leaves `watched_root` unset, so the early return
         // above does not fire and the next refresh retries instead of
         // assuming a watch that was never turned on.
-        if let (Some(root), Some(server)) = (want, server) {
-            let throttled = self
-                .connection
-                .child_watch_enable_failed_at
-                .as_ref()
-                .is_some_and(|(failed_root, at)| {
-                    failed_root == &root && at.elapsed() < Duration::from_secs(1)
-                });
-            if throttled {
-                return;
-            }
-            let result = match service.coordinator().servers().handle(server).cloned() {
-                Some(handle) => handle
-                    .watch_children(root.clone(), ChildWatching::Watch)
-                    .await
-                    .map_err(|error| error.to_string()),
-                None => Err("no attached server handle".to_owned()),
-            };
-            match result {
-                Ok(()) => {
-                    self.connection.child_watch_enable_failed_at = None;
-                    self.connection.watched_root = Some(root);
+        let Some(root) = want else {
+            return;
+        };
+        let throttled = self
+            .connection
+            .child_watch_enable_failed_at
+            .as_ref()
+            .is_some_and(|(failed_root, at)| {
+                failed_root == &root && at.elapsed() < Duration::from_secs(1)
+            });
+        if throttled {
+            return;
+        }
+        if !self.child_watch_in_flight.insert(root.clone()) {
+            return;
+        }
+        let handle = service
+            .coordinator()
+            .servers()
+            .handle(root.server())
+            .cloned();
+        self.pending_effects.push(ShellEffect::WatchChildren {
+            handle,
+            root,
+            watching: ChildWatching::Watch,
+        });
+    }
+
+    fn complete_child_watch(
+        &mut self,
+        root: &SessionKey,
+        watching: ChildWatching,
+        result: Result<(), String>,
+    ) {
+        self.child_watch_in_flight.remove(root);
+        match watching {
+            ChildWatching::Unwatch => {
+                if self.connection.watched_root.as_ref() != Some(root) {
+                    return;
                 }
-                Err(error) => {
-                    crate::log::append(&format!(
-                        "enabling child watch for {root:?} failed: {error}"
-                    ));
-                    self.connection.child_watch_enable_failed_at = Some((root, Instant::now()));
+                let mut watched_root = self.connection.watched_root.clone();
+                settle_child_watch_disable(&mut watched_root, root, result);
+                self.connection.watched_root = watched_root;
+            }
+            ChildWatching::Watch => {
+                if self.wanted_child_root().as_ref() != Some(root) {
+                    return;
+                }
+                match result {
+                    Ok(()) => {
+                        self.connection.child_watch_enable_failed_at = None;
+                        self.connection.watched_root = Some(root.clone());
+                    }
+                    Err(error) => {
+                        crate::log::append(&format!(
+                            "enabling child watch for {root:?} failed: {error}"
+                        ));
+                        self.connection.child_watch_enable_failed_at =
+                            Some((root.clone(), Instant::now()));
+                    }
                 }
             }
         }
     }
 
-    pub(super) async fn open_child(&mut self, service: &mut ClientService) -> Result<()> {
+    fn complete_child_listing(&mut self, root: &SessionKey, result: Result<(), String>) {
+        self.child_listing_in_flight.remove(root);
+        if self.connection.watched_root.as_ref() != Some(root) {
+            return;
+        }
+        self.record_child_listing(root, result);
+    }
+
+    pub(super) fn open_child_with_effects(
+        &mut self,
+        service: &mut ClientService,
+        effects: &mut Effects,
+    ) -> Result<()> {
         let Some(child) = self.conversation.jobs.selected_child() else {
             return Ok(());
         };
@@ -2058,13 +2225,14 @@ impl App {
             .clone()
             .context("select a parent session first")?;
         let child_key = SessionKey::new(parent.server(), SessionId::try_new(child)?);
-        self.open_child_session(service, &child_key).await
+        self.open_child_session_with_effects(service, effects, &child_key)
     }
 
     /// Opens a child session by qualified key (C3-04; no jobs-selection dependency).
-    pub(super) async fn open_child_session(
+    pub(super) fn open_child_session_with_effects(
         &mut self,
         service: &mut ClientService,
+        effects: &mut Effects,
         child: &SessionKey,
     ) -> Result<()> {
         let parent = if let Some(parent) = &self.conversation.parent {
@@ -2089,7 +2257,7 @@ impl App {
         let retained_jobs = self.conversation.jobs.clone();
         // Viewing a sibling child: keep the root parent, swap transcript.
         let was_viewing_child = self.conversation.parent.is_some();
-        if let Err(error) = self.open(service, child.clone()).await {
+        if let Err(error) = self.open_with_effects(service, effects, child.clone()) {
             self.conversation.transcript = previous_transcript;
             return Err(error);
         }
@@ -2107,11 +2275,15 @@ impl App {
         Ok(())
     }
 
-    pub(super) async fn return_to_parent(&mut self, service: &mut ClientService) -> Result<()> {
+    pub(super) fn return_to_parent_with_effects(
+        &mut self,
+        service: &mut ClientService,
+        effects: &mut Effects,
+    ) -> Result<()> {
         let Some(parent) = self.conversation.parent.take() else {
             return Ok(());
         };
-        if let Err(error) = self.open(service, parent.session.clone()).await {
+        if let Err(error) = self.open_with_effects(service, effects, parent.session.clone()) {
             self.conversation.parent = Some(parent);
             return Err(error);
         }
@@ -2291,5 +2463,75 @@ impl App {
             &mut self.persistence,
             edit,
         );
+    }
+
+    /// Drives every pending, main and local effect to completion.
+    pub(super) async fn drain_effects(
+        &mut self,
+        service: &mut ClientService,
+        effects: &mut Effects,
+    ) {
+        loop {
+            self.drain_pending_effects(effects);
+            if effects.has_main() {
+                match effects.join_next_with_id().await {
+                    Some(Ok((task, completion))) => {
+                        self.dispatches.take(task);
+                        self.complete(service, completion).await;
+                    }
+                    Some(Err(error)) => self.task_failed(&error),
+                    None => {}
+                }
+            } else if effects.has_local() {
+                match effects.join_local_with_id().await {
+                    Some(Ok((task, local))) => {
+                        self.dispatches.take(task);
+                        self.complete_local(service, effects, local).await;
+                    }
+                    Some(Err(error)) => self.task_failed(&error),
+                    None => {}
+                }
+            } else {
+                break;
+            }
+        }
+    }
+
+    /// Thin async wrapper for tests: opens and drives the background
+    /// effect to completion so callers observe the recovered draft.
+    pub(super) async fn open(
+        &mut self,
+        service: &mut ClientService,
+        session: SessionKey,
+    ) -> Result<()> {
+        let mut effects = Effects::new();
+        self.open_with_effects(service, &mut effects, session)?;
+        self.drain_effects(service, &mut effects).await;
+        Ok(())
+    }
+
+    pub(super) async fn open_child(&mut self, service: &mut ClientService) -> Result<()> {
+        let mut effects = Effects::new();
+        let result = self.open_child_with_effects(service, &mut effects);
+        self.drain_effects(service, &mut effects).await;
+        result
+    }
+
+    pub(super) async fn open_child_session(
+        &mut self,
+        service: &mut ClientService,
+        child: &SessionKey,
+    ) -> Result<()> {
+        let mut effects = Effects::new();
+        let result = self.open_child_session_with_effects(service, &mut effects, child);
+        self.drain_effects(service, &mut effects).await;
+        result
+    }
+
+    pub(super) async fn return_to_parent(&mut self, service: &mut ClientService) -> Result<()> {
+        let mut effects = Effects::new();
+        let result = self.return_to_parent_with_effects(service, &mut effects);
+        self.drain_effects(service, &mut effects).await;
+        result
     }
 }
