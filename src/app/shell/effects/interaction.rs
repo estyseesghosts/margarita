@@ -96,12 +96,31 @@ impl App {
                     };
                 }
             }
-            Completion::Interaction { session, result } => {
+            Completion::Interaction {
+                session,
+                form,
+                result,
+            } => {
                 self.permissions.interaction_pending.remove(&session);
+                let kind = result.kind;
                 if self.conversation.session.as_ref() == Some(&session) {
                     match result.result {
                         Ok(InteractionReplyOutcome::Settled) => {
-                            if matches!(self.screen.route, Route::Question(_)) {
+                            let closes = match &form {
+                                Some(key) => matches!(
+                                    &self.screen.route,
+                                    Route::Question(question)
+                                        if question.form_key().as_ref() == Some(key)
+                                ),
+                                // A location form has no FormKey; a permission
+                                // reply must never close a question overlay.
+                                None => matches!(
+                                    kind,
+                                    client_core::OperationKind::LocationFormReply
+                                        | client_core::OperationKind::LocationFormCancel
+                                ) && matches!(self.screen.route, Route::Question(_)),
+                            };
+                            if closes {
                                 self.screen.close_overlay();
                             }
                             self.notice_info("Reply recorded");

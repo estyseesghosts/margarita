@@ -115,6 +115,9 @@ pub(super) enum Completion {
     },
     Interaction {
         session: SessionKey,
+        /// The form this reply answered, when it was a session-owned form.
+        /// A permission reply and a location form carry none.
+        form: Option<interactions::FormKey>,
         result: OperationOutcome<InteractionReplyOutcome>,
     },
     /// One form read by identity settled for the open question.

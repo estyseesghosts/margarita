@@ -2266,7 +2266,8 @@ async fn review_falls_back_to_an_advertised_server_command() {
 
 #[tokio::test]
 async fn two_pending_interactions_settle_out_of_order_by_session() {
-    let mut config = FakeConfig::acceptance(1_700_000_000_000);
+    let mut config = acceptance_without_tree_prompts();
+    add_permission(&mut config, "ses_child_running", "perm_1");
     config.permissions.insert(
         "ses_child_idle".to_owned(),
         vec![serde_json::json!({
@@ -2308,6 +2309,10 @@ async fn two_pending_interactions_settle_out_of_order_by_session() {
     })
     .await
     .expect("the first permission publishes");
+    let Route::Permission(first_permission) = &app.screen.route else {
+        panic!("the first permission is presented");
+    };
+    let first_key = crate::requests::permission_key(&first_permission.view);
     let mut effects = Effects::new();
     app.key(
         &mut service,
@@ -2328,6 +2333,9 @@ async fn two_pending_interactions_settle_out_of_order_by_session() {
     .await
     .expect("refuse the first permission");
     assert!(app.permissions.interaction_pending.contains(&running));
+    // The answered request stays listed until its reply settles; keep the
+    // inbox from presenting it again over the idle child.
+    app.permissions.requests.dismiss_key(first_key);
     app.open(&mut service, idle.clone())
         .await
         .expect("open the idle child");
@@ -3934,6 +3942,10 @@ async fn a_settled_question_clears_the_overlay_base() {
         &mut service,
         Completion::Interaction {
             session: child.clone(),
+            form: Some(interactions::FormKey::new(
+                child.clone(),
+                identity::FormId::try_new("form_1").expect("form id"),
+            )),
             result: client_core::OperationOutcome::new(
                 client_core::OperationId::new(4),
                 client_core::OperationKind::FormReply,
@@ -11937,6 +11949,89 @@ async fn a_permission_reply_is_guarded_under_the_permissions_own_session() {
         effects.len(),
         1,
         "a still-listed permission is not answered twice after switching"
+    );
+    service.shutdown().await.expect("shut down fixture client");
+}
+
+fn test_form_view(session: &SessionKey, id: &str) -> runtime::FormView {
+    runtime::FormView {
+        form: harness_api::FormInfo {
+            id: identity::FormId::try_new(id).expect("form id"),
+            session_id: session.session().clone(),
+            title: "Choices".to_owned(),
+            fields: vec![harness_api::FormField {
+                key: "answer".to_owned(),
+                kind: "string".to_owned(),
+                title: Some("Answer".to_owned()),
+                description: None,
+                required: true,
+                hidden: false,
+                options: Vec::new(),
+                multiline: false,
+                when: Vec::new(),
+                default: None,
+                custom: false,
+                url: None,
+            }],
+        },
+        target: identity::OperationTarget::new(
+            session.clone(),
+            identity::BindingRevision::INITIAL,
+            identity::ConnectionEpoch::INITIAL,
+        ),
+        stale: false,
+    }
+}
+
+#[tokio::test]
+async fn a_late_form_answer_does_not_close_another_open_question() {
+    let fake = FakeServer::start(FakeConfig::long(1))
+        .await
+        .expect("fake OpenCode");
+    let (_state, mut service, session) = connect_fake(&fake);
+    service
+        .ready_snapshot(session.server())
+        .await
+        .expect("fake server ready");
+    let mut app = App::new(None, None);
+    app.conversation.session = Some(session.clone());
+    app.screen.overlay_base = Some(super::OverlayBase::Conversation);
+    let mut form_b = crate::question::QuestionView::new(test_form_view(&session, "form_b"));
+    form_b.insert_text("typed in B");
+    app.screen.route = Route::Question(Box::new(form_b));
+    app.complete(
+        &mut service,
+        Completion::Interaction {
+            session: session.clone(),
+            form: Some(interactions::FormKey::new(
+                session.clone(),
+                identity::FormId::try_new("form_a").expect("form id"),
+            )),
+            result: client_core::OperationOutcome::new(
+                client_core::OperationId::new(4),
+                client_core::OperationKind::FormReply,
+                Some(session.clone()),
+                Ok(runtime::InteractionReplyOutcome::Settled),
+            ),
+        },
+    )
+    .await;
+    let Route::Question(question) = &app.screen.route else {
+        panic!("form B must stay open when form A's late answer settles");
+    };
+    assert_eq!(
+        question.form().id.as_str(),
+        "form_b",
+        "the open question is still B"
+    );
+    assert_eq!(
+        question.text_input("answer"),
+        "typed in B",
+        "text typed into B survives A's completion"
+    );
+    assert!(
+        app.screen.overlay_base.is_some(),
+        "the overlay base for B stays set"
     );
     service.shutdown().await.expect("shut down fixture client");
 }

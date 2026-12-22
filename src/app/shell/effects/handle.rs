@@ -1117,6 +1117,7 @@ impl Effects {
         &mut self,
         dispatch: F,
         session: SessionKey,
+        form: Option<interactions::FormKey>,
     ) -> tokio::task::AbortHandle
     where
         F: Future<Output = client_core::OperationOutcome<runtime::InteractionReplyOutcome>>
@@ -1126,6 +1127,7 @@ impl Effects {
         self.spawn(async move {
             Completion::Interaction {
                 session,
+                form,
                 result: dispatch.await,
             }
         })
