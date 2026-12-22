@@ -82,8 +82,13 @@ impl GoalEchoes {
         items: &TranscriptRows,
     ) -> Option<TranscriptRows> {
         let mut rows = items.to_vec();
+        let server_goal_row = items.iter().any(|row| is_server_goal_row(row));
         let mut merged = false;
         for echo in self.echoes.iter().filter(|echo| &echo.session == session) {
+            // The harness's own persisted goal row already tells the reader.
+            if echo.item.body.starts_with("Goal set: ") && server_goal_row {
+                continue;
+            }
             merged = true;
             let anchor = echo.after.as_deref().and_then(|after| {
                 rows.iter()
@@ -101,6 +106,14 @@ impl GoalEchoes {
     fn is_echo(&self, row: &Arc<TranscriptItem>) -> bool {
         self.echoes.iter().any(|echo| Arc::ptr_eq(&echo.item, row))
     }
+}
+
+/// Whether a server row is the goal notice a harness persists for `/goal set`.
+fn is_server_goal_row(row: &TranscriptItem) -> bool {
+    row.kind == projection::ItemKind::System
+        && row
+            .body
+            .starts_with("A goal is now active for this session.")
 }
 
 #[cfg(test)]
@@ -228,5 +241,48 @@ mod tests {
         let mut echoes = GoalEchoes::default();
         echoes.record(&session, "Goal set: ship it", None);
         assert!(echoes.merge(&other, &server).is_none());
+    }
+
+    #[test]
+    fn a_server_goal_row_suppresses_the_set_echo_but_not_a_clear_echo() {
+        let session = session();
+        let mut goal_row = server_row(&session, "kickoff");
+        {
+            let row = Arc::make_mut(&mut goal_row);
+            row.kind = projection::ItemKind::System;
+            row.body = "A goal is now active for this session.\n\nWork toward it.".to_owned();
+        }
+        let server = TranscriptRows::from_items(&[goal_row]);
+        let mut echoes = GoalEchoes::default();
+        echoes.record(&session, "Goal set: ship it", None);
+        assert!(
+            echoes.merge(&session, &server).is_none(),
+            "the server's own goal row is the only one shown"
+        );
+        assert!(
+            echoes.merge(&session, &server).is_none(),
+            "the suppressed echo stays gone"
+        );
+
+        let mut clearing = GoalEchoes::default();
+        clearing.record(&session, "Goal cleared: ship it", None);
+        let merged = clearing
+            .merge(&session, &server)
+            .expect("a clear still echoes");
+        assert_eq!(
+            ids(&merged),
+            [
+                "A goal is now active for this session.\n\nWork toward it.",
+                "Goal cleared: ship it"
+            ]
+        );
+
+        let plain = TranscriptRows::from_items(&[server_row(&session, "one")]);
+        let mut amaretto = GoalEchoes::default();
+        amaretto.record(&session, "Goal set: ship it", None);
+        let merged = amaretto
+            .merge(&session, &plain)
+            .expect("without a server goal row the echo stays");
+        assert_eq!(ids(&merged), ["one", "Goal set: ship it"]);
     }
 }
