@@ -61,7 +61,11 @@ impl App {
                 dispatch,
                 policy,
             } => {
+                // A harness that names modes reports the new one on its own,
+                // after this read; the footer shows it when it arrives.
+                let names_modes = self.permission_mode_now().is_some();
                 let notice = match (&dispatch, &policy) {
+                    (Ok(()), _) if names_modes => Notice::info("Permissions cycled".to_owned()),
                     (Ok(()), Ok(reported)) => Notice::info(format!(
                         "Permissions · {}",
                         super::super::draw::policy_text(*reported)

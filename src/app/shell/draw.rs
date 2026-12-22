@@ -701,7 +701,10 @@ impl App {
             .iter()
             .filter(|j| j.kind == "subagent")
             .count();
-        let permissions_text = self.permission_policy_now().map(policy_text);
+        let permissions_text = self
+            .permission_mode_now()
+            .map(|mode| mode.wire().to_owned())
+            .or_else(|| self.permission_policy_now().map(policy_text));
         let facts = FooterFacts {
             permissions: permissions_text.as_deref().filter(|_| !choosing),
             // A deferred agent switch is what the next message will use,
@@ -1646,7 +1649,9 @@ impl App {
                 safe_text(&format!("{pending} (applies to your next message)")),
             ));
         }
-        if let Some(policy) = self
+        if let Some(mode) = summary.permission_mode {
+            rows.push(("Permissions".to_owned(), mode.wire().to_owned()));
+        } else if let Some(policy) = self
             .permissions
             .policy
             .as_ref()

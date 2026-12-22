@@ -628,6 +628,8 @@ fn live_text(child: &ToolChild) -> String {
 
 /// Leading spaces of a group summary, kept on its wrapped lines.
 const GROUP_INDENT: usize = 3;
+/// Room for a title that is wrapped rather than fitted.
+const UNFITTED: usize = usize::MAX / 2;
 /// Lines a call title may wrap to before it is cut in the compact view.
 const COMPACT_TITLE_ROWS: usize = 3;
 
@@ -641,8 +643,6 @@ fn push_title(lines: &mut Vec<LayoutLine>, child: &ToolChild, context: &Context<
     } else {
         COMPACT_TITLE_ROWS
     };
-    // Room for a title that is wrapped rather than fitted.
-    const UNFITTED: usize = usize::MAX / 2;
     let spans = if context.width < indent + 8 {
         title_spans(child, context.width, prefix)
     } else {

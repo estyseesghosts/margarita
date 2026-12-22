@@ -173,11 +173,16 @@ fn permission_mode_request(
     }
 }
 
-/// The mode after `mode` in the harness's own order, wrapping around.
+/// The mode after `mode`, wrapping around. `Always` turns every question
+/// off, so cycling never lands on it, as in amaretto's own cycle.
 fn next_permission_mode(mode: harness_api::PermissionMode) -> Option<harness_api::PermissionMode> {
-    let all = harness_api::PermissionMode::ALL;
-    let index = all.iter().position(|candidate| *candidate == mode)?;
-    all.get((index + 1) % all.len()).copied()
+    use harness_api::PermissionMode;
+    match mode {
+        PermissionMode::Ask => Some(PermissionMode::Auto),
+        PermissionMode::Auto => Some(PermissionMode::Readonly),
+        PermissionMode::Readonly | PermissionMode::Always => Some(PermissionMode::Ask),
+        _ => None,
+    }
 }
 
 /// Display fallback: the blocking files a rewind-conflict refusal
@@ -2716,6 +2721,20 @@ impl App {
         })
     }
 
+    /// The permission mode the open session reports, for a harness that names
+    /// modes. A policy would blur two modes that differ only in who judges.
+    #[must_use]
+    pub(super) fn permission_mode_now(&self) -> Option<harness_api::PermissionMode> {
+        let session = self.conversation.session.as_ref()?;
+        self.conversation
+            .snapshot
+            .as_ref()?
+            .sessions
+            .iter()
+            .find(|summary| &summary.key == session)?
+            .permission_mode
+    }
+
     /// Aggregate activity, only while it describes the open session.
     #[must_use]
     pub(super) fn stats_now(&self) -> Option<&Result<harness_api::SessionStats, String>> {
@@ -4103,15 +4122,17 @@ mod permission_mode_tests {
     }
 
     #[test]
-    fn every_mode_has_a_next_and_the_chain_covers_them_all() {
-        let mut seen = Vec::new();
-        let mut mode = PermissionMode::Ask;
-        for _ in 0..PermissionMode::ALL.len() {
-            assert!(!seen.contains(&mode), "{mode:?} repeated");
-            seen.push(mode);
-            mode = next_permission_mode(mode).expect("every mode has a next");
+    fn every_mode_has_a_next_and_cycling_never_turns_questions_off() {
+        for mode in PermissionMode::ALL {
+            let next = next_permission_mode(mode).expect("every mode has a next");
+            assert_ne!(next, mode);
+            assert_ne!(next, PermissionMode::Always);
         }
-        assert_eq!(mode, PermissionMode::Ask, "the cycle wraps");
+        assert_eq!(
+            next_permission_mode(PermissionMode::Readonly),
+            Some(PermissionMode::Ask),
+            "the cycle wraps"
+        );
     }
 }
 
