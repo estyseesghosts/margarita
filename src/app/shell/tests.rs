@@ -9175,12 +9175,15 @@ async fn revert_requires_the_history_only_operation() {
         .await
         .expect("open fixture conversation");
     app.refresh(&mut service, server).await;
+    let mut snapshot = (**app.conversation.snapshot.as_ref().expect("snapshot")).clone();
+    snapshot.capabilities = runtime::Capabilities::default();
+    app.conversation.snapshot = Some(Arc::new(snapshot));
     let mut effects = Effects::new();
     app.edit(&mut service, |editor| {
         editor.set_text("/revert".to_owned());
         true
     });
-    // OpenCode advertises staged rewind but not history-only removal.
+    // A harness with neither history-only removal nor staged rewind refuses.
     let error = app
         .submit(&mut service, &mut effects, Steering::Queue)
         .await
@@ -9980,8 +9983,8 @@ async fn wire_and_picker_follow_the_target_policy_not_the_visible_default() {
         "staged rewind stays hidden without a staged model: {commands:?}"
     );
     assert!(
-        commands.contains(&"revert"),
-        "turn removal stays hidden without the history-revert model: {commands:?}"
+        !commands.contains(&"revert"),
+        "turn removal follows history-revert support, not the rewind model: {commands:?}"
     );
 
     // The picker follows the target session's reported staged
@@ -10312,13 +10315,37 @@ async fn help_unavailable_names_the_hidden_surface() {
     shown.conversation.snapshot = Some(ready);
     let (commands, keys) = super::overlay::help_unavailable(&shown.conversation);
     assert_eq!(
-            commands, ["revert"],
-            "fake OpenCode offers rewind but not history revert, so only /revert stays hidden: {commands:?}"
-        );
+        commands,
+        [],
+        "after MP-7 fake OpenCode hides nothing for revert: {commands:?}"
+    );
     assert!(
         !keys.contains(&"F12"),
         "supported keys stay listed: {keys:?}"
     );
+    service.shutdown().await.expect("shut down fixture client");
+}
+
+#[tokio::test]
+async fn revert_opens_on_a_history_revert_harness_with_staged_rewind() {
+    let fake = FakeServer::start(FakeConfig::long(1))
+        .await
+        .expect("fake OpenCode");
+    let (_state, mut service, session) = connect_fake(&fake);
+    let mut app = opened_fake_app(&mut service, session).await;
+    let mut effects = Effects::new();
+    app.edit(&mut service, |editor| {
+        editor.set_text("/revert".to_owned());
+        true
+    });
+    app.submit(&mut service, &mut effects, Steering::Queue)
+        .await
+        .expect("history revert is accepted");
+    assert!(
+        matches!(app.screen.route, Route::Rewind(_)),
+        "OpenCode advertises HistoryRevert even though it stages file rewinds"
+    );
+    assert!(effects.is_empty(), "opening the picker dispatches nothing");
     service.shutdown().await.expect("shut down fixture client");
 }
 

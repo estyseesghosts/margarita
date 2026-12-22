@@ -168,7 +168,6 @@ pub(crate) fn help_unavailable(
     if conversation
         .feature_reason(harness_api::Feature::HistoryRevert)
         .is_some()
-        || conversation.rewind_model() != harness_api::RewindModel::HistoryRevert
     {
         commands.push("revert");
     }

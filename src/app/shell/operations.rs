@@ -3092,10 +3092,6 @@ impl App {
                 if let Some(reason) = remove_turns_refusal(history) {
                     anyhow::bail!("{reason}");
                 }
-                if target_rewind_model(service, &session) != harness_api::RewindModel::HistoryRevert
-                {
-                    anyhow::bail!("/revert is not available on this server.");
-                }
             }
         }
         let items = self
