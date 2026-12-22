@@ -673,6 +673,14 @@ pub(super) fn transcript_inputs_changed(
             previous.transcript_revision != next.transcript_revision
                 || previous.shell_output_revision != next.shell_output_revision
                 || previous.epoch != next.epoch
+                || previous
+                    .active
+                    .as_ref()
+                    .map(|active| active.older_available)
+                    != next
+                        .active
+                        .as_ref()
+                        .map(|active| active.older_available)
         }
         (None, None) => false,
         _ => true,

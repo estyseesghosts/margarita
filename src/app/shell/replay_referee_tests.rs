@@ -79,7 +79,6 @@ fn snapshot(older_available: bool) -> Arc<ServerSnapshot> {
 }
 
 #[test]
-#[ignore = "D1: a store change that only flips older_available/history_loaded still reaches the applied view"]
 fn a_history_bounds_flip_reaches_the_transcript_gate() {
     let previous = snapshot(false);
     let next = snapshot(true);
