@@ -18,7 +18,11 @@ impl App {
     /// Shows a notice for `session` when it is on screen, or keeps the newest
     /// failure for a background session until that session is opened again.
     /// A success drops a kept failure there.
-    pub(super) fn deliver_session_notice(&mut self, session: &SessionKey, notice: Notice) {
+    pub(in crate::app::shell) fn deliver_session_notice(
+        &mut self,
+        session: &SessionKey,
+        notice: Notice,
+    ) {
         let current = self.conversation.session.as_ref() == Some(session);
         if notice.tone == crate::app::notice::Tone::Error {
             if current {

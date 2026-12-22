@@ -12734,6 +12734,37 @@ async fn two_quick_opens_end_on_the_second() {
     service.shutdown().await.expect("shut down fixture client");
 }
 
+/// Leaving a session while its child watch is being turned on must not leave
+/// the server watching it.
+#[tokio::test]
+async fn a_child_watch_that_starts_too_late_is_turned_off_again() {
+    let fake = FakeServer::start(FakeConfig::long(1))
+        .await
+        .expect("fake OpenCode");
+    let (_state, mut service, session) = connect_fake(&fake);
+    service
+        .ready_snapshot(session.server())
+        .await
+        .expect("fake server ready");
+    let mut app = App::new(None, None);
+    let mut effects = Effects::new();
+    app.complete_local(
+        &mut service,
+        &mut effects,
+        crate::app::shell::effects::handle::LocalCompletion::ChildWatch {
+            root: session.clone(),
+            watching: runtime::supervisor::ChildWatching::Watch,
+            result: Ok(()),
+        },
+    )
+    .await;
+    assert_eq!(app.connection.watched_root, Some(session));
+    app.sync_child_watch(&service);
+    app.drain_effects(&mut service, &mut effects).await;
+    assert_eq!(app.connection.watched_root, None, "nothing stays watched");
+    service.shutdown().await.expect("shut down fixture client");
+}
+
 #[tokio::test]
 async fn child_watch_and_listing_keep_one_request_and_drop_late_answers() {
     let fake = FakeServer::start(FakeConfig::long(1))

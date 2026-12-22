@@ -1013,13 +1013,10 @@ impl App {
         );
     }
 
-    /// Begins an open and spawns its background work into `effects`.
-    pub(super) fn open_with_effects(
-        &mut self,
-        service: &mut ClientService,
-        effects: &mut Effects,
-        session: SessionKey,
-    ) -> Result<()> {
+    /// Switches the screen to `session` and returns the background work left to
+    /// do, showing what failed there while another session was open.
+    fn plan_open(&mut self, service: &mut ClientService, session: SessionKey) -> Result<OpenPlan> {
+        let opened = session.clone();
         let generation = self.open_generation.fetch_add(1, Ordering::SeqCst) + 1;
         let plan = prepare_open(
             &mut self.conversation,
@@ -1033,13 +1030,24 @@ impl App {
             &mut self.notice,
             &mut self.changes,
             service,
-            session.clone(),
+            session,
             generation,
             self.open_generation.clone(),
         )?;
-        if let Some(notice) = self.pending_notices.remove(&session) {
+        if let Some(notice) = self.pending_notices.remove(&opened) {
             self.notice = notice;
         }
+        Ok(plan)
+    }
+
+    /// Begins an open and spawns its background work into `effects`.
+    pub(super) fn open_with_effects(
+        &mut self,
+        service: &mut ClientService,
+        effects: &mut Effects,
+        session: SessionKey,
+    ) -> Result<()> {
+        let plan = self.plan_open(service, session)?;
         self.spawn_open_plan(plan, effects);
         Ok(())
     }
@@ -1050,26 +1058,7 @@ impl App {
         service: &mut ClientService,
         session: SessionKey,
     ) -> Result<()> {
-        let generation = self.open_generation.fetch_add(1, Ordering::SeqCst) + 1;
-        let plan = prepare_open(
-            &mut self.conversation,
-            &mut self.composer,
-            &mut self.persistence,
-            &mut self.dispatches,
-            &mut self.activity,
-            &mut self.permissions,
-            &mut self.catalog,
-            &mut self.screen,
-            &mut self.notice,
-            &mut self.changes,
-            service,
-            session.clone(),
-            generation,
-            self.open_generation.clone(),
-        )?;
-        if let Some(notice) = self.pending_notices.remove(&session) {
-            self.notice = notice;
-        }
+        let plan = self.plan_open(service, session)?;
         self.pending_effects.push(ShellEffect::Open(Box::new(plan)));
         Ok(())
     }
@@ -1108,14 +1097,17 @@ impl App {
                         if let Some(draft) = self.composer.drafts.get_mut(&session) {
                             draft.pending = false;
                         }
-                        self.notice_error(error.to_string());
+                        self.deliver_session_notice(&session, Notice::error(error.to_string()));
                     }
                 }
                 Err(reason) => {
                     if let Some(draft) = self.composer.drafts.get_mut(&session) {
                         draft.pending = false;
                     }
-                    self.notice_error(format!("Model change failed · {reason}"));
+                    self.deliver_session_notice(
+                        &session,
+                        Notice::error(format!("Model change failed · {reason}")),
+                    );
                 }
             },
         }
@@ -2139,6 +2131,11 @@ impl App {
 
     /// Toggles A8 child watching for the current root (C3-04).
     pub(super) fn sync_child_watch(&mut self, service: &ClientService) {
+        // One change at a time: the answer to the running one decides what is
+        // watched, and the next refresh compares against that.
+        if !self.child_watch_in_flight.is_empty() {
+            return;
+        }
         let want = self.wanted_child_root();
         if want == self.connection.watched_root {
             self.list_missing_children(service);
@@ -2230,9 +2227,9 @@ impl App {
                 self.connection.watched_root = watched_root;
             }
             ChildWatching::Watch => {
-                if self.wanted_child_root().as_ref() != Some(root) {
-                    return;
-                }
+                // Recorded even when another session is shown by now: the
+                // server is watching this root, and only a recorded watch is
+                // turned off again.
                 match result {
                     Ok(()) => {
                         self.connection.child_watch_enable_failed_at = None;
