@@ -22,6 +22,7 @@ use runtime::SubmissionOutcome;
 use tokio::sync::watch;
 
 use crate::service::ClientService;
+use crate::service::OfflineGrace;
 
 const SETUP_TIMEOUT: Duration = Duration::from_secs(30);
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(600);
@@ -52,8 +53,9 @@ pub(crate) async fn run(
         .context("the selected server is not registered")?
         .clone();
     let mut updates = handle.subscribe();
+    let mut grace = OfflineGrace::default();
     let session = tokio::time::timeout(SETUP_TIMEOUT, async {
-        wait_for(&mut updates, |snapshot| {
+        wait_for(&mut updates, &mut grace, |snapshot| {
             snapshot.status == ConnectionStatus::Ready
                 && session.as_ref().is_none_or(|key| {
                     snapshot.sessions.iter().any(|summary| &summary.key == key)
@@ -80,7 +82,7 @@ pub(crate) async fn run(
             }
         };
         service.select_session(&session).await?;
-        wait_for(&mut updates, |snapshot| {
+        wait_for(&mut updates, &mut grace, |snapshot| {
             snapshot.status == ConnectionStatus::Ready
                 && snapshot
                     .active
@@ -171,11 +173,19 @@ pub(crate) async fn run(
                     }
                 }
             }
-            check_connection(snapshot.status, snapshot.last_error.as_deref())?;
-            updates
-                .changed()
-                .await
-                .context("the connection supervisor stopped")?;
+            let bound =
+                check_connection(snapshot.status, snapshot.last_error.as_deref(), &mut grace)?;
+            match bound {
+                Some(remaining) => match tokio::time::timeout(remaining, updates.changed()).await {
+                    Ok(changed) => changed.context("the connection supervisor stopped")?,
+                    // The grace elapsed; the next pass reports the failure.
+                    Err(_) => continue,
+                },
+                None => updates
+                    .changed()
+                    .await
+                    .context("the connection supervisor stopped")?,
+            }
         }
     })
     .await
@@ -198,6 +208,7 @@ pub(crate) async fn run(
 
 async fn wait_for(
     updates: &mut watch::Receiver<Arc<ServerSnapshot>>,
+    grace: &mut OfflineGrace,
     ready: impl Fn(&ServerSnapshot) -> bool,
 ) -> Result<()> {
     loop {
@@ -205,11 +216,18 @@ async fn wait_for(
         if ready(&snapshot) {
             return Ok(());
         }
-        check_connection(snapshot.status, snapshot.last_error.as_deref())?;
-        updates
-            .changed()
-            .await
-            .context("the connection supervisor stopped")?;
+        let bound = check_connection(snapshot.status, snapshot.last_error.as_deref(), grace)?;
+        match bound {
+            Some(remaining) => match tokio::time::timeout(remaining, updates.changed()).await {
+                Ok(changed) => changed.context("the connection supervisor stopped")?,
+                // The grace elapsed; the next pass reports the failure.
+                Err(_) => continue,
+            },
+            None => updates
+                .changed()
+                .await
+                .context("the connection supervisor stopped")?,
+        }
     }
 }
 
@@ -284,7 +302,14 @@ fn ancestry_blocks(
     &current == ancestor
 }
 
-fn check_connection(status: ConnectionStatus, last_error: Option<&str>) -> Result<()> {
+/// Fails on terminal connection states, and on Offline once the grace for a
+/// recorded failure has elapsed. Returns how long the next update wait may
+/// last while that grace is still running.
+fn check_connection(
+    status: ConnectionStatus,
+    last_error: Option<&str>,
+    grace: &mut OfflineGrace,
+) -> Result<Option<Duration>> {
     match status {
         ConnectionStatus::Unauthorized => {
             anyhow::bail!("the selected server rejected the credentials")
@@ -301,8 +326,16 @@ fn check_connection(status: ConnectionStatus, last_error: Option<&str>) -> Resul
                 error_suffix(last_error)
             )
         }
-        _ => Ok(()),
+        _ => {}
     }
+    let bound = grace.observe(status, last_error);
+    if bound == Some(Duration::ZERO) {
+        anyhow::bail!(
+            "{}",
+            crate::service::cannot_connect_message(status, last_error)
+        );
+    }
+    Ok(bound)
 }
 
 fn error_suffix(last_error: Option<&str>) -> String {

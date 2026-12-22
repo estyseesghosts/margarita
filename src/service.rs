@@ -72,14 +72,19 @@ impl OfflineGrace {
             self.since = None;
             return None;
         }
-        if status != runtime::ConnectionStatus::Offline
-            || !last_error
-                .map(str::trim)
-                .is_some_and(|detail| !detail.is_empty())
+        if status != runtime::ConnectionStatus::Offline {
+            return None;
+        }
+        // A dropped stream reports Offline without an error before the next
+        // redial records one; starting the window here keeps that redial's
+        // failure from adding another full grace.
+        let since = *self.since.get_or_insert_with(tokio::time::Instant::now);
+        if !last_error
+            .map(str::trim)
+            .is_some_and(|detail| !detail.is_empty())
         {
             return None;
         }
-        let since = *self.since.get_or_insert_with(tokio::time::Instant::now);
         Some(CONNECTION_FAILURE_GRACE.saturating_sub(since.elapsed()))
     }
 }

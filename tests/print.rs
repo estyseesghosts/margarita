@@ -248,3 +248,248 @@ fn make_private(_: &std::path::Path, record: &std::path::Path) {
 
 #[cfg(not(any(windows, unix)))]
 fn make_private(_: &std::path::Path, _: &std::path::Path) {}
+
+/// A session whose messages have no assistant answer or idle yet, so a
+/// printed prompt is admitted and then waits for the turn to finish.
+fn pending_print_config() -> FakeConfig {
+    FakeConfig {
+        sessions: vec![json!({
+            "id": "ses_print", "projectID": "prj_print", "agent": "build",
+            "model": {"id": "model", "providerID": "provider"},
+            "cost": 0, "tokens": {"input": 0, "output": 0, "reasoning": 0, "cache": {"read": 0, "write": 0}},
+            "time": {"created": 1.0, "updated": 3.0, "idle": 3.0},
+            "title": "Print test", "location": {"directory": "/srv/print"}, "outcome": "succeeded"
+        })],
+        messages: HashMap::from([(
+            "ses_print".to_owned(),
+            vec![json!({
+                "id": "msg_inbox_1", "type": "user", "time": {"created": 1.0},
+                "text": "test prompt"
+            })],
+        )]),
+        ..FakeConfig::default()
+    }
+}
+
+async fn wait_for_admitted_prompt(fake: &FakeServer) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        if !fake.state().lock().await.admitted_prompts.is_empty() {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the printed prompt was not admitted"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+async fn wait_for_print_exit(
+    mut child: std::process::Child,
+    limit: Duration,
+    what: &str,
+) -> std::process::Output {
+    let exited = tokio::time::timeout(limit, async {
+        while child.try_wait().expect("poll Margarita").is_none() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    if exited.is_err() {
+        drop(child.kill());
+        drop(child.wait());
+        panic!("{what}");
+    }
+    child.wait_with_output().expect("collect output")
+}
+
+#[tokio::test]
+async fn print_refused_address_reports_the_real_reason_promptly() {
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind loopback");
+    let port = listener.local_addr().expect("bound address").port();
+    drop(listener);
+    let directory = tempfile::tempdir().expect("temporary state");
+    let started = std::time::Instant::now();
+    let child = Command::new(env!("CARGO_BIN_EXE_marg"))
+        .args([
+            "--print",
+            "test prompt",
+            "--json",
+            "--allow-plaintext",
+            &format!("http://127.0.0.1:{port}"),
+            "/srv/print",
+        ])
+        .env("XDG_STATE_HOME", directory.path())
+        .env("MARGARITA_STATE_DIR", directory.path())
+        .env_remove("MARGARITA_PASSWORD")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("start Margarita without a terminal");
+    let output = wait_for_print_exit(
+        child,
+        Duration::from_secs(6),
+        "a refused --print address must report inside its grace, not wait 30 seconds",
+    )
+    .await;
+    let elapsed = started.elapsed();
+    assert!(
+        !output.status.success(),
+        "a refused address must fail the print run"
+    );
+    assert!(
+        output.stdout.is_empty(),
+        "a refusal must not write a response: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("cannot connect"),
+        "stderr uses the existing cannot-connect text: {stderr}"
+    );
+    assert!(
+        stderr.contains("connection failed"),
+        "stderr keeps the backend diagnostic: {stderr}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "reported promptly: {elapsed:?}"
+    );
+}
+
+#[tokio::test]
+async fn print_reports_a_server_death_during_an_answer_promptly() {
+    let fake = FakeServer::start(pending_print_config())
+        .await
+        .expect("fake service");
+    let directory = tempfile::tempdir().expect("temporary state");
+    let child = Command::new(env!("CARGO_BIN_EXE_marg"))
+        .args([
+            "--print",
+            "test prompt",
+            "--json",
+            "--allow-plaintext",
+            &fake.base_url(),
+            "/srv/print",
+            "ses_print",
+        ])
+        .env("XDG_STATE_HOME", directory.path())
+        .env("MARGARITA_STATE_DIR", directory.path())
+        .env_remove("MARGARITA_PASSWORD")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("start Margarita without a terminal");
+    wait_for_admitted_prompt(&fake).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let died_at = std::time::Instant::now();
+    // The fake's shutdown aborts its accept loop but leaves an already-open
+    // event stream alive, so close the stream first as a dead server would.
+    let state = fake.state();
+    state.disconnect_event_streams().await;
+    fake.shutdown();
+    let output = wait_for_print_exit(
+        child,
+        Duration::from_secs(6),
+        "a server dying mid-answer must report inside its grace, not wait 600 seconds",
+    )
+    .await;
+    let elapsed = died_at.elapsed();
+    assert!(
+        !output.status.success(),
+        "a dead server must fail the print run"
+    );
+    assert!(
+        output.stdout.is_empty(),
+        "a failure must not write a response: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("cannot connect"),
+        "stderr uses the existing cannot-connect text: {stderr}"
+    );
+    assert!(
+        stderr.contains("connection failed") || stderr.contains("event stream"),
+        "stderr keeps the backend diagnostic: {stderr}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "reported promptly after the server died: {elapsed:?}"
+    );
+}
+
+#[tokio::test]
+async fn print_survives_a_short_drop_that_reconnects_during_an_answer() {
+    let fake = FakeServer::start(pending_print_config())
+        .await
+        .expect("fake service");
+    let directory = tempfile::tempdir().expect("temporary state");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_marg"))
+        .args([
+            "--print",
+            "test prompt",
+            "--json",
+            "--allow-plaintext",
+            &fake.base_url(),
+            "/srv/print",
+            "ses_print",
+        ])
+        .env("XDG_STATE_HOME", directory.path())
+        .env("MARGARITA_STATE_DIR", directory.path())
+        .env_remove("MARGARITA_PASSWORD")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("start Margarita without a terminal");
+    wait_for_admitted_prompt(&fake).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    {
+        let state_handle = fake.state();
+        let mut state = state_handle.lock().await;
+        state.config.messages.insert(
+            "ses_print".to_owned(),
+            vec![
+                json!({
+                    "id": "msg_inbox_1", "type": "user", "time": {"created": 1.0},
+                    "text": "test prompt"
+                }),
+                json!({
+                    "id": "msg_answer", "type": "assistant", "time": {"created": 2.0},
+                    "agent": "build", "model": {"id": "model", "providerID": "provider"},
+                    "content": [{"type": "text", "text": "after reconnect"}]
+                }),
+                json!({"id": "msg_idle", "type": "idle", "time": {"created": 3.0}, "outcome": "succeeded"}),
+            ],
+        );
+    }
+    fake.state().disconnect_event_streams().await;
+    let exited = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if child.try_wait().expect("poll Margarita").is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    if exited.is_err() {
+        drop(child.kill());
+        drop(child.wait());
+        panic!("a short drop that reconnects must not fail the print run");
+    }
+    let output = child.wait_with_output().expect("collect output");
+    assert!(
+        output.status.success(),
+        "the run finishes after the reconnect: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let json: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("only response JSON");
+    assert_eq!(json, json!({"sessionID": "ses_print", "text": "after reconnect"}));
+    fake.shutdown();
+}
