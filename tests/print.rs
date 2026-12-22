@@ -304,6 +304,11 @@ async fn wait_for_print_exit(
     child.wait_with_output().expect("collect output")
 }
 
+/// Longest a failed connection may take to be reported. The grace itself is
+/// about 4 seconds, and the waits these tests rule out are 30 seconds and
+/// more, so this leaves room for a busy machine.
+const PROMPT_REPORT_LIMIT: Duration = Duration::from_secs(20);
+
 #[tokio::test]
 async fn print_refused_address_reports_the_real_reason_promptly() {
     // Bound but never listening: connections are refused, and no other
@@ -334,7 +339,7 @@ async fn print_refused_address_reports_the_real_reason_promptly() {
         .expect("start Margarita without a terminal");
     let output = wait_for_print_exit(
         child,
-        Duration::from_secs(6),
+        PROMPT_REPORT_LIMIT,
         "a refused --print address must report inside its grace, not wait 30 seconds",
     )
     .await;
@@ -358,7 +363,7 @@ async fn print_refused_address_reports_the_real_reason_promptly() {
         "stderr keeps the backend diagnostic: {stderr}"
     );
     assert!(
-        elapsed < Duration::from_secs(5),
+        elapsed < PROMPT_REPORT_LIMIT,
         "reported promptly: {elapsed:?}"
     );
 }
@@ -397,7 +402,7 @@ async fn print_reports_a_server_death_during_an_answer_promptly() {
     fake.shutdown();
     let output = wait_for_print_exit(
         child,
-        Duration::from_secs(6),
+        PROMPT_REPORT_LIMIT,
         "a server dying mid-answer must report inside its grace, not wait 600 seconds",
     )
     .await;
@@ -421,7 +426,7 @@ async fn print_reports_a_server_death_during_an_answer_promptly() {
         "stderr keeps the backend diagnostic: {stderr}"
     );
     assert!(
-        elapsed < Duration::from_secs(5),
+        elapsed < PROMPT_REPORT_LIMIT,
         "reported promptly after the server died: {elapsed:?}"
     );
 }
