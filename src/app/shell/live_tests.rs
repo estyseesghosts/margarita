@@ -98,11 +98,24 @@ async fn wait_until<F>(
     .await
     .unwrap_or_else(|_| {
         panic!(
-            "timed out waiting for {what}; live: {:?}",
+            "timed out waiting for {what}; live: {:?}; error: {:?}; rows: {:?}",
             app.conversation
                 .snapshot
                 .as_ref()
-                .and_then(|s| s.live.clone())
+                .and_then(|s| s.live.clone()),
+            app.conversation
+                .snapshot
+                .as_ref()
+                .and_then(|s| s.last_error.clone()),
+            app.conversation.snapshot.as_ref().and_then(|s| {
+                s.active.as_ref().map(|active| {
+                    active
+                        .items
+                        .iter()
+                        .map(|item| (item.id.clone(), item.body.clone()))
+                        .collect::<Vec<_>>()
+                })
+            })
         )
     })
 }
