@@ -1103,6 +1103,7 @@ mod tests {
             text_placeholder: None,
             timeout_s: None,
             via_child: None,
+            questions: Vec::new(),
         }
     }
 
@@ -1124,6 +1125,7 @@ mod tests {
             text_placeholder: Some("type an answer".to_owned()),
             timeout_s: None,
             via_child: None,
+            questions: Vec::new(),
         }
     }
 

@@ -44,7 +44,7 @@ impl LinesContent {
 
 /// Rows above and below the body inside the overlay rect: rule, title,
 /// blank, blank, hints.
-pub(super) const OVERLAY_FIXED_ROWS: u16 = 5;
+pub(crate) const OVERLAY_FIXED_ROWS: u16 = 5;
 
 /// Total overlay height for a content asking for `body_rows` body rows.
 pub(super) fn total_height(body_rows: u16) -> u16 {

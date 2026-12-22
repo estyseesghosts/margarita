@@ -28,6 +28,10 @@ use runtime::LocationFormView;
 
 use crate::editor::Editor;
 
+mod pages;
+
+use pages::QuestionPages;
+
 /// Result of handling one key in the focused question view.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum QuestionAction {
@@ -102,6 +106,9 @@ pub(crate) struct QuestionView {
     text_inputs: BTreeMap<String, Editor>,
     selected_field: Option<usize>,
     selected_options: BTreeMap<String, usize>,
+    /// The questions as pages, when the form is made only of questions. Then
+    /// they hold the answers, and the fields above are unused.
+    pages: Option<QuestionPages>,
 }
 
 /// The text a free-form editor starts with for one field: its server
@@ -166,6 +173,7 @@ impl QuestionView {
             })
             .collect();
         let selected_field = visible_fields.first().copied();
+        let pages = QuestionPages::new(&form.fields);
 
         Self {
             captured,
@@ -174,6 +182,7 @@ impl QuestionView {
             text_inputs,
             selected_field,
             selected_options: BTreeMap::new(),
+            pages,
         }
     }
 
@@ -226,6 +235,11 @@ impl QuestionView {
         let Ok(editor) = editor else {
             return;
         };
+        let mut pages = QuestionPages::new(&read.fields);
+        if let Some((pages, previous)) = pages.as_mut().zip(self.pages.as_ref()) {
+            pages.keep_answers(previous);
+        }
+        self.pages = pages;
         let mut text_inputs = BTreeMap::new();
         for field in &read.fields {
             if let Some(existing) = self.text_inputs.remove(&field.key) {
@@ -356,6 +370,9 @@ impl QuestionView {
 
     /// Inserts pasted or typed text into the focused free-form field.
     pub(crate) fn insert_text(&mut self, text: &str) -> QuestionAction {
+        if let Some(pages) = &mut self.pages {
+            return pages.insert_text(text);
+        }
         let Some((key, kind, has_options, multiline)) = self.selected_field().map(|field| {
             (
                 field.key.clone(),
@@ -395,6 +412,11 @@ impl QuestionView {
     pub(crate) fn validated_answer(&self) -> Result<FormAnswer, QuestionError> {
         if self.stale() {
             return Err(InteractionError::Stale.into());
+        }
+        if let Some(pages) = &self.pages {
+            let answer = pages.answer();
+            interactions::validate_form_answer(&self.form().fields, &answer)?;
+            return Ok(answer);
         }
         let mut answer = self.editor.answer();
         for (key, input) in &self.text_inputs {
@@ -441,7 +463,9 @@ impl QuestionView {
         Ok(answer)
     }
 
-    /// Routes one key to the focused field. Submission requires Ctrl+Enter or F6.
+    /// Routes one key to the open question or the focused field. Ctrl+Enter
+    /// or F6 submits any form. Enter submits only questions, from a single
+    /// one or from the review of several.
     pub(crate) fn handle_key(&mut self, event: KeyEvent) -> QuestionAction {
         if event.code == KeyCode::Char('x') && event.modifiers.contains(KeyModifiers::CONTROL) {
             return QuestionAction::CancelRequested;
@@ -453,6 +477,9 @@ impl QuestionView {
         }
         if event.code == KeyCode::Esc {
             return QuestionAction::DismissRequested;
+        }
+        if let Some(pages) = &mut self.pages {
+            return pages.handle_key(event);
         }
         if event.code == KeyCode::Tab {
             return if self.next_field() {
@@ -536,8 +563,31 @@ impl QuestionView {
         }
     }
 
-    /// Overlay body lines (C1-06): the form without its border box.
-    pub(crate) fn overlay_lines(&self) -> crate::app::overlay::LinesContent {
+    /// Overlay body lines (C1-06): the form without its border box, for a
+    /// frame of `width` columns whose overlay may take `height` rows.
+    pub(crate) fn overlay_lines(
+        &self,
+        width: u16,
+        height: u16,
+    ) -> crate::app::overlay::LinesContent {
+        let title = if self.stale() {
+            format!("{} · stale request", self.form().title)
+        } else {
+            self.form().title.clone()
+        };
+        if let Some(pages) = &self.pages {
+            let (lines, scroll) = pages.lines(
+                usize::from(width.saturating_sub(4)),
+                usize::from(height.saturating_sub(crate::app::overlay::OVERLAY_FIXED_ROWS)),
+            );
+            return crate::app::overlay::LinesContent {
+                title,
+                subtitle: None,
+                hints: pages.hints(),
+                lines,
+                scroll,
+            };
+        }
         let mut lines: Vec<Line<'static>> = Vec::new();
         for &index in &self.visible_fields {
             let field = &self.form().fields[index];
@@ -565,11 +615,6 @@ impl QuestionView {
             self.render_field_value(field, selected, &mut lines);
             lines.push(Line::from(""));
         }
-        let title = if self.stale() {
-            format!("{} · stale request", self.form().title)
-        } else {
-            self.form().title.clone()
-        };
         crate::app::overlay::LinesContent {
             title,
             subtitle: None,
@@ -1149,7 +1194,7 @@ mod tests {
             vec![option("safe"), option("fast")],
         )]);
         let rendered: Vec<String> = question
-            .overlay_lines()
+            .overlay_lines(80, 24)
             .lines
             .iter()
             .map(ToString::to_string)

@@ -1014,7 +1014,7 @@ impl App {
             Route::Mcp => Some(self.mcp_overlay_lines(width)),
             Route::Skills => Some(self.skills_overlay_lines(width)),
             Route::Requests => Some(self.requests_overlay_lines()),
-            Route::Question(question) => Some(question.overlay_lines()),
+            Route::Question(question) => Some(question.overlay_lines(width, overlay_height_hint)),
             Route::Permission(screen) => {
                 Some(self.permission_overlay_lines(screen, width, overlay_height_hint))
             }

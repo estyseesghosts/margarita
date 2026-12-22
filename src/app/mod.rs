@@ -22,6 +22,7 @@ pub(crate) mod screen;
 mod shell;
 
 pub(crate) use shell::draw;
+pub(crate) use shell::draw::safe_text;
 pub(crate) use shell::overlay;
 pub(crate) use shell::run::run;
 pub(crate) use shell::AgentTarget;
