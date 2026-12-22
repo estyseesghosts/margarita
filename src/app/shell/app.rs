@@ -677,10 +677,7 @@ pub(super) fn transcript_inputs_changed(
                     .active
                     .as_ref()
                     .map(|active| active.older_available)
-                    != next
-                        .active
-                        .as_ref()
-                        .map(|active| active.older_available)
+                    != next.active.as_ref().map(|active| active.older_available)
         }
         (None, None) => false,
         _ => true,

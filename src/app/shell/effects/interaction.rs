@@ -112,11 +112,13 @@ impl App {
                             ),
                             // A location form has no FormKey; a permission
                             // reply must never close a question overlay.
-                            None => matches!(
-                                kind,
-                                client_core::OperationKind::LocationFormReply
-                                    | client_core::OperationKind::LocationFormCancel
-                            ) && matches!(self.screen.route, Route::Question(_)),
+                            None => {
+                                matches!(
+                                    kind,
+                                    client_core::OperationKind::LocationFormReply
+                                        | client_core::OperationKind::LocationFormCancel
+                                ) && matches!(self.screen.route, Route::Question(_))
+                            }
                         };
                         if closes && self.conversation.session.as_ref() == Some(&session) {
                             self.screen.close_overlay();
@@ -133,7 +135,10 @@ impl App {
                         | InteractionReplyOutcome::Unknown { reason }
                         | InteractionReplyOutcome::LocalOverload { reason },
                     ) => (false, Notice::error(reason)),
-                    Ok(_) => (false, Notice::error("The reply outcome is unknown".to_owned())),
+                    Ok(_) => (
+                        false,
+                        Notice::error("The reply outcome is unknown".to_owned()),
+                    ),
                     Err(error) => (false, Notice::error(error.to_string())),
                 };
                 if succeeded {

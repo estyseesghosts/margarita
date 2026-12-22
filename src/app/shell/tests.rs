@@ -12050,11 +12050,12 @@ async fn a_background_failure_is_shown_when_its_session_is_opened_again() {
         .ready_snapshot(server)
         .await
         .expect("fake server ready");
-    let b = SessionKey::new(server, SessionId::try_new("ses_second").expect("session id"));
+    let b = SessionKey::new(
+        server,
+        SessionId::try_new("ses_second").expect("session id"),
+    );
     let mut app = App::new(None, Some(service.storage()));
-    app.open(&mut service, b.clone())
-        .await
-        .expect("open B");
+    app.open(&mut service, b.clone()).await.expect("open B");
     app.notice.clear();
     let interaction = |reason: &str| Completion::Interaction {
         session: a.clone(),
@@ -12068,28 +12069,26 @@ async fn a_background_failure_is_shown_when_its_session_is_opened_again() {
             }),
         ),
     };
-    app.complete(&mut service, interaction("first failure")).await;
+    app.complete(&mut service, interaction("first failure"))
+        .await;
     assert_ne!(
         app.notice.text, "first failure",
         "a failure in A is not shown while B is displayed"
     );
-    app.complete(&mut service, interaction("second failure")).await;
+    app.complete(&mut service, interaction("second failure"))
+        .await;
     assert_ne!(
         app.notice.text, "second failure",
         "a failure in A is still not shown while B is displayed"
     );
-    app.open(&mut service, a.clone())
-        .await
-        .expect("open A");
+    app.open(&mut service, a.clone()).await.expect("open A");
     assert_eq!(
         app.notice.text, "second failure",
         "the newest failure in A is shown on return to A"
     );
     assert_eq!(app.notice.tone, crate::app::notice::Tone::Error);
     // Opening A again does not resurrect a notice that was already shown.
-    app.open(&mut service, b.clone())
-        .await
-        .expect("open B");
+    app.open(&mut service, b.clone()).await.expect("open B");
     app.notice.clear();
     app.open(&mut service, a.clone())
         .await
@@ -12102,7 +12101,8 @@ async fn a_background_failure_is_shown_when_its_session_is_opened_again() {
     app.open(&mut service, b.clone())
         .await
         .expect("open B again");
-    app.complete(&mut service, interaction("third failure")).await;
+    app.complete(&mut service, interaction("third failure"))
+        .await;
     app.complete(
         &mut service,
         Completion::Interaction {

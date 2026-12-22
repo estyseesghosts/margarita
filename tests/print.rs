@@ -490,6 +490,9 @@ async fn print_survives_a_short_drop_that_reconnects_during_an_answer() {
     );
     let json: serde_json::Value =
         serde_json::from_slice(&output.stdout).expect("only response JSON");
-    assert_eq!(json, json!({"sessionID": "ses_print", "text": "after reconnect"}));
+    assert_eq!(
+        json,
+        json!({"sessionID": "ses_print", "text": "after reconnect"})
+    );
     fake.shutdown();
 }

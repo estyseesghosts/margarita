@@ -89,7 +89,10 @@ impl OfflineGrace {
     }
 }
 
-pub(crate) fn cannot_connect_message(status: runtime::ConnectionStatus, last_error: Option<&str>) -> String {
+pub(crate) fn cannot_connect_message(
+    status: runtime::ConnectionStatus,
+    last_error: Option<&str>,
+) -> String {
     match last_error
         .map(str::trim)
         .filter(|detail| !detail.is_empty())
@@ -1554,8 +1557,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_refused_opencode_address_reports_its_reason_promptly() {
-        let listener =
-            std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind a loopback port");
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind a loopback port");
         let port = listener.local_addr().expect("bound address").port();
         drop(listener);
         let directory = tempdir().expect("temporary database directory");
@@ -1621,11 +1623,7 @@ mod tests {
         let endpoint = ServerEndpoint::parse(&fake.base_url(), TransportSecurity::AllowPlaintext)
             .expect("valid fake endpoint");
         let connector = Arc::new(DelayedConnector {
-            inner: profiles::opencode_connector(
-                endpoint,
-                None,
-                profiles::ClientLimits::default(),
-            ),
+            inner: profiles::opencode_connector(endpoint, None, profiles::ClientLimits::default()),
             ready_at: std::time::Instant::now() + Duration::from_secs(2),
         });
         service

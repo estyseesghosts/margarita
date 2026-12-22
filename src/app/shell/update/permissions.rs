@@ -92,11 +92,8 @@ pub(in crate::app::shell) fn question_key(
                 permissions.interaction_pending.insert(session.clone());
                 screen.close_overlay();
                 permissions.requests.close();
-                let task = effects.interaction(
-                    prepared.dispatch(),
-                    session.clone(),
-                    form_key.clone(),
-                );
+                let task =
+                    effects.interaction(prepared.dispatch(), session.clone(), form_key.clone());
                 dispatches.track_interaction(task.id(), session);
             } else if let Some(form) = &location_view {
                 let prepared = service
@@ -149,11 +146,8 @@ pub(in crate::app::shell) fn question_key(
                     .prepare_form_reply(&displayed, captured, answer)?;
                 permissions.interaction_pending.insert(session.clone());
                 *notice = Notice::info("Submitting answer…".to_owned());
-                let task = effects.interaction(
-                    prepared.dispatch(),
-                    session.clone(),
-                    form_key.clone(),
-                );
+                let task =
+                    effects.interaction(prepared.dispatch(), session.clone(), form_key.clone());
                 dispatches.track_interaction(task.id(), session);
             } else if let Some(form) = &location_view {
                 let prepared = service

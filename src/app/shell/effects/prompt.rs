@@ -9,8 +9,8 @@ use super::super::Completion;
 use super::super::NewModelSource;
 use super::super::Notice;
 use crate::service::ClientService;
-use identity::SessionKey;
 use client_core::ComposerContent;
+use identity::SessionKey;
 use runtime::CreateSessionOutcome;
 use runtime::SubmissionOutcome;
 
@@ -287,9 +287,7 @@ impl App {
                     self.composer.pending_model_saves.insert(session.clone());
                     self.deliver_session_notice(
                         &session,
-                        Notice::error(format!(
-                            "Pending model could not be saved \u{b7} {error}"
-                        )),
+                        Notice::error(format!("Pending model could not be saved \u{b7} {error}")),
                     );
                 }
             }
