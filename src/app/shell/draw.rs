@@ -2404,6 +2404,14 @@ impl App {
         agent_rows_preview(&self.conversation).is_some()
     }
 
+    /// The open session, while the row above the prompt may say that it waits
+    /// for the reader: no dialog covers the conversation.
+    pub(super) fn waiting_session(&self) -> Option<&identity::SessionKey> {
+        let visible =
+            self.screen.overlay_base.is_none() && matches!(self.screen.route, Route::Conversation);
+        self.conversation.session.as_ref().filter(|_| visible)
+    }
+
     /// The row above the prompt: the current notice on the left, toned like
     /// the reference (errors red, everything else dim), and the goal badge
     /// on the right.
@@ -2430,33 +2438,30 @@ impl App {
                 let escape = "esc return";
                 format!("Viewing {title} · {escape}")
             });
-        let waiting_permission = if self.screen.overlay_base.is_none()
-            && matches!(self.screen.route, Route::Conversation)
-            && self
-                .permissions
-                .requests
-                .needs_input(self.conversation.session.as_ref())
-        {
-            Some("Waiting for permission…")
+        let waiting = self
+            .waiting_session()
+            .and_then(|session| {
+                let requests = &self.permissions.requests;
+                requests.waiting_line(session, std::time::Instant::now())
+            })
+            .filter(|_| self.notice.is_empty());
+        let notice: &str = if let Some(waiting) = &waiting {
+            waiting
+        } else if !self.notice.is_empty() {
+            &self.notice.text
+        } else if self.persistence.opening.is_some() {
+            "Opening session…"
+        } else if self.dispatches.creating() {
+            "Creating session…"
+        } else if let Some(viewing) = &viewing {
+            viewing
         } else {
-            None
+            ""
         };
-        let notice: &str =
-            if let Some(waiting) = waiting_permission.filter(|_| self.notice.is_empty()) {
-                waiting
-            } else if !self.notice.is_empty() {
-                &self.notice.text
-            } else if self.persistence.opening.is_some() {
-                "Opening session…"
-            } else if self.dispatches.creating() {
-                "Creating session…"
-            } else if let Some(viewing) = &viewing {
-                viewing
-            } else {
-                ""
-            };
         let tone = if self.notice.tone == super::Tone::Error {
             margarita_ui::theme::ERROR
+        } else if waiting.is_some() {
+            margarita_ui::theme::WARNING
         } else {
             margarita_ui::theme::DIM
         };

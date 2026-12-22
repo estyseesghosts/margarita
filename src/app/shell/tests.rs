@@ -497,6 +497,22 @@ async fn a_dismissed_form_reopens_from_f4_with_its_edits() {
     );
     assert!(effects.is_empty(), "dismissing sends nothing");
 
+    // The question still waits, so the row above the prompt says so.
+    app.notice.clear();
+    let mut terminal =
+        ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 24)).expect("test backend");
+    terminal
+        .draw(|frame| app.render(frame))
+        .expect("draw the waiting conversation");
+    let screen = terminal.backend().to_string();
+    assert!(screen.contains("aiting for your answer"), "{screen}");
+    assert!(!screen.contains("Waiting for permission"), "{screen}");
+    assert!(
+        app.next_wakeup()
+            .is_some_and(|wait| wait <= Duration::from_secs(60)),
+        "the age of the wait keeps up without a key press"
+    );
+
     app.key(
         &mut service,
         &mut effects,
@@ -9766,10 +9782,14 @@ async fn native_goal_commands_use_prepared_operations_and_never_admit_a_prompt()
     let snapshot = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             if let Some(snapshot) = service.snapshot(server) {
-                if snapshot
+                let open = snapshot
+                    .active
+                    .as_ref()
+                    .is_some_and(|active| active.key == session);
+                let listed = snapshot
                     .catalog_for(&session)
-                    .is_some_and(|catalog| catalog.commands.loaded().is_some())
-                {
+                    .is_some_and(|catalog| catalog.commands.loaded().is_some());
+                if open && listed {
                     break snapshot;
                 }
             }

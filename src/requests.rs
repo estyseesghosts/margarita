@@ -13,6 +13,8 @@
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
+use std::time::Duration;
+use std::time::Instant;
 
 use identity::BindingRevision;
 use identity::ConnectionEpoch;
@@ -114,6 +116,8 @@ pub(crate) struct RequestInbox {
     open: Option<RequestKey>,
     editors: BTreeMap<RequestKey, QuestionView>,
     selected_key: Option<RequestKey>,
+    /// When this client first saw each pending request.
+    seen: BTreeMap<RequestKey, Instant>,
 }
 
 impl RequestInbox {
@@ -214,6 +218,11 @@ impl RequestInbox {
 
         let live: BTreeSet<&RequestKey> = self.pending.iter().map(|request| &request.key).collect();
         self.dismissed.retain(|key| live.contains(key));
+        self.seen.retain(|key, _| live.contains(key));
+        let now = Instant::now();
+        for request in &self.pending {
+            self.seen.entry(request.key.clone()).or_insert(now);
+        }
         self.editors.retain(|key, _| live.contains(key));
         let tree_rows = self.pending_for_tree(selected);
         self.selected_key = if tree_rows.is_empty() {
@@ -306,6 +315,62 @@ impl RequestInbox {
                 .any(|request| self.same_tree(&request.session, session)),
             None => !self.pending.is_empty(),
         }
+    }
+
+    /// What the session's tree is waiting for from the reader, in one line:
+    /// `Waiting for your approval · shell · 4m`. The age is how long this
+    /// client has seen the oldest request wait, shown from the first minute.
+    /// `None` when nothing waits.
+    #[must_use]
+    pub(crate) fn waiting_line(&self, session: &SessionKey, now: Instant) -> Option<String> {
+        let rows = self.pending_for_tree(Some(session));
+        let first = rows.first()?;
+        let approvals = rows
+            .iter()
+            .filter(|row| row.kind == RequestKind::Permission)
+            .count();
+        let subject = if rows.iter().all(|row| &row.session != session) {
+            "Another agent is waiting"
+        } else {
+            "Waiting"
+        };
+        let wanted = match approvals {
+            0 => "your answer",
+            count if count == rows.len() => "your approval",
+            _ => "you",
+        };
+        let mut line = format!("{subject} for {wanted}");
+        if rows.len() > 1 {
+            line.push_str(&format!(" · {} requests", rows.len()));
+        } else if !first.title.is_empty() {
+            line.push_str(&format!(" · {}", first.title));
+        }
+        let minutes = self.longest_wait(&rows, now).as_secs() / 60;
+        match (minutes / 60, minutes % 60) {
+            (0, 0) => {}
+            (0, minutes) => line.push_str(&format!(" · {minutes}m")),
+            (hours, minutes) => line.push_str(&format!(" · {hours}h {minutes}m")),
+        }
+        Some(line)
+    }
+
+    /// Time until the age in [`Self::waiting_line`] next changes.
+    #[must_use]
+    pub(crate) fn next_age_change(&self, session: &SessionKey, now: Instant) -> Option<Duration> {
+        let rows = self.pending_for_tree(Some(session));
+        rows.first()?;
+        let waited = self.longest_wait(&rows, now);
+        let minute = Duration::from_secs(60);
+        let into = Duration::from_millis(u64::try_from(waited.as_millis() % 60_000).unwrap_or(0));
+        Some(minute - into)
+    }
+
+    fn longest_wait(&self, rows: &[&PendingRequest], now: Instant) -> Duration {
+        rows.iter()
+            .filter_map(|row| self.seen.get(&row.key))
+            .map(|seen| now.saturating_duration_since(*seen))
+            .max()
+            .unwrap_or_default()
     }
 
     /// Whether any request waits for `session` itself or one of its
@@ -525,6 +590,9 @@ pub(crate) fn question_key(view: &QuestionView) -> RequestKey {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+    use std::time::Instant;
+
     use harness_api::FormField;
     use harness_api::FormInfo;
     use harness_api::PermissionReply;
@@ -652,6 +720,47 @@ mod tests {
             forms,
             location_forms,
         }
+    }
+
+    #[test]
+    fn the_waiting_line_says_what_who_and_how_long() {
+        let server = ServerId::new();
+        let parent = session(server, "ses_parent");
+        let child = session(server, "ses_child");
+        let sessions = [
+            summary(&parent, None),
+            summary(&child, Some(parent.session().clone())),
+        ];
+        let own = [permission(server, "ses_parent", "per_1")];
+        let action = own[0].request.action.clone();
+        let asks = [form(server, "ses_child", "form_1", "Which one?")];
+        let mut inbox = RequestInbox::default();
+        let line = |inbox: &RequestInbox, minutes: u64| {
+            let later = Instant::now() + Duration::from_secs(minutes * 60 + 1);
+            inbox.waiting_line(&parent, later)
+        };
+        assert_eq!(line(&inbox, 0), None);
+
+        inbox.sync(&source(&sessions, &[], &own, &[]), Some(&parent));
+        let approval = format!("Waiting for your approval · {action}");
+        assert_eq!(line(&inbox, 0), Some(approval.clone()));
+        assert_eq!(line(&inbox, 4), Some(format!("{approval} · 4m")));
+        assert_eq!(line(&inbox, 64), Some(format!("{approval} · 1h 4m")));
+
+        // A dismissed request still waits, and still says so.
+        let key = inbox.pending()[0].key.clone();
+        inbox.dismiss_key(key);
+        assert_eq!(line(&inbox, 0), Some(approval));
+
+        inbox.sync(&source(&sessions, &asks, &own, &[]), Some(&parent));
+        let both = "Waiting for you · 2 requests";
+        assert_eq!(line(&inbox, 0).as_deref(), Some(both));
+
+        inbox.sync(&source(&sessions, &asks, &[], &[]), Some(&parent));
+        let asked = "Another agent is waiting for your answer · Which one?";
+        assert_eq!(line(&inbox, 0).as_deref(), Some(asked));
+        let wait = inbox.next_age_change(&parent, Instant::now());
+        assert!(wait.is_some_and(|wait| wait <= Duration::from_secs(60)));
     }
 
     #[test]

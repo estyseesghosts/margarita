@@ -14,8 +14,19 @@ impl App {
     /// Visual only: draft-save deadlines live in `next_draft_deadline` so
     /// storage work never forces a repaint.
     pub(in crate::app::shell) fn next_wakeup(&self) -> Option<Duration> {
-        let wakeups = [self.activity_redraw(), self.notice.remaining()];
+        let wakeups = [
+            self.activity_redraw(),
+            self.notice.remaining(),
+            self.waiting_redraw(),
+        ];
         wakeups.into_iter().flatten().min()
+    }
+
+    /// When the age of a waiting request next changes on screen.
+    fn waiting_redraw(&self) -> Option<Duration> {
+        let session = self.waiting_session().filter(|_| self.connection.focused)?;
+        let requests = &self.permissions.requests;
+        requests.next_age_change(session, std::time::Instant::now())
     }
 
     /// Current stall target and smoothed painted value (C2-07). The

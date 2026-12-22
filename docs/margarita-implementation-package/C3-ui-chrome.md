@@ -454,9 +454,12 @@ full-screen route with today's look.
      what remains.
 4. Hints: `↑/↓ to select · enter to confirm · pgup/pgdn to scroll · esc to dismiss`.
 5. While a permission is pending for the open session and no overlay is
-   open (for example the user is typing), show `Waiting for permission…` in
-   `DIM` on the notice row (spec 01 §13.1) and keep today's
-   `needs input · F4 review` footer state.
+   open (for example the user is typing), say what waits in `WARNING` on the
+   notice row (spec 01 §13.1), and keep today's `needs input · F4 review`
+   footer state. The row reads `Waiting for your approval · shell · 4m`, or
+   `your answer` for a question. The age appears after one minute. Several
+   requests read `Waiting for you · 3 requests`. A request from another agent
+   in the tree starts with `Another agent is waiting`.
 
 **Deliverables.** The overlay; tests at 80x24 and 40x12: the rule, title,
 options always visible, scroll works, the conversation's last line is
