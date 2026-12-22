@@ -527,13 +527,82 @@ fn daemon_answers(_path: &Path, _timeout: Duration) -> bool {
     false
 }
 
+/// The error shown when a profile needs the platform credential store and it
+/// cannot be opened.
+const CREDENTIAL_STORE_CONTEXT: &str =
+    "open the platform credential store; saved remote profiles need it and it never falls back to a file";
+
+/// A credential store opened on first use, so a harness or local profile that
+/// needs no stored credential never probes the OS keyring at all.
+struct LazySecrets {
+    opener: Box<dyn Fn() -> Result<Box<dyn SecretStore>, String>>,
+    opened: std::sync::OnceLock<Result<Box<dyn SecretStore>, String>>,
+}
+
+impl LazySecrets {
+    fn new(opener: impl Fn() -> Result<Box<dyn SecretStore>, String> + 'static) -> Self {
+        Self {
+            opener: Box::new(opener),
+            opened: std::sync::OnceLock::new(),
+        }
+    }
+
+    fn store(&self) -> std::result::Result<&dyn SecretStore, platform_api::SecretStoreError> {
+        match self.opened.get_or_init(|| (self.opener)()) {
+            Ok(store) => Ok(store.as_ref()),
+            Err(reason) => Err(platform_api::SecretStoreError::Unavailable {
+                reason: reason.clone(),
+            }),
+        }
+    }
+
+    fn open_failure(&self) -> Option<&str> {
+        match self.opened.get() {
+            Some(Err(reason)) => Some(reason.as_str()),
+            _ => None,
+        }
+    }
+}
+
+impl SecretStore for LazySecrets {
+    fn put(
+        &self,
+        reference: &platform_api::SecretRef,
+        secret: &SecretString,
+    ) -> std::result::Result<(), platform_api::SecretStoreError> {
+        self.store()?.put(reference, secret)
+    }
+
+    fn get(
+        &self,
+        reference: &platform_api::SecretRef,
+    ) -> std::result::Result<Option<SecretString>, platform_api::SecretStoreError> {
+        self.store()?.get(reference)
+    }
+
+    fn delete(
+        &self,
+        reference: &platform_api::SecretRef,
+    ) -> std::result::Result<bool, platform_api::SecretStoreError> {
+        match self.store() {
+            Ok(store) => store.delete(reference),
+            // A binding without a password deletes any stale credential
+            // reference. With no store to open there is nothing reachable to
+            // delete, and no credential is needed to resolve that profile.
+            Err(platform_api::SecretStoreError::Unavailable { .. }) => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+}
+
 /// The shared profile database and the platform credential store.
 ///
 /// Both harnesses live in one database; a profile's family is fixed when it is
-/// stored. The credential store is opened once and never falls back to a file.
+/// stored. The credential store opens lazily when a profile actually needs a
+/// stored credential and never falls back to a file.
 pub(crate) struct SavedProfiles {
     store: Store,
-    secrets: Box<dyn SecretStore>,
+    secrets: LazySecrets,
 }
 
 impl SavedProfiles {
@@ -546,20 +615,41 @@ impl SavedProfiles {
         }
         let store = Store::open(&path)
             .with_context(|| format!("open the profile database at {}", path.display()))?;
-        let secrets = platform_api::PlatformSecretStore::open().context(
-            "open the platform credential store; saved remote profiles need it and it never falls back to a file",
-        )?;
+        let secrets = LazySecrets::new(|| {
+            platform_api::PlatformSecretStore::open()
+                .map(|store| Box::new(store) as Box<dyn SecretStore>)
+                .map_err(|error| error.to_string())
+        });
         profiles::recover_unpairs(&store, &secrets).context("recover an interrupted unpair")?;
-        Ok(Self {
-            store,
-            secrets: Box::new(secrets),
-        })
+        Ok(Self { store, secrets })
     }
 
     /// Opens a profile store over an explicit credential store, for tests.
     #[cfg(test)]
     fn with(store: Store, secrets: Box<dyn SecretStore>) -> Self {
-        Self { store, secrets }
+        let slot = std::sync::Mutex::new(Some(secrets));
+        let lazy = LazySecrets::new(move || {
+            slot.lock()
+                .map_err(|_| "the test credential store lock was poisoned".to_owned())?
+                .take()
+                .ok_or_else(|| "the test credential store was already opened".to_owned())
+        });
+        Self {
+            store,
+            secrets: lazy,
+        }
+    }
+
+    /// Opens a profile store over a deferred opener, for tests.
+    #[cfg(test)]
+    fn with_opener(
+        store: Store,
+        opener: impl Fn() -> Result<Box<dyn SecretStore>, String> + 'static,
+    ) -> Self {
+        Self {
+            store,
+            secrets: LazySecrets::new(opener),
+        }
     }
 
     fn stored(&self) -> Result<Vec<profiles::StoredServer>> {
@@ -643,25 +733,30 @@ impl SavedProfiles {
             }
             let connector = match profiles::registered_connector(
                 &self.store,
-                self.secrets.as_ref(),
+                &self.secrets,
                 &server.identity(),
                 profiles::ClientLimits::default(),
-            )
-            .with_context(|| {
-                format!("prepare the connector for profile {}", display_name(server))
-            })? {
-                profiles::ProfileConnector::Configured(connector) => connector,
-                profiles::ProfileConnector::Missing => anyhow::bail!(
+            ) {
+                Ok(profiles::ProfileConnector::Configured(connector)) => connector,
+                Ok(profiles::ProfileConnector::Missing) => anyhow::bail!(
                     "profile {} has no stored connection binding; pair it again",
                     display_name(server)
                 ),
-                profiles::ProfileConnector::NeedsExternalSetup => {
+                Ok(profiles::ProfileConnector::NeedsExternalSetup) => {
                     anyhow::bail!("{}", setup_reason(server))
                 }
-                _ => anyhow::bail!(
+                Ok(_) => anyhow::bail!(
                     "profile {} reported a connector state this build does not know",
                     display_name(server)
                 ),
+                Err(error) => {
+                    if let Some(reason) = self.secrets.open_failure() {
+                        return Err(anyhow::anyhow!("{reason}").context(CREDENTIAL_STORE_CONTEXT));
+                    }
+                    return Err(error).with_context(|| {
+                        format!("prepare the connector for profile {}", display_name(server))
+                    });
+                }
             };
             resolved.push(SavedProfile {
                 server: server.server(),
@@ -698,7 +793,7 @@ impl SavedProfiles {
             allow_insecure_http: security == TransportSecurity::AllowPlaintext,
             ..profiles::PairOptions::default()
         };
-        let outcome = profiles::pair(&self.store, self.secrets.as_ref(), request, &options).await?;
+        let outcome = profiles::pair(&self.store, &self.secrets, request, &options).await?;
         profiles::select_server(&self.store, outcome.resolved.server())
             .context("select the paired server")?;
         Ok(outcome)
@@ -708,7 +803,7 @@ impl SavedProfiles {
     pub(crate) fn unpair(&self, name: &str) -> Result<ServerId> {
         let stored = self.stored()?;
         let server = find_saved(&stored, name)?.server();
-        let removed = profiles::unpair_server(&self.store, self.secrets.as_ref(), server)
+        let removed = profiles::unpair_server(&self.store, &self.secrets, server)
             .with_context(|| format!("remove the saved profile {name:?}"))?;
         anyhow::ensure!(removed, "profile {name:?} was not removed");
         Ok(server)
@@ -993,6 +1088,75 @@ mod saved_profile_tests {
         let store = Store::open(&directory.join("profiles.redb")).expect("profile store");
         let secrets = MemorySecretStore::new();
         (store, Box::new(secrets))
+    }
+
+    #[test]
+    fn codex_profiles_resolve_without_opening_the_secret_store() {
+        let directory = tempfile::tempdir().expect("temporary profile directory");
+        let (store, _secrets) = open(directory.path());
+        profiles::add_codex_profile(&store, &profiles::CodexRequest::default())
+            .expect("saved Codex profile");
+        let opens = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = std::sync::Arc::clone(&opens);
+        let saved = SavedProfiles::with_opener(store, move || {
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Err("the keyring must not be opened".to_owned())
+        });
+        let resolved = saved
+            .resolve(&[], Some(Harness::Codex))
+            .expect("Codex needs no stored credential");
+        assert_eq!(resolved.len(), 1);
+        assert_eq!(opens.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn amaretto_discovery_without_a_profile_opens_no_secret_store() {
+        let directory = tempfile::tempdir().expect("temporary profile directory");
+        let (store, _secrets) = open(directory.path());
+        let socket = directory.path().join("amaretto-daemon.sock");
+        let _listener = hello_daemon(&socket);
+        let found = socket.clone();
+        let opens = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = std::sync::Arc::clone(&opens);
+        let saved = SavedProfiles::with_opener(store, move || {
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Err("the keyring must not be opened".to_owned())
+        });
+        let resolved = saved
+            .resolve_with_amaretto_socket(&[], Some(Harness::Amaretto), &|| Ok(found.clone()))
+            .expect("a running Amaretto daemon needs no credential");
+        assert_eq!(resolved.len(), 1);
+        assert_eq!(opens.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn a_profile_needing_a_stored_credential_fails_with_the_clear_error() {
+        let directory = tempfile::tempdir().expect("temporary profile directory");
+        let (store, secrets) = open(directory.path());
+        let fake = FakeServer::start(fake_opencode::server::FakeConfig::default())
+            .await
+            .expect("fake OpenCode");
+        profiles::pair_manual(
+            &store,
+            secrets.as_ref(),
+            &fake.base_url(),
+            profiles::TransportSecurity::AllowPlaintext,
+            Some(platform_api::SecretString::new("test-password")),
+            Some("Remote".to_owned()),
+        )
+        .expect("saved remote OpenCode profile");
+        let opens = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = std::sync::Arc::clone(&opens);
+        let saved = SavedProfiles::with_opener(store, move || {
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Err("the Secret Service is not usable in this test".to_owned())
+        });
+        let Err(error) = saved.resolve(&["Remote".to_owned()], Some(Harness::OpenCode)) else {
+            panic!("a remote profile with a credential must not connect without its store");
+        };
+        assert_eq!(error.to_string(), super::CREDENTIAL_STORE_CONTEXT);
+        assert_eq!(opens.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
