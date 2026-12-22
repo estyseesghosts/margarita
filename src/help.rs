@@ -108,7 +108,12 @@ pub(crate) fn rows(server: &[CommandInfo], unavailable: &Unavailable<'_>) -> Vec
         })
         .collect();
     for (name, description) in crate::local_extension::CATALOG {
-        rows.push((format!("/{name}"), (*description).to_owned()));
+        let description = if unavailable.commands.contains(name) {
+            UNAVAILABLE.to_owned()
+        } else {
+            (*description).to_owned()
+        };
+        rows.push((format!("/{name}"), description));
     }
     for command in server {
         if LocalCommand::from_name(&command.name).is_some() {

@@ -10269,7 +10269,7 @@ async fn help_unavailable_names_the_hidden_surface() {
         commands,
         [
             "queue", "rewind", "revert", "compact", "fork", "rename", "diff", "agent", "model",
-            "effort"
+            "effort", "btw", "undo", "redo", "reload", "restart", "import", "skills", "usage"
         ],
         "{commands:?}"
     );
@@ -10316,8 +10316,8 @@ async fn help_unavailable_names_the_hidden_surface() {
     let (commands, keys) = super::overlay::help_unavailable(&shown.conversation);
     assert_eq!(
         commands,
-        [],
-        "after MP-7 fake OpenCode hides nothing for revert: {commands:?}"
+        ["undo", "redo", "restart"],
+        "fake OpenCode lacks file undo and service restart: {commands:?}"
     );
     assert!(
         !keys.contains(&"F12"),
@@ -10347,6 +10347,207 @@ async fn revert_opens_on_a_history_revert_harness_with_staged_rewind() {
     );
     assert!(effects.is_empty(), "opening the picker dispatches nothing");
     service.shutdown().await.expect("shut down fixture client");
+}
+
+/// The harness feature that makes a command refuse for a missing feature, or
+/// `None` when the command has no such gate. Mirrors the dispatch handlers.
+fn command_feature(name: &str) -> Option<harness_api::Feature> {
+    use harness_api::Feature;
+    match name {
+        "compact" => Some(Feature::Compaction),
+        "rewind" => Some(Feature::Rewind),
+        "revert" => Some(Feature::HistoryRevert),
+        "fork" => Some(Feature::Fork),
+        "rename" | "archive" | "unarchive" | "delete" => Some(Feature::SessionEditing),
+        "queue" => Some(Feature::Inbox),
+        "agent" => Some(Feature::AgentSelection),
+        "model" | "effort" => Some(Feature::ModelSelection),
+        "diff" => Some(Feature::Diff),
+        "btw" => Some(Feature::SideQuestions),
+        "undo" | "redo" => Some(Feature::FileUndo),
+        "reload" => Some(Feature::ServiceReload),
+        "restart" => Some(Feature::ServiceRestart),
+        "import" => Some(Feature::SessionImport),
+        "skills" => Some(Feature::Skills),
+        "status" | "criteria" | "plan" | "history" | "help" | "new" | "sessions" | "interrupt"
+        | "steer" | "transcript" | "copy" | "export" | "attach" | "children" | "clear" | "info"
+        | "mcp" | "parent" | "permissions" | "reconnect" => None,
+        other => panic!("the catalogue test has no gate for /{other}"),
+    }
+}
+
+fn catalogue_command_available(name: &str, snapshot: &runtime::ServerSnapshot) -> bool {
+    let available =
+        |feature: harness_api::Feature| snapshot.capabilities.state(feature).reason().is_none();
+    if name == "usage" {
+        return available(harness_api::Feature::UsageLimits)
+            || available(harness_api::Feature::SessionStats);
+    }
+    let Some(feature) = command_feature(name) else {
+        return true;
+    };
+    if !available(feature) {
+        return false;
+    }
+    match name {
+        "rewind" => client_core::RewindRoute::from_model(snapshot.prompt_policy.rewind_model)
+            .uses_backend_stage(),
+        "agent" => available(harness_api::Feature::Agents),
+        "model" => available(harness_api::Feature::Models),
+        _ => true,
+    }
+}
+
+fn assert_catalogue_matches_help(
+    harness_label: &str,
+    snapshot: &runtime::ServerSnapshot,
+    session: SessionKey,
+) {
+    let mut app = App::new(None, None);
+    app.conversation.session = Some(session);
+    app.conversation.snapshot = Some(Arc::new(snapshot.clone()));
+    let (commands, keys) = super::overlay::help_unavailable(&app.conversation);
+    let rows = crate::help::rows(
+        &[],
+        &crate::help::Unavailable {
+            commands: &commands,
+            keys: &keys,
+        },
+    );
+    let listed: std::collections::BTreeMap<&str, &str> = rows
+        .iter()
+        .map(|(label, description)| (label.as_str(), description.as_str()))
+        .collect();
+    let names = client_core::LocalCommand::ALL
+        .into_iter()
+        .map(client_core::LocalCommand::name)
+        .chain(
+            crate::local_extension::CATALOG
+                .iter()
+                .map(|(name, _)| *name),
+        );
+    for name in names {
+        let label = format!("/{name}");
+        let description = listed
+            .get(label.as_str())
+            .unwrap_or_else(|| panic!("{label} is missing from the help rows"));
+        let shown_available = *description != "Unavailable on this harness";
+        assert_eq!(
+            shown_available,
+            catalogue_command_available(name, snapshot),
+            "{label} availability on {harness_label}: {commands:?}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn every_catalogue_command_matches_its_handler_for_all_three_harnesses() {
+    // OpenCode.
+    let fake = FakeServer::start(FakeConfig::long(1))
+        .await
+        .expect("fake OpenCode");
+    let (_oc_state, oc_service, oc_session) = connect_fake(&fake);
+    let oc_snapshot = oc_service
+        .ready_snapshot(oc_session.server())
+        .await
+        .expect("OpenCode ready");
+    assert_catalogue_matches_help("OpenCode", &oc_snapshot, oc_session.clone());
+    oc_service
+        .shutdown()
+        .await
+        .expect("shut down OpenCode client");
+
+    // Amaretto.
+    let directory = tempfile::tempdir().expect("isolated Amaretto directory");
+    let mut meta = session_meta("ses_catalogue_amaretto");
+    meta.cwd = directory
+        .path()
+        .to_str()
+        .expect("temporary path is text")
+        .to_owned();
+    let daemon = FakeDaemon::start(Scenario::default().with_session(SessionScenario::new(meta)))
+        .await
+        .expect("bind fake daemon");
+    let store =
+        storage_redb::Store::open(&directory.path().join("profiles.redb")).expect("profile store");
+    let am_server = profiles::add_amaretto_profile(&store, daemon.socket_path(), directory.path())
+        .expect("saved Amaretto profile");
+    let connector = profiles::amaretto_connector(&store, am_server)
+        .expect("read Amaretto connector")
+        .expect("Amaretto connector");
+    let am_session = SessionKey::new(
+        am_server,
+        SessionId::try_new("ses_catalogue_amaretto").expect("fixture ID"),
+    );
+    let mut am_service = ClientService::try_new(
+        directory.path().join("margarita.redb"),
+        storage_redb::StorageConfig::default(),
+        tokio::runtime::Handle::current(),
+    )
+    .expect("create Margarita service");
+    am_service
+        .register_connector(
+            am_server,
+            connector,
+            Some(am_session.clone()),
+            client_core::ServerLocality::Local,
+        )
+        .expect("register Amaretto profile");
+    let am_snapshot = am_service
+        .ready_snapshot(am_server)
+        .await
+        .expect("Amaretto ready");
+    assert_catalogue_matches_help("Amaretto", &am_snapshot, am_session);
+    am_service
+        .shutdown()
+        .await
+        .expect("shut down Amaretto client");
+    drop(daemon);
+
+    // Codex.
+    let executable = std::env::current_exe().expect("test executable path");
+    let target = executable
+        .parent()
+        .and_then(std::path::Path::parent)
+        .expect("cargo target directory");
+    let program = target.join(format!("fake-codex{}", std::env::consts::EXE_SUFFIX));
+    assert!(
+        program.is_file(),
+        "fake-codex was not built at {}",
+        program.display()
+    );
+    let cx_dir = tempfile::tempdir().expect("isolated Codex directory");
+    let mut cx_service = ClientService::try_new(
+        cx_dir.path().join("margarita.redb"),
+        storage_redb::StorageConfig::default(),
+        tokio::runtime::Handle::current(),
+    )
+    .expect("create Margarita service");
+    let cx_server = ServerId::new();
+    cx_service
+        .register_connector(
+            cx_server,
+            Arc::new(backend_codex::CodexConnector(
+                backend_codex::CodexSettings::new(program),
+            )),
+            None,
+            client_core::ServerLocality::Local,
+        )
+        .expect("register Codex connector");
+    let cx_snapshot = cx_service
+        .ready_snapshot(cx_server)
+        .await
+        .expect("Codex ready");
+    assert_catalogue_matches_help(
+        "Codex",
+        &cx_snapshot,
+        SessionKey::new(
+            cx_server,
+            SessionId::try_new("ses_catalogue_codex").expect("fixture ID"),
+        ),
+    );
+    cx_service.shutdown().await.expect("shut down Codex client");
 }
 
 /// Opens the fixture conversation on the fake server, whose

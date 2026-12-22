@@ -213,6 +213,52 @@ pub(crate) fn help_unavailable(
         keys.push("Alt+P");
     }
     if conversation
+        .feature_reason(harness_api::Feature::SideQuestions)
+        .is_some()
+    {
+        commands.push("btw");
+    }
+    if conversation
+        .feature_reason(harness_api::Feature::FileUndo)
+        .is_some()
+    {
+        commands.push("undo");
+        commands.push("redo");
+    }
+    if conversation
+        .feature_reason(harness_api::Feature::ServiceReload)
+        .is_some()
+    {
+        commands.push("reload");
+    }
+    if conversation
+        .feature_reason(harness_api::Feature::ServiceRestart)
+        .is_some()
+    {
+        commands.push("restart");
+    }
+    if conversation
+        .feature_reason(harness_api::Feature::SessionImport)
+        .is_some()
+    {
+        commands.push("import");
+    }
+    if conversation
+        .feature_reason(harness_api::Feature::Skills)
+        .is_some()
+    {
+        commands.push("skills");
+    }
+    if conversation
+        .feature_reason(harness_api::Feature::UsageLimits)
+        .is_some()
+        && conversation
+            .feature_reason(harness_api::Feature::SessionStats)
+            .is_some()
+    {
+        commands.push("usage");
+    }
+    if conversation
         .feature_reason(harness_api::Feature::Jobs)
         .is_some()
     {
