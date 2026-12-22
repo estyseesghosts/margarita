@@ -306,9 +306,13 @@ async fn wait_for_print_exit(
 
 #[tokio::test]
 async fn print_refused_address_reports_the_real_reason_promptly() {
-    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind loopback");
-    let port = listener.local_addr().expect("bound address").port();
-    drop(listener);
+    // Bound but never listening: connections are refused, and no other
+    // test can be given the port while this socket is open.
+    let refusing = tokio::net::TcpSocket::new_v4().expect("a TCP socket");
+    refusing
+        .bind(std::net::SocketAddr::from(([127, 0, 0, 1], 0)))
+        .expect("bind a loopback port");
+    let port = refusing.local_addr().expect("bound address").port();
     let directory = tempfile::tempdir().expect("temporary state");
     let started = std::time::Instant::now();
     let child = Command::new(env!("CARGO_BIN_EXE_marg"))

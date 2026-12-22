@@ -65,6 +65,46 @@ fn connect_fake(fake: &FakeServer) -> (tempfile::TempDir, ClientService, Session
     (state, service, session)
 }
 
+/// Refreshes `app` until `session` is on screen and its catalogs have been
+/// read. The catalogs arrive after the conversation does, and a test that acts
+/// in between is told that they are not loaded yet.
+async fn wait_until_usable(
+    app: &mut App,
+    service: &mut ClientService,
+    updates: &mut tokio::sync::broadcast::Receiver<std::sync::Arc<runtime::ServerSnapshot>>,
+    session: &SessionKey,
+) {
+    let settled = |snapshot: &runtime::ServerSnapshot| {
+        snapshot
+            .active
+            .as_ref()
+            .is_some_and(|active| &active.key == session)
+            && snapshot.catalog_for(session).is_some_and(|catalog| {
+                let pending = |status: &runtime::CatalogStatus| {
+                    matches!(
+                        status,
+                        runtime::CatalogStatus::Unloaded | runtime::CatalogStatus::Loading
+                    )
+                };
+                !pending(&catalog.models.status)
+                    && !pending(&catalog.agents.status)
+                    && !pending(&catalog.commands.status)
+            })
+    };
+    let ready = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            app.refresh(service, session.server()).await;
+            if app.conversation.snapshot.as_deref().is_some_and(settled) {
+                break;
+            }
+            updates.recv().await.expect("next fake snapshot");
+        }
+    });
+    ready
+        .await
+        .expect("the conversation opens and its catalogs are read");
+}
+
 async fn submit_text(
     app: &mut App,
     service: &mut ClientService,
@@ -10070,23 +10110,7 @@ async fn supported_queue_and_jobs_panels_open() {
     app.open(&mut service, session.clone())
         .await
         .expect("open fixture conversation");
-    tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            app.refresh(&mut service, server).await;
-            if app
-                .conversation
-                .snapshot
-                .as_ref()
-                .and_then(|snapshot| snapshot.active.as_ref())
-                .is_some_and(|active| active.key == session)
-            {
-                break;
-            }
-            updates.recv().await.expect("next fake snapshot");
-        }
-    })
-    .await
-    .expect("the conversation becomes active");
+    wait_until_usable(&mut app, &mut service, &mut updates, &session).await;
 
     app.open_queue();
     assert!(
@@ -10124,23 +10148,7 @@ async fn a_bare_effort_on_a_model_without_variants_opens_no_picker() {
     app.open(&mut service, session.clone())
         .await
         .expect("open fixture conversation");
-    tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            app.refresh(&mut service, server).await;
-            if app
-                .conversation
-                .snapshot
-                .as_ref()
-                .and_then(|snapshot| snapshot.active.as_ref())
-                .is_some_and(|active| active.key == session)
-            {
-                break;
-            }
-            updates.recv().await.expect("next fake snapshot");
-        }
-    })
-    .await
-    .expect("the conversation becomes active");
+    wait_until_usable(&mut app, &mut service, &mut updates, &session).await;
     let mut effects = Effects::new();
     submit_text(&mut app, &mut service, &mut effects, "/effort").await;
     assert!(
@@ -10306,23 +10314,7 @@ async fn opened_fake_app(service: &mut ClientService, session: SessionKey) -> Ap
     app.open(service, session.clone())
         .await
         .expect("open fixture conversation");
-    tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            app.refresh(service, server).await;
-            if app
-                .conversation
-                .snapshot
-                .as_ref()
-                .and_then(|snapshot| snapshot.active.as_ref())
-                .is_some_and(|active| active.key == session)
-            {
-                break;
-            }
-            updates.recv().await.expect("next fake snapshot");
-        }
-    })
-    .await
-    .expect("the conversation becomes active");
+    wait_until_usable(&mut app, service, &mut updates, &session).await;
     app
 }
 
@@ -10741,23 +10733,7 @@ async fn open_app_without_visible_capabilities(
     app.open(service, session.clone())
         .await
         .expect("open fixture conversation");
-    tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            app.refresh(service, server).await;
-            if app
-                .conversation
-                .snapshot
-                .as_ref()
-                .and_then(|snapshot| snapshot.active.as_ref())
-                .is_some_and(|active| active.key == session)
-            {
-                break;
-            }
-            updates.recv().await.expect("next fake snapshot");
-        }
-    })
-    .await
-    .expect("the conversation becomes active");
+    wait_until_usable(&mut app, service, &mut updates, &session).await;
     let visible = app.conversation.snapshot.clone().expect("visible snapshot");
     let mut snapshot = (*visible).clone();
     snapshot.capabilities = runtime::Capabilities::default();
@@ -10825,23 +10801,7 @@ async fn cycle_effort_refuses_a_model_without_variants() {
     app.open(&mut service, session.clone())
         .await
         .expect("open fixture conversation");
-    tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            app.refresh(&mut service, server).await;
-            if app
-                .conversation
-                .snapshot
-                .as_ref()
-                .and_then(|snapshot| snapshot.active.as_ref())
-                .is_some_and(|active| active.key == session)
-            {
-                break;
-            }
-            updates.recv().await.expect("next fake snapshot");
-        }
-    })
-    .await
-    .expect("the conversation becomes active");
+    wait_until_usable(&mut app, &mut service, &mut updates, &session).await;
     app.cycle_effort(&mut service, 1)
         .expect("effort cycling refusal is a notice, not an error");
     assert!(
@@ -10980,23 +10940,7 @@ async fn a_bare_effort_opens_the_existing_picker_on_the_current_model() {
     app.open(&mut service, session.clone())
         .await
         .expect("open fixture conversation");
-    tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            app.refresh(&mut service, server).await;
-            if app
-                .conversation
-                .snapshot
-                .as_ref()
-                .and_then(|snapshot| snapshot.active.as_ref())
-                .is_some_and(|active| active.key == session)
-            {
-                break;
-            }
-            updates.recv().await.expect("next fake snapshot");
-        }
-    })
-    .await
-    .expect("the conversation becomes active");
+    wait_until_usable(&mut app, &mut service, &mut updates, &session).await;
     let mut effects = Effects::new();
     submit_text(&mut app, &mut service, &mut effects, "/effort").await;
     assert!(
