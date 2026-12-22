@@ -248,6 +248,7 @@ async fn mid_turn_model_and_effort_defer_until_the_next_message() {
     .await
     .expect("the turn closes");
     submit_text(&mut app, &mut service, &mut effects, "next message").await;
+    app.drain_effects(&mut service, &mut effects).await;
     tokio::time::timeout(WAIT, async {
         while message_index(&daemon).is_none() {
             tokio::time::sleep(Duration::from_millis(20)).await;

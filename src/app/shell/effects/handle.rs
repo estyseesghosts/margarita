@@ -19,6 +19,7 @@ use tokio::task::Id;
 use tokio::task::JoinError;
 use tokio::task::JoinSet;
 
+use identity::ServerId;
 use identity::SessionKey;
 use runtime::supervisor::ChildWatching;
 use runtime::InboxMutationOutcome;
@@ -30,6 +31,7 @@ use crate::app::shell::operations::bounded_read;
 use crate::app::shell::operations::switch_notice;
 use crate::app::shell::operations::NEW_LOCATION_READ_TIMEOUT;
 
+use super::super::app::PendingPrompt;
 use super::super::Completion;
 
 /// The completions of shell-owned effects that update local state rather
@@ -46,13 +48,16 @@ pub(in crate::app::shell) enum LocalCompletion {
         root: SessionKey,
         result: Result<(), String>,
     },
+    /// The model switch before a prompt finished.
+    ModelSwitched {
+        session: SessionKey,
+        model: harness_api::ModelRef,
+        result: Result<(), String>,
+        prompt: PendingPrompt,
+    },
 }
 
 /// One finished effect from either the main or local set.
-#[expect(
-    clippy::large_enum_variant,
-    reason = "the completion payload is handed over whole without boxing at every join"
-)]
 pub(in crate::app::shell) enum Joined {
     Main(Id, Completion),
     Local(Id, LocalCompletion),
@@ -408,6 +413,54 @@ impl Effects {
                 .map_err(|error| error.to_string());
             LocalCompletion::ChildListing { root, result }
         })
+    }
+
+    /// Switches one session's model before a prompt is dispatched.
+    pub(in crate::app::shell) fn switch_model_for_prompt(
+        &mut self,
+        prepared: client_core::PreparedModelSwitch,
+        session: SessionKey,
+        model: harness_api::ModelRef,
+        prompt: PendingPrompt,
+    ) -> tokio::task::AbortHandle {
+        self.spawn_local(async move {
+            let result = match prepared.dispatch().await.result {
+                Ok(Ok(())) => Ok(()),
+                Ok(Err(reason)) => Err(reason),
+                Err(error) => Err(error.to_string()),
+            };
+            LocalCompletion::ModelSwitched {
+                session,
+                model,
+                result,
+                prompt,
+            }
+        })
+    }
+
+    /// Records a confirmed model in the shared per-server recent list.
+    pub(in crate::app::shell) fn remember_model(
+        &mut self,
+        storage: storage_redb::StorageHandle,
+        server: ServerId,
+        model: harness_api::ModelRef,
+    ) {
+        self.spawn(async move {
+            let mut recents = client_core::model_choice::RecentModels::default();
+            recents.remember(server, model, super::super::operations::unix_millis());
+            drop(
+                storage
+                    .update_preference(
+                        client_core::model_choice::RECENT_MODELS_KEY.to_owned(),
+                        move |stored| recents.merge_into_stored(stored.as_deref()),
+                    )
+                    .await,
+            );
+            Completion::Notice {
+                session: None,
+                text: Notice::info(String::new()),
+            }
+        });
     }
 
     /// Dispatches one prepared agent switch and reports the selection.

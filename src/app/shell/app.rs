@@ -332,6 +332,15 @@ pub(super) enum Completion {
     },
 }
 
+/// The prompt captured when Enter was pressed with a pending model
+/// choice, waiting for the switch to succeed before it is sent.
+pub(super) struct PendingPrompt {
+    pub(super) input: String,
+    pub(super) action: client_core::ComposerAction,
+    pub(super) draft: harness_api::PromptDraft,
+    pub(super) revision: u64,
+}
+
 /// Background work the shell queues when it has no effects handle at hand;
 /// the event loop drains the queue at the top of each iteration.
 pub(super) enum ShellEffect {
@@ -1067,8 +1076,8 @@ impl App {
 
     pub(super) async fn complete_local(
         &mut self,
-        _service: &mut ClientService,
-        _effects: &mut Effects,
+        service: &mut ClientService,
+        effects: &mut Effects,
         completion: LocalCompletion,
     ) {
         match completion {
@@ -1080,6 +1089,35 @@ impl App {
             LocalCompletion::ChildListing { root, result } => {
                 self.complete_child_listing(&root, result);
             }
+            LocalCompletion::ModelSwitched {
+                session,
+                model,
+                result,
+                prompt,
+            } => match result {
+                Ok(()) => {
+                    self.composer.pending_models.remove(&session);
+                    self.composer.pending_model_saves.insert(session.clone());
+                    if let Some(storage) = self.persistence.storage.clone() {
+                        effects.remember_model(storage, session.server(), model);
+                    }
+                    if let Err(error) = self
+                        .dispatch_prepared_prompt(service, effects, &session, prompt)
+                        .await
+                    {
+                        if let Some(draft) = self.composer.drafts.get_mut(&session) {
+                            draft.pending = false;
+                        }
+                        self.notice_error(error.to_string());
+                    }
+                }
+                Err(reason) => {
+                    if let Some(draft) = self.composer.drafts.get_mut(&session) {
+                        draft.pending = false;
+                    }
+                    self.notice_error(format!("Model change failed · {reason}"));
+                }
+            },
         }
     }
 

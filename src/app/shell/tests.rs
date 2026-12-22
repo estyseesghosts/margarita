@@ -12304,6 +12304,309 @@ async fn typed_characters_and_ctrl_c_stay_responsive_during_a_session_open() {
 }
 
 #[tokio::test]
+async fn typed_characters_and_ctrl_c_stay_responsive_during_a_model_switch() {
+    let mut config = FakeConfig::long(1);
+    config.models = vec![
+        serde_json::json!({
+            "modelID": "claude-sonnet", "providerID": "anthropic", "name": "Claude Sonnet",
+            "type": "chat", "enabled": true, "variants": []
+        }),
+        serde_json::json!({
+            "modelID": "deepseek-v4.1-flash", "providerID": "opencode-go",
+            "name": "DeepSeek V4.1 Flash", "type": "chat", "enabled": true, "variants": []
+        }),
+    ];
+    let fake = FakeServer::start(config).await.expect("fake OpenCode");
+    let (_state, mut service, session) = connect_fake(&fake);
+    let server = session.server();
+    let location = LocationKey::try_new("/srv/long").expect("fixture directory");
+    let mut updates = service.subscribe();
+    service
+        .ready_snapshot(server)
+        .await
+        .expect("fake server ready");
+    service
+        .load_catalogs(server, location.clone())
+        .await
+        .expect("load fixture catalogs");
+    let mut app = App::new(None, Some(service.storage()));
+    app.open(&mut service, session.clone())
+        .await
+        .expect("open fixture conversation");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            app.refresh(&mut service, server).await;
+            if app
+                .conversation
+                .snapshot
+                .as_ref()
+                .and_then(|snapshot| snapshot.catalog_for(&session))
+                .is_some_and(|catalog| catalog.models.loaded().is_some())
+            {
+                break;
+            }
+            updates.recv().await.expect("catalog snapshot");
+        }
+    })
+    .await
+    .expect("models publish");
+    app.composer.pending_models.insert(
+        session.clone(),
+        harness_api::ModelRef {
+            provider_id: "opencode-go".to_owned(),
+            id: "deepseek-v4.1-flash".to_owned(),
+            variant: None,
+        },
+    );
+    {
+        let state = fake.state();
+        let mut state = state.lock().await;
+        state.config.request_delay = Some(Duration::from_millis(1500));
+    }
+    app.edit(&mut service, |editor| {
+        editor.set_text("hello".to_owned());
+        true
+    });
+    let mut effects = Effects::new();
+    tokio::time::timeout(
+        Duration::from_millis(500),
+        app.submit(&mut service, &mut effects, Steering::Queue),
+    )
+    .await
+    .expect("enter does not wait on the model switch")
+    .expect("submit");
+    tokio::time::timeout(
+        Duration::from_millis(500),
+        app.key(
+            &mut service,
+            &mut effects,
+            server,
+            &location,
+            KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE),
+        ),
+    )
+    .await
+    .expect("typing does not wait on the model switch")
+    .expect("typing key");
+    assert_eq!(
+        app.composer
+            .drafts
+            .get(&session)
+            .expect("session draft")
+            .editor
+            .text(),
+        "hellox",
+        "the typed character appears during the model switch"
+    );
+    let outcome = tokio::time::timeout(
+        Duration::from_millis(500),
+        app.ctrl_c(&mut service, &mut effects),
+    )
+    .await
+    .expect("ctrl-c does not wait on the model switch")
+    .expect("ctrl-c");
+    assert!(matches!(outcome, super::CtrlC::Handled));
+    assert_eq!(
+        app.composer
+            .drafts
+            .get(&session)
+            .expect("session draft")
+            .editor
+            .text(),
+        "",
+        "ctrl-c clears the draft during the model switch"
+    );
+    service.shutdown().await.expect("shut down fixture client");
+}
+
+#[tokio::test]
+async fn enter_then_typing_then_model_switch_sends_one_captured_prompt() {
+    let mut config = FakeConfig::long(1);
+    config.models = vec![
+        serde_json::json!({
+            "modelID": "claude-sonnet", "providerID": "anthropic", "name": "Claude Sonnet",
+            "type": "chat", "enabled": true, "variants": []
+        }),
+        serde_json::json!({
+            "modelID": "deepseek-v4.1-flash", "providerID": "opencode-go",
+            "name": "DeepSeek V4.1 Flash", "type": "chat", "enabled": true, "variants": []
+        }),
+    ];
+    let fake = FakeServer::start(config).await.expect("fake OpenCode");
+    let (_state, mut service, session) = connect_fake(&fake);
+    let server = session.server();
+    let location = LocationKey::try_new("/srv/long").expect("fixture directory");
+    let mut updates = service.subscribe();
+    service
+        .ready_snapshot(server)
+        .await
+        .expect("fake server ready");
+    service
+        .load_catalogs(server, location.clone())
+        .await
+        .expect("load fixture catalogs");
+    let mut app = App::new(None, Some(service.storage()));
+    app.open(&mut service, session.clone())
+        .await
+        .expect("open fixture conversation");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            app.refresh(&mut service, server).await;
+            if app
+                .conversation
+                .snapshot
+                .as_ref()
+                .and_then(|snapshot| snapshot.catalog_for(&session))
+                .is_some_and(|catalog| catalog.models.loaded().is_some())
+            {
+                break;
+            }
+            updates.recv().await.expect("catalog snapshot");
+        }
+    })
+    .await
+    .expect("models publish");
+    app.composer.pending_models.insert(
+        session.clone(),
+        harness_api::ModelRef {
+            provider_id: "opencode-go".to_owned(),
+            id: "deepseek-v4.1-flash".to_owned(),
+            variant: None,
+        },
+    );
+    app.edit(&mut service, |editor| {
+        editor.set_text("hello".to_owned());
+        true
+    });
+    let mut effects = Effects::new();
+    app.key(
+        &mut service,
+        &mut effects,
+        server,
+        &location,
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+    )
+    .await
+    .expect("enter");
+    // Typing while the model switch waits must not change the prompt and
+    // must not be lost when the prompt settles.
+    app.edit(&mut service, |editor| {
+        editor.insert(" world");
+        true
+    });
+    app.drain_effects(&mut service, &mut effects).await;
+    {
+        let state = fake.state();
+        let state = state.lock().await;
+        assert_eq!(state.admitted_prompts.len(), 1, "exactly one prompt");
+        assert_eq!(
+            state.admitted_prompts[0]["payload"]["text"], "hello",
+            "the prompt is the text captured at Enter"
+        );
+        let switched = state
+            .config
+            .sessions
+            .iter()
+            .find(|item| item["id"] == "ses_long")
+            .and_then(|item| item["model"]["id"].as_str());
+        assert_eq!(
+            switched,
+            Some("deepseek-v4.1-flash"),
+            "the model switch reached the server before the prompt"
+        );
+    }
+    assert_eq!(
+        app.composer
+            .drafts
+            .get(&session)
+            .expect("session draft")
+            .editor
+            .text(),
+        "hello world",
+        "the new typing stays in the composer"
+    );
+    assert!(
+        !app.composer.pending_models.contains_key(&session),
+        "the applied model choice is no longer pending"
+    );
+    service.shutdown().await.expect("shut down fixture client");
+}
+
+#[tokio::test]
+async fn a_failed_model_switch_keeps_the_text_and_shows_the_failure_notice() {
+    let fake = FakeServer::start(FakeConfig::long(1))
+        .await
+        .expect("fake OpenCode");
+    let (_state, mut service, session) = connect_fake(&fake);
+    service
+        .ready_snapshot(session.server())
+        .await
+        .expect("fake server ready");
+    let mut app = App::new(None, Some(service.storage()));
+    app.conversation.session = Some(session.clone());
+    let mut draft = Draft {
+        pending: true,
+        ..Draft::default()
+    };
+    draft.editor.set_text("kept text".to_owned());
+    app.composer.drafts.insert(session.clone(), draft);
+    let mut effects = Effects::new();
+    let model = harness_api::ModelRef {
+        provider_id: "opencode-go".to_owned(),
+        id: "deepseek-v4.1-flash".to_owned(),
+        variant: None,
+    };
+    let prompt = crate::app::shell::app::PendingPrompt {
+        input: "kept text".to_owned(),
+        action: client_core::ComposerAction::Send,
+        draft: harness_api::PromptDraft {
+            text: "kept text".to_owned(),
+            ..harness_api::PromptDraft::default()
+        },
+        revision: 1,
+    };
+    app.complete_local(
+        &mut service,
+        &mut effects,
+        crate::app::shell::effects::handle::LocalCompletion::ModelSwitched {
+            session: session.clone(),
+            model,
+            result: Err("refused".to_owned()),
+            prompt,
+        },
+    )
+    .await;
+    assert_eq!(
+        app.composer
+            .drafts
+            .get(&session)
+            .expect("session draft")
+            .editor
+            .text(),
+        "kept text",
+        "the typed text stays in the composer"
+    );
+    assert!(
+        !app.composer
+            .drafts
+            .get(&session)
+            .expect("session draft")
+            .pending,
+        "the draft is released for another attempt"
+    );
+    assert!(
+        app.notice.text.contains("Model change failed · refused"),
+        "notice: {:?}",
+        app.notice
+    );
+    assert!(
+        fake.state().lock().await.admitted_prompts.is_empty(),
+        "no prompt is sent when the switch fails"
+    );
+    service.shutdown().await.expect("shut down fixture client");
+}
+
+#[tokio::test]
 async fn two_quick_opens_end_on_the_second() {
     let mut config = FakeConfig::long(1);
     let mut second = config.sessions[0].clone();

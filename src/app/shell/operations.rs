@@ -28,6 +28,7 @@ use identity::ServerId;
 
 use super::{CreateFollow, CreatePurpose, NewLocationRead, NewModelSource, Notice};
 use crate::app::catalog::NewChoice;
+use crate::app::shell::app::PendingPrompt;
 
 use crate::draft_store;
 use crate::editor::Editor;
@@ -1244,7 +1245,11 @@ impl App {
         // A steer goes into the running turn, so the deferred model waits for
         // the next ordinary message (amaretto_defer_tests.rs, the defer contract).
         if !steer {
-            self.apply_pending_model(service, session).await?;
+            if let Some(model) = self.composer.pending_models.get(session).cloned() {
+                return self.defer_prompt_for_model_switch(
+                    service, effects, session, model, input, text, steer,
+                );
+            }
         }
         let (revision, attachments) = {
             let draft = self
@@ -1254,6 +1259,28 @@ impl App {
                 .context("draft is missing")?;
             (draft.revision, draft.attachments.clone())
         };
+        let (action, draft) =
+            self.build_prompt_draft(service, session, text, &attachments, steer)?;
+        let prompt = PendingPrompt {
+            input,
+            action,
+            draft,
+            revision,
+        };
+        self.dispatch_prepared_prompt(service, effects, session, prompt)
+            .await
+    }
+
+    /// Captures the prompt draft and references at Enter time, so typing
+    /// while the model switch runs cannot alter what is sent.
+    fn build_prompt_draft(
+        &self,
+        service: &ClientService,
+        session: &SessionKey,
+        text: String,
+        attachments: &[draft_store::AdmittedAttachment],
+        steer: bool,
+    ) -> Result<(client_core::ComposerAction, PromptDraft)> {
         let action = self.action(steer);
         // `@` references become the server's file and agent attachments,
         // resolved against this session's location, as Sandcat desktop
@@ -1294,10 +1321,65 @@ impl App {
             delivery: Some(action.delivery()),
             ..PromptDraft::default()
         };
-        let record_text = input.clone();
+        Ok((action, draft))
+    }
+
+    /// Spawns the pending model switch and keeps the captured prompt for
+    /// the completion that dispatches it once the switch succeeds.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the captured prompt and the switch each need their own argument; a bag would hide which is which"
+    )]
+    fn defer_prompt_for_model_switch(
+        &mut self,
+        service: &mut ClientService,
+        effects: &mut Effects,
+        session: &SessionKey,
+        model: ModelRef,
+        input: String,
+        text: String,
+        steer: bool,
+    ) -> Result<()> {
         let prepared = service
             .coordinator_mut()
-            .prepare_prompt(session, action, input, draft)?;
+            .prepare_switch_model(session, model.clone())?;
+        let (revision, attachments) = {
+            let draft = self
+                .composer
+                .drafts
+                .get(session)
+                .context("draft is missing")?;
+            (draft.revision, draft.attachments.clone())
+        };
+        let (action, draft) =
+            self.build_prompt_draft(service, session, text, &attachments, steer)?;
+        let prompt = PendingPrompt {
+            input,
+            action,
+            draft,
+            revision,
+        };
+        let task = effects.switch_model_for_prompt(prepared, session.clone(), model, prompt);
+        self.track_settling(task.id(), session, Compaction::Inactive);
+        Ok(())
+    }
+
+    /// Sends one captured prompt, saving it for recovery first when
+    /// storage is attached.
+    pub(super) async fn dispatch_prepared_prompt(
+        &mut self,
+        service: &mut ClientService,
+        effects: &mut Effects,
+        session: &SessionKey,
+        prompt: PendingPrompt,
+    ) -> Result<()> {
+        let record_text = prompt.input.clone();
+        let prepared = service.coordinator_mut().prepare_prompt(
+            session,
+            prompt.action,
+            prompt.input,
+            prompt.draft,
+        )?;
         let operation = prepared.operation();
         if let Some(storage) = self.persistence.storage.clone() {
             // Keep the prompt recoverable until the server proves admission.
@@ -1315,7 +1397,7 @@ impl App {
                 .submit(operation, session.clone(), storage_revision);
         }
         let dispatch = prepared.dispatch();
-        let task = effects.send_prompt(dispatch, revision);
+        let task = effects.send_prompt(dispatch, prompt.revision);
         self.track_settling(task.id(), session, Compaction::Inactive);
         Ok(())
     }
@@ -2328,29 +2410,6 @@ impl App {
                         runtime::CatalogStatus::Failed { .. }
                     )
             })
-    }
-
-    async fn apply_pending_model(
-        &mut self,
-        service: &mut ClientService,
-        session: &SessionKey,
-    ) -> Result<()> {
-        let Some(model) = self.composer.pending_models.get(session).cloned() else {
-            return Ok(());
-        };
-        let prepared = service
-            .coordinator_mut()
-            .prepare_switch_model(session, model.clone())?;
-        match prepared.dispatch().await.result {
-            Ok(Ok(())) => {
-                self.composer.pending_models.remove(session);
-                self.composer.pending_model_saves.insert(session.clone());
-                self.remember_model(session.server(), model).await;
-                Ok(())
-            }
-            Ok(Err(reason)) => anyhow::bail!("Model change failed · {reason}"),
-            Err(error) => anyhow::bail!("Model change failed · {error}"),
-        }
     }
 
     /// Records a server-confirmed model in the shared per-server recent list.
@@ -3596,7 +3655,7 @@ fn accept_already_applied(
 }
 
 /// Wall-clock milliseconds for the shared recent-model ordering.
-fn unix_millis() -> u64 {
+pub(super) fn unix_millis() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |elapsed| {
