@@ -412,9 +412,25 @@ where
                     crate::signals::SignalEvent::Suspend => {
                         crate::signals::restore_stdout(enhanced);
                         terminal_ready = false;
-                        crate::signals::suspend_process();
+                        if let Err(error) = crate::signals::suspend_process() {
+                            crate::log::append(&format!("suspend failed: {error}"));
+                            // Never stopped, so no SIGCONT will arrive.
+                            if let Err(error) = crate::signals::setup_stdout(enhanced) {
+                                loop_reason = "terminal resume failed";
+                                exit_error = Some(error.into());
+                                break;
+                            }
+                            drop(terminal.clear());
+                            terminal_ready = true;
+                            needs_draw = true;
+                        }
                     }
                     crate::signals::SignalEvent::Resume => {
+                        if terminal_ready {
+                            // Stopped from outside with SIGSTOP: undo the
+                            // old setup first, or the keyboard flags stack.
+                            crate::signals::restore_stdout(enhanced);
+                        }
                         if let Err(error) = crate::signals::setup_stdout(enhanced) {
                             loop_reason = "terminal resume failed";
                             exit_error = Some(error.into());

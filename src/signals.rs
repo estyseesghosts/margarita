@@ -162,18 +162,26 @@ pub(crate) fn setup_stdout(enhanced: bool) -> io::Result<()> {
 
 /// Really suspends this process. SIGSTOP cannot be caught or ignored, so
 /// sending it to ourselves is the only way to stop without an unsafe call.
+/// Returns once the process runs again. An error means it never stopped, so
+/// no SIGCONT will follow and the caller must set the terminal up itself.
 #[cfg(unix)]
-pub(crate) fn suspend_process() {
-    let pid = std::process::id().to_string();
-    // Best-effort: if no `kill` is available the terminal is still restored,
-    // and the loop resumes normally.
-    drop(
-        std::process::Command::new("kill")
-            .arg("-s")
-            .arg("STOP")
-            .arg(pid)
-            .status(),
-    );
+pub(crate) fn suspend_process() -> io::Result<()> {
+    suspend_with("kill")
+}
+
+/// Sends SIGSTOP to this process with the `kill` program named by `program`.
+#[cfg(unix)]
+fn suspend_with(program: &str) -> io::Result<()> {
+    let status = std::process::Command::new(program)
+        .arg("-s")
+        .arg("STOP")
+        .arg(std::process::id().to_string())
+        .status()?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(io::Error::other(format!("{program} failed: {status}")))
+    }
 }
 
 #[cfg(test)]
@@ -197,6 +205,13 @@ mod tests {
         fn flush(&mut self) -> io::Result<()> {
             Ok(())
         }
+    }
+
+    #[test]
+    fn a_failed_suspend_is_reported() {
+        // `false` accepts the arguments, sends nothing and exits with 1.
+        assert!(super::suspend_with("false").is_err());
+        assert!(super::suspend_with("/nonexistent/kill").is_err());
     }
 
     #[test]
