@@ -1471,7 +1471,13 @@ impl App {
         // held here; otherwise its guard flag stays set until restart.
         if let Some(Settling { session, kind }) = self.dispatches.take(error.id()) {
             match (kind, &session) {
-                (SettlingKind::Draft { compaction }, Some(session)) => {
+                (
+                    SettlingKind::Draft {
+                        compaction,
+                        submitted,
+                    },
+                    Some(session),
+                ) => {
                     self.release_settling(
                         session,
                         if compaction {
@@ -1480,6 +1486,9 @@ impl App {
                             Compaction::Inactive
                         },
                     );
+                    if let Some(operation) = submitted {
+                        self.dispatches.take_submission(&operation);
+                    }
                 }
                 (SettlingKind::Creating, _) => self.dispatches.set_creating(false),
                 (SettlingKind::ChildWatch, Some(session)) => {

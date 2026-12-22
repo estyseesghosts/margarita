@@ -12420,6 +12420,76 @@ async fn typed_characters_and_ctrl_c_stay_responsive_during_a_model_switch() {
 }
 
 #[tokio::test]
+async fn a_panicked_prompt_task_leaves_no_submitted_entry() {
+    let mut app = App::new(None, None);
+    let session = SessionKey::new(
+        ServerId::new(),
+        SessionId::try_new("ses_panicked_prompt").expect("fixture id"),
+    );
+    let operation = client_core::OperationId::new(41);
+    app.dispatches.submit(operation, session.clone(), 7);
+    let draft = Draft {
+        pending: true,
+        ..Draft::default()
+    };
+    app.composer.drafts.insert(session.clone(), draft);
+    let mut effects: Effects = Effects::new();
+    let task = effects.spawn(async move {
+        panic!("prompt task died");
+        #[expect(unreachable_code, reason = "panic! diverges, so the value after it is unreachable; it keeps the async block typed as a Completion for spawn")]
+        Completion::DraftSaved {
+            session: SessionKey::new(
+                ServerId::new(),
+                SessionId::try_new("ses_panicked_prompt").expect("fixture id"),
+            ),
+            result: Ok(()),
+        }
+    });
+    app.track_prompt_settling(task.id(), &session, Compaction::Inactive, Some(operation));
+    let Some(Err(error)) = effects.join_next_with_id().await else {
+        panic!("the panicking task fails its join");
+    };
+    app.task_failed(&error);
+    assert!(
+        app.dispatches.awaiting(&session).is_empty(),
+        "a panicked prompt task must release its submitted entry"
+    );
+    assert!(
+        !app.composer.drafts.get(&session).expect("draft").pending,
+        "the pending flag is released too"
+    );
+    // The same release happens for a cancelled prompt task.
+    let second = client_core::OperationId::new(42);
+    app.dispatches.submit(second, session.clone(), 8);
+    app.composer
+        .drafts
+        .get_mut(&session)
+        .expect("draft")
+        .pending = true;
+    let mut effects: Effects = Effects::new();
+    let task = effects.spawn(async {
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        Completion::DraftSaved {
+            session: SessionKey::new(
+                ServerId::new(),
+                SessionId::try_new("ses_panicked_prompt").expect("fixture id"),
+            ),
+            result: Ok(()),
+        }
+    });
+    app.track_prompt_settling(task.id(), &session, Compaction::Inactive, Some(second));
+    effects.abort_all();
+    let Some(Err(error)) = effects.join_next_with_id().await else {
+        panic!("the cancelled task fails its join");
+    };
+    app.task_failed(&error);
+    assert!(
+        app.dispatches.awaiting(&session).is_empty(),
+        "a cancelled prompt task must release its submitted entry"
+    );
+}
+
+#[tokio::test]
 async fn enter_then_typing_then_model_switch_sends_one_captured_prompt() {
     let mut config = FakeConfig::long(1);
     config.models = vec![

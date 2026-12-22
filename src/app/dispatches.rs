@@ -27,7 +27,10 @@ pub(super) enum SettlingKind {
     /// A prompt/command dispatch holding its draft (and, for
     /// compaction, the session's compaction request). A prompt also
     /// carries the submitted operation whose entry it parks.
-    Draft { compaction: bool },
+    Draft {
+        compaction: bool,
+        submitted: Option<client_core::OperationId>,
+    },
     /// Session creation in flight (`creating`).
     Creating,
     /// A queue mutation in flight (`Queue::pending`).

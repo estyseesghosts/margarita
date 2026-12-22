@@ -1381,6 +1381,7 @@ impl App {
             prompt.draft,
         )?;
         let operation = prepared.operation();
+        let mut submitted = None;
         if let Some(storage) = self.persistence.storage.clone() {
             // Keep the prompt recoverable until the server proves admission.
             // The record is separate from the unsent draft, so newer typing is
@@ -1395,10 +1396,11 @@ impl App {
                 .context("save the prompt before submitting it")?;
             self.dispatches
                 .submit(operation, session.clone(), storage_revision);
+            submitted = Some(operation);
         }
         let dispatch = prepared.dispatch();
         let task = effects.send_prompt(dispatch, prompt.revision);
-        self.track_settling(task.id(), session, Compaction::Inactive);
+        self.track_prompt_settling(task.id(), session, Compaction::Inactive, submitted);
         Ok(())
     }
 
@@ -1499,12 +1501,27 @@ impl App {
         session: &SessionKey,
         compaction: Compaction,
     ) {
+        self.track_prompt_settling(task, session, compaction, None);
+    }
+
+    /// Holds a draft pending and remembers a parked submission, when the
+    /// dispatch created one, so a dead task releases both.
+    pub(super) fn track_prompt_settling(
+        &mut self,
+        task: tokio::task::Id,
+        session: &SessionKey,
+        compaction: Compaction,
+        submitted: Option<client_core::OperationId>,
+    ) {
         let compaction = compaction == Compaction::Active;
         self.dispatches.track(
             task,
             Settling {
                 session: Some(session.clone()),
-                kind: SettlingKind::Draft { compaction },
+                kind: SettlingKind::Draft {
+                    compaction,
+                    submitted,
+                },
             },
         );
         self.mark_pending(session);
