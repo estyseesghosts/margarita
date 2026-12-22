@@ -105,11 +105,9 @@ impl App {
                 area,
                 &super::layout::ScreenFacts {
                     composer_rows: 1,
-                    queued_rows: 0,
                     notice_row: false,
                     agent_rows: 0,
                     overlay_rows: Some(rows),
-                    previous: self.screen.layout_state,
                 },
             );
             self.screen.overlay_area = areas.overlay;
@@ -1793,7 +1791,6 @@ impl App {
         for agents in (0..=wanted).rev() {
             let body_height = frame.height.saturating_sub(agents.saturating_add(1));
             let composer_rows = measure.composer.lines.len().min(usize::from(u16::MAX)) as u16;
-            let queued_rows = measure.queued_lines.len().min(usize::from(u16::MAX)) as u16;
             let notice_row = self.notice_height_on(body_height) || measure.has_notice;
             let areas = super::layout::conversation_layout(
                 Rect::new(
@@ -1804,11 +1801,9 @@ impl App {
                 ),
                 &super::layout::ScreenFacts {
                     composer_rows,
-                    queued_rows,
                     notice_row,
                     agent_rows: agents,
                     overlay_rows: None,
-                    previous: self.screen.layout_state,
                 },
             );
             if areas.agents.height == agents {
@@ -1988,9 +1983,7 @@ impl App {
             layout_area,
             &super::layout::ScreenFacts {
                 composer_rows: lines.len().min(u16::MAX as usize) as u16,
-                queued_rows: queued_lines.len().min(u16::MAX as usize) as u16,
                 notice_row: self.notice_height_on(area.height) || has_notice,
-                previous: self.screen.layout_state,
                 agent_rows: agents,
                 // C1-05: when an overlay is open (height computed in
                 // `render` before this paint) the base route only
@@ -2000,11 +1993,8 @@ impl App {
         );
         // Record what this frame showed for the next frame's thresholds.
         self.screen.layout_state.notice_shown = self.notice_height_on(area.height);
-        self.screen.layout_state.queued_shown = areas.queued_on;
-        self.screen.layout_state.composer_rows = areas.composer_draft;
         let document = areas.transcript;
         let notice = areas.notice;
-        let queued_area = areas.queued;
         let composer = areas.composer;
         // The command list opens upward from the prompt, over the
         // transcript's last rows, so nothing below it moves.
@@ -2056,6 +2046,9 @@ impl App {
         // after the canonical tail and clears when the snapshot drops
         // it at turn end; it never becomes a transcript row.
         self.conversation.transcript.set_live(self.live_state());
+        // Prompts waiting for this turn close the transcript, above the
+        // throbber: that is where they will land once they are sent.
+        self.conversation.transcript.set_queued(queued_lines);
         self.conversation.transcript.render(frame, transcript);
         if overlay_open {
             // The overlay owns the bottom rows: the transcript above
@@ -2067,9 +2060,6 @@ impl App {
             return;
         }
         self.render_notice(frame, notice, !agent_rows.is_empty());
-        if queued_count > 0 && !queued_area.is_empty() {
-            frame.render_widget(Paragraph::new(queued_lines), queued_area);
-        }
         if !completion_area.is_empty() {
             frame.render_widget(ratatui::widgets::Clear, completion_area);
             self.render_completion(frame, completion_area, &completions);
@@ -3536,8 +3526,7 @@ mod tests {
             .draw(|frame| app.render(frame))
             .expect("draw overview");
         let buffer = terminal.backend().buffer();
-        assert_eq!(screen_row(buffer, 0).trim(), "Sessions");
-        assert!(screen_row(buffer, 2).contains("Needs input"));
+        assert!(screen_row(buffer, 0).contains("Needs input"));
         assert!(screen_row(buffer, 21).starts_with("❯ New session in margarita"));
         assert!(screen_row(buffer, 22).starts_with('─'));
     }

@@ -1,5 +1,6 @@
 //! Display width, clipping and sanitising of terminal text.
 
+use ratatui::style::Style;
 use ratatui::text::Span;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
@@ -31,6 +32,85 @@ pub(super) fn display_width_at(text: &str, start_column: usize) -> usize {
         }
     }
     column - start_column
+}
+
+/// Wraps styled text at spaces into lines of at most `width` cells. Lines
+/// after the first start with `indent` spaces. Past `max_lines` the text is
+/// cut with an ellipsis. A word wider than a line is split between graphemes.
+pub(crate) fn wrap_spans(
+    spans: Vec<Span<'static>>,
+    width: usize,
+    indent: usize,
+    max_lines: usize,
+) -> Vec<Vec<Span<'static>>> {
+    let total: usize = spans.iter().map(|span| display_width(&span.content)).sum();
+    if total <= width || max_lines <= 1 || width < indent + 8 {
+        return vec![fit_spans(spans, width)];
+    }
+    let cells: Vec<(String, Style)> = spans
+        .iter()
+        .flat_map(|span| {
+            span.content
+                .graphemes(true)
+                .map(|grapheme| if grapheme == "\t" { " " } else { grapheme })
+                .map(|grapheme| (grapheme.to_owned(), span.style))
+        })
+        .collect();
+    let mut lines = Vec::new();
+    let mut start = 0;
+    while start < cells.len() {
+        let lead = if lines.is_empty() { 0 } else { indent };
+        let mut out = vec![Span::raw(" ".repeat(lead))];
+        out.retain(|span| !span.content.is_empty());
+        if lines.len() + 1 == max_lines {
+            out.extend(join_cells(&cells[start..]));
+            lines.push(fit_spans(out, width));
+            return lines;
+        }
+        let mut end = start;
+        let mut used = lead;
+        // The last space with text before it: a leading gutter is no break.
+        let mut space = None;
+        let mut text_seen = false;
+        while end < cells.len() {
+            let grapheme = &cells[end].0;
+            if grapheme == " " {
+                if text_seen && (!lines.is_empty() || used > indent) {
+                    space = Some(end);
+                }
+            } else {
+                text_seen = true;
+            }
+            used += grapheme_width(grapheme);
+            if used > width {
+                break;
+            }
+            end += 1;
+        }
+        let (stop, next) = match space {
+            _ if end == cells.len() => (end, end),
+            Some(space) => (space, space + 1),
+            None => {
+                let end = end.max(start + 1);
+                (end, end)
+            }
+        };
+        out.extend(join_cells(&cells[start..stop]));
+        lines.push(out);
+        start = next;
+    }
+    lines
+}
+
+/// Graphemes joined back into one span per run of equal style.
+fn join_cells(cells: &[(String, Style)]) -> Vec<Span<'static>> {
+    cells
+        .chunk_by(|left, right| left.1 == right.1)
+        .map(|run| {
+            let text: String = run.iter().map(|(text, _)| text.as_str()).collect();
+            Span::styled(text, run[0].1)
+        })
+        .collect()
 }
 
 /// Fits spans cumulatively into `width` cells: each span is clipped to the

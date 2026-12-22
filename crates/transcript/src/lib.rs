@@ -22,6 +22,7 @@ use text::display_width;
 use text::fit_spans;
 use text::grapheme_width;
 use text::sanitize;
+use text::wrap_spans;
 
 mod transcript_view;
 #[cfg(test)]
@@ -324,7 +325,7 @@ mod tests {
     }
 
     #[test]
-    fn compact_folds_runs_like_the_reference_and_names_the_live_call() {
+    fn compact_folds_reads_and_shows_every_edit_and_shell() {
         let key = session("ses_a");
         let mut view = TranscriptView::new();
         let mut edit = child("edit-a", "Edit a.rs", ItemStatus::Completed);
@@ -388,13 +389,7 @@ mod tests {
             ),
             "{text}"
         );
-        assert!(
-            text.contains(
-                "   Running 1 shell command…
-    └ $ cargo test"
-            ),
-            "{text}"
-        );
+        assert!(text.contains("● Shell(cargo test)"), "{text}");
     }
 
     #[test]
@@ -1060,6 +1055,57 @@ line two"
                 .any(|row| row.contains("3s") && row.starts_with('◜')),
             "the running turn must be a transcript row with a glyph, verb and age: {rows:?}"
         );
+    }
+
+    #[test]
+    fn waiting_prompts_sit_between_the_output_and_the_throbber() {
+        let key = session("ses_a");
+        let full = conversation_items(key, vec![item("a1", "latest output")]);
+        for (height, shown) in [(20, 3), (12, 3), (8, 2), (6, 0)] {
+            let mut view = TranscriptView::new();
+            view.apply(Some(&full), presentation::CallDetail::Grouped, &[]);
+            view.set_queued(
+                ["next one", "next two", "next three"]
+                    .map(ratatui::text::Line::from)
+                    .into(),
+            );
+            view.set_activity(Some(margarita_ui::throbber::Facts {
+                phase: margarita_ui::throbber::Phase::Running,
+                started_at_ms: margarita_ui::throbber::now_ms(),
+                completed_label: None,
+                output_tokens: None,
+                activity: None,
+                seed: 1,
+                reduced_motion: true,
+                ascii: false,
+                label_override: Some("busy".to_owned()),
+                tone: margarita_ui::throbber::Tone::Accent,
+                stall: 0,
+            }));
+            let mut terminal = Terminal::new(TestBackend::new(40, height)).expect("backend");
+            terminal
+                .draw(|frame| view.render(frame, frame.area()))
+                .expect("render");
+            let rows: Vec<String> = (0..height)
+                .map(|y| {
+                    (0..40)
+                        .filter_map(|x| terminal.backend().buffer().cell((x, y)))
+                        .map(ratatui::buffer::Cell::symbol)
+                        .collect()
+                })
+                .collect();
+            let find = |text: &str| rows.iter().position(|row| row.contains(text));
+            let output = find("latest output").expect("the reply stays visible");
+            let throbber = find("busy").expect("the throbber stays visible");
+            let queued: Vec<usize> = (0..rows.len())
+                .filter(|row| rows[*row].contains("next "))
+                .collect();
+            assert_eq!(queued.len(), shown, "height {height}: {rows:#?}");
+            assert!(
+                queued.iter().all(|row| output < *row && *row < throbber),
+                "height {height}: {rows:#?}"
+            );
+        }
     }
 
     #[test]
@@ -2830,7 +2876,7 @@ line two"
         view.apply(Some(&full), presentation::CallDetail::Grouped, &[]);
         // Freshly seen: only the command line.
         let fresh = rendered(&view.row_lines(0, 80));
-        assert!(fresh.contains("└ $ cargo test"), "{fresh}");
+        assert!(fresh.contains("● Shell(cargo test)"), "{fresh}");
         assert!(!fresh.contains("out 12"), "before 2 s no tail: {fresh}");
         // Backdate the observed start past the threshold.
         let started = Instant::now() - Duration::from_secs(3);
@@ -3576,41 +3622,23 @@ line two"
     }
 
     #[test]
-    fn opening_a_second_ordinary_group_collapses_the_first_but_not_diffs() {
+    fn opening_a_second_group_closes_the_first() {
         let key = session("ses_a");
         let mut children = read_range("a", 0, 3);
         children.push(failed_bash("f1"));
-        for id in ["e1", "e2"] {
-            let mut entry = child(id, &format!("Edit {id}.rs"), ItemStatus::Completed);
-            entry.name = "edit".to_owned();
-            children.push(entry);
-        }
-        children.push(failed_bash("f2"));
         children.extend(read_range("b", 0, 3));
         let full = conversation_items(key, vec![group_item("g", children)]);
         let mut view = TranscriptView::new();
         view.apply(Some(&full), presentation::CallDetail::Grouped, &[]);
-        let open = |view: &mut TranscriptView, id: &str| {
-            assert!(view.toggle_hit(super::Hit::Group(TranscriptItemId::from_encoded(id))));
-        };
-        let expanded = |view: &TranscriptView| -> Vec<String> {
-            view.expanded_groups
-                .iter()
-                .map(|id| id.to_string())
-                .collect()
-        };
-
-        open(&mut view, "a00");
-        assert_eq!(expanded(&view), ["a00"]);
-        // Opening the diff group collapses nothing.
-        open(&mut view, "e1");
-        assert_eq!(expanded(&view), ["a00", "e1"]);
-        // Opening a second ordinary group collapses the first ordinary
-        // group but leaves the diff group expanded.
-        open(&mut view, "b00");
-        assert_eq!(expanded(&view), ["b00", "e1"]);
+        // An id that no longer names a group must not linger either.
+        view.expanded_groups
+            .insert(TranscriptItemId::from_encoded("ghost"));
+        for id in ["a00", "b00"] {
+            let id = TranscriptItemId::from_encoded(id);
+            assert!(view.toggle_hit(super::Hit::Group(id.clone())));
+            assert_eq!(view.expanded_groups.iter().collect::<Vec<_>>(), [&id]);
+        }
         let text = rendered(&view.row_lines(0, 80));
-        assert!(text.contains("Edit(e1.rs)"), "{text}");
         assert!(text.contains("file-b00.rs"), "{text}");
         assert!(!text.contains("file-a00.rs"), "{text}");
     }
@@ -3674,19 +3702,11 @@ line two"
     }
 
     #[test]
-    fn paging_skips_single_page_groups_to_reach_a_multipage_diff_group() {
+    fn paging_skips_single_page_groups_to_reach_a_multipage_group() {
         let key = session("ses_a");
         let mut children = read_range("a", 0, 3);
         children.push(failed_bash("f1"));
-        for index in 0..15 {
-            let mut entry = child(
-                &format!("e{index:02}"),
-                &format!("Edit e{index:02}.rs"),
-                ItemStatus::Completed,
-            );
-            entry.name = "edit".to_owned();
-            children.push(entry);
-        }
+        children.extend(read_range("e", 0, 15));
         let full = conversation_items(key, vec![group_item("g", children)]);
         let mut view = TranscriptView::new();
         view.apply(Some(&full), presentation::CallDetail::Grouped, &[]);
@@ -3705,43 +3725,8 @@ line two"
             text.contains("showing 5 of 15 nested calls · page 2/2"),
             "{text}"
         );
-        assert!(text.contains("Edit(e10.rs)"), "{text}");
+        assert!(text.contains("file-e10.rs"), "{text}");
         assert!(text.contains("file-a00.rs"), "{text}");
-    }
-
-    #[test]
-    fn opening_a_group_sweeps_stale_expanded_ids_on_both_paths() {
-        let key = session("ses_a");
-        let mut children = read_range("a", 0, 3);
-        children.push(failed_bash("f1"));
-        for id in ["e1", "e2"] {
-            let mut entry = child(id, &format!("Edit {id}.rs"), ItemStatus::Completed);
-            entry.name = "edit".to_owned();
-            children.push(entry);
-        }
-        let full = conversation_items(key, vec![group_item("g", children)]);
-        let mut view = TranscriptView::new();
-        view.apply(Some(&full), presentation::CallDetail::Grouped, &[]);
-        let expanded = |view: &TranscriptView| -> Vec<String> {
-            view.expanded_groups
-                .iter()
-                .map(|id| id.to_string())
-                .collect()
-        };
-
-        // Diff path: opening the diff group sweeps the stale id while
-        // collapsing nothing current.
-        view.expanded_groups
-            .insert(TranscriptItemId::from_encoded("ghost"));
-        assert!(view.toggle_hit(super::Hit::Group(TranscriptItemId::from_encoded("e1"))));
-        assert_eq!(expanded(&view), ["e1"]);
-
-        // Ordinary path: opening the ordinary group also sweeps stale
-        // ids and keeps the expanded diff group.
-        view.expanded_groups
-            .insert(TranscriptItemId::from_encoded("ghost2"));
-        assert!(view.toggle_hit(super::Hit::Group(TranscriptItemId::from_encoded("a00"))));
-        assert_eq!(expanded(&view), ["a00", "e1"]);
     }
 
     #[test]

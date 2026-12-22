@@ -211,16 +211,7 @@ pub(in crate::app::shell) async fn overview_key(
         }
     } else {
         match overview.view.handle_key(key) {
-            OverviewAction::Moved
-                if matches!(key.code, KeyCode::Up | KeyCode::Down | KeyCode::Enter) =>
-            {
-                if overview.editor.text().is_empty() {
-                    overview.project = overview
-                        .view
-                        .selected_location()
-                        .map(|(location, server)| (location.clone(), server));
-                }
-            }
+            OverviewAction::Moved => adopt_selected_project(overview),
             OverviewAction::Open(selection) => {
                 conversation.initial = None;
                 return Ok(OverviewOutcome::Open(selection.session().clone()));
@@ -229,6 +220,17 @@ pub(in crate::app::shell) async fn overview_key(
         }
     }
     Ok(OverviewOutcome::Handled)
+}
+
+/// Aims the new-session prompt at the selected row's directory, unless a
+/// prompt is already being written for another one.
+pub(in crate::app::shell) fn adopt_selected_project(overview: &mut Overview) {
+    if overview.editor.text().is_empty() {
+        overview.project = overview
+            .view
+            .selected_location()
+            .map(|(location, server)| (location.clone(), server));
+    }
 }
 
 /// Pushes the search editor's text into the filtered overview.
@@ -248,7 +250,7 @@ fn search_key(overview: &mut Overview, key: KeyEvent) {
             sync_search(overview);
         }
         KeyCode::Enter => overview.searching = false,
-        KeyCode::Up | KeyCode::Down => {
+        KeyCode::Up | KeyCode::Down | KeyCode::PageUp | KeyCode::PageDown => {
             overview.view.handle_key(key);
         }
         KeyCode::Backspace => {

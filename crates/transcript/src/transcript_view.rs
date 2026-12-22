@@ -157,6 +157,8 @@ pub(super) struct FramePlan {
     pub(super) header: Vec<(u16, Line<'static>)>,
     pub(super) rows: Vec<PaintedLine>,
     pub(super) live: Vec<(u16, Line<'static>)>,
+    /// Prompts waiting for the turn, between its output and the throbber.
+    pub(super) queued: Vec<(u16, Line<'static>)>,
     pub(super) activity_y: Option<u16>,
     pub(super) sticky: Option<PaintedLine>,
 }
@@ -221,6 +223,9 @@ pub struct TranscriptView {
     /// Ephemeral live state of the in-flight turn, painted after the
     /// canonical tail. Never transcript rows: cleared when the turn ends.
     pub(super) live: Option<Arc<LiveState>>,
+    /// Prompts waiting for the turn, painted after everything it has said.
+    /// Never transcript rows: they are not part of the conversation yet.
+    pub(super) queued: Vec<Line<'static>>,
     pub(super) live_cache: Option<LiveCache>,
     pub(super) reduced_motion: bool,
     pub(super) layout_cache: LayoutCache,

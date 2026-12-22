@@ -129,6 +129,9 @@ impl TranscriptView {
         for (y, line) in &plan.live {
             frame.render_widget(line.clone(), Rect::new(area.x, *y, area.width, 1));
         }
+        for (y, line) in &plan.queued {
+            frame.render_widget(line.clone(), Rect::new(area.x, *y, area.width, 1));
+        }
         if let Some(y) = plan.activity_y {
             self.paint_activity(frame, area, y);
         }

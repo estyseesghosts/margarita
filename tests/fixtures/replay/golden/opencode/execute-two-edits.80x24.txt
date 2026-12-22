@@ -1,5 +1,6 @@
 
 ❯ apply both renames
 
-   Editing 2 files…
-    └ Edit src/a.rs
+● Edit(src/a.rs)
+
+● Edit(src/a.rs)

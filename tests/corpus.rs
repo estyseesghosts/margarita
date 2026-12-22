@@ -11,8 +11,8 @@ use serde_json::json;
 use serde_json::Value;
 
 const CORPUS: &str = include_str!("fixtures/corpus.json");
-const EXPECTED_FNV1A: &str = "28edc2f8dfd2b8bd";
-const EXPECTED_BYTES: usize = 17385;
+const EXPECTED_FNV1A: &str = "f8eaba0bfd4e5225";
+const EXPECTED_BYTES: usize = 17_350;
 const BASELINE_SANDCAT: &str = "1d3d1860282d81fb8e9eb2d3e1d6cebc4f66844f";
 const BASELINE_TS: &str = "fe212134632c198b65c69b723a318c6e42823b9b";
 const TARGET_SIZES: [(u64, u64); 6] = [
@@ -53,7 +53,7 @@ const ITEM_STATUSES: [&str; 5] = ["", "Running", "Completed", "Failed", "Marker"
 const CHILD_STATUSES: [&str; 4] = ["", "Running", "Failed", "Completed"];
 const MARKERS: [&str; 2] = ["Interrupted", "Cancelled"];
 const MAX_REPEAT: u64 = 10_000;
-const MAX_ROWS_CAP: u64 = 1_000;
+const MAX_ROWS_CAP: u64 = 1_700;
 const MAX_DETAILED_ROWS_CAP: u64 = 5_000;
 
 fn string_fields(spec: &Value, id: &str, fields: &[&str]) -> Result<(), String> {

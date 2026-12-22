@@ -3705,6 +3705,55 @@ async fn a_large_paste_shows_a_placeholder_and_submits_the_full_text() {
     service.shutdown().await.expect("shut down fixture client");
 }
 
+#[tokio::test]
+async fn the_overview_scrolls_with_the_wheel_and_opens_what_is_clicked() {
+    let fake = FakeServer::start(FakeConfig::long(1))
+        .await
+        .expect("fake OpenCode");
+    let (_state, mut service, session) = connect_fake(&fake);
+    let server = session.server();
+    service
+        .ready_snapshot(server)
+        .await
+        .expect("fake server ready");
+    let mut app = App::new(None, Some(service.storage()));
+    app.screen.route = Route::Overview;
+    app.screen.fresh = false;
+    app.overview.focused = true;
+    app.refresh(&mut service, server).await;
+    let mut effects = Effects::new();
+    let mut terminal =
+        ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 24)).expect("test backend");
+    terminal.draw(|frame| app.render(frame)).expect("overview");
+    let row = (0..24)
+        .find(|row| row_text(terminal.backend().buffer(), *row).contains("●"))
+        .expect("a session row");
+    let mouse = |kind, row| crossterm::event::MouseEvent {
+        kind,
+        column: 12,
+        row,
+        modifiers: KeyModifiers::NONE,
+    };
+    for kind in [MouseEventKind::ScrollDown, MouseEventKind::ScrollUp] {
+        app.mouse(&mut service, &mut effects, mouse(kind, row))
+            .await;
+        terminal.draw(|frame| app.render(frame)).expect("scrolled");
+    }
+    assert!(matches!(app.screen.route, Route::Overview));
+    for kind in [
+        MouseEventKind::Down(MouseButton::Left),
+        MouseEventKind::Up(MouseButton::Left),
+    ] {
+        app.mouse(&mut service, &mut effects, mouse(kind, row))
+            .await;
+    }
+    assert!(
+        matches!(app.screen.route, Route::Conversation),
+        "the click opens the session"
+    );
+    service.shutdown().await.expect("shut down fixture client");
+}
+
 #[test]
 fn mouse_motion_does_not_need_a_redraw() {
     use crossterm::event::Event;
@@ -5966,10 +6015,9 @@ async fn help_scrolls_and_lists_generated_rows() {
         super::overlay::help_scroll_max(&app.conversation, &app.screen).saturating_sub(10);
     app.screen.help_scroll = below_max;
     let wheel = crossterm::event::MouseEvent {
-        // ScrollUp moves toward older content, i.e. down the help
-        // list, by the wheel step, and clamps at the same maximum
-        // as the Down key.
-        kind: MouseEventKind::ScrollUp,
+        // Wheel down moves down the help list by the wheel step and
+        // clamps at the same maximum as the Down key.
+        kind: MouseEventKind::ScrollDown,
         column: 5,
         row: 5,
         modifiers: KeyModifiers::NONE,

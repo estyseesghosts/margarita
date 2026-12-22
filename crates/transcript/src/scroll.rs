@@ -37,6 +37,17 @@ impl TranscriptView {
         })
     }
 
+    /// Whether the reading position is the first line of the first row.
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn reading_first_line(&mut self, width: u16) -> bool {
+        let Some(anchor) = self.anchor.clone() else {
+            return false;
+        };
+        let lines = self.row_lines(0, width);
+        self.row_index(&anchor.id) == Some(0) && line_index_at(&lines, anchor.byte_offset) == 0
+    }
+
     /// Scrolls by visual rows. Positive values move toward older content.
     pub fn scroll(&mut self, rows: i64, width: u16, height: u16) {
         if rows == 0 || self.state.ids().is_empty() {

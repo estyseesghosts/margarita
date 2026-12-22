@@ -158,46 +158,14 @@ impl TranscriptView {
         true
     }
 
-    /// Opens or closes one folded group, accordion style: opening an
-    /// ordinary group closes every other ordinary group, while diff
-    /// (edit) groups are exempt — opening one collapses nothing, and
-    /// opening an ordinary group leaves diff groups expanded. Agent
-    /// groups key no segment and count as ordinary.
+    /// Opens or closes one folded group, accordion style: opening a group
+    /// closes every other one.
     pub(super) fn toggle_group(&mut self, id: &TranscriptItemId) {
         if self.expanded_groups.remove(id) {
             return;
         }
-        let mut target_edit = false;
-        let mut edit_groups: BTreeSet<TranscriptItemId> = BTreeSet::new();
-        let mut known_groups: BTreeSet<TranscriptItemId> = BTreeSet::new();
-        for row_index in 0..self.state.ids().len() {
-            let Some(row) = self.state.row(row_index) else {
-                continue;
-            };
-            for node in row.nodes(false) {
-                let RowNode::Group { range, edit } = node else {
-                    continue;
-                };
-                let group_id = row.children[range.start].id.clone();
-                known_groups.insert(group_id.clone());
-                if edit {
-                    if group_id == *id {
-                        target_edit = true;
-                    }
-                    edit_groups.insert(group_id);
-                }
-            }
-        }
+        self.expanded_groups.clear();
         self.expanded_groups.insert(id.clone());
-        if target_edit {
-            // Opening a diff group collapses nothing current, but ids
-            // that no longer name a segment are swept either way.
-            self.expanded_groups
-                .retain(|group_id| group_id == id || known_groups.contains(group_id));
-            return;
-        }
-        self.expanded_groups
-            .retain(|group_id| group_id == id || edit_groups.contains(group_id));
     }
 
     /// Pages the nested calls of one folded group. The target is the
@@ -250,7 +218,7 @@ impl TranscriptView {
             row.nodes(false)
                 .into_iter()
                 .filter_map(|node| match node {
-                    RowNode::Group { range, .. } => Some(range),
+                    RowNode::Group(range) => Some(range),
                     _ => None,
                 })
                 .find(|range| {

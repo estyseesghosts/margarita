@@ -60,6 +60,7 @@ impl TranscriptView {
             child_pages: BTreeMap::new(),
             activity: None,
             live: None,
+            queued: Vec::new(),
             live_cache: None,
             reduced_motion: std::env::var_os("MARGARITA_REDUCED_MOTION").is_some(),
             layout_cache: LayoutCache::default(),
@@ -141,6 +142,7 @@ impl TranscriptView {
         self.older_available = false;
         self.line_hits.clear();
         self.live = None;
+        self.queued.clear();
         self.live_cache = None;
         self.child_pages.clear();
         self.stream_prefix = None;
@@ -208,6 +210,11 @@ impl TranscriptView {
     /// `None` removes it without touching the canonical transcript or anchor.
     pub fn set_activity(&mut self, facts: Option<margarita_ui::throbber::Facts>) {
         self.activity = facts;
+    }
+
+    /// Replaces the prompts waiting for the turn, one painted line each.
+    pub fn set_queued(&mut self, queued: Vec<Line<'static>>) {
+        self.queued = queued;
     }
 
     /// Sets the in-flight turn's ephemeral live surface, painted after

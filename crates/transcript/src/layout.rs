@@ -89,7 +89,15 @@ impl TranscriptView {
         // The reference view adds one row of space above the indicator. Reserve
         // both rows before selecting visible rows so the live turn cannot push
         // its own latest output off the viewport.
-        let activity_rows = 2 * usize::from(self.activity.is_some());
+        // Waiting prompts take at most a quarter of the view, and none of a
+        // view too short to spare the rows.
+        let queued_take = if area.height >= 7 {
+            self.queued.len().min(usize::from(area.height / 4))
+        } else {
+            0
+        };
+        let activity_rows =
+            2 * usize::from(self.activity.is_some()) + queued_take + usize::from(queued_take > 0);
         // Separator row plus at least one canonical row stay unclaimed.
         let live_wanted = usize::from(area.height).saturating_sub(activity_rows + 2);
         let live_lines = self.live_lines_for(area.width, live_wanted);
@@ -152,6 +160,17 @@ impl TranscriptView {
                     break;
                 }
                 plan.live.push((y, line.clone()));
+                y = y.saturating_add(1);
+            }
+        }
+        if queued_take > 0 {
+            y = y.saturating_add(1);
+            let bottom = area.y.saturating_add(area.height);
+            for line in self.queued.iter().take(queued_take) {
+                if y >= bottom {
+                    break;
+                }
+                plan.queued.push((y, line.clone()));
                 y = y.saturating_add(1);
             }
         }
@@ -327,7 +346,7 @@ impl TranscriptView {
                 .nodes(context.mode == blocks::Mode::Detailed)
                 .into_iter()
                 .filter_map(|node| match node {
-                    presentation::RowNode::Group { range, .. } => Some(range),
+                    presentation::RowNode::Group(range) => Some(range),
                     _ => None,
                 })
                 .map(|range| {
@@ -799,14 +818,18 @@ impl TranscriptView {
                 let budget = if self.detailed { 80 } else { 12 };
                 let body = sanitize(&item.body);
                 let rows: Vec<&str> = body.trim_end().lines().collect();
+                // Each row is wrapped alone, so its offsets are moved past
+                // the text before it.
+                let mut base = heading.len() + 1;
                 for row in rows.iter().take(budget) {
                     let text = format!("  {row}");
-                    lines.extend(wrap_text(
-                        &text,
-                        &[(0..text.len(), style)],
-                        width_cells,
-                        None,
-                    ));
+                    let mut wrapped =
+                        wrap_text(&text, &[(0..text.len(), style)], width_cells, None);
+                    for line in &mut wrapped {
+                        line.start += base;
+                    }
+                    lines.extend(wrapped);
+                    base += text.len() + 1;
                 }
                 if rows.len() > budget {
                     let text = format!(
@@ -858,7 +881,19 @@ impl TranscriptView {
         for line in lines.iter_mut().skip(1) {
             line.start += 1;
         }
+        separate_starts(&mut lines);
         (lines, length + 1)
+    }
+}
+
+/// Raises any line start that does not pass the one before it. Rows built
+/// from several wrapped pieces restart at zero for each piece, and the reading
+/// anchor is found by offset: with a shared one it can never leave that line.
+fn separate_starts(lines: &mut [LayoutLine]) {
+    let mut least = 0;
+    for line in lines {
+        line.start = line.start.max(least);
+        least = line.start + 1;
     }
 }
 

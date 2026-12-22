@@ -196,7 +196,7 @@ pub(super) fn routine(row: &PresentationRow, context: &Context<'_>) -> Vec<Layou
     for node in row.nodes(context.mode == Mode::Detailed) {
         match node {
             RowNode::Call(index) => tool_block(&mut lines, &row.children[index], context),
-            RowNode::Group { range, .. } => {
+            RowNode::Group(range) => {
                 let children: Vec<&ToolChild> = row.children[range].iter().collect();
                 group_block(&mut lines, &children, context);
             }
@@ -264,7 +264,7 @@ fn phrase(category: ToolCategory, count: usize, running: bool) -> Phrase {
 /// The summary line spans: three leading spaces, then per phrase a DIM verb,
 /// a bold TEXT_STRONG count and a DIM noun, joined by `", "`. Later verbs are
 /// lowercased. A running group ends with a single `…`.
-fn summary_spans(children: &[&ToolChild], running: bool, width: usize) -> Vec<Span<'static>> {
+fn summary_spans(children: &[&ToolChild], running: bool) -> Vec<Span<'static>> {
     let dim = Style::default().fg(theme::DIM);
     let bold = Style::default()
         .fg(theme::TEXT_STRONG)
@@ -287,9 +287,7 @@ fn summary_spans(children: &[&ToolChild], running: bool, width: usize) -> Vec<Sp
     if running {
         spans.push(Span::styled("…", dim));
     }
-    // Clip the joined text to the width without splitting a span's style
-    // away from its characters.
-    super::fit_spans(spans, width)
+    spans
 }
 
 fn status_label(status: ItemStatus) -> &'static str {
@@ -404,12 +402,7 @@ fn agents_block(lines: &mut Vec<LayoutLine>, children: &[&ToolChild], context: &
     );
     if expanded {
         for child in children {
-            push_live(
-                lines,
-                title_spans(child, context.width, "   "),
-                Some(Hit::Tool(child.id.clone())),
-                dot_style(child.status).1,
-            );
+            push_title(lines, child, context, "   ");
             if child.status == ItemStatus::Completed && is_delegate(child) {
                 push(
                     lines,
@@ -479,11 +472,14 @@ fn group_block(lines: &mut Vec<LayoutLine>, children: &[&ToolChild], context: &C
         .iter()
         .any(|child| child.status == ItemStatus::Running);
     blank(lines);
-    push_spans(
-        lines,
-        summary_spans(children, running, context.width),
-        Some(key),
-    );
+    for line in super::wrap_spans(
+        summary_spans(children, running),
+        context.width,
+        GROUP_INDENT,
+        usize::MAX,
+    ) {
+        push_spans(lines, line, Some(key.clone()));
+    }
     if !expanded {
         let live = children
             .iter()
@@ -496,7 +492,6 @@ fn group_block(lines: &mut Vec<LayoutLine>, children: &[&ToolChild], context: &C
                 Style::default().fg(theme::DIM),
                 None,
             );
-            shell_tail_lines(lines, live, context);
         }
         return;
     }
@@ -516,12 +511,7 @@ fn group_block(lines: &mut Vec<LayoutLine>, children: &[&ToolChild], context: &C
     let mut truncated: Option<(usize, usize)> = None;
     for child in page_children {
         let open = context.tools.contains(&child.id) || child.status == ItemStatus::Failed;
-        push_live(
-            lines,
-            title_spans(child, context.width, "   "),
-            Some(Hit::Tool(child.id.clone())),
-            dot_style(child.status).1,
-        );
+        push_title(lines, child, context, "   ");
         if !open {
             continue;
         }
@@ -636,6 +626,34 @@ fn live_text(child: &ToolChild) -> String {
     format!("$ {command}")
 }
 
+/// Leading spaces of a group summary, kept on its wrapped lines.
+const GROUP_INDENT: usize = 3;
+/// Lines a call title may wrap to before it is cut in the compact view.
+const COMPACT_TITLE_ROWS: usize = 3;
+
+/// Pushes the title of one call, wrapped under its own text. Every line
+/// opens the call; only the first carries the status dot.
+fn push_title(lines: &mut Vec<LayoutLine>, child: &ToolChild, context: &Context<'_>, prefix: &str) {
+    let hit = Some(Hit::Tool(child.id.clone()));
+    let indent = super::display_width(prefix) + 2;
+    let rows = if context.mode == Mode::Detailed || context.tools.contains(&child.id) {
+        usize::MAX
+    } else {
+        COMPACT_TITLE_ROWS
+    };
+    // Room for a title that is wrapped rather than fitted.
+    const UNFITTED: usize = usize::MAX / 2;
+    let spans = if context.width < indent + 8 {
+        title_spans(child, context.width, prefix)
+    } else {
+        title_spans(child, UNFITTED, prefix)
+    };
+    let mut live = dot_style(child.status).1;
+    for line in super::wrap_spans(spans, context.width, indent, rows) {
+        push_live(lines, line, hit.clone(), live.take());
+    }
+}
+
 /// The `● Name(args)` title spans for one call, fitted to `width` cells.
 /// `prefix` is prepended untouched (three spaces in an expanded group), so a
 /// focusable line still begins with exactly that prefix. Argument text is
@@ -747,12 +765,7 @@ fn title_spans(child: &ToolChild, width: usize, prefix: &str) -> Vec<Span<'stati
 }
 fn tool_block(lines: &mut Vec<LayoutLine>, child: &ToolChild, context: &Context<'_>) {
     blank(lines);
-    push_live(
-        lines,
-        title_spans(child, context.width, ""),
-        Some(Hit::Tool(child.id.clone())),
-        dot_style(child.status).1,
-    );
+    push_title(lines, child, context, "");
     if child.status == ItemStatus::Running {
         shell_tail_lines(lines, child, context);
     }
@@ -764,9 +777,13 @@ fn tool_block(lines: &mut Vec<LayoutLine>, child: &ToolChild, context: &Context<
             None,
         );
     }
+    // A running shell already shows its live tail above.
+    let settled_shell = ToolCategory::from(child.kind) == ToolCategory::Shell
+        && child.status != ItemStatus::Running;
     let open = context.mode == Mode::Detailed
         || context.tools.contains(&child.id)
-        || child.status == ItemStatus::Failed;
+        || child.status == ItemStatus::Failed
+        || settled_shell;
     tool_body(lines, child, context, open, "");
 }
 
@@ -819,11 +836,7 @@ fn tool_body(
                     diffs: vec![diff.clone()],
                     ..child.clone()
                 };
-                push_spans(
-                    lines,
-                    title_spans(&single, context.width, prefix),
-                    Some(Hit::Tool(child.id.clone())),
-                );
+                push_title(lines, &single, context, prefix);
             }
             diff_body(lines, child, diff, context);
         }
@@ -1448,29 +1461,66 @@ mod tests {
     }
 
     #[test]
-    fn adjacent_inspection_and_edit_runs_share_one_summary() {
+    fn long_titles_and_summaries_wrap_instead_of_being_cut() {
+        let mut shell = call("sh", "bash");
+        shell.label = "Shell cargo test --workspace --locked --no-fail-fast".to_owned();
+        let kinds = ["read", "grep", "webfetch", "mystery_tool"];
+        let calls: Vec<ToolChild> = kinds.iter().map(|name| call(name, name)).collect();
+        let group: Vec<&ToolChild> = calls.iter().collect();
+        for width in 16..70 {
+            for (spans, indent) in [
+                (super::title_spans(&shell, 1000, ""), 2),
+                (super::summary_spans(&group, false), super::GROUP_INDENT),
+            ] {
+                let whole: String = spans.iter().map(|span| span.content.as_ref()).collect();
+                let lines = crate::text::wrap_spans(spans, width, indent, usize::MAX);
+                let texts: Vec<String> = lines
+                    .iter()
+                    .map(|line| line.iter().map(|span| span.content.as_ref()).collect())
+                    .collect();
+                for text in &texts {
+                    assert!(crate::display_width(text) <= width, "{width}: {text:?}");
+                }
+                let squash = |text: &str| text.split_whitespace().collect::<String>();
+                assert_eq!(
+                    squash(&texts.concat()),
+                    squash(&whole),
+                    "{width}: text lost"
+                );
+            }
+        }
+        let lines = crate::text::wrap_spans(super::title_spans(&shell, 1000, ""), 24, 2, 2);
+        assert_eq!(lines.len(), 2, "a capped title stops at its limit");
+        assert!(lines[1].iter().any(|span| span.content.ends_with('…')));
+    }
+
+    #[test]
+    fn only_quiet_calls_share_a_summary() {
         let calls = [
             call("a", "bash"),
             call("b", "read"),
-            call("c", "edit"),
+            call("c", "read"),
             call("d", "edit"),
-            call("e", "bash"),
+            call("e", "edit"),
         ];
         let nodes = presentation::row_nodes(&calls, presentation::CallDetail::Grouped);
-        assert_eq!(nodes.len(), 1, "mergeAdjacentGroups leaves one group");
-        let RowNode::Group { range, .. } = &nodes[0] else {
-            panic!("expected a group");
-        };
-        let group: Vec<&ToolChild> = calls[range.clone()].iter().collect();
-        let summary_text: String = super::summary_spans(&group, false, 200)
+        assert_eq!(
+            nodes,
+            [
+                RowNode::Call(0),
+                RowNode::Group(1..3),
+                RowNode::Call(3),
+                RowNode::Call(4),
+            ]
+        );
+        let group: Vec<&ToolChild> = calls[1..3].iter().collect();
+        let summary_text: String = super::summary_spans(&group, false)
             .iter()
             .map(|span| span.content.as_ref())
             .collect();
-        assert_eq!(
-            summary_text.trim(),
-            "Ran 2 shell commands, read 1 file, edited 2 files"
-        );
+        assert_eq!(summary_text.trim(), "Read 2 files");
     }
+
     #[test]
     fn split_label_handles_every_prefix_and_odd_input() {
         for prefix in [
@@ -1688,27 +1738,27 @@ mod tests {
     }
     #[test]
     fn running_group_uses_present_tense_with_bold_counts() {
-        let mut shell_a = call("sa", "bash");
-        shell_a.status = ItemStatus::Running;
-        let calls = [shell_a, call("sb", "bash"), call("rc", "read")];
-        let spans = super::summary_spans(&calls.iter().collect::<Vec<_>>(), true, 80);
+        let mut read_a = call("ra", "read");
+        read_a.status = ItemStatus::Running;
+        let calls = [read_a, call("rb", "read"), call("gc", "grep")];
+        let spans = super::summary_spans(&calls.iter().collect::<Vec<_>>(), true);
         let text: String = spans.iter().map(|s| s.content.as_ref()).collect();
-        assert_eq!(text, "   Running 2 shell commands, reading 1 file…");
+        assert_eq!(text, "   Reading 2 files, searching for 1 pattern…");
         let bold: Vec<String> = spans
             .iter()
             .filter(|span| span.style.add_modifier.contains(Modifier::BOLD))
             .map(|span| span.content.to_string())
             .collect();
         assert_eq!(bold, vec!["2".to_owned(), "1".to_owned()]);
-        let lowered = spans.iter().find(|span| span.content.contains("reading"));
+        let lowered = spans.iter().find(|span| span.content.contains("searching"));
         assert!(lowered.is_some(), "later verbs are lowercased");
-        let done_text: String = super::summary_spans(&calls.iter().collect::<Vec<_>>(), false, 80)
+        let done_text: String = super::summary_spans(&calls.iter().collect::<Vec<_>>(), false)
             .iter()
             .map(|span| span.content.as_ref())
             .collect();
         assert_eq!(
             done_text.trim(),
-            "Ran 2 shell commands, read 1 file",
+            "Read 2 files, searched for 1 pattern",
             "the done-tense summary stays available to callers that need plain text"
         );
     }

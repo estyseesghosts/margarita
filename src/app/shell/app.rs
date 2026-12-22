@@ -1570,17 +1570,15 @@ impl App {
             if let Some(rows) = wheel_rows(mouse.kind) {
                 self.conversation.selection = None;
                 if matches!(self.screen.route, Route::Help) {
-                    if rows > 0 {
+                    if rows < 0 {
                         self.screen.help_scroll = self
                             .screen
                             .help_scroll
-                            .saturating_add(rows as usize)
+                            .saturating_add(rows.unsigned_abs() as usize)
                             .min(overlay::help_scroll_max(&self.conversation, &self.screen));
                     } else {
-                        self.screen.help_scroll = self
-                            .screen
-                            .help_scroll
-                            .saturating_sub(rows.unsigned_abs() as usize);
+                        self.screen.help_scroll =
+                            self.screen.help_scroll.saturating_sub(rows as usize);
                     }
                 }
             }
@@ -1667,7 +1665,11 @@ impl App {
             }
             kind => {
                 if let Some(rows) = wheel_rows(kind) {
-                    if matches!(self.screen.route, Route::Conversation) && !self.changes.focused {
+                    if matches!(self.screen.route, Route::Overview) {
+                        self.overview.view.scroll(rows);
+                    } else if matches!(self.screen.route, Route::Conversation)
+                        && !self.changes.focused
+                    {
                         self.conversation.selection = None;
                         self.conversation.transcript.scroll(
                             rows,
@@ -1742,6 +1744,12 @@ impl App {
             }
             return;
         }
+        if matches!(self.screen.route, Route::Overview) {
+            if let Err(error) = self.overview_click(service, effects, column, row) {
+                self.notice_error(error.to_string());
+            }
+            return;
+        }
         let area = self.conversation.transcript_area;
         let inside = column >= area.x
             && column < area.x.saturating_add(area.width)
@@ -1754,6 +1762,36 @@ impl App {
                 self.conversation.transcript.toggle_at(row);
             }
         }
+    }
+
+    /// A click on the session list: opens the session, folds the project or
+    /// applies the filter under the pointer.
+    fn overview_click(
+        &mut self,
+        service: &mut ClientService,
+        effects: &mut Effects,
+        column: u16,
+        row: u16,
+    ) -> Result<()> {
+        // A new session is being created, or its blank screen covers the list.
+        if self.dispatches.creating() || self.screen.fresh {
+            return Ok(());
+        }
+        let at = ratatui::layout::Position::new(column, row);
+        match self.overview.view.click(at) {
+            crate::session_overview::OverviewAction::Unhandled => {}
+            crate::session_overview::OverviewAction::Moved => {
+                self.overview.focused = false;
+                update::overview::adopt_selected_project(&mut self.overview);
+            }
+            crate::session_overview::OverviewAction::Open(selection) => {
+                self.conversation.initial = None;
+                self.open_with_effects(service, effects, selection.session().clone())?;
+                self.conversation.parent = None;
+                self.conversation.restoring_parent = None;
+            }
+        }
+        Ok(())
     }
 
     pub(super) async fn steer(

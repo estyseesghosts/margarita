@@ -20,7 +20,7 @@
         ] }
       ],
       "expected": {
-        "compact": ["Reading 20 files, searching for 5 patterns, running 1 shell command…", "└ $ cargo test"],
+        "compact": ["Read 20 files, searched for 5 patterns", "● Shell(cargo test)"],
         "detailed": ["● Search(p04)"],
         "absent": ["Ran 1 tool"],
         "max_rows": 40,
@@ -61,7 +61,7 @@
         ] }
       ],
       "expected": {
-        "compact": ["Edited 3 files"],
+        "compact": ["+ line 01"],
         "detailed": ["+ line 00", "+ line 02"],
         "absent": ["net diff"],
         "max_rows": 60
@@ -195,10 +195,10 @@
         ] }
       ],
       "expected": {
-        "compact": ["Edited 400 files"],
+        "compact": ["Added 1 line"],
         "detailed": ["+ line 399"],
         "absent": [],
-        "max_rows": 120,
+        "max_rows": 1700,
         "detailed_max_rows": 1700
       }
     },
