@@ -181,15 +181,15 @@ pub(in crate::app::shell) fn permission_key(
     if key.kind != KeyEventKind::Press || !key.modifiers.is_empty() {
         return Ok(());
     }
-    let Some(session) = conversation.session.clone() else {
-        return Ok(());
-    };
-    if permissions.interaction_pending.contains(&session) {
-        return Ok(());
-    }
     let Route::Permission(permission) = &mut screen.route else {
         return Ok(());
     };
+    // Guard on the permission's own session, not the displayed one: a
+    // sibling's permission can be presented over another session.
+    let session = permission.view.target.session().clone();
+    if permissions.interaction_pending.contains(&session) {
+        return Ok(());
+    }
     let page = 10usize;
     match key.code {
         KeyCode::Up => {

@@ -11859,3 +11859,84 @@ async fn a_supported_file_list_sources_mention_rows_from_the_listing() {
     assert_eq!(paths, ["src/main.rs"], "only the typed leaf survives");
     fake.shutdown();
 }
+
+#[tokio::test]
+async fn a_permission_reply_is_guarded_under_the_permissions_own_session() {
+    let mut config = acceptance_without_tree_prompts();
+    add_permission(&mut config, "ses_accept", "perm_parent");
+    let fake = FakeServer::start(config).await.expect("fake OpenCode");
+    let (_state, mut service, session) = connect_fake(&fake);
+    let server = session.server();
+    service
+        .ready_snapshot(server)
+        .await
+        .expect("fake server ready");
+    let parent = SessionKey::new(server, SessionId::try_new("ses_accept").expect("parent"));
+    let child = SessionKey::new(
+        server,
+        SessionId::try_new("ses_child_running").expect("child"),
+    );
+    let mut app = App::new(None, None);
+    seed_request_for(&mut app, &mut service, server, &parent).await;
+    app.open_child_session(&mut service, &child)
+        .await
+        .expect("open the child");
+    let mut updates = service.subscribe();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            app.refresh(&mut service, server).await;
+            if matches!(app.screen.route, Route::Permission(_)) {
+                break;
+            }
+            updates.recv().await.expect("permission update");
+        }
+    })
+    .await
+    .expect("the parent permission presents over the child");
+    let Route::Permission(permission) = &app.screen.route else {
+        panic!("a permission is presented");
+    };
+    let view = permission.view.clone();
+    assert_eq!(view.target.session(), &parent);
+    let mut effects = Effects::new();
+    let refuse = KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE);
+    super::update::permissions::permission_key(
+        &mut app.screen,
+        &mut app.permissions,
+        &app.conversation,
+        &mut app.dispatches,
+        &mut service,
+        &mut effects,
+        refuse,
+    )
+    .expect("the first reply dispatches");
+    assert!(
+        app.permissions.interaction_pending.contains(&parent),
+        "the guard is tracked under the permission's own session"
+    );
+    assert!(
+        !app.permissions.interaction_pending.contains(&child),
+        "the displayed session is not marked pending for another session's permission"
+    );
+    assert_eq!(effects.len(), 1, "one reply was dispatched");
+    // The same still-listed permission must stay guarded after switching to
+    // the session that owns it.
+    app.conversation.session = Some(parent.clone());
+    app.screen.route = Route::Permission(Box::new(super::PermissionScreen::new(view)));
+    super::update::permissions::permission_key(
+        &mut app.screen,
+        &mut app.permissions,
+        &app.conversation,
+        &mut app.dispatches,
+        &mut service,
+        &mut effects,
+        refuse,
+    )
+    .expect("the second press is a no-op while pending");
+    assert_eq!(
+        effects.len(),
+        1,
+        "a still-listed permission is not answered twice after switching"
+    );
+    service.shutdown().await.expect("shut down fixture client");
+}
