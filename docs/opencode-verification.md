@@ -105,7 +105,7 @@ rows added or completed in this pass are fake-verified:
 | Permission refusal targets the exact request | `app::tests::refusing_a_permission_targets_the_exact_request_without_a_prompt` |
 | Form dismissal sends nothing | `app::tests::dismissing_a_form_sends_no_answer_and_keeps_the_composer` |
 | Failed shell stop is reported truthfully | `app::tests::a_failed_shell_stop_is_reported_not_claimed_as_killed` |
-| Overview filters, stale rows and exact server paths | `session_overview::tests::filters_count_local_remote_active_and_needs_input_rows`, `session_overview::tests::identical_ids_stay_qualified_and_server_paths_keep_their_spelling` |
+| Overview filters, stale rows and exact server paths | `session_overview::tests::current_work_comes_first_and_projects_are_folded`, `session_overview::tests::one_directory_is_one_project_and_new_sessions_keep_the_exact_server` |
 | Tiny-terminal popups stay bounded with an escape hint | `history::tests::a_tiny_terminal_keeps_the_escape_hint_without_underflowing` and the matching plan, rewind, catalog and usage checks |
 | Short final assistant reply is painted | `transcript::tests::a_short_final_assistant_reply_is_painted_without_a_large_delta` |
 | Older history prepend keeps the anchored row | `transcript::tests::prepending_older_history_keeps_the_anchored_row` |

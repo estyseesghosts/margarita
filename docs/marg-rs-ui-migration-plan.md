@@ -430,6 +430,8 @@ Colors: agent identity may be subtly distinct; context warning only when near li
 
 ### Task 17 — Restore the responsive Ctrl+O-adjacent session overview experience
 
+**Superseded (2026-12-22):** the overview now opens with current work, then recent sessions, then folded projects, and takes the mouse. The layout rules below are history; `session_overview.rs` and its tests are the reference.
+
 **Dependencies:** 00, 01, 05, 14–15. **Files:** `margarita/src/session_overview.rs` (`render`, `tabs`, `project_item`, `session_item`, `ListState`), `margarita/src/app/draw.rs` (`render_overview`), `margarita/src/app.rs` (`overview_key`), `core/crates/client-core/src/overview.rs`, `core/crates/client-core/src/overview_coordinator.rs`; TS `src/ui/overview-view.tsx`, `src/domain/overview-row-layout.ts`, `src/domain/overview-groups.ts`, `src/app/overview-projection.ts`, `docs/04-navigation-overview.md`. **Audit:** A06 §§1, 3, 9 (*composer continuity and search*), A07 §3 (*focus/modal layout*), A09 §1 (*status density*). **Style:** G *Borrowing not unnecessary cloning*, *small leaf modules*, *named selection state*, *no hidden fallback*.
 
 **Implement exactly:**
