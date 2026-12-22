@@ -74,6 +74,10 @@ pub(super) fn exit_flush_grace(flushed_writes: usize) -> Duration {
     Duration::from_millis(millis)
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "run threads the event loop's independent inputs from entry without a bag struct"
+)]
 pub(crate) async fn run(
     terminal: &mut DefaultTerminal,
     service: &mut ClientService,
@@ -82,6 +86,7 @@ pub(crate) async fn run(
     launch: crate::startup::Conversation,
     storage: storage_redb::StorageHandle,
     attachments: std::path::PathBuf,
+    signals: Option<crate::signals::TerminalSignals>,
 ) -> Result<()> {
     let mut app = App::new(launch.session.as_ref(), Some(storage));
     // The attachment cache lives beside the redb store and is bounded at
@@ -132,6 +137,7 @@ pub(crate) async fn run(
         &mut events,
         &mut updates,
         &mut effects,
+        signals,
     )
     .await
 }
@@ -154,6 +160,7 @@ pub(super) async fn run_loop<B, E>(
     events: &mut E,
     updates: &mut tokio::sync::broadcast::Receiver<Arc<ServerSnapshot>>,
     effects: &mut Effects,
+    mut signals: Option<crate::signals::TerminalSignals>,
 ) -> Result<()>
 where
     B: ratatui::backend::Backend + std::io::Write,
@@ -197,6 +204,14 @@ where
     let mut needs_draw = true;
     let mut loop_reason = "user exit";
     let mut exit_error: Option<anyhow::Error> = None;
+    #[cfg(unix)]
+    let mut signal_exit = false;
+    #[cfg(unix)]
+    let mut terminal_ready = true;
+    #[cfg(unix)]
+    let enhanced = signals
+        .as_ref()
+        .is_some_and(crate::signals::TerminalSignals::enhanced);
     loop {
         super::persist::flush_due(&mut app.persistence, &mut app.composer, effects, Flush::Due);
         super::persist::flush_pending_models(&app.persistence, &mut app.composer, effects);
@@ -233,7 +248,11 @@ where
             needs_draw = true;
         }
         app.retire_notice();
-        if std::mem::take(&mut needs_draw) {
+        #[cfg(unix)]
+        let draw_needed = std::mem::take(&mut needs_draw) && terminal_ready;
+        #[cfg(not(unix))]
+        let draw_needed = std::mem::take(&mut needs_draw);
+        if draw_needed {
             if let Err(error) = draw(terminal, app) {
                 loop_reason = "draw failed";
                 exit_error = Some(error);
@@ -377,6 +396,42 @@ where
                 app.drain_pending_effects(effects);
                     app.refresh_open_form(service, effects);
             }
+            event = next_signal(&mut signals) => {
+                let Some(event) = event else {
+                    continue;
+                };
+                #[cfg(unix)]
+                match event {
+                    crate::signals::SignalEvent::Terminate
+                    | crate::signals::SignalEvent::Hangup => {
+                        crate::signals::restore_stdout(enhanced);
+                        loop_reason = "terminated by signal";
+                        signal_exit = true;
+                        break;
+                    }
+                    crate::signals::SignalEvent::Suspend => {
+                        crate::signals::restore_stdout(enhanced);
+                        terminal_ready = false;
+                        crate::signals::suspend_process();
+                    }
+                    crate::signals::SignalEvent::Resume => {
+                        if let Err(error) = crate::signals::setup_stdout(enhanced) {
+                            loop_reason = "terminal resume failed";
+                            exit_error = Some(error.into());
+                            break;
+                        }
+                        if let Err(error) = terminal.clear() {
+                            crate::log::append(&format!(
+                                "terminal clear after resume failed: {error}"
+                            ));
+                        }
+                        terminal_ready = true;
+                        needs_draw = true;
+                    }
+                }
+                #[cfg(not(unix))]
+                let _ = event;
+            }
         }
     }
     crate::log::append(&format!("event loop ended: {loop_reason}"));
@@ -388,7 +443,17 @@ where
     // blocked on sending into a full queue does not, so a timeout
     // with writes outstanding is logged instead of silent. Every exit
     // reaches this flush, including failure exits carrying an error.
-    super::persist::flush_on_exit(&mut app.persistence, &mut app.composer, effects).await;
+    #[cfg(unix)]
+    let grace_override = signal_exit.then(|| Duration::from_secs(2));
+    #[cfg(not(unix))]
+    let grace_override = None;
+    super::persist::flush_on_exit(
+        &mut app.persistence,
+        &mut app.composer,
+        effects,
+        grace_override,
+    )
+    .await;
     match exit_error {
         Some(error) => Err(error),
         None => Ok(()),
@@ -410,4 +475,18 @@ async fn live_redraw(interval: Option<Duration>) {
         Some(interval) => tokio::time::sleep(interval).await,
         None => std::future::pending().await,
     }
+}
+
+/// Waits for the next signal, or forever when the loop was built without
+/// signal handling (tests) or on a non-Unix platform.
+async fn next_signal(
+    signals: &mut Option<crate::signals::TerminalSignals>,
+) -> Option<crate::signals::SignalEvent> {
+    #[cfg(unix)]
+    if let Some(signals) = signals {
+        return Some(signals.next().await);
+    }
+    #[cfg(not(unix))]
+    let _ = signals;
+    std::future::pending().await
 }

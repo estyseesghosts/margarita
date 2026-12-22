@@ -4,6 +4,7 @@
 //! a storage write never needs the whole application, only the handle, the
 //! draft it saves and the effect set that runs it.
 
+use std::time::Duration;
 use std::time::Instant;
 
 use identity::SessionKey;
@@ -142,17 +143,19 @@ pub(super) fn evict_saved_draft(
     }
 }
 
-/// Flushes everything outstanding before exit, bounded by the exit grace,
-/// then aborts whatever did not finish.
+/// Flushes everything outstanding before exit, bounded by the exit grace
+/// (or `grace_override`, used by a signal exit), then aborts whatever did
+/// not finish.
 pub(super) async fn flush_on_exit(
     persistence: &mut Persistence,
     composer: &mut Composer,
     effects: &mut Effects,
+    grace_override: Option<Duration>,
 ) {
     let flushed_writes = persistence.draft_saves.len() + composer.pending_model_saves.len();
     flush_due(persistence, composer, effects, Flush::All);
     flush_pending_models(persistence, composer, effects);
-    let grace = exit_flush_grace(flushed_writes);
+    let grace = grace_override.unwrap_or_else(|| exit_flush_grace(flushed_writes));
     let timed_out = tokio::time::timeout(grace, async {
         while effects.join_next().await.is_some() {}
     })

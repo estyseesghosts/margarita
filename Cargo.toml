@@ -116,7 +116,7 @@ serde_json = "1"
 storage-redb = { git = "https://github.com/estyseesghosts/openclient", rev = "429df67b4fddcdd32294ac893b478b83bd9beabc" }
 tempfile = "3"
 time = { workspace = true }
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "sync", "time"] }
 unicode-segmentation = { workspace = true }
 unicode-width = { workspace = true }
 uuid = { version = "1", features = ["v5"] }

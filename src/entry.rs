@@ -442,6 +442,12 @@ pub(super) async fn run_terminal(
     if enhanced {
         push_keyboard_enhancement(&mut guard)?;
     }
+    #[cfg(unix)]
+    let signals = Some(
+        crate::signals::TerminalSignals::install(enhanced).context("install signal handlers")?,
+    );
+    #[cfg(not(unix))]
+    let signals = None;
     let attachments = state_directory()?.join("attachments");
     let result = app::run(
         &mut terminal,
@@ -451,6 +457,7 @@ pub(super) async fn run_terminal(
         launch,
         storage,
         attachments,
+        signals,
     )
     .await;
     drop(guard);
@@ -507,18 +514,33 @@ pub(super) fn write_restore_sequences(writer: &mut impl io::Write, enhanced: Key
     ));
 }
 
+/// Restores the terminal the way a normal exit does: pop the keyboard
+/// enhancement flags, disable mouse capture and bracketed paste, then run
+/// `restore` for the alternate screen and raw mode. Signal handling calls
+/// this same function so both exits leave the terminal in one state.
+pub(crate) fn restore_terminal<W: io::Write>(
+    writer: &mut W,
+    enhanced: bool,
+    restore: impl FnOnce(),
+) {
+    write_restore_sequences(
+        writer,
+        if enhanced {
+            KeyboardEnhancement::Enhanced
+        } else {
+            KeyboardEnhancement::Unenhanced
+        },
+    );
+    restore();
+}
+
 impl<W: io::Write> Drop for TerminalGuard<W> {
     fn drop(&mut self) {
-        write_restore_sequences(
-            &mut self.writer,
-            if self.enhanced {
-                KeyboardEnhancement::Enhanced
-            } else {
-                KeyboardEnhancement::Unenhanced
-            },
-        );
-        if let Some(restore) = self.restore.take() {
-            restore();
-        }
+        let restore = self.restore.take();
+        restore_terminal(&mut self.writer, self.enhanced, || {
+            if let Some(restore) = restore {
+                restore();
+            }
+        });
     }
 }

@@ -31,6 +31,7 @@ mod rewind;
 mod selection;
 mod service;
 mod session_overview;
+mod signals;
 mod startup;
 
 mod entry;

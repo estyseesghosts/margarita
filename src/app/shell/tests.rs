@@ -3615,6 +3615,7 @@ async fn a_service_stop_exit_flushes_the_outstanding_draft() {
             &mut events,
             &mut updates,
             &mut effects,
+            None,
         ),
     )
     .await
