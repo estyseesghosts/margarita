@@ -9,10 +9,6 @@ use super::super::Notice;
 use crate::service::ClientService;
 
 impl App {
-    #[expect(
-        clippy::collapsible_match,
-        reason = "arms are moved verbatim from the original match; the family match needs its wildcard arm"
-    )] // arms moved verbatim; the family match needs its wildcard
     pub(super) async fn complete_queue(
         &mut self,
         service: &mut ClientService,

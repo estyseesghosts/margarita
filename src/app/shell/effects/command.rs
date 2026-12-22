@@ -12,10 +12,6 @@ use crate::service::ClientService;
 use runtime::CommandOutcome;
 
 impl App {
-    #[expect(
-        clippy::collapsible_match,
-        reason = "arms are moved verbatim from the original match; the family match needs its wildcard arm"
-    )] // arms moved verbatim; the family match needs its wildcard
     pub(super) async fn complete_command(
         &mut self,
         service: &mut ClientService,
