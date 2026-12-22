@@ -210,6 +210,10 @@ pub(super) fn routine(row: &PresentationRow, context: &Context<'_>) -> Vec<Layou
                 let children: Vec<&ToolChild> = row.children[range].iter().collect();
                 agents_block(&mut lines, &children, context);
             }
+            RowNode::Edits(range) => {
+                let children: Vec<&ToolChild> = row.children[range].iter().collect();
+                edits_block(&mut lines, &children, context);
+            }
         }
     }
     lines
@@ -466,6 +470,151 @@ fn agents_block(lines: &mut Vec<LayoutLine>, children: &[&ToolChild], context: &
         }
         push_spans(lines, super::fit_spans(row_spans, context.width), None);
     }
+}
+
+/// Cells before a branch's text: the agent tree's indent and branch.
+const BRANCH_WIDTH: usize = 8;
+/// Narrowest row that still leaves a diff readable beside its branch.
+const EDIT_TREE_MIN_WIDTH: usize = 28;
+
+/// Edits in a row as one tree in the shape of the agent tree: a branch for
+/// each changed file with its line counts, and its diff hanging below it.
+/// Opening the heading opens every diff; opening a branch opens its call's.
+fn edits_block(lines: &mut Vec<LayoutLine>, children: &[&ToolChild], context: &Context<'_>) {
+    let Some(first) = children.first() else {
+        return;
+    };
+    let branches: Vec<(&ToolChild, Option<&DiffPreview>)> = children
+        .iter()
+        .flat_map(|child| {
+            let whole = child.diffs.is_empty().then_some((*child, None));
+            let files = child.diffs.iter().map(|diff| (*child, Some(diff)));
+            whole.into_iter().chain(files)
+        })
+        .collect();
+    let files: BTreeSet<String> = branches
+        .iter()
+        .map(|(child, diff)| edited_path(child, *diff))
+        .collect();
+    let running = children
+        .iter()
+        .any(|child| child.status == ItemStatus::Running);
+    let phrase = phrase(ToolCategory::Edit, files.len(), running);
+    let label = format!(
+        "{} {} {}{}",
+        phrase.verb,
+        phrase.count,
+        phrase.noun,
+        if running { "…" } else { "" }
+    );
+    blank(lines);
+    let (dot, live) = dot_style(if running {
+        ItemStatus::Running
+    } else {
+        ItemStatus::Completed
+    });
+    let bold = Style::default()
+        .fg(theme::TEXT_STRONG)
+        .add_modifier(Modifier::BOLD);
+    push_live(
+        lines,
+        super::fit_spans(
+            vec![Span::styled("● ", dot), Span::styled(label, bold)],
+            context.width,
+        ),
+        Some(Hit::Group(first.id.clone())),
+        live,
+    );
+
+    let opened: BTreeSet<TranscriptItemId> = if context.groups.contains(&first.id) {
+        children.iter().map(|child| child.id.clone()).collect()
+    } else {
+        context.tools.clone()
+    };
+    let inner = Context {
+        width: context.width.saturating_sub(BRANCH_WIDTH),
+        tools: &opened,
+        ..*context
+    };
+    let total = branches.len();
+    for (index, (child, diff)) in branches.into_iter().enumerate() {
+        let last = index + 1 == total;
+        branch_title(lines, child, diff, last, context);
+        let Some(diff) = diff else { continue };
+        let mut body = Vec::new();
+        if context.width < EDIT_TREE_MIN_WIDTH {
+            diff_rows(&mut body, child, diff, context);
+        } else {
+            diff_rows(&mut body, child, diff, &inner);
+            let rail = if last { "        " } else { "     │  " };
+            for line in &mut body {
+                let rail = Span::styled(rail, Style::default().fg(theme::DIM));
+                line.spans.insert(0, rail);
+            }
+        }
+        for mut line in body {
+            line.start = lines.len();
+            lines.push(line);
+        }
+    }
+}
+
+/// The path one branch of an edit tree names.
+fn edited_path(child: &ToolChild, diff: Option<&DiffPreview>) -> String {
+    let path = diff
+        .and_then(|diff| diff.path.as_deref())
+        .or(split_label(&child.label).1)
+        .unwrap_or("file");
+    super::sanitize(path)
+}
+
+/// `├─ path · +3 −1`. The counts are dropped before the path is.
+fn branch_title(
+    lines: &mut Vec<LayoutLine>,
+    child: &ToolChild,
+    diff: Option<&DiffPreview>,
+    last: bool,
+    context: &Context<'_>,
+) {
+    let dim = Style::default().fg(theme::DIM);
+    let branch = if last { "     └─ " } else { "     ├─ " };
+    let mut suffix = Vec::new();
+    if let Some(diff) = diff {
+        suffix.push(Span::styled(" · ", dim));
+        suffix.push(Span::styled(
+            format!("+{}", diff.additions),
+            Style::default().fg(theme::SUCCESS),
+        ));
+        suffix.push(Span::styled(
+            format!(" −{}", diff.deletions),
+            Style::default().fg(theme::ERROR),
+        ));
+    } else if child.status == ItemStatus::Running {
+        suffix.push(Span::styled(" · running", dim));
+    }
+    let suffix_width: usize = suffix
+        .iter()
+        .map(|span| super::display_width(&span.content))
+        .sum();
+    let mut room = context.width.saturating_sub(BRANCH_WIDTH);
+    if room >= suffix_width + 8 {
+        room -= suffix_width;
+    } else {
+        suffix.clear();
+    }
+    let mut spans = vec![
+        Span::styled(branch, dim),
+        Span::styled(
+            super::clip(&edited_path(child, diff), room),
+            Style::default().fg(theme::TEXT),
+        ),
+    ];
+    spans.extend(suffix);
+    push_spans(
+        lines,
+        super::fit_spans(spans, context.width),
+        Some(Hit::Tool(child.id.clone())),
+    );
 }
 
 /// One run of calls as one entry. While the agent works it shows the current
@@ -842,6 +991,14 @@ fn title_spans(child: &ToolChild, width: usize, prefix: &str) -> Vec<Span<'stati
     spans
 }
 fn tool_block(lines: &mut Vec<LayoutLine>, child: &ToolChild, context: &Context<'_>) {
+    if context.mode == Mode::Compact
+        && child.diffs.len() > 1
+        && child.status != ItemStatus::Failed
+        && ToolCategory::from(child.kind) == ToolCategory::Edit
+    {
+        edits_block(lines, &[child], context);
+        return;
+    }
     blank(lines);
     push_title(lines, child, context, "");
     if child.status == ItemStatus::Running {
@@ -1005,9 +1162,7 @@ fn noun(count: usize) -> &'static str {
     }
 }
 
-/// `⎿  Added N lines, removed M lines`, then the clamped diff. A clamped
-/// preview colours the text only; an opened diff paints full-width
-/// add/remove backgrounds like the reference `<diff>` element.
+/// `⎿  Added N lines, removed M lines`, then the clamped diff.
 fn diff_body(
     lines: &mut Vec<LayoutLine>,
     child: &ToolChild,
@@ -1042,6 +1197,18 @@ fn diff_body(
         ];
         push_spans(lines, super::fit_spans(spans, context.width), None);
     }
+    diff_rows(lines, child, diff, context);
+}
+
+/// The changed lines of one file, clamped to the row budget. A clamped
+/// preview colours the text only; an opened diff paints full-width
+/// add/remove backgrounds like the reference `<diff>` element.
+fn diff_rows(
+    lines: &mut Vec<LayoutLine>,
+    child: &ToolChild,
+    diff: &DiffPreview,
+    context: &Context<'_>,
+) {
     let user_expanded = context.tools.contains(&child.id);
     let budget = if user_expanded {
         EXPANDED_ROWS

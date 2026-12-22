@@ -240,7 +240,9 @@ paints it).
    agent thinks. Once anything else follows, or the turn ends, it becomes the
    one-line summary. This replaces the earlier `"    └ $ command"` sub-row
    (user's reference recording, 2026-12-22). Edits, failures and delegations
-   keep their own rows. Reasoning appears only in Detailed.
+   keep their own rows. Reasoning appears only in Detailed. Edits in a row,
+   and one edit of several files, are one tree shaped like the agent tree:
+   `● Edited 2 files`, then `├─ path · +1 −1` per change with its diff below.
 6. Interrupted markers: after A9, a marker row arrives in Compact. In
    `content_lines`' notice branch (`src/transcript.rs:1123-1144`), paint marker
    rows as `"  ⎿  " + text` in `DIM` (or `ERROR` when failed).

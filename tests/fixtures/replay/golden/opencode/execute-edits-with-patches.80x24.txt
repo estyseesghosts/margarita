@@ -1,0 +1,19 @@
+
+❯ apply all three renames
+
+● Edited 2 files
+     ├─ src/a.rs · +1 −1
+     │  4    fn before() {}
+     │  5  - one
+     │  5  + two
+     │  6    fn after() {}
+     ├─ src/a.rs · +1 −1
+     │  40    fn before() {}
+     │  41  - three
+     │  41  + four
+     │  42    fn after() {}
+     └─ src/b.rs · +1 −1
+        7    fn before() {}
+        8  - five
+        8  + six
+        9    fn after() {}

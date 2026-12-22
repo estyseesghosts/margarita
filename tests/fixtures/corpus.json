@@ -195,7 +195,7 @@
         ] }
       ],
       "expected": {
-        "compact": ["Added 1 line"],
+        "compact": ["└─ big.rs · +1 −0"],
         "detailed": ["+ line 399"],
         "absent": [],
         "max_rows": 1700,

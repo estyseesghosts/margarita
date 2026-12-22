@@ -281,7 +281,7 @@ mod tests {
     }
 
     #[test]
-    fn a_three_file_edit_renders_three_cards_in_report_order() {
+    fn a_three_file_edit_is_one_tree_with_a_branch_per_file_in_report_order() {
         let key = session("ses_a");
         let mut view = TranscriptView::new();
         let mut edit = child("edit-many", "Edit a.rs", ItemStatus::Completed);
@@ -306,13 +306,14 @@ mod tests {
         let full = conversation_items(key, vec![group]);
         view.apply(Some(&full), presentation::CallDetail::Grouped, &[]);
         let text = rendered(&view.row_lines(0, 80));
-        let titles: Vec<&str> = text
-            .lines()
-            .filter(|line| line.starts_with("● Update("))
-            .collect();
+        let titles: Vec<&str> = text.lines().filter(|line| line.contains("─ ")).collect();
         assert_eq!(
             titles,
-            ["● Update(a.rs)", "● Update(b.rs)", "● Update(c.rs)"],
+            [
+                "     ├─ a.rs · +1 −0",
+                "     ├─ b.rs · +1 −0",
+                "     └─ c.rs · +1 −0"
+            ],
             "{text}"
         );
         let added = text.find("+ b.rs").expect("second card paints its lines");
@@ -696,6 +697,76 @@ line two"
             assert!(lines.len() <= 1 + 3 + 5, "{width}: {} lines", lines.len());
         }
         assert!(rendered(&view.row_lines(0, 60)).trim_end().ends_with('…'));
+    }
+
+    fn edit_call(id: &str, path: &str, added: u32) -> ToolChild {
+        let mut call = child(id, &format!("Edit {path}"), ItemStatus::Completed);
+        call.kind = harness_api::ToolKind::Edit;
+        call.diffs = vec![DiffPreview {
+            path: Some(path.to_owned()),
+            lines: (1..=added)
+                .map(|line| DiffLine {
+                    kind: DiffLineKind::Add,
+                    text: format!("+{path} line {line} with some text to wrap"),
+                    old_line: None,
+                    new_line: Some(line),
+                })
+                .collect(),
+            additions: added as usize,
+            deletions: 0,
+            hidden: 0,
+            numbered: true,
+        }];
+        call
+    }
+
+    #[test]
+    fn edits_in_a_row_hang_from_one_tree_and_open_by_branch() {
+        let calls = vec![edit_call("a", "a.rs", 40), edit_call("b", "b.rs", 2)];
+        let full = conversation_items(session("ses_a"), vec![group_item("one", calls)]);
+        let mut view = TranscriptView::new();
+        view.apply(Some(&full), presentation::CallDetail::Grouped, &[]);
+        let text = rendered(&view.row_lines(0, 80));
+        let lines: Vec<&str> = text.lines().map(str::trim_end).collect();
+        assert_eq!(lines[1], "● Edited 2 files", "{text}");
+        assert_eq!(lines[2], "     ├─ a.rs · +40 −0", "{text}");
+        assert!(lines[3].starts_with("     │  "), "{text}");
+        assert!(text.contains("     │      … 24 more lines · Enter to expand"));
+        assert!(text.contains("\n     └─ b.rs · +2 −0"), "{text}");
+        assert!(!text.contains("a.rs line 40"), "{text}");
+
+        let branch = TranscriptItemId::from_encoded("a");
+        assert!(view.toggle_hit(super::Hit::Tool(branch.clone())));
+        assert!(rendered(&view.row_lines(0, 80)).contains("a.rs line 40"));
+        assert!(view.toggle_hit(super::Hit::Tool(branch.clone())));
+        assert!(!rendered(&view.row_lines(0, 80)).contains("a.rs line 40"));
+        assert!(view.toggle_hit(super::Hit::Group(branch)));
+        assert!(rendered(&view.row_lines(0, 80)).contains("a.rs line 40"));
+    }
+
+    #[test]
+    fn an_edit_tree_never_overflows_its_width() {
+        let calls = vec![
+            edit_call("a", "some/quite/long/path/to/a/source/file.rs", 3),
+            edit_call("b", "b.rs", 2),
+        ];
+        let full = conversation_items(session("ses_a"), vec![group_item("one", calls)]);
+        let mut view = TranscriptView::new();
+        view.apply(Some(&full), presentation::CallDetail::Grouped, &[]);
+        for width in 8..100 {
+            let lines = view.row_lines(0, width);
+            for (index, line) in lines.iter().enumerate() {
+                let text = line_text(line);
+                assert!(
+                    crate::display_width(&text) <= usize::from(width),
+                    "{width}: {text:?}"
+                );
+                assert!(
+                    index == 0 || line.start > lines[index - 1].start,
+                    "{width}: two lines share a place"
+                );
+            }
+        }
     }
 
     #[test]
