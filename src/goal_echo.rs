@@ -71,34 +71,45 @@ impl GoalEchoes {
     }
 
     /// Returns `items` with this session's echoes placed back in order, or
-    /// `None` when the session has no echo and the rows need no change.
+    /// `None` when the rows need no change.
+    ///
     /// Each echo sits right after its anchor row, after any echoes already
-    /// placed there. An anchor the server no longer lists sends the echo to
-    /// the end.
+    /// placed there. An echo whose anchor is absent from a complete history is
+    /// hidden: a revert or clear removed the row it belonged to. It is kept,
+    /// because the row can come back when the session loads again or a revert
+    /// is undone. While older history can still be paged in, an absent anchor
+    /// may simply not be loaded yet, so the echo is shown at the end. A "Goal
+    /// set" echo is hidden while the session carries the server's own goal row.
     #[must_use]
     pub(crate) fn merge(
         &self,
         session: &SessionKey,
         items: &TranscriptRows,
+        history_complete: bool,
     ) -> Option<TranscriptRows> {
-        let mut rows = items.to_vec();
+        if !self.echoes.iter().any(|echo| &echo.session == session) {
+            return None;
+        }
         let server_goal_row = items.iter().any(|row| is_server_goal_row(row));
+        let mut rows = items.to_vec();
         let mut merged = false;
         for echo in self.echoes.iter().filter(|echo| &echo.session == session) {
-            // The harness's own persisted goal row already tells the reader.
             if echo.item.body.starts_with("Goal set: ") && server_goal_row {
                 continue;
             }
-            merged = true;
             let anchor = echo.after.as_deref().and_then(|after| {
                 rows.iter()
                     .position(|row| row.id.as_str() == after && !self.is_echo(row))
             });
+            if anchor.is_none() && echo.after.is_some() && history_complete {
+                continue;
+            }
             let mut at = anchor.map_or(rows.len(), |index| index + 1);
             while rows.get(at).is_some_and(|row| self.is_echo(row)) {
                 at += 1;
             }
             rows.insert(at, Arc::clone(&echo.item));
+            merged = true;
         }
         merged.then(|| TranscriptRows::from_items(&rows))
     }
@@ -198,7 +209,7 @@ mod tests {
             Some("@local/two-anchor".to_owned()),
         );
         // The anchor is not listed, so the echo goes to the end.
-        let merged = echoes.merge(&session, &server).expect("one echo");
+        let merged = echoes.merge(&session, &server, false).expect("one echo");
         assert_eq!(ids(&merged), ["one", "two", "Goal set: ship it"]);
 
         // A later apply rebuilds the server rows; the echo is merged back.
@@ -207,7 +218,9 @@ mod tests {
             server_row(&session, "two"),
             server_row(&session, "three"),
         ]);
-        let again = echoes.merge(&session, &rebuilt).expect("still echoed");
+        let again = echoes
+            .merge(&session, &rebuilt, false)
+            .expect("still echoed");
         assert_eq!(ids(&again), ["one", "two", "three", "Goal set: ship it"]);
     }
 
@@ -219,7 +232,7 @@ mod tests {
         let server = TranscriptRows::from_items(&[one, server_row(&session, "two")]);
         let mut echoes = GoalEchoes::default();
         echoes.record(&session, "Goal cleared: old", Some(anchor));
-        let merged = echoes.merge(&session, &server).expect("one echo");
+        let merged = echoes.merge(&session, &server, true).expect("one echo");
         assert_eq!(ids(&merged), ["one", "Goal cleared: old", "two"]);
     }
 
@@ -227,7 +240,9 @@ mod tests {
     fn no_echo_means_no_change_to_the_rows() {
         let session = session();
         let server = TranscriptRows::from_items(&[server_row(&session, "one")]);
-        assert!(GoalEchoes::default().merge(&session, &server).is_none());
+        assert!(GoalEchoes::default()
+            .merge(&session, &server, true)
+            .is_none());
     }
 
     #[test]
@@ -240,7 +255,7 @@ mod tests {
         let server = TranscriptRows::from_items(&[server_row(&other, "one")]);
         let mut echoes = GoalEchoes::default();
         echoes.record(&session, "Goal set: ship it", None);
-        assert!(echoes.merge(&other, &server).is_none());
+        assert!(echoes.merge(&other, &server, true).is_none());
     }
 
     #[test]
@@ -256,18 +271,18 @@ mod tests {
         let mut echoes = GoalEchoes::default();
         echoes.record(&session, "Goal set: ship it", None);
         assert!(
-            echoes.merge(&session, &server).is_none(),
+            echoes.merge(&session, &server, true).is_none(),
             "the server's own goal row is the only one shown"
         );
         assert!(
-            echoes.merge(&session, &server).is_none(),
-            "the suppressed echo stays gone"
+            echoes.merge(&session, &server, true).is_none(),
+            "the suppressed echo stays hidden"
         );
 
         let mut clearing = GoalEchoes::default();
         clearing.record(&session, "Goal cleared: ship it", None);
         let merged = clearing
-            .merge(&session, &server)
+            .merge(&session, &server, true)
             .expect("a clear still echoes");
         assert_eq!(
             ids(&merged),
@@ -281,8 +296,38 @@ mod tests {
         let mut amaretto = GoalEchoes::default();
         amaretto.record(&session, "Goal set: ship it", None);
         let merged = amaretto
-            .merge(&session, &plain)
+            .merge(&session, &plain, true)
             .expect("without a server goal row the echo stays");
         assert_eq!(ids(&merged), ["one", "Goal set: ship it"]);
+    }
+
+    #[test]
+    fn an_echo_hides_while_its_anchor_is_gone_but_survives_paged_history() {
+        let session = session();
+        let anchor_row = server_row(&session, "two");
+        let anchor = anchor_row.id.as_str().to_owned();
+        let full = TranscriptRows::from_items(&[server_row(&session, "one"), anchor_row]);
+        let mut echoes = GoalEchoes::default();
+        echoes.record(&session, "Goal set: ship it", Some(anchor));
+
+        // While older history is still paged in, the missing anchor is not
+        // proof the row is gone: the echo must survive.
+        let paged = TranscriptRows::from_items(&[server_row(&session, "three")]);
+        let kept = echoes
+            .merge(&session, &paged, false)
+            .expect("echo survives an incomplete history");
+        assert_eq!(ids(&kept), ["three", "Goal set: ship it"]);
+
+        // Once the anchor is present again it sits after its row.
+        let placed = echoes.merge(&session, &full, true).expect("anchored echo");
+        assert_eq!(ids(&placed), ["one", "two", "Goal set: ship it"]);
+
+        // A revert removes the anchor row; a complete history hides the echo.
+        let reverted = TranscriptRows::from_items(&[server_row(&session, "one")]);
+        assert!(echoes.merge(&session, &reverted, true).is_none());
+        let restored = echoes
+            .merge(&session, &full, true)
+            .expect("the row is back, and so is its echo");
+        assert_eq!(ids(&restored), ["one", "two", "Goal set: ship it"]);
     }
 }

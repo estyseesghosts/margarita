@@ -235,12 +235,15 @@ impl Conversation {
         // turn runs) or the notice row (after it) carries its text. A snapshot
         // apply rebuilds the rows, so confirmed `/goal` echoes are merged back
         // into the open conversation here.
+        let history_complete = active.is_some_and(|active| !active.older_available)
+            && !self.loading_older
+            && self.session_history_error().is_none();
         let echoed = active.and_then(|conversation| {
             let stripped = strip_error_notices(&conversation.items);
             let base = stripped.as_ref().unwrap_or(&conversation.items);
             let items = self
                 .goal_echoes
-                .merge(&conversation.key, base)
+                .merge(&conversation.key, base, history_complete)
                 .or(stripped)?;
             Some(runtime::ActiveConversation {
                 items,

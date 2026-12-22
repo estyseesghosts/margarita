@@ -2070,7 +2070,7 @@ async fn a_confirmed_goal_change_echoes_and_a_refused_one_does_not() {
     let echoed = app
         .conversation
         .goal_echoes
-        .merge(&session, &projection::TranscriptRows::new())
+        .merge(&session, &projection::TranscriptRows::new(), true)
         .expect("a confirmed change is echoed");
     assert_eq!(echoed.len(), 1);
     assert_eq!(
@@ -2096,7 +2096,7 @@ async fn a_confirmed_goal_change_echoes_and_a_refused_one_does_not() {
         refused
             .conversation
             .goal_echoes
-            .merge(&session, &projection::TranscriptRows::new())
+            .merge(&session, &projection::TranscriptRows::new(), true)
             .is_none(),
         "a refused change leaves no row"
     );
