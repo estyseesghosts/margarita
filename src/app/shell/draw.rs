@@ -1212,17 +1212,29 @@ impl App {
         // replaces them (the user approves the request, not the diff).
         let mut body_lines: Vec<Line<'static>> = Vec::new();
         {
+            // Amaretto sends the prompt detail as both the message and the
+            // sole resource; print identical texts once, but never drop
+            // two texts that really differ.
             let mut parts: Vec<String> = Vec::new();
+            let mut push_unique = |part: &str| {
+                if !parts.iter().any(|existing| existing == part) {
+                    parts.push(part.to_owned());
+                }
+            };
             if let Some(message) = &request.message {
-                parts.push(safe_text(message));
+                push_unique(message);
             }
             for resource in &request.resources {
-                parts.push(safe_text(resource));
+                push_unique(resource);
             }
             let text = if parts.is_empty() {
-                safe_text(&request.action)
+                permission_body_text(&request.action)
             } else {
-                parts.join("\n")
+                parts
+                    .iter()
+                    .map(|part| permission_body_text(part))
+                    .collect::<Vec<_>>()
+                    .join("\n")
             };
             let layout =
                 composer_lines(&text, 0, usize::from(width.max(1)).saturating_sub(4).max(1));
@@ -3029,6 +3041,34 @@ const fn sandbox_word(policy: harness_api::SandboxPolicy) -> &'static str {
     }
 }
 
+/// Permission dialog body text: keeps line breaks as rows, renders tabs as
+/// spaces, and replaces every other control character and bidi override
+/// with the replacement glyph so untrusted request text cannot drive the
+/// terminal.
+fn permission_body_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                out.push('\n');
+            }
+            '\n' => out.push('\n'),
+            '\t' => out.push_str("    "),
+            ch if ch.is_control()
+                || matches!(ch, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}') =>
+            {
+                out.push('�');
+            }
+            ch => out.push(ch),
+        }
+    }
+    out
+}
+
 pub(crate) fn safe_text(text: &str) -> String {
     text.chars()
         .map(|ch| {
@@ -4564,6 +4604,114 @@ mod tests {
             assert!(content.hints.iter().any(|h| h.contains("esc to dismiss")));
             assert!(body.iter().any(|l| l.contains("Allow this?")), "{body:?}");
         }
+    }
+
+    fn permission_screen_for(
+        action: &str,
+        message: Option<&str>,
+        resources: &[&str],
+    ) -> super::super::PermissionScreen {
+        let session = SessionKey::new(
+            ServerId::new(),
+            SessionId::try_new("ses_perm_lines").expect("session"),
+        );
+        let request = harness_api::PermissionRequest {
+            id: identity::PermissionId::try_new("perm_lines").expect("perm"),
+            session_id: session.session().clone(),
+            action: action.to_owned(),
+            resources: resources.iter().map(|r| (*r).to_owned()).collect(),
+            save: Vec::new(),
+            message: message.map(str::to_owned),
+            decisions: vec![
+                harness_api::PermissionReply::Once,
+                harness_api::PermissionReply::Reject,
+            ],
+            remember_scope: None,
+        };
+        let target = identity::OperationTarget::new(
+            session.clone(),
+            identity::BindingRevision::new(1),
+            identity::ConnectionEpoch::new(1),
+        );
+        super::super::PermissionScreen::new(runtime::PermissionView {
+            request,
+            target,
+            stale: false,
+        })
+    }
+
+    fn overlay_line_texts(content: &crate::app::overlay::LinesContent) -> Vec<String> {
+        content
+            .lines
+            .iter()
+            .map(|line| {
+                line.spans
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn permission_command_prints_once_with_real_line_breaks() {
+        let (app, _s) = composer_app("");
+        let command = "echo one\necho two\n";
+        let screen = permission_screen_for("Run command", Some(command), &[command]);
+        let content = app.permission_overlay_lines(&screen, 80, 24);
+        let lines = overlay_line_texts(&content);
+        let body = lines.join("\n");
+        assert_eq!(
+            body.matches("echo one").count(),
+            1,
+            "the command appears once: {body}"
+        );
+        assert_eq!(
+            body.matches("echo two").count(),
+            1,
+            "the command appears once: {body}"
+        );
+        assert!(
+            !body.contains('\u{fffd}'),
+            "line breaks do not turn into replacement glyphs: {body}"
+        );
+        assert!(
+            lines.iter().any(|line| line == "echo one"),
+            "the first line is its own row: {lines:?}"
+        );
+        assert!(
+            lines.iter().any(|line| line == "echo two"),
+            "the second line is its own row: {lines:?}"
+        );
+    }
+
+    #[test]
+    fn permission_body_sanitizes_controls_and_keeps_distinct_texts() {
+        let (app, _s) = composer_app("");
+        let screen = permission_screen_for(
+            "Run command",
+            Some("echo\tone\u{1b}[31m\u{7}\r\nsecond"),
+            &["a different resource"],
+        );
+        let content = app.permission_overlay_lines(&screen, 80, 24);
+        let lines = overlay_line_texts(&content);
+        let body = lines.join("\n");
+        assert!(
+            !body.chars().any(|ch| ch.is_control() && ch != '\n'),
+            "no control character reaches the dialog: {body:?}"
+        );
+        assert!(
+            body.contains("echo    one"),
+            "a tab becomes spaces: {body:?}"
+        );
+        assert!(
+            body.contains("a different resource"),
+            "two texts that differ are both shown: {body:?}"
+        );
+        assert!(
+            lines.iter().any(|line| line == "second"),
+            "a carriage-return line break becomes a row: {lines:?}"
+        );
     }
 
     #[test]
