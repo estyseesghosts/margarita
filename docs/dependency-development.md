@@ -41,16 +41,10 @@ the locked workspace tests from the Margarita repository root.
 Until the second step happens, the honest statement is the short one:
 the pin is correct, and the local checkouts still do the real work.
 
-## The vendored proto crate
+## What CI can check
 
-CI cannot fetch Amaretto, so `vendor/amaretto-proto` holds a copy of
-Amaretto's `proto` crate. It is verbatim except for a literal manifest
-and a `#[cfg(unix)]` gate on the 0700 chmod, which keeps the Windows
-target compiling. The copy keeps Amaretto's declared MIT OR Apache-2.0
-license, matching both projects, and no license file ships with it. To
-refresh it, copy `src/` and the dependency tables from
-`/home/terezi/workdir/amaretto/crates/proto`, re-apply the manifest
-literals and the cfg gate, and re-run the format check, Clippy, and the
-Windows target check. A standalone Margarita clone still cannot build
-until Amaretto publishes `proto` or gains a git remote to pin against;
-the vendored copy is a CI input, not a build fix.
+CI checks formatting only. It used to compile against a copy of Amaretto's
+`proto` crate in `vendor/`, which fell behind the real crate. terezi had it
+removed on 2026-12-22. Clippy, the tests and release builds run on a machine
+with all three checkouts. They can return to CI once Amaretto publishes
+`proto` or gains a git remote.

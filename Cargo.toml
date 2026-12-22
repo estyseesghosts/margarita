@@ -28,7 +28,6 @@ path = "/home/terezi/workdir/opencode-stuff/openclient/tools/fake-codex/src/main
 [workspace]
 resolver = "2"
 members = ["crates/transcript", "crates/ui", "xtask"]
-exclude = ["vendor/amaretto-proto"]
 
 [workspace.dependencies]
 harness-api = { git = "https://github.com/estyseesghosts/openclient", rev = "429df67b4fddcdd32294ac893b478b83bd9beabc" }

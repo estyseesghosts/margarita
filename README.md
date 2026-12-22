@@ -65,8 +65,8 @@ key, command, flag and config path.
 In development. Linux builds and tests were verified on Fedora with Rust
 1.98.1 on 2026-12-09, with live receipts recorded against disposable OpenCode
 and Codex services ([verification](docs/opencode-verification.md));
-physical-terminal checks remain pending. The Windows CI job is advisory only
-for now, and the [progress record](docs/ui-migration-progress.md) lists open
+physical-terminal checks remain pending. CI checks formatting only,
+and the [progress record](docs/ui-migration-progress.md) lists open
 tasks.
 
 ## Documents
@@ -76,7 +76,7 @@ tasks.
 | [BUILD.md](BUILD.md) | Build, run, keys and commands |
 | [CODE-STYLE.md](CODE-STYLE.md) | Rust, terminal and test conventions |
 | [PROJECT-RULES.md](PROJECT-RULES.md) | Runtime and persistence invariants |
-| [Dependency wiring](docs/dependency-development.md) | OpenClient pin, vendored amaretto proto and CI geometry |
+| [Dependency wiring](docs/dependency-development.md) | OpenClient pin, local checkouts and what CI can check |
 | [Verification](docs/opencode-verification.md) | Commands, evidence and unverified host limits |
 | [Performance](docs/opencode-performance.md) | Measured draw and input latency |
 | [Parity matrix](docs/opencode-parity.md) | Feature-by-feature coverage for OpenCode, Codex and Amaretto |
